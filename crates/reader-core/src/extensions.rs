@@ -38,7 +38,7 @@ pub trait SearchEngine: Send + Sync {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, CoreError>;
 }
 
-/// Reserved anchor payload for sidecar JSON annotations (`.mdreader/notes/`).
+/// Reserved anchor payload for sidecar JSON annotations (`.reed/notes/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationAnchor {
     pub exact: String,

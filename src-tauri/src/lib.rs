@@ -21,7 +21,7 @@ pub fn run() {
             let data_dir = app
                 .path()
                 .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("md-reader"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("reed"));
             let state_file = data_dir.join("reader-state.json");
             app.manage(AppState::new(state_file));
             Ok(())
@@ -39,5 +39,5 @@ pub fn run() {
             commands::set_reader_preferences,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running md-reader");
+        .expect("error while running reed");
 }

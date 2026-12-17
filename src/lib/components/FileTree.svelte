@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { RecentEntry, WorkspaceNode, WorkspaceSnapshot } from '../types';
 
-  const COLLAPSED_STORAGE_KEY = 'md-reader:collapsed-dirs';
+  const COLLAPSED_STORAGE_KEY = 'reed:collapsed-dirs';
 
   interface Props {
     workspace: WorkspaceSnapshot | null;

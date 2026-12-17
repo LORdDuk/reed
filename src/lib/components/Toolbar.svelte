@@ -183,7 +183,7 @@
   </div>
 
   <div class="toolbar-center">
-    <span class="doc-title" {title}>{title || 'MD Reader'}</span>
+    <span class="doc-title" {title}>{title || '留白 · Reed'}</span>
     {#if busyLabel}
       <span class="busy-pill" role="status">{busyLabel}</span>
     {:else if hasDocument}

@@ -266,7 +266,7 @@
     </div>
   {:else}
     <div class="empty-state">
-      <h2>MD Reader</h2>
+      <h2>留白 · Reed</h2>
       <p>打开本地 Markdown 文件或文件夹开始阅读。</p>
       <div class="empty-actions">
         <button type="button" onclick={onOpenFile}>打开文件</button>

@@ -1,10 +1,10 @@
-# 欢迎使用 MD Reader
+# 欢迎使用 留白（Reed）
 
-MD Reader 是一个面向开源与自用场景的轻量级 Markdown 阅读器骨架，基于 **Tauri 2 + Rust Core + Svelte 5** 构建。
+**留白（Reed）** 是一个面向开源与自用场景的轻量级 Markdown 阅读器骨架，基于 **Tauri 2 + Rust Core + Svelte 5** 构建。
 
 > **架构核心原则**：文档解析严格保留**唯一解析来源**——所有 Markdown 均由 Rust 侧 `reader-core`（基于 `comrak`）在单次 AST 解析中生成 HTML、标题锚点与目录树（TOC），前端零 Markdown 解析依赖。
 
-![MD Reader 单一解析与受限资源加载架构](./assets/architecture-flow.svg)
+![留白（Reed）单一解析与受限资源加载架构](./assets/architecture-flow.svg)
 
 ## 快速上手
 
@@ -63,7 +63,7 @@ Markdown 中的脚注会在文末自动生成双向跳转引用[^1]。同时，�
 
 ### 常见阅读场景
 
-长文档阅读时，通常需要在不同章节之间来回跳转，或者中途切去参考另一份文档再切回来。MD Reader 会按文档路径分别保存 `scrollTop`、`scrollRatio` 以及当前活跃标题 ID。
+长文档阅读时，通常需要在不同章节之间来回跳转，或者中途切去参考另一份文档再切回来。留白（Reed）会按文档路径分别保存 `scrollTop`、`scrollRatio` 以及当前活跃标题 ID。
 
 ### 常见阅读场景
 

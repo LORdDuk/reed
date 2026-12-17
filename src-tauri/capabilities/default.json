@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the MD Reader main window",
+  "description": "Default capability for the Reed (留白) main window",
   "windows": [
     "main"
   ],

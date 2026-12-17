@@ -1,12 +1,12 @@
 <div align="center">
 
-# MD Reader
+# 留白 · Reed
 
 **一款安静、有纸感、以 Rust 为核心的本地 Markdown 阅读器**
 
 *A quiet, paper-like local Markdown reader built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/md-reader/releases)
+[![Version](https://img.shields.io/badge/version-v0.1.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -22,7 +22,7 @@
 
 很多 Markdown 工具把重心放在“编辑”与“全能工作台”上：界面被边框、按钮、卡片和标签页塞满，真正用于长篇阅读的留白与质感反而退居其次。
 
-**MD Reader** 想做的是一件更克制的事——**把注意力还给文字本身**：
+**留白（Reed）** 想做的是一件更克制的事——**把注意力还给文字本身**（**留白**，是让正文与空间呼吸；**Reed**，既是 *read* 的谐音，也是古代造纸的芦苇）：
 
 - **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、专注四套阅读预设配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心，而不是“像后台管理系统一样堆满卡片”。
 - **一个 Rust 核心统领解析与安全边界**：将 Markdown 解析、目录抽取、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
@@ -48,15 +48,15 @@
 
 > 当前发布版本为 **v0.1.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
-前往 [GitHub Releases](https://github.com/LORdDuk/md-reader/releases) 下载对应构建产物：
+前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `MD Reader_0.1.0_x64-setup.exe` | Windows x64 安装程序（NSIS，约 1.63 MiB） | 希望直接安装、创建快捷方式使用 |
-| `md-reader-v0.1.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.1.0_x64-setup.exe` | Windows x64 安装程序（NSIS，约 1.63 MiB） | 希望直接安装、创建快捷方式使用 |
+| `reed-v0.1.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 快速上手
-1. 启动 **MD Reader** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
+1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
 2. 点击 **打开文件** 或 **打开文件夹** 加载本地 Markdown 文档库；状态与阅读进度保存在系统应用数据目录中。
 3. 在阅读单文件时若点击指向同级或其它目录的相对 `.md` 链接，受单文件权限边界保护不会静默越界读取；如需跨文件跳转，请以 **打开文件夹** 方式开启工作区。
 
@@ -94,7 +94,7 @@
 ## 项目架构与扩展槽位
 
 ```text
-md-reader/
+reed/
 ├── crates/
 │   └── reader-core/          # 与 UI 无关的纯 Rust 核心库
 │       └── src/
@@ -151,7 +151,7 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/md-reader.exe` 与 `target/release/bundle/nsis/MD Reader_0.1.0_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.1.0_x64-setup.exe`。
 
 ---
 

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 220" width="760" height="220" role="img" aria-label="MD Reader Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 220" width="760" height="220" role="img" aria-label="Reed (留白) Architecture">
   <rect width="760" height="220" rx="12" fill="#1b1f26" />
   <rect x="28" y="54" width="190" height="112" rx="10" fill="#232832" stroke="#394150" stroke-width="1.5" />
   <text x="123" y="96" fill="#e6ebf2" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="15" font-weight="600" text-anchor="middle">本地 Markdown</text>

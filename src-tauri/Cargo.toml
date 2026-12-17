@@ -1,12 +1,12 @@
 [package]
-name = "md-reader"
+name = "reed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri 2 desktop shell for MD Reader"
+description = "Tauri 2 desktop shell for Reed (留白)"
 
 [lib]
-name = "md_reader_lib"
+name = "reed_lib"
 # Desktop Windows only needs `rlib`; add `"staticlib", "cdylib"` when enabling mobile (Android/iOS) builds.
 # Keeping `cdylib` off on Windows avoids MinGW ld hitting the PE 65,535 export ordinal limit.
 crate-type = ["rlib"]

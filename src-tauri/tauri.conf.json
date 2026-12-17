@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MD Reader",
+  "productName": "Reed",
   "version": "0.1.0",
-  "identifier": "io.github.mdreader.app",
+  "identifier": "io.github.lordduk.reed",
   "build": {
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "MD Reader",
+        "title": "留白 · Reed",
         "width": 1280,
         "height": 820,
         "minWidth": 840,

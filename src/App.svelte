@@ -475,7 +475,7 @@
 
 <div class="app-shell">
   <Toolbar
-    title={activeDocument?.title ?? workspace?.displayName ?? 'MD Reader'}
+    title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
     {progress}
     {theme}

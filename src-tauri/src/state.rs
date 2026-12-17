@@ -1,0 +1,195 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use reader_core::{MarkdownDialect, StateStore, WorkspaceScope, WorkspaceSnapshot};
+use tauri::{AppHandle, Manager};
+
+/// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
+/// while invalidating any stale in-flight requests from prior epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct RequestStamp {
+    pub session_epoch: u64,
+    pub seq: u64,
+}
+
+/// Latest registered WebView session epoch and per-epoch request sequence.
+#[derive(Debug, Default)]
+pub struct RequestTracker {
+    pub session_epoch: u64,
+    pub latest_request_seq: u64,
+}
+
+/// Currently active workspace snapshot paired with its authoritative security scope.
+#[derive(Debug, Clone)]
+pub struct ActiveWorkspace {
+    pub scope: WorkspaceScope,
+    pub snapshot: WorkspaceSnapshot,
+}
+
+/// Pending out-of-scope relative Markdown navigation awaiting explicit user confirmation.
+#[derive(Debug, Clone)]
+pub struct PendingRelativeLink {
+    pub stamp: RequestStamp,
+    pub target_path: PathBuf,
+    pub suggested_folder: PathBuf,
+    pub fragment: Option<String>,
+}
+
+/// Single lock-protected session state combining persisted state and active workspace scope.
+pub struct SessionState {
+    pub store: StateStore,
+    pub active: Option<ActiveWorkspace>,
+    pub last_committed: RequestStamp,
+    pub pending_relative_link: Option<PendingRelativeLink>,
+}
+
+/// Shared application state managed by Tauri.
+pub struct AppState {
+    pub session: Mutex<SessionState>,
+    pub request_tracker: Mutex<RequestTracker>,
+    pub dialect: MarkdownDialect,
+}
+
+impl AppState {
+    pub fn new(state_file: PathBuf) -> Self {
+        Self {
+            session: Mutex::new(SessionState {
+                store: StateStore::load(state_file),
+                active: None,
+                last_committed: RequestStamp::default(),
+                pending_relative_link: None,
+            }),
+            request_tracker: Mutex::new(RequestTracker::default()),
+            dialect: MarkdownDialect::default(),
+        }
+    }
+
+    pub fn begin_new_session(&self) -> RequestStamp {
+        let mut tracker = self
+            .request_tracker
+            .lock()
+            .expect("request_tracker mutex poisoned");
+        tracker.session_epoch += 1;
+        tracker.latest_request_seq = 1;
+        RequestStamp {
+            session_epoch: tracker.session_epoch,
+            seq: 1,
+        }
+    }
+
+    pub fn register_request(
+        &self,
+        session_epoch: Option<u64>,
+        client_seq: Option<u64>,
+    ) -> RequestStamp {
+        let mut tracker = self
+            .request_tracker
+            .lock()
+            .expect("request_tracker mutex poisoned");
+        if tracker.session_epoch == 0 {
+            tracker.session_epoch = 1;
+        }
+
+        let epoch = session_epoch.unwrap_or(tracker.session_epoch);
+        if epoch < tracker.session_epoch {
+            return RequestStamp {
+                session_epoch: epoch,
+                seq: client_seq.unwrap_or(0),
+            };
+        }
+
+        if epoch > tracker.session_epoch {
+            tracker.session_epoch = epoch;
+            tracker.latest_request_seq = client_seq.unwrap_or(1);
+            return RequestStamp {
+                session_epoch: epoch,
+                seq: tracker.latest_request_seq,
+            };
+        }
+
+        let seq = match client_seq {
+            Some(seq) => {
+                tracker.latest_request_seq = tracker.latest_request_seq.max(seq);
+                seq
+            }
+            None => {
+                tracker.latest_request_seq += 1;
+                tracker.latest_request_seq
+            }
+        };
+
+        RequestStamp {
+            session_epoch: epoch,
+            seq,
+        }
+    }
+
+    pub fn is_request_stale(&self, stamp: RequestStamp) -> bool {
+        let tracker = self
+            .request_tracker
+            .lock()
+            .expect("request_tracker mutex poisoned");
+        stamp
+            < RequestStamp {
+                session_epoch: tracker.session_epoch,
+                seq: tracker.latest_request_seq,
+            }
+    }
+
+    pub fn get_active_scope(&self) -> Option<WorkspaceScope> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active.as_ref().map(|a| a.scope.clone()))
+    }
+
+    pub fn get_active_workspace(&self) -> Option<ActiveWorkspace> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active.clone())
+    }
+
+    pub fn clear_active_workspace_if_current(&self, stamp: RequestStamp) {
+        if let Ok(mut guard) = self.session.lock() {
+            if !self.is_request_stale(stamp) && stamp >= guard.last_committed {
+                guard.active = None;
+                guard.pending_relative_link = None;
+                guard.last_committed = stamp;
+            }
+        }
+    }
+}
+
+/// Locate the bundled `samples/` directory in dev builds or packaged installations.
+pub fn resolve_samples_dir(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        let dev_samples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../samples");
+        if dev_samples.is_dir() {
+            return Some(dev_samples);
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let sibling = exe_dir.join("samples");
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let direct = resource_dir.join("samples");
+        if direct.is_dir() {
+            return Some(direct);
+        }
+        let up_samples = resource_dir.join("_up_/samples");
+        if up_samples.is_dir() {
+            return Some(up_samples);
+        }
+    }
+
+    None
+}

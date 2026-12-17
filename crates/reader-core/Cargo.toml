@@ -1,0 +1,13 @@
+[package]
+name = "reader-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust core engine for MD Reader: dialect, comrak AST/HTML parsing, workspace scanning, and persisted reading state"
+
+[dependencies]
+comrak = { version = "0.55", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"

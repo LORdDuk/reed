@@ -1,0 +1,715 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    bootstrapSession,
+    confirmRelativeMarkdown,
+    openRecentFile,
+    openRelativeMarkdown,
+    openSampleWorkspace,
+    openWorkspaceTarget,
+    pickMarkdownFile,
+    pickMarkdownFolder,
+    readMarkdownFile,
+    saveReadingPosition,
+    setReaderPreferences,
+    setTheme,
+  } from './lib/api';
+  import FileTree from './lib/components/FileTree.svelte';
+  import MarkdownView from './lib/components/MarkdownView.svelte';
+  import TocSidebar from './lib/components/TocSidebar.svelte';
+  import Toolbar from './lib/components/Toolbar.svelte';
+  import type {
+    PendingRelativePrompt,
+    ReaderPreferences,
+    ReadingPosition,
+    RecentEntry,
+    RenderedDocument,
+    ThemeMode,
+    WorkspaceSnapshot,
+  } from './lib/types';
+
+  const TOC_BREAKPOINT = 1120;
+  const FILES_BREAKPOINT = 920;
+
+  let loading = $state(true);
+  let busyLabel = $state<string | null>(null);
+  let dialogPending = $state(false);
+  let errorMessage = $state<string | null>(null);
+  let pendingRelativePrompt = $state<PendingRelativePrompt | null>(null);
+
+  let theme = $state<ThemeMode>('system');
+  let preferences = $state<ReaderPreferences>({
+    fontSize: 16,
+    lineHeight: 1.85,
+    contentWidth: 760,
+  });
+  let workspace = $state<WorkspaceSnapshot | null>(null);
+  let activeDocument = $state<RenderedDocument | null>(null);
+  let initialPosition = $state<ReadingPosition | null>(null);
+  let recentFiles = $state<RecentEntry[]>([]);
+  let samplesAvailable = $state(false);
+
+  let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
+  let showFiles = $state(typeof window !== 'undefined' ? window.innerWidth >= FILES_BREAKPOINT : true);
+  let showToc = $state(typeof window !== 'undefined' ? window.innerWidth >= TOC_BREAKPOINT : true);
+  let focusMode = $state(false);
+  let preFocusFiles = true;
+  let preFocusToc = true;
+
+  let activeHeadingId = $state<string | null>(null);
+  let progress = $state(0);
+
+  let markdownView = $state<MarkdownView | null>(null);
+  let sessionEpoch = 0;
+  let requestSeq = 0;
+  let prefsSeq = 0;
+  let prefsSaveChain: Promise<void> = Promise.resolve();
+  let themeSeq = 0;
+  let themeSaveChain: Promise<void> = Promise.resolve();
+  let fragmentJumpTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearFragmentJumpTimer() {
+    if (fragmentJumpTimer) {
+      clearTimeout(fragmentJumpTimer);
+      fragmentJumpTimer = null;
+    }
+  }
+
+  const filesOverlayMode = $derived(viewportWidth < FILES_BREAKPOINT);
+  const tocOverlayMode = $derived(viewportWidth < TOC_BREAKPOINT);
+  const hasActiveDrawer = $derived(
+    (showFiles && filesOverlayMode) || (showToc && tocOverlayMode && !!activeDocument),
+  );
+
+  $effect(() => {
+    globalThis.document.documentElement.setAttribute('data-theme', theme);
+  });
+
+  $effect(() => {
+    const rootStyle = globalThis.document.documentElement.style;
+    rootStyle.setProperty('--reader-font-size', `${preferences.fontSize}px`);
+    rootStyle.setProperty('--reader-line-height', String(preferences.lineHeight));
+    rootStyle.setProperty('--reader-max-width', `${preferences.contentWidth}px`);
+  });
+
+  async function flushCurrentPosition() {
+    const path = activeDocument?.path;
+    const pos = markdownView?.captureCurrentPosition();
+    if (!path || !pos) return;
+    try {
+      await saveReadingPosition(path, pos);
+    } catch {
+      // Ignore save errors during rapid switches
+    }
+  }
+
+  onMount(() => {
+    let active = true;
+    let prevWidth = window.innerWidth;
+
+    const onResize = () => {
+      const nextWidth = window.innerWidth;
+      viewportWidth = nextWidth;
+
+      if (prevWidth >= TOC_BREAKPOINT && nextWidth < TOC_BREAKPOINT) {
+        showToc = false;
+      } else if (prevWidth < TOC_BREAKPOINT && nextWidth >= TOC_BREAKPOINT && !focusMode) {
+        showToc = true;
+      }
+
+      if (prevWidth >= FILES_BREAKPOINT && nextWidth < FILES_BREAKPOINT) {
+        showFiles = false;
+      } else if (prevWidth < FILES_BREAKPOINT && nextWidth >= FILES_BREAKPOINT && !focusMode) {
+        showFiles = true;
+      }
+
+      prevWidth = nextWidth;
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (pendingRelativePrompt) {
+        pendingRelativePrompt = null;
+        return;
+      }
+      if (hasActiveDrawer) {
+        closeAllDrawers();
+        return;
+      }
+      if (focusMode) {
+        toggleFocusMode();
+      }
+    };
+
+    const onBeforeUnload = () => {
+      void flushCurrentPosition();
+    };
+
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    (async () => {
+      try {
+        const payload = await bootstrapSession();
+        if (!active) return;
+        sessionEpoch = payload.sessionEpoch;
+        requestSeq = 1;
+        theme = payload.theme;
+        preferences = payload.preferences;
+        workspace = payload.workspace;
+        activeDocument = payload.activeDocument;
+        initialPosition = payload.activePosition;
+        recentFiles = payload.recentFiles;
+        samplesAvailable = payload.samplesAvailable;
+      } catch (err) {
+        if (!active) return;
+        errorMessage = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (active) loading = false;
+      }
+    })();
+
+    return () => {
+      active = false;
+      clearFragmentJumpTimer();
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  });
+
+  function closeAllDrawers() {
+    if (filesOverlayMode) showFiles = false;
+    if (tocOverlayMode) showToc = false;
+  }
+
+  function toggleFocusMode() {
+    if (loading) return;
+    if (!focusMode) {
+      preFocusFiles = showFiles;
+      preFocusToc = showToc;
+      showFiles = false;
+      showToc = false;
+      focusMode = true;
+    } else {
+      focusMode = false;
+      showFiles = viewportWidth >= FILES_BREAKPOINT ? preFocusFiles : false;
+      showToc = viewportWidth >= TOC_BREAKPOINT ? preFocusToc : false;
+    }
+  }
+
+  function handleToggleFiles() {
+    if (loading) return;
+    if (focusMode && !showFiles) {
+      focusMode = false;
+    }
+    showFiles = !showFiles;
+    if (showFiles && tocOverlayMode) {
+      showToc = false;
+    }
+  }
+
+  function handleToggleToc() {
+    if (loading) return;
+    if (focusMode && !showToc) {
+      focusMode = false;
+    }
+    showToc = !showToc;
+    if (showToc && filesOverlayMode) {
+      showFiles = false;
+    }
+  }
+
+  async function handleOpenFile() {
+    if (loading || dialogPending) return;
+    errorMessage = null;
+    dialogPending = true;
+    try {
+      const selected = await pickMarkdownFile();
+      if (!selected) return;
+      await loadWorkspacePath(selected);
+    } finally {
+      dialogPending = false;
+    }
+  }
+
+  async function handleOpenFolder() {
+    if (loading || dialogPending) return;
+    errorMessage = null;
+    dialogPending = true;
+    try {
+      const selected = await pickMarkdownFolder();
+      if (!selected) return;
+      await loadWorkspacePath(selected);
+    } finally {
+      dialogPending = false;
+    }
+  }
+
+  async function loadWorkspacePath(path: string) {
+    pendingRelativePrompt = null;
+    clearFragmentJumpTimer();
+    const seq = ++requestSeq;
+    busyLabel = '正在打开工作区...';
+    void flushCurrentPosition();
+    try {
+      const res = await openWorkspaceTarget(path, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      workspace = res.workspace;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (filesOverlayMode) showFiles = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function handleOpenSamples() {
+    if (loading) return;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    clearFragmentJumpTimer();
+    const seq = ++requestSeq;
+    busyLabel = '正在加载示例...';
+    void flushCurrentPosition();
+    try {
+      const res = await openSampleWorkspace(sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      workspace = res.workspace;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (filesOverlayMode) showFiles = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function handleSelectFile(path: string) {
+    if (loading) return;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    if (activeDocument?.path && activeDocument.path === path) {
+      if (filesOverlayMode) showFiles = false;
+      return;
+    }
+    clearFragmentJumpTimer();
+    const seq = ++requestSeq;
+    busyLabel = '正在切换文档...';
+    void flushCurrentPosition();
+    try {
+      const res = await readMarkdownFile(path, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (filesOverlayMode) showFiles = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function handleSelectRecent(path: string) {
+    if (loading) return;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    if (activeDocument?.path && activeDocument.path === path) {
+      if (filesOverlayMode) showFiles = false;
+      return;
+    }
+    clearFragmentJumpTimer();
+    const seq = ++requestSeq;
+    busyLabel = '正在切换历史文档...';
+    void flushCurrentPosition();
+    try {
+      const res = await openRecentFile(path, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      workspace = res.workspace;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (filesOverlayMode) showFiles = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  function handleChangeTheme(nextTheme: ThemeMode) {
+    if (loading) return;
+    theme = nextTheme;
+    const seq = ++themeSeq;
+    themeSaveChain = themeSaveChain.then(async () => {
+      if (seq !== themeSeq) return;
+      try {
+        const saved = await setTheme(nextTheme);
+        if (seq === themeSeq) {
+          theme = saved;
+        }
+      } catch (err) {
+        if (seq === themeSeq) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  function handleChangePreferences(nextPreferences: ReaderPreferences) {
+    if (loading) return;
+    preferences = nextPreferences;
+    const seq = ++prefsSeq;
+    prefsSaveChain = prefsSaveChain.then(async () => {
+      if (seq !== prefsSeq) return;
+      try {
+        const saved = await setReaderPreferences(nextPreferences);
+        if (seq === prefsSeq) {
+          preferences = saved;
+        }
+      } catch (err) {
+        if (seq === prefsSeq) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  function handlePositionChange(path: string, position: ReadingPosition) {
+    void saveReadingPosition(path, position).catch(() => {
+      // Background scroll persistence should not disrupt reading
+    });
+  }
+
+  async function handleOpenRelativeFile(relativeHref: string) {
+    if (loading || !activeDocument?.path) return;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    clearFragmentJumpTimer();
+    const seq = ++requestSeq;
+    busyLabel = '正在打开引用文档...';
+    void flushCurrentPosition();
+    try {
+      const res = await openRelativeMarkdown(
+        activeDocument.path,
+        relativeHref,
+        sessionEpoch,
+        seq,
+      );
+      if (seq !== requestSeq) return;
+      if (res.status === 'requires-confirmation') {
+        pendingRelativePrompt = res;
+        return;
+      }
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (res.fragment) {
+        const fragment = res.fragment;
+        fragmentJumpTimer = setTimeout(() => {
+          fragmentJumpTimer = null;
+          if (seq === requestSeq) {
+            markdownView?.jumpToHeading(fragment);
+          }
+        }, 80);
+      }
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function handleConfirmRelativeLink(openFolder: boolean) {
+    if (loading || !pendingRelativePrompt) return;
+    const prompt = pendingRelativePrompt;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    clearFragmentJumpTimer();
+    const seq = ++requestSeq;
+    busyLabel = openFolder ? '正在打开所在文件夹...' : '正在切换文档...';
+    void flushCurrentPosition();
+    try {
+      const res = await confirmRelativeMarkdown(prompt.token, openFolder, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      workspace = res.workspace;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (res.fragment) {
+        const fragment = res.fragment;
+        fragmentJumpTimer = setTimeout(() => {
+          fragmentJumpTimer = null;
+          if (seq === requestSeq) {
+            markdownView?.jumpToHeading(fragment);
+          }
+        }, 80);
+      }
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  function handleJumpHeading(id: string) {
+    markdownView?.jumpToHeading(id);
+    if (tocOverlayMode) {
+      showToc = false;
+    }
+  }
+</script>
+
+<div class="app-shell">
+  <Toolbar
+    title={activeDocument?.title ?? workspace?.displayName ?? 'MD Reader'}
+    hasDocument={activeDocument !== null}
+    {progress}
+    {theme}
+    {preferences}
+    {showFiles}
+    {showToc}
+    {focusMode}
+    {samplesAvailable}
+    {busyLabel}
+    {dialogPending}
+    disabled={loading}
+    onOpenFile={handleOpenFile}
+    onOpenFolder={handleOpenFolder}
+    onOpenSamples={handleOpenSamples}
+    onToggleFiles={handleToggleFiles}
+    onToggleToc={handleToggleToc}
+    onToggleFocusMode={toggleFocusMode}
+    onChangeTheme={handleChangeTheme}
+    onChangePreferences={handleChangePreferences}
+  />
+
+  {#if pendingRelativePrompt}
+    <div class="scope-prompt" role="region" aria-label="确认切换阅读范围">
+      <div class="scope-prompt-text">
+        {#if pendingRelativePrompt.singleFileMode}
+          当前处于单文件模式（默认仅允许读取当前文件）。是否打开相邻文档「{pendingRelativePrompt.targetFileName}」？
+        {:else}
+          文档「{pendingRelativePrompt.targetFileName}」位于当前已打开文件夹之外。是否授权并切换过去？
+        {/if}
+      </div>
+      <div class="scope-prompt-actions">
+        <button
+          type="button"
+          class="scope-primary"
+          onclick={() => handleConfirmRelativeLink(true)}
+        >
+          打开所在文件夹（{pendingRelativePrompt.suggestedFolderName}）
+        </button>
+        <button
+          type="button"
+          class="scope-secondary"
+          onclick={() => handleConfirmRelativeLink(false)}
+        >
+          仅以单文件打开
+        </button>
+        <button
+          type="button"
+          class="scope-cancel"
+          onclick={() => (pendingRelativePrompt = null)}
+        >
+          取消
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  {#if errorMessage}
+    <div class="error-banner" role="alert">
+      <span>{errorMessage}</span>
+      <button type="button" onclick={() => (errorMessage = null)}>关闭</button>
+    </div>
+  {/if}
+
+  {#if loading}
+    <div class="loading-pane">正在加载文档...</div>
+  {:else}
+    <div class="workspace-body">
+      {#if hasActiveDrawer}
+        <button
+          type="button"
+          class="drawer-backdrop"
+          onclick={closeAllDrawers}
+          aria-label="关闭侧栏抽屉"
+        ></button>
+      {/if}
+
+      {#if showFiles}
+        <FileTree
+          {workspace}
+          activeFilePath={activeDocument?.path ?? null}
+          {recentFiles}
+          overlay={filesOverlayMode}
+          onClose={() => (showFiles = false)}
+          onSelectFile={handleSelectFile}
+          onSelectRecent={handleSelectRecent}
+        />
+      {/if}
+
+      <MarkdownView
+        bind:this={markdownView}
+        document={activeDocument}
+        {initialPosition}
+        {focusMode}
+        busy={busyLabel !== null}
+        onPositionChange={handlePositionChange}
+        onActiveHeadingChange={(id) => (activeHeadingId = id)}
+        onProgressChange={(ratio) => (progress = ratio)}
+        onOpenFile={handleOpenFile}
+        onOpenFolder={handleOpenFolder}
+        onOpenRelativeFile={handleOpenRelativeFile}
+      />
+
+      {#if showToc && activeDocument}
+        <TocSidebar
+          toc={activeDocument.toc}
+          {activeHeadingId}
+          overlay={tocOverlayMode}
+          onClose={() => (showToc = false)}
+          onJump={handleJumpHeading}
+        />
+      {/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .app-shell {
+    height: 100vh;
+    width: 100vw;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-app);
+  }
+
+  .workspace-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+  }
+
+  .drawer-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 35;
+    border: none;
+    padding: 0;
+    margin: 0;
+    background: rgba(15, 23, 42, 0.35);
+    cursor: pointer;
+  }
+
+  .scope-prompt {
+    padding: 8px 14px;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .scope-prompt-text {
+    color: var(--text-secondary);
+  }
+
+  .scope-prompt-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .scope-prompt-actions button {
+    height: 27px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .scope-primary {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border: 1px solid color-mix(in srgb, var(--text-accent) 40%, var(--border-subtle));
+    font-weight: 500;
+  }
+
+  .scope-primary:hover {
+    background: color-mix(in srgb, var(--bg-active) 80%, var(--text-accent) 12%);
+  }
+
+  .scope-secondary {
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .scope-secondary:hover {
+    background: var(--bg-hover);
+  }
+
+  .scope-cancel {
+    background: transparent;
+    color: var(--text-muted);
+    border: 1px solid transparent;
+  }
+
+  .scope-cancel:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .error-banner {
+    padding: 8px 14px;
+    background: #9f2d2d;
+    color: #ffffff;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .error-banner button {
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #ffffff;
+    border-radius: 4px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+
+  .loading-pane {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    color: var(--text-secondary);
+  }
+</style>

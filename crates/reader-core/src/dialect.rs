@@ -1,0 +1,91 @@
+use comrak::Options;
+use serde::{Deserialize, Serialize};
+
+/// Canonical identifier for the v0.1 Markdown dialect.
+pub const DIALECT_ID: &str = "gfm-commonmark";
+
+/// Human-readable name for the v0.1 Markdown dialect.
+pub const DIALECT_NAME: &str = "CommonMark + GFM";
+
+/// Policy governing raw HTML blocks and inline HTML inside Markdown documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RawHtmlPolicy {
+    /// Safe-by-default: raw HTML and unsafe URLs are omitted (`<!-- raw HTML omitted -->`).
+    #[default]
+    Omit,
+    /// Reserved for a future trusted-workspace mode with frontend sanitization.
+    AllowRaw,
+}
+
+/// Single authoritative Markdown dialect configuration used by Rust parsing and UI metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownDialect {
+    pub raw_html: RawHtmlPolicy,
+    pub sourcepos: bool,
+    pub header_id_prefix: String,
+}
+
+impl Default for MarkdownDialect {
+    fn default() -> Self {
+        Self {
+            raw_html: RawHtmlPolicy::Omit,
+            sourcepos: true,
+            header_id_prefix: String::new(),
+        }
+    }
+}
+
+/// Serializable dialect summary exposed to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DialectInfo {
+    pub id: String,
+    pub name: String,
+    pub raw_html_policy: RawHtmlPolicy,
+    pub extensions: Vec<String>,
+}
+
+impl MarkdownDialect {
+    /// Build `comrak::Options` for the configured dialect.
+    pub fn to_comrak_options(&self) -> Options<'static> {
+        let mut options = Options::default();
+
+        // CommonMark + GFM extensions enabled in v0.1
+        options.extension.strikethrough = true;
+        options.extension.table = true;
+        options.extension.autolink = true;
+        options.extension.tasklist = true;
+        options.extension.footnotes = true;
+        options.extension.header_id_prefix = Some(self.header_id_prefix.clone());
+
+        // Future KaTeX phase: keep math syntax disabled in v0.1 so `$` prices/text stay literal.
+        options.extension.math_dollars = false;
+        options.extension.math_code = false;
+
+        // Emit `data-sourcepos` for future annotation anchoring and line mapping.
+        options.render.sourcepos = self.sourcepos;
+        options.render.r#unsafe = matches!(self.raw_html, RawHtmlPolicy::AllowRaw);
+
+        options
+    }
+
+    /// Return serializable dialect metadata for display in the reader UI.
+    pub fn info(&self) -> DialectInfo {
+        DialectInfo {
+            id: DIALECT_ID.to_string(),
+            name: DIALECT_NAME.to_string(),
+            raw_html_policy: self.raw_html,
+            extensions: vec![
+                "tables".to_string(),
+                "tasklist".to_string(),
+                "strikethrough".to_string(),
+                "autolink".to_string(),
+                "footnotes".to_string(),
+                "header-ids".to_string(),
+                "sourcepos".to_string(),
+            ],
+        }
+    }
+}

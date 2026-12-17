@@ -1,0 +1,1211 @@
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dialect::MarkdownDialect;
+use crate::error::CoreError;
+use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
+
+pub const MAX_SCAN_DEPTH: usize = 12;
+pub const MAX_SCAN_FILES: usize = 5_000;
+pub const MAX_SCAN_ENTRIES: usize = 50_000;
+pub const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+pub const ASSET_PROTOCOL_SCHEME: &str = "mdasset";
+
+/// Configurable limits for workspace directory scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    pub max_depth: usize,
+    pub max_files: usize,
+    pub max_entries: usize,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_SCAN_DEPTH,
+            max_files: MAX_SCAN_FILES,
+            max_entries: MAX_SCAN_ENTRIES,
+        }
+    }
+}
+
+const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd"];
+const IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist"];
+
+/// Whether the user opened a single Markdown file or a folder workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceKind {
+    SingleFile,
+    Folder,
+}
+
+/// Tree node representing a folder or Markdown file inside the workspace sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceNode {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub children: Vec<WorkspaceNode>,
+}
+
+/// Snapshot of an opened file or folder returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    pub kind: WorkspaceKind,
+    pub root_path: String,
+    pub display_name: String,
+    pub tree: Vec<WorkspaceNode>,
+    pub file_count: usize,
+    pub truncated: bool,
+    pub initial_file: Option<String>,
+}
+
+/// Authoritative filesystem boundary for the currently opened workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceScope {
+    SingleFile { file: PathBuf, asset_root: PathBuf },
+    Folder { root: PathBuf },
+}
+
+impl WorkspaceScope {
+    pub fn from_snapshot(snapshot: &WorkspaceSnapshot) -> Result<Self, CoreError> {
+        let root = canonical_display_path(Path::new(&snapshot.root_path));
+        match snapshot.kind {
+            WorkspaceKind::SingleFile => {
+                let asset_root = root
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| CoreError::InvalidPath(snapshot.root_path.clone()))?;
+                Ok(Self::SingleFile {
+                    file: root,
+                    asset_root,
+                })
+            }
+            WorkspaceKind::Folder => Ok(Self::Folder { root }),
+        }
+    }
+
+    pub fn from_single_file(file_path: &Path) -> Result<Self, CoreError> {
+        let canonical = canonical_display_path(file_path);
+        let asset_root = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(&canonical)))?;
+        Ok(Self::SingleFile {
+            file: canonical,
+            asset_root,
+        })
+    }
+
+    pub fn asset_root(&self) -> &Path {
+        match self {
+            Self::SingleFile { asset_root, .. } => asset_root,
+            Self::Folder { root } => root,
+        }
+    }
+
+    pub fn allows_markdown(&self, canonical_path: &Path) -> bool {
+        match self {
+            Self::SingleFile { file, .. } => paths_equal(canonical_path, file),
+            Self::Folder { root } => path_is_within(canonical_path, root),
+        }
+    }
+
+    pub fn allows_asset(&self, canonical_path: &Path) -> bool {
+        path_is_within(canonical_path, self.asset_root())
+    }
+}
+
+/// Outcome of inspecting a Markdown image URL against the workspace asset boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageRewrite {
+    Keep,
+    Rewritten(String),
+    Blocked,
+}
+
+/// Binary payload and MIME type served by the restricted local asset protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedAsset {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+}
+
+/// Normalize a filesystem path for display and cross-session matching (strips Windows `\\?\` prefix).
+pub fn normalize_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{stripped}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Canonicalize a path when possible and strip verbatim prefixes.
+pub fn canonical_display_path(path: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(normalize_display_path(&canonical))
+}
+
+/// Return true if `path` has a supported Markdown extension.
+pub fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            MARKDOWN_EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+        .unwrap_or(false)
+}
+
+/// Return the strict MIME type for supported local image extensions.
+pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+/// Open either a single Markdown file or a folder tree using default `ScanLimits`.
+pub fn open_target(path: &Path) -> Result<WorkspaceSnapshot, CoreError> {
+    open_target_with_limits(path, ScanLimits::default())
+}
+
+/// Open a file or folder tree with an explicit maximum scanned Markdown file count.
+pub fn open_target_with_limit(
+    path: &Path,
+    max_files: usize,
+) -> Result<WorkspaceSnapshot, CoreError> {
+    open_target_with_limits(
+        path,
+        ScanLimits {
+            max_files,
+            ..ScanLimits::default()
+        },
+    )
+}
+
+/// Open a file or folder tree with explicit depth, file, and entry scan limits.
+pub fn open_target_with_limits(
+    path: &Path,
+    limits: ScanLimits,
+) -> Result<WorkspaceSnapshot, CoreError> {
+    if !path.exists() {
+        return Err(CoreError::NotFound(normalize_display_path(path)));
+    }
+
+    let resolved = canonical_display_path(path);
+    let root_path = normalize_display_path(&resolved);
+    let display_name = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root_path.clone());
+
+    if resolved.is_file() {
+        if !is_markdown_file(&resolved) {
+            return Err(CoreError::InvalidPath(format!(
+                "Unsupported file type (expected .md / .markdown / .mdown / .mkd): {root_path}"
+            )));
+        }
+
+        let node = WorkspaceNode {
+            name: display_name.clone(),
+            path: root_path.clone(),
+            is_dir: false,
+            children: Vec::new(),
+        };
+
+        return Ok(WorkspaceSnapshot {
+            kind: WorkspaceKind::SingleFile,
+            root_path: root_path.clone(),
+            display_name,
+            tree: vec![node],
+            file_count: 1,
+            truncated: false,
+            initial_file: Some(root_path),
+        });
+    }
+
+    if !resolved.is_dir() {
+        return Err(CoreError::InvalidPath(root_path));
+    }
+
+    let mut remaining_files = limits.max_files;
+    let mut remaining_entries = limits.max_entries;
+    let mut truncated = false;
+    let (tree, file_count) = scan_directory_with_limits(
+        &resolved,
+        0,
+        limits.max_depth,
+        &mut remaining_files,
+        &mut remaining_entries,
+        &mut truncated,
+    )?;
+    let initial_file = first_file_in_tree(&tree).map(str::to_string);
+
+    Ok(WorkspaceSnapshot {
+        kind: WorkspaceKind::Folder,
+        root_path,
+        display_name,
+        tree,
+        file_count,
+        truncated,
+        initial_file,
+    })
+}
+
+/// Read a UTF-8 Markdown file constrained to `scope` and `MAX_DOCUMENT_BYTES`.
+pub fn read_document_in_scope(
+    path: &Path,
+    scope: &WorkspaceScope,
+    dialect: &MarkdownDialect,
+) -> Result<RenderedDocument, CoreError> {
+    read_document_in_scope_with_limit(path, scope, dialect, MAX_DOCUMENT_BYTES)
+}
+
+/// Read a UTF-8 Markdown file constrained to `scope` and an explicit byte limit.
+pub fn read_document_in_scope_with_limit(
+    path: &Path,
+    scope: &WorkspaceScope,
+    dialect: &MarkdownDialect,
+    max_bytes: u64,
+) -> Result<RenderedDocument, CoreError> {
+    if !path.exists() {
+        return Err(CoreError::NotFound(normalize_display_path(path)));
+    }
+
+    let resolved = fs::canonicalize(path)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(CoreError::Io)?;
+
+    if !resolved.is_file() {
+        return Err(CoreError::InvalidPath(normalize_display_path(&resolved)));
+    }
+
+    if !is_markdown_file(&resolved) {
+        return Err(CoreError::InvalidPath(format!(
+            "Unsupported file type (expected .md / .markdown / .mdown / .mkd): {}",
+            normalize_display_path(&resolved)
+        )));
+    }
+
+    if !scope.allows_markdown(&resolved) {
+        return Err(CoreError::OutOfScope(normalize_display_path(&resolved)));
+    }
+
+    let size_bytes = fs::metadata(&resolved)?.len();
+    if size_bytes > max_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(&resolved),
+            size_bytes,
+            limit_bytes: max_bytes,
+        });
+    }
+
+    let bytes = fs::read(&resolved)?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| CoreError::NotUtf8(normalize_display_path(&resolved)))?;
+
+    parse_markdown_with_scope(&content, Some(&resolved), Some(scope.asset_root()), dialect)
+}
+
+/// Read a standalone UTF-8 Markdown file (enforcing extension check, size limit, and self-scope).
+pub fn read_document(
+    path: &Path,
+    dialect: &MarkdownDialect,
+) -> Result<RenderedDocument, CoreError> {
+    if !path.exists() {
+        return Err(CoreError::NotFound(normalize_display_path(path)));
+    }
+    let scope = WorkspaceScope::from_single_file(path)?;
+    read_document_in_scope(path, &scope, dialect)
+}
+
+/// Outcome of inspecting a relative Markdown link against the active `WorkspaceScope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelativeMarkdownResolution {
+    InScope {
+        path: PathBuf,
+        fragment: Option<String>,
+    },
+    RequiresScopeSwitch {
+        target_path: PathBuf,
+        suggested_folder: PathBuf,
+        fragment: Option<String>,
+        single_file_mode: bool,
+    },
+}
+
+/// Resolve a relative Markdown link from `base_file` strictly within `scope`.
+pub fn resolve_relative_markdown(
+    base_file: &Path,
+    relative_href: &str,
+    scope: &WorkspaceScope,
+) -> Result<(PathBuf, Option<String>), CoreError> {
+    match inspect_relative_markdown(base_file, relative_href, scope)? {
+        RelativeMarkdownResolution::InScope { path, fragment } => Ok((path, fragment)),
+        RelativeMarkdownResolution::RequiresScopeSwitch { target_path, .. } => {
+            Err(CoreError::OutOfScope(normalize_display_path(&target_path)))
+        }
+    }
+}
+
+/// Inspect a relative Markdown link, separating in-scope reads from links that require
+/// explicit user authorization to switch workspace scope (e.g. sibling files in single-file mode).
+pub fn inspect_relative_markdown(
+    base_file: &Path,
+    relative_href: &str,
+    scope: &WorkspaceScope,
+) -> Result<RelativeMarkdownResolution, CoreError> {
+    let trimmed = relative_href.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidPath("Empty relative link".to_string()));
+    }
+    if has_url_scheme(trimmed) || trimmed.starts_with("//") {
+        return Err(CoreError::OutOfScope(trimmed.to_string()));
+    }
+
+    let (raw_without_hash, fragment) = match trimmed.split_once('#') {
+        Some((before, frag)) => {
+            let decoded_frag = percent_decode_str(frag)?;
+            let frag_opt = if decoded_frag.is_empty() {
+                None
+            } else {
+                Some(decoded_frag)
+            };
+            (before, frag_opt)
+        }
+        None => (trimmed, None),
+    };
+
+    let raw_path = raw_without_hash
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(raw_without_hash);
+
+    if raw_path.is_empty() {
+        return Err(CoreError::InvalidPath(trimmed.to_string()));
+    }
+
+    let decoded_rel = percent_decode_str(raw_path)?;
+    if decoded_rel.starts_with('/') || decoded_rel.starts_with('\\') {
+        return Err(CoreError::OutOfScope(decoded_rel));
+    }
+
+    let rel_path = Path::new(&decoded_rel);
+    if rel_path.is_absolute() {
+        return Err(CoreError::OutOfScope(decoded_rel));
+    }
+
+    let canonical_base = fs::canonicalize(base_file)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(|_| CoreError::NotFound(normalize_display_path(base_file)))?;
+
+    if !scope.allows_markdown(&canonical_base) {
+        return Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_base,
+        )));
+    }
+
+    let base_dir = canonical_base
+        .parent()
+        .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(&canonical_base)))?;
+
+    let candidate = base_dir.join(rel_path);
+    if !candidate.exists() {
+        return Err(CoreError::NotFound(normalize_display_path(&candidate)));
+    }
+
+    let resolved = fs::canonicalize(&candidate)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(CoreError::Io)?;
+
+    if !resolved.is_file() {
+        return Err(CoreError::InvalidPath(normalize_display_path(&resolved)));
+    }
+    if !is_markdown_file(&resolved) {
+        return Err(CoreError::InvalidPath(format!(
+            "Target is not a supported Markdown file: {}",
+            normalize_display_path(&resolved)
+        )));
+    }
+    if scope.allows_markdown(&resolved) {
+        return Ok(RelativeMarkdownResolution::InScope {
+            path: resolved,
+            fragment,
+        });
+    }
+
+    let single_file_mode = matches!(scope, WorkspaceScope::SingleFile { .. });
+    let suggested_folder = match scope {
+        WorkspaceScope::SingleFile { asset_root, .. } if path_is_within(&resolved, asset_root) => {
+            asset_root.clone()
+        }
+        _ => resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(&resolved)))?,
+    };
+
+    Ok(RelativeMarkdownResolution::RequiresScopeSwitch {
+        target_path: resolved,
+        suggested_folder,
+        fragment,
+        single_file_mode,
+    })
+}
+
+/// Inspect a Markdown image URL and rewrite valid in-scope relative images to `mdasset`.
+pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path) -> ImageRewrite {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || has_url_scheme(trimmed)
+    {
+        return ImageRewrite::Keep;
+    }
+
+    let path_without_hash = trimmed.split('#').next().unwrap_or(trimmed);
+    let path_part = path_without_hash
+        .split('?')
+        .next()
+        .unwrap_or(path_without_hash);
+
+    let Ok(decoded) = percent_decode_str(path_part) else {
+        return ImageRewrite::Blocked;
+    };
+
+    if decoded.is_empty() || decoded.starts_with('/') || decoded.starts_with('\\') {
+        return ImageRewrite::Blocked;
+    }
+
+    let rel = Path::new(&decoded);
+    if rel.is_absolute() {
+        return ImageRewrite::Blocked;
+    }
+
+    let Some(doc_dir) = doc_path.parent() else {
+        return ImageRewrite::Blocked;
+    };
+
+    let Ok(canonical_root) = fs::canonicalize(asset_root) else {
+        return ImageRewrite::Blocked;
+    };
+    let canonical_root = PathBuf::from(normalize_display_path(&canonical_root));
+
+    let candidate = doc_dir.join(rel);
+    let Ok(canonical_asset) = fs::canonicalize(&candidate) else {
+        return ImageRewrite::Blocked;
+    };
+    let canonical_asset = PathBuf::from(normalize_display_path(&canonical_asset));
+
+    if !canonical_asset.is_file()
+        || !path_is_within(&canonical_asset, &canonical_root)
+        || image_mime_for_path(&canonical_asset).is_none()
+    {
+        return ImageRewrite::Blocked;
+    }
+
+    let Some(rel_from_root) = strip_prefix_components(&canonical_asset, &canonical_root) else {
+        return ImageRewrite::Blocked;
+    };
+
+    let rel_posix = rel_from_root
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+
+    if rel_posix.is_empty() {
+        return ImageRewrite::Blocked;
+    }
+
+    ImageRewrite::Rewritten(asset_url_for_relative_posix(&rel_posix))
+}
+
+/// Read an image asset requested via the `mdasset` custom protocol, enforcing scope, extension, and size limits.
+pub fn read_scoped_asset(asset_root: &Path, request_path: &str) -> Result<ScopedAsset, CoreError> {
+    read_scoped_asset_with_limit(asset_root, request_path, MAX_ASSET_BYTES)
+}
+
+/// Read a scoped image asset with a configurable byte limit.
+pub fn read_scoped_asset_with_limit(
+    asset_root: &Path,
+    request_path: &str,
+    max_bytes: u64,
+) -> Result<ScopedAsset, CoreError> {
+    let trimmed = request_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidPath("Empty asset path".to_string()));
+    }
+
+    let decoded = percent_decode_str(trimmed)?;
+    let rel_path = Path::new(&decoded);
+    if rel_path.is_absolute()
+        || decoded.starts_with('/')
+        || decoded.starts_with('\\')
+        || rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(CoreError::OutOfScope(decoded));
+    }
+
+    let canonical_root = fs::canonicalize(asset_root)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(|_| CoreError::NotFound(normalize_display_path(asset_root)))?;
+
+    let candidate = canonical_root.join(rel_path);
+    if !candidate.exists() {
+        return Err(CoreError::NotFound(normalize_display_path(&candidate)));
+    }
+
+    let canonical_asset = fs::canonicalize(&candidate)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(CoreError::Io)?;
+
+    if !path_is_within(&canonical_asset, &canonical_root) {
+        return Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_asset,
+        )));
+    }
+
+    if !canonical_asset.is_file() {
+        return Err(CoreError::InvalidPath(normalize_display_path(
+            &canonical_asset,
+        )));
+    }
+
+    let Some(mime_type) = image_mime_for_path(&canonical_asset) else {
+        return Err(CoreError::OutOfScope(format!(
+            "Unsupported or disallowed asset extension: {}",
+            normalize_display_path(&canonical_asset)
+        )));
+    };
+
+    let size_bytes = fs::metadata(&canonical_asset)?.len();
+    if size_bytes > max_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(&canonical_asset),
+            size_bytes,
+            limit_bytes: max_bytes,
+        });
+    }
+
+    let bytes = fs::read(&canonical_asset)?;
+    Ok(ScopedAsset { bytes, mime_type })
+}
+
+pub fn asset_url_for_relative_posix(rel_posix: &str) -> String {
+    let encoded = percent_encode_path_segments(rel_posix);
+    #[cfg(any(windows, target_os = "android"))]
+    {
+        format!("http://{ASSET_PROTOCOL_SCHEME}.localhost/{encoded}")
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        format!("{ASSET_PROTOCOL_SCHEME}://localhost/{encoded}")
+    }
+}
+
+pub fn percent_encode_path_segments(rel_posix: &str) -> String {
+    rel_posix
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub fn percent_decode_str(input: &str) -> Result<String, CoreError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(CoreError::InvalidPath(format!(
+                    "Incomplete percent-encoding in `{input}`"
+                )));
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    String::from_utf8(out)
+        .map_err(|_| CoreError::InvalidPath(format!("Invalid UTF-8 path `{input}`")))
+}
+
+fn hex_val(byte: u8) -> Result<u8, CoreError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(CoreError::InvalidPath(
+            "Invalid hex digit in percent-encoded path".to_string(),
+        )),
+    }
+}
+
+fn has_url_scheme(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for ch in chars {
+        if ch == ':' {
+            return true;
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Compare two paths component-by-component (case-insensitive on Windows).
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (None, None) => return true,
+            (Some(pa), Some(pb)) if components_match(pa, pb) => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// Return true if `child` is equal to or strictly inside `root` by path components.
+pub fn path_is_within(child: &Path, root: &Path) -> bool {
+    strip_prefix_components(child, root).is_some()
+}
+
+fn strip_prefix_components(path: &Path, root: &Path) -> Option<PathBuf> {
+    let mut path_components = path.components();
+    for root_comp in root.components() {
+        let next = path_components.next()?;
+        if !components_match(next, root_comp) {
+            return None;
+        }
+    }
+    Some(path_components.collect())
+}
+
+fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Check whether a workspace snapshot contains the given file path.
+pub fn contains_file(snapshot: &WorkspaceSnapshot, target_path: &str) -> bool {
+    let target_key = path_compare_key(target_path);
+    tree_contains(&snapshot.tree, &target_key)
+}
+
+fn tree_contains(nodes: &[WorkspaceNode], target_key: &str) -> bool {
+    for node in nodes {
+        if node.is_dir {
+            if tree_contains(&node.children, target_key) {
+                return true;
+            }
+        } else if path_compare_key(&node.path) == target_key {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn path_compare_key(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+fn scan_directory_with_limits(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    remaining_files: &mut usize,
+    remaining_entries: &mut usize,
+    truncated: &mut bool,
+) -> Result<(Vec<WorkspaceNode>, usize), CoreError> {
+    if depth >= max_depth {
+        if has_unscanned_content(dir, remaining_entries, truncated)? {
+            *truncated = true;
+        }
+        return Ok((Vec::new(), 0));
+    }
+    if *remaining_files == 0 || *remaining_entries == 0 {
+        *truncated = true;
+        return Ok((Vec::new(), 0));
+    }
+
+    struct CandidateEntry {
+        name: String,
+        path: PathBuf,
+        is_dir: bool,
+    }
+
+    let mut candidates = Vec::new();
+    for entry_res in fs::read_dir(dir)? {
+        if *remaining_entries == 0 {
+            *truncated = true;
+            break;
+        }
+        *remaining_entries -= 1;
+
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path();
+
+        if file_type.is_dir() {
+            if !should_ignore_dir(&name) {
+                candidates.push(CandidateEntry {
+                    name,
+                    path: entry_path,
+                    is_dir: true,
+                });
+            }
+        } else if file_type.is_file() && is_markdown_file(&entry_path) {
+            candidates.push(CandidateEntry {
+                name,
+                path: entry_path,
+                is_dir: false,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut nodes = Vec::new();
+    let mut total_files = 0usize;
+
+    for candidate in candidates {
+        if *remaining_files == 0 || *remaining_entries == 0 {
+            *truncated = true;
+            break;
+        }
+
+        if candidate.is_dir {
+            let (children, child_files) = scan_directory_with_limits(
+                &candidate.path,
+                depth + 1,
+                max_depth,
+                remaining_files,
+                remaining_entries,
+                truncated,
+            )?;
+            if child_files > 0 {
+                total_files += child_files;
+                nodes.push(WorkspaceNode {
+                    name: candidate.name,
+                    path: normalize_display_path(&candidate.path),
+                    is_dir: true,
+                    children,
+                });
+            }
+        } else {
+            *remaining_files -= 1;
+            total_files += 1;
+            nodes.push(WorkspaceNode {
+                name: candidate.name,
+                path: normalize_display_path(&candidate.path),
+                is_dir: false,
+                children: Vec::new(),
+            });
+        }
+    }
+
+    nodes.sort_by(compare_nodes);
+    Ok((nodes, total_files))
+}
+
+fn has_unscanned_content(
+    dir: &Path,
+    remaining_entries: &mut usize,
+    truncated: &mut bool,
+) -> Result<bool, CoreError> {
+    for entry_res in fs::read_dir(dir)? {
+        if *remaining_entries == 0 {
+            *truncated = true;
+            return Ok(true);
+        }
+        *remaining_entries -= 1;
+
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path();
+
+        if file_type.is_dir() && !should_ignore_dir(&name) {
+            return Ok(true);
+        }
+        if file_type.is_file() && is_markdown_file(&entry_path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn should_ignore_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || IGNORED_DIRS
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
+fn compare_nodes(a: &WorkspaceNode, b: &WorkspaceNode) -> Ordering {
+    match (a.is_dir, b.is_dir) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    }
+}
+
+fn first_file_in_tree(nodes: &[WorkspaceNode]) -> Option<&str> {
+    for node in nodes {
+        if !node.is_dir {
+            return Some(&node.path);
+        }
+    }
+    for node in nodes {
+        if node.is_dir {
+            if let Some(found) = first_file_in_tree(&node.children) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scans_folder_prunes_empty_and_hidden_dirs_and_sorts() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/ignored.md"), "# Ignored").unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("node_modules/pkg/ignored.md"), "# Ignored").unwrap();
+        fs::create_dir_all(root.join("empty_dir")).unwrap();
+        fs::write(root.join("empty_dir/notes.txt"), "plain text").unwrap();
+
+        fs::create_dir_all(root.join("guides")).unwrap();
+        fs::write(root.join("guides/02-second.markdown"), "# Second").unwrap();
+        fs::write(root.join("01-first.md"), "# First").unwrap();
+
+        let snapshot = open_target(root).expect("open folder");
+        assert_eq!(snapshot.kind, WorkspaceKind::Folder);
+        assert_eq!(snapshot.file_count, 2);
+        assert!(!snapshot.truncated);
+        assert_eq!(snapshot.tree.len(), 2);
+        assert!(snapshot.tree[0].is_dir);
+        assert_eq!(snapshot.tree[0].name, "guides");
+        assert_eq!(snapshot.tree[1].name, "01-first.md");
+        assert!(snapshot
+            .initial_file
+            .as_deref()
+            .unwrap()
+            .ends_with("01-first.md"));
+    }
+
+    #[test]
+    fn marks_snapshot_truncated_when_file_limit_is_reached() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+        for i in 1..=5 {
+            fs::write(root.join(format!("doc-{i}.md")), format!("# Doc {i}")).unwrap();
+        }
+
+        let snapshot = open_target_with_limit(root, 3).expect("truncated scan");
+        assert_eq!(snapshot.file_count, 3);
+        assert!(snapshot.truncated);
+    }
+
+    #[test]
+    fn marks_snapshot_truncated_when_max_depth_is_exceeded() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+        fs::write(root.join("top.md"), "# Top").unwrap();
+        fs::create_dir_all(root.join("d1/d2")).unwrap();
+        fs::write(root.join("d1/d2/deep.md"), "# Deep").unwrap();
+
+        let limits = ScanLimits {
+            max_depth: 2,
+            ..ScanLimits::default()
+        };
+        let snapshot = open_target_with_limits(root, limits).expect("depth scan");
+        assert_eq!(snapshot.file_count, 1);
+        assert!(snapshot.truncated);
+
+        // Empty folder at max_depth should NOT report truncation.
+        let empty_root = temp.path().join("empty-depth");
+        fs::create_dir_all(empty_root.join("d1/d2")).unwrap();
+        fs::write(empty_root.join("top.md"), "# Top").unwrap();
+        let clean = open_target_with_limits(&empty_root, limits).expect("clean scan");
+        assert_eq!(clean.file_count, 1);
+        assert!(!clean.truncated);
+    }
+
+    #[test]
+    fn marks_snapshot_truncated_when_max_entries_is_exceeded() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+        for i in 1..=10 {
+            fs::write(root.join(format!("blob-{i}.txt")), "non-md").unwrap();
+        }
+        fs::write(root.join("z-last.md"), "# Last").unwrap();
+
+        let snapshot = open_target_with_limits(
+            root,
+            ScanLimits {
+                max_depth: 12,
+                max_files: 5000,
+                max_entries: 4,
+            },
+        )
+        .expect("entry limit scan");
+        assert!(snapshot.truncated);
+    }
+
+    #[test]
+    fn enforces_markdown_extension_scope_and_size_limit() {
+        let temp = TempDir::new().expect("tempdir");
+        let workspace_dir = temp.path().join("workspace");
+        let sibling_dir = temp.path().join("workspace-secret");
+        fs::create_dir_all(workspace_dir.join("sub")).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+
+        let base_md = workspace_dir.join("sub/index.md");
+        let target_md = workspace_dir.join("guide.md");
+        let txt_file = workspace_dir.join("notes.txt");
+        let outside_md = sibling_dir.join("secret.md");
+
+        fs::write(&base_md, "# Index").unwrap();
+        fs::write(&target_md, "# Guide").unwrap();
+        fs::write(&txt_file, "secret text").unwrap();
+        fs::write(&outside_md, "# Secret").unwrap();
+
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&workspace_dir),
+        };
+
+        // Valid relative traversal inside workspace works
+        let (resolved, frag) =
+            resolve_relative_markdown(&base_md, "../guide.md#intro", &scope).expect("in scope");
+        assert!(paths_equal(&resolved, &canonical_display_path(&target_md)));
+        assert_eq!(frag.as_deref(), Some("intro"));
+
+        // Escaping to sibling prefix directory (`workspace-secret`) is rejected!
+        let err = resolve_relative_markdown(&base_md, "../../workspace-secret/secret.md", &scope)
+            .expect_err("must block out-of-scope escape");
+        assert!(matches!(err, CoreError::OutOfScope(_)));
+
+        // Non-markdown files cannot be opened via read_document_in_scope or relative link
+        let txt_err = read_document_in_scope(&txt_file, &scope, &MarkdownDialect::default())
+            .expect_err("must reject non-markdown");
+        assert!(matches!(txt_err, CoreError::InvalidPath(_)));
+
+        // Size limit rejects oversized files before loading full content
+        let size_err = read_document_in_scope_with_limit(
+            &target_md,
+            &scope,
+            &MarkdownDialect::default(),
+            3,
+        )
+        .expect_err("must reject oversized document");
+        assert!(matches!(size_err, CoreError::FileTooLarge { .. }));
+    }
+
+    #[test]
+    fn resolves_and_restricts_scoped_image_assets() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path().join("docs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let img_path = root.join("assets/diagram 1.png");
+        let doc_path = root.join("sub/note.md");
+        let outside_img = outside.join("leak.png");
+        let non_img = root.join("assets/data.txt");
+
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&outside_img, b"\x89PNG").unwrap();
+        fs::write(&non_img, b"not-an-image").unwrap();
+        fs::write(
+            &doc_path,
+            "![ok](../assets/diagram%201.png)\n![bad](../../outside/leak.png)\n![txt](../assets/data.txt)\n![web](https://example.com/a.png)\n",
+        )
+        .unwrap();
+
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&root),
+        };
+        let doc =
+            read_document_in_scope(&doc_path, &scope, &MarkdownDialect::default()).expect("parse");
+
+        assert!(doc.html.contains("mdasset.localhost/assets/diagram%201.png"));
+        assert!(!doc.html.contains("leak.png"));
+        assert!(!doc.html.contains("data.txt"));
+        assert!(doc.html.contains("https://example.com/a.png"));
+
+        let asset = read_scoped_asset(&root, "assets/diagram%201.png").expect("reads scoped asset");
+        assert_eq!(asset.mime_type, "image/png");
+        assert_eq!(asset.bytes, b"\x89PNG\r\n\x1a\n");
+
+        let traversal = read_scoped_asset(&root, "../outside/leak.png")
+            .expect_err("traversal must be rejected");
+        assert!(matches!(traversal, CoreError::OutOfScope(_)));
+
+        let non_image_err =
+            read_scoped_asset(&root, "assets/data.txt").expect_err("non-image rejected");
+        assert!(matches!(non_image_err, CoreError::OutOfScope(_)));
+    }
+
+    #[test]
+    fn inspects_single_file_sibling_and_outside_markdown_links() {
+        let temp = TempDir::new().expect("tempdir");
+        let dir_a = temp.path().join("book");
+        let dir_b = temp.path().join("other");
+        fs::create_dir_all(dir_a.join("sub")).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let guide = dir_a.join("guide.md");
+        let chapter = dir_a.join("sub/chapter.md");
+        let notes_txt = dir_a.join("notes.txt");
+        let other = dir_b.join("doc.md");
+
+        fs::write(&guide, "# Guide").unwrap();
+        fs::write(&chapter, "# Chapter").unwrap();
+        fs::write(&notes_txt, "plain").unwrap();
+        fs::write(&other, "# Other").unwrap();
+
+        let single_scope = WorkspaceScope::from_single_file(&guide).expect("single scope");
+        let res = inspect_relative_markdown(&guide, "sub/chapter.md#s1", &single_scope)
+            .expect("inspect sibling");
+        assert_eq!(
+            res,
+            RelativeMarkdownResolution::RequiresScopeSwitch {
+                target_path: canonical_display_path(&chapter),
+                suggested_folder: canonical_display_path(&dir_a),
+                fragment: Some("s1".to_string()),
+                single_file_mode: true,
+            }
+        );
+
+        let folder_scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&dir_a),
+        };
+        let out_res = inspect_relative_markdown(&guide, "../other/doc.md", &folder_scope)
+            .expect("inspect outside");
+        assert_eq!(
+            out_res,
+            RelativeMarkdownResolution::RequiresScopeSwitch {
+                target_path: canonical_display_path(&other),
+                suggested_folder: canonical_display_path(&dir_b),
+                fragment: None,
+                single_file_mode: false,
+            }
+        );
+
+        let txt_err = inspect_relative_markdown(&guide, "notes.txt", &single_scope)
+            .expect_err("non-markdown must still be hard rejected");
+        assert!(matches!(txt_err, CoreError::InvalidPath(_)));
+    }
+}

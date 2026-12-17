@@ -1,0 +1,25 @@
+[package]
+name = "md-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri 2 desktop shell for MD Reader"
+
+[lib]
+name = "md_reader_lib"
+# Desktop Windows only needs `rlib`; add `"staticlib", "cdylib"` when enabling mobile (Android/iOS) builds.
+# Keeping `cdylib` off on Windows avoids MinGW ld hitting the PE 65,535 export ordinal limit.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+reader-core = { path = "../crates/reader-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

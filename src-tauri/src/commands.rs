@@ -1,0 +1,987 @@
+use std::path::{Path, PathBuf};
+
+use reader_core::{
+    canonical_display_path, contains_file, inspect_relative_markdown, normalize_display_path,
+    open_target, read_document_in_scope, ReaderPreferences, ReadingPosition, RecentEntry,
+    RelativeMarkdownResolution, RenderedDocument, ThemeMode, WorkspaceKind, WorkspaceScope,
+    WorkspaceSnapshot, WorkspaceTarget,
+};
+use serde::Serialize;
+use tauri::{AppHandle, State};
+
+use crate::state::{
+    resolve_samples_dir, ActiveWorkspace, AppState, PendingRelativeLink, RequestStamp,
+};
+
+const STALE_REQUEST_ERR: &str = "Superseded by a newer navigation request.";
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapPayload {
+    pub session_epoch: u64,
+    pub theme: ThemeMode,
+    pub preferences: ReaderPreferences,
+    pub recent_files: Vec<RecentEntry>,
+    pub workspace: Option<WorkspaceSnapshot>,
+    pub active_document: Option<RenderedDocument>,
+    pub active_position: Option<ReadingPosition>,
+    pub samples_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenTargetResponse {
+    pub workspace: WorkspaceSnapshot,
+    pub document: Option<RenderedDocument>,
+    pub position: Option<ReadingPosition>,
+    pub recent_files: Vec<RecentEntry>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadFileResponse {
+    pub document: RenderedDocument,
+    pub position: Option<ReadingPosition>,
+    pub recent_files: Vec<RecentEntry>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum RelativeOpenResponse {
+    #[serde(rename_all = "camelCase")]
+    Opened {
+        document: RenderedDocument,
+        position: Option<ReadingPosition>,
+        recent_files: Vec<RecentEntry>,
+        fragment: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequiresConfirmation {
+        token: u64,
+        target_path: String,
+        target_file_name: String,
+        suggested_folder: String,
+        suggested_folder_name: String,
+        fragment: Option<String>,
+        single_file_mode: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmRelativeResponse {
+    pub workspace: WorkspaceSnapshot,
+    pub document: Option<RenderedDocument>,
+    pub position: Option<ReadingPosition>,
+    pub recent_files: Vec<RecentEntry>,
+    pub fragment: Option<String>,
+}
+
+#[tauri::command]
+pub fn bootstrap_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BootstrapPayload, String> {
+    let samples_dir = resolve_samples_dir(&app);
+    bootstrap_session_with_samples(samples_dir, &state)
+}
+
+pub(crate) fn bootstrap_session_with_samples(
+    samples_dir: Option<PathBuf>,
+    state: &AppState,
+) -> Result<BootstrapPayload, String> {
+    let stamp = state.begin_new_session();
+    let samples_available = samples_dir.is_some();
+
+    let (theme, preferences, last_target, last_active_file, recent_files) = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let s = session.store.state();
+        (
+            s.theme,
+            s.preferences,
+            s.last_target.clone(),
+            s.last_active_file.clone(),
+            s.recent_files.clone(),
+        )
+    };
+
+    let restored_target = last_target
+        .filter(|target| Path::new(&target.path).exists())
+        .map(|target| Path::new(&target.path).to_path_buf());
+
+    let target_path = restored_target.or(samples_dir);
+
+    let Some(path) = target_path else {
+        state.clear_active_workspace_if_current(stamp);
+        return Ok(BootstrapPayload {
+            session_epoch: stamp.session_epoch,
+            theme,
+            preferences,
+            recent_files,
+            workspace: None,
+            active_document: None,
+            active_position: None,
+            samples_available,
+        });
+    };
+
+    match open_workspace_internal_with_stamp(&path, last_active_file.as_deref(), stamp, state) {
+        Ok(opened) => Ok(BootstrapPayload {
+            session_epoch: stamp.session_epoch,
+            theme,
+            preferences,
+            recent_files: opened.recent_files,
+            workspace: Some(opened.workspace),
+            active_document: opened.document,
+            active_position: opened.position,
+            samples_available,
+        }),
+        Err(err) if err == STALE_REQUEST_ERR => Err(err),
+        Err(_) => {
+            state.clear_active_workspace_if_current(stamp);
+            Ok(BootstrapPayload {
+                session_epoch: stamp.session_epoch,
+                theme,
+                preferences,
+                recent_files,
+                workspace: None,
+                active_document: None,
+                active_position: None,
+                samples_available,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub fn open_workspace_target(
+    path: String,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<OpenTargetResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    let preferred_file = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        session.store.state().last_active_file.clone()
+    };
+
+    open_workspace_internal_with_stamp(Path::new(&path), preferred_file.as_deref(), stamp, &state)
+}
+
+#[tauri::command]
+pub fn open_sample_workspace(
+    app: AppHandle,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<OpenTargetResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    let samples_dir = resolve_samples_dir(&app)
+        .ok_or_else(|| "Sample workspace directory was not found.".to_string())?;
+    open_workspace_internal_with_stamp(&samples_dir, None, stamp, &state)
+}
+
+#[tauri::command]
+pub fn read_markdown_file(
+    path: String,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<ReadFileResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    read_markdown_file_with_stamp(&path, stamp, &state)
+}
+
+#[tauri::command]
+pub fn open_relative_markdown(
+    base_path: String,
+    relative_href: String,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<RelativeOpenResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    open_relative_markdown_with_stamp(&base_path, &relative_href, stamp, &state)
+}
+
+#[tauri::command]
+pub fn confirm_relative_markdown(
+    token: u64,
+    open_folder: bool,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<ConfirmRelativeResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    confirm_relative_markdown_with_stamp(token, open_folder, stamp, &state)
+}
+
+#[tauri::command]
+pub fn open_recent_file(
+    path: String,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<OpenTargetResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    open_recent_file_with_stamp(&path, stamp, &state)
+}
+
+#[tauri::command]
+pub fn save_reading_position(
+    path: String,
+    position: ReadingPosition,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.save_position(&path, position))
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn set_theme(theme: ThemeMode, state: State<'_, AppState>) -> Result<ThemeMode, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_theme(theme))
+        .map_err(|err| err.to_string())?;
+    Ok(theme)
+}
+
+#[tauri::command]
+pub fn set_reader_preferences(
+    preferences: ReaderPreferences,
+    state: State<'_, AppState>,
+) -> Result<ReaderPreferences, String> {
+    let sanitized = preferences.sanitized();
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_preferences(sanitized))
+        .map_err(|err| err.to_string())?;
+    Ok(sanitized)
+}
+
+pub(crate) fn read_markdown_file_with_stamp(
+    path: &str,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<ReadFileResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let active = state
+        .get_active_workspace()
+        .ok_or_else(|| "No active workspace is open.".to_string())?;
+
+    let document = read_document_in_scope(Path::new(path), &active.scope, &state.dialect)
+        .map_err(|err| err.to_string())?;
+
+    let (position, recent_files) = record_document_open(state, &document, &active.snapshot, stamp)?;
+
+    Ok(ReadFileResponse {
+        document,
+        position,
+        recent_files,
+    })
+}
+
+pub(crate) fn open_relative_markdown_with_stamp(
+    base_path: &str,
+    relative_href: &str,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<RelativeOpenResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let active = state
+        .get_active_workspace()
+        .ok_or_else(|| "No active workspace is open.".to_string())?;
+
+    match inspect_relative_markdown(Path::new(base_path), relative_href, &active.scope)
+        .map_err(|err| err.to_string())?
+    {
+        RelativeMarkdownResolution::InScope { path, fragment } => {
+            let document = read_document_in_scope(&path, &active.scope, &state.dialect)
+                .map_err(|err| err.to_string())?;
+            let (position, recent_files) =
+                record_document_open(state, &document, &active.snapshot, stamp)?;
+
+            Ok(RelativeOpenResponse::Opened {
+                document,
+                position,
+                recent_files,
+                fragment,
+            })
+        }
+        RelativeMarkdownResolution::RequiresScopeSwitch {
+            target_path,
+            suggested_folder,
+            fragment,
+            single_file_mode,
+        } => {
+            let target_path_str = normalize_display_path(&target_path);
+            let target_file_name = target_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target_path_str.clone());
+            let suggested_folder_str = normalize_display_path(&suggested_folder);
+            let suggested_folder_name = suggested_folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| suggested_folder_str.clone());
+
+            let mut session = state.session.lock().map_err(|e| e.to_string())?;
+            if state.is_request_stale(stamp) || stamp < session.last_committed {
+                return Err(STALE_REQUEST_ERR.to_string());
+            }
+
+            session.pending_relative_link = Some(PendingRelativeLink {
+                stamp,
+                target_path,
+                suggested_folder,
+                fragment: fragment.clone(),
+            });
+
+            Ok(RelativeOpenResponse::RequiresConfirmation {
+                token: stamp.seq,
+                target_path: target_path_str,
+                target_file_name,
+                suggested_folder: suggested_folder_str,
+                suggested_folder_name,
+                fragment,
+                single_file_mode,
+            })
+        }
+    }
+}
+
+pub(crate) fn confirm_relative_markdown_with_stamp(
+    token: u64,
+    open_folder: bool,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<ConfirmRelativeResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let pending = {
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        if state.is_request_stale(stamp) || stamp < session.last_committed {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        let matches = session.pending_relative_link.as_ref().is_some_and(|item| {
+            item.stamp.session_epoch == stamp.session_epoch && item.stamp.seq == token
+        });
+        if !matches {
+            return Err(
+                "Pending relative link confirmation expired or does not match.".to_string(),
+            );
+        }
+        session.pending_relative_link.take().expect("checked above")
+    };
+
+    let target_str = normalize_display_path(&pending.target_path);
+    let open_root = if open_folder {
+        pending.suggested_folder.as_path()
+    } else {
+        pending.target_path.as_path()
+    };
+
+    let opened = open_workspace_internal_with_stamp(open_root, Some(&target_str), stamp, state)?;
+
+    Ok(ConfirmRelativeResponse {
+        workspace: opened.workspace,
+        document: opened.document,
+        position: opened.position,
+        recent_files: opened.recent_files,
+        fragment: pending.fragment,
+    })
+}
+
+pub(crate) fn open_recent_file_with_stamp(
+    path: &str,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<OpenTargetResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let (recent_entry, active) = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        (session.store.find_recent(path), session.active.clone())
+    };
+
+    let recent_entry =
+        recent_entry.ok_or_else(|| format!("File is not in recent reading history: {path}"))?;
+
+    let target_file = Path::new(&recent_entry.path);
+    if !target_file.exists() || !target_file.is_file() {
+        return Err(format!("Recent file no longer exists: {}", recent_entry.path));
+    }
+
+    let canonical_target = canonical_display_path(target_file);
+    if let Some(active) = active {
+        if active.scope.allows_markdown(&canonical_target)
+            && Path::new(&active.snapshot.root_path).exists()
+        {
+            let document =
+                read_document_in_scope(&canonical_target, &active.scope, &state.dialect)
+                    .map_err(|err| err.to_string())?;
+            let (position, recent_files) =
+                record_document_open(state, &document, &active.snapshot, stamp)?;
+            return Ok(OpenTargetResponse {
+                workspace: active.snapshot,
+                document: Some(document),
+                position,
+                recent_files,
+            });
+        }
+    }
+
+    if recent_entry.workspace_kind == Some(WorkspaceKind::Folder) {
+        if let Some(root_str) = recent_entry.workspace_root.as_deref() {
+            let root_path = Path::new(root_str);
+            if root_path.is_dir() {
+                match open_workspace_internal_with_stamp(
+                    root_path,
+                    Some(&recent_entry.path),
+                    stamp,
+                    state,
+                ) {
+                    Ok(opened) => {
+                        if opened
+                            .document
+                            .as_ref()
+                            .and_then(|d| d.path.as_deref())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&recent_entry.path))
+                        {
+                            return Ok(opened);
+                        }
+                    }
+                    Err(err) if err == STALE_REQUEST_ERR => return Err(err),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    open_workspace_internal_with_stamp(target_file, Some(&recent_entry.path), stamp, state)
+}
+
+fn record_document_open(
+    state: &AppState,
+    document: &RenderedDocument,
+    expected_workspace: &WorkspaceSnapshot,
+    stamp: RequestStamp,
+) -> Result<(Option<ReadingPosition>, Vec<RecentEntry>), String> {
+    let target = WorkspaceTarget {
+        kind: expected_workspace.kind,
+        path: expected_workspace.root_path.clone(),
+    };
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let same_active_workspace = session.active.as_ref().is_some_and(|active| {
+        active.snapshot.kind == expected_workspace.kind
+            && active.snapshot.root_path == expected_workspace.root_path
+    });
+    if !same_active_workspace {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    session
+        .store
+        .update_and_save(|persisted| {
+            if let Some(doc_path) = document.path.as_ref() {
+                let file_name = document
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| document.title.clone());
+                persisted.record_open_file(
+                    doc_path.clone(),
+                    document.title.clone(),
+                    file_name,
+                    Some(&target),
+                );
+            }
+        })
+        .map_err(|err| err.to_string())?;
+
+    session.pending_relative_link = None;
+    session.last_committed = stamp;
+
+    let pos = document
+        .path
+        .as_deref()
+        .and_then(|p| session.store.get_position(p));
+    let recent = session.store.state().recent_files.clone();
+    Ok((pos, recent))
+}
+
+pub(crate) fn open_workspace_internal_with_stamp(
+    path: &Path,
+    preferred_file: Option<&str>,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<OpenTargetResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let workspace = open_target(path).map_err(|err| err.to_string())?;
+    let scope = WorkspaceScope::from_snapshot(&workspace).map_err(|err| err.to_string())?;
+
+    let selected_file = preferred_file
+        .filter(|candidate| Path::new(candidate).exists() && contains_file(&workspace, candidate))
+        .map(str::to_string)
+        .or_else(|| workspace.initial_file.clone());
+
+    let document = match selected_file.as_deref() {
+        Some(file_path) => Some(
+            read_document_in_scope(Path::new(file_path), &scope, &state.dialect)
+                .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+
+    let target = WorkspaceTarget {
+        kind: workspace.kind,
+        path: workspace.root_path.clone(),
+    };
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.record_open_target(target.clone());
+            if let Some(doc) = document.as_ref() {
+                if let Some(doc_path) = doc.path.as_ref() {
+                    let file_name = doc.file_name.clone().unwrap_or_else(|| doc.title.clone());
+                    persisted.record_open_file(
+                        doc_path.clone(),
+                        doc.title.clone(),
+                        file_name,
+                        Some(&target),
+                    );
+                }
+            }
+        })
+        .map_err(|err| err.to_string())?;
+
+    session.active = Some(ActiveWorkspace {
+        scope,
+        snapshot: workspace.clone(),
+    });
+    session.pending_relative_link = None;
+    session.last_committed = stamp;
+
+    let pos = document
+        .as_ref()
+        .and_then(|doc| doc.path.as_deref())
+        .and_then(|p| session.store.get_position(p));
+    let recent_files = session.store.state().recent_files.clone();
+
+    Ok(OpenTargetResponse {
+        workspace,
+        document,
+        position: pos,
+        recent_files,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn open_workspace_internal(
+    path: &Path,
+    preferred_file: Option<&str>,
+    state: &AppState,
+) -> Result<OpenTargetResponse, String> {
+    let stamp = state.register_request(None, None);
+    open_workspace_internal_with_stamp(path, preferred_file, stamp, state)
+}
+
+#[cfg(test)]
+pub(crate) fn read_markdown_file_impl(
+    path: &str,
+    state: &AppState,
+) -> Result<ReadFileResponse, String> {
+    let stamp = state.register_request(None, None);
+    read_markdown_file_with_stamp(path, stamp, state)
+}
+
+#[cfg(test)]
+pub(crate) fn open_relative_markdown_impl(
+    base_path: &str,
+    relative_href: &str,
+    state: &AppState,
+) -> Result<RelativeOpenResponse, String> {
+    let stamp = state.register_request(None, None);
+    open_relative_markdown_with_stamp(base_path, relative_href, stamp, state)
+}
+
+#[cfg(test)]
+pub(crate) fn open_recent_file_impl(
+    path: &str,
+    state: &AppState,
+) -> Result<OpenTargetResponse, String> {
+    let stamp = state.register_request(None, None);
+    open_recent_file_with_stamp(path, stamp, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn enforces_scope_on_read_and_relative_links_and_switches_workspace_for_recent_files() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let folder_a = temp.path().join("folder-a");
+        let folder_b = temp.path().join("folder-b");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        let a1 = folder_a.join("a1.md");
+        let a2 = folder_a.join("a2.md");
+        let b1 = folder_b.join("b1.md");
+        let single = temp.path().join("single.md");
+
+        fs::write(&a1, "# A1\n\n[Go A2](a2.md#sec)").unwrap();
+        fs::write(&a2, "# A2\n\n## sec").unwrap();
+        fs::write(&b1, "# B1").unwrap();
+        fs::write(&single, "# Single").unwrap();
+
+        let state = AppState::new(state_file);
+
+        // Open folder A -> opens a1.md
+        let opened_a = open_workspace_internal(&folder_a, None, &state).unwrap();
+        assert_eq!(opened_a.workspace.kind, WorkspaceKind::Folder);
+
+        // Relative link inside folder A works and returns fragment
+        let rel = open_relative_markdown_impl(&a1.to_string_lossy(), "a2.md#sec", &state).unwrap();
+        match rel {
+            RelativeOpenResponse::Opened {
+                document, fragment, ..
+            } => {
+                assert_eq!(document.title, "A2");
+                assert_eq!(fragment.as_deref(), Some("sec"));
+            }
+            other => panic!("expected Opened, got {other:?}"),
+        }
+
+        // Relative link escaping folder A requires explicit confirmation and does NOT switch scope yet
+        let escape =
+            open_relative_markdown_impl(&a1.to_string_lossy(), "../folder-b/b1.md", &state)
+                .unwrap();
+        assert!(matches!(
+            escape,
+            RelativeOpenResponse::RequiresConfirmation {
+                single_file_mode: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.get_active_workspace().unwrap().snapshot.display_name,
+            "folder-a"
+        );
+
+        // Direct read_markdown_file outside active scope is rejected
+        let direct_outside = read_markdown_file_impl(&b1.to_string_lossy(), &state);
+        assert!(direct_outside.is_err());
+
+        // Open folder B and single file so both appear in recent history
+        open_workspace_internal(&folder_b, None, &state).unwrap();
+        open_workspace_internal(&single, None, &state).unwrap();
+
+        // Clicking a1.md in recent files switches workspace back to folder A
+        let switched = open_recent_file_impl(&a1.to_string_lossy(), &state).unwrap();
+        assert_eq!(switched.workspace.kind, WorkspaceKind::Folder);
+        assert_eq!(switched.workspace.display_name, "folder-a");
+        assert_eq!(switched.document.as_ref().unwrap().title, "A1");
+
+        // Clicking single.md in recent files opens it as a single-file workspace
+        let switched_single = open_recent_file_impl(&single.to_string_lossy(), &state).unwrap();
+        assert_eq!(switched_single.workspace.kind, WorkspaceKind::SingleFile);
+        assert_eq!(switched_single.document.as_ref().unwrap().title, "Single");
+    }
+
+    #[test]
+    fn preserves_active_workspace_and_scope_when_state_save_fails() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let folder_a = temp.path().join("folder-a");
+        let folder_b = temp.path().join("folder-b");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        let a1 = folder_a.join("a1.md");
+        let b1 = folder_b.join("b1.md");
+        fs::write(&a1, "# A1").unwrap();
+        fs::write(&b1, "# B1").unwrap();
+
+        let state = AppState::new(state_file.clone());
+        open_workspace_internal(&folder_a, None, &state).unwrap();
+
+        // Lock state file read-only so switching to folder_b fails at persistence time.
+        let mut perms = fs::metadata(&state_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&state_file, perms).unwrap();
+
+        let err = open_workspace_internal(&folder_b, None, &state)
+            .expect_err("workspace switch must fail when state persistence fails");
+        assert!(!err.is_empty());
+
+        // Restore write permission for cleanup.
+        let mut restore_perms = fs::metadata(&state_file).unwrap().permissions();
+        restore_perms.set_readonly(false);
+        fs::set_permissions(&state_file, restore_perms).unwrap();
+
+        // Active workspace, scope, and persisted store must all remain at folder_a.
+        let active = state.get_active_workspace().expect("folder_a still active");
+        assert_eq!(active.snapshot.display_name, "folder-a");
+        assert!(active.scope.allows_markdown(&canonical_display_path(&a1)));
+        assert!(!active.scope.allows_markdown(&canonical_display_path(&b1)));
+
+        assert!(read_markdown_file_impl(&b1.to_string_lossy(), &state).is_err());
+        assert!(read_markdown_file_impl(&a1.to_string_lossy(), &state).is_ok());
+
+        let session = state.session.lock().unwrap();
+        assert_eq!(
+            session.store.state().last_active_file.as_deref(),
+            Some(canonical_display_path(&a1).to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn rejects_stale_out_of_order_workspace_switch_without_mutating_backend_state() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let folder_a = temp.path().join("folder-a");
+        let folder_b = temp.path().join("folder-b");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        let a1 = folder_a.join("a1.md");
+        let b1 = folder_b.join("b1.md");
+        fs::write(&a1, "# A1").unwrap();
+        fs::write(&b1, "# B1").unwrap();
+
+        let state = AppState::new(state_file);
+
+        // (a) seq=1 registered first, seq=2 registered & committed to folder-b
+        let stamp1 = state.register_request(Some(1), Some(1));
+        let stamp2 = state.register_request(Some(1), Some(2));
+        open_workspace_internal_with_stamp(&folder_b, None, stamp2, &state).unwrap();
+
+        // Out-of-order seq=1 trying to commit folder-a must be rejected and leave folder-b intact
+        let stale_err = open_workspace_internal_with_stamp(&folder_a, None, stamp1, &state)
+            .expect_err("stale seq=1 must be rejected");
+        assert_eq!(stale_err, STALE_REQUEST_ERR);
+
+        let active = state.get_active_workspace().unwrap();
+        assert_eq!(active.snapshot.display_name, "folder-b");
+        assert!(active.scope.allows_markdown(&canonical_display_path(&b1)));
+        assert!(!active.scope.allows_markdown(&canonical_display_path(&a1)));
+
+        // (b) seq=3 registered, seq=4 registered (not yet committed) -> seq=3 already stale
+        let stamp3 = state.register_request(Some(1), Some(3));
+        let _stamp4 = state.register_request(Some(1), Some(4));
+        let superseded_err = open_workspace_internal_with_stamp(&folder_a, None, stamp3, &state)
+            .expect_err("seq=3 superseded by registered seq=4");
+        assert_eq!(superseded_err, STALE_REQUEST_ERR);
+        assert_eq!(
+            state.get_active_workspace().unwrap().snapshot.display_name,
+            "folder-b"
+        );
+    }
+
+    #[test]
+    fn rejects_stale_document_read_after_workspace_switch() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let folder_a = temp.path().join("folder-a");
+        let folder_b = temp.path().join("folder-b");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        let a1 = folder_a.join("a1.md");
+        let a2 = folder_a.join("a2.md");
+        let b1 = folder_b.join("b1.md");
+        fs::write(&a1, "# A1").unwrap();
+        fs::write(&a2, "# A2").unwrap();
+        fs::write(&b1, "# B1").unwrap();
+
+        let state = AppState::new(state_file);
+
+        let stamp1 = state.register_request(Some(1), Some(1));
+        open_workspace_internal_with_stamp(&folder_a, None, stamp1, &state).unwrap();
+
+        // Register read for a2 at seq=2, then workspace switches to folder-b at seq=3
+        let stamp2 = state.register_request(Some(1), Some(2));
+        let stamp3 = state.register_request(Some(1), Some(3));
+        open_workspace_internal_with_stamp(&folder_b, None, stamp3, &state).unwrap();
+
+        let err = read_markdown_file_with_stamp(&a2.to_string_lossy(), stamp2, &state)
+            .expect_err("stale read after workspace switch must be rejected");
+        assert_eq!(err, STALE_REQUEST_ERR);
+
+        let session = state.session.lock().unwrap();
+        assert_eq!(
+            session.store.state().last_active_file.as_deref(),
+            Some(canonical_display_path(&b1).to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn prompts_and_authorizes_relative_link_from_single_file_workspace() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let book_dir = temp.path().join("book");
+        fs::create_dir_all(&book_dir).unwrap();
+
+        let guide = book_dir.join("guide.md");
+        let chapter = book_dir.join("chapter.md");
+        fs::write(&guide, "# Guide\n\n[Next](chapter.md#part2)").unwrap();
+        fs::write(&chapter, "# Chapter\n\n## part2").unwrap();
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&guide, None, &state).unwrap();
+
+        // Following sibling link from SingleFile workspace prompts instead of reading silently
+        let prompt =
+            open_relative_markdown_impl(&guide.to_string_lossy(), "chapter.md#part2", &state)
+                .unwrap();
+        let token = match prompt {
+            RelativeOpenResponse::RequiresConfirmation {
+                token,
+                target_file_name,
+                suggested_folder_name,
+                fragment,
+                single_file_mode,
+                ..
+            } => {
+                assert!(single_file_mode);
+                assert_eq!(target_file_name, "chapter.md");
+                assert_eq!(suggested_folder_name, "book");
+                assert_eq!(fragment.as_deref(), Some("part2"));
+                token
+            }
+            other => panic!("expected RequiresConfirmation, got {other:?}"),
+        };
+
+        // Workspace remains SingleFile(guide.md) before confirmation
+        assert_eq!(
+            state.get_active_workspace().unwrap().snapshot.kind,
+            WorkspaceKind::SingleFile
+        );
+
+        // Wrong token fails cleanly
+        let bad_stamp = state.register_request(None, None);
+        assert!(
+            confirm_relative_markdown_with_stamp(token + 999, true, bad_stamp, &state).is_err()
+        );
+
+        // Confirm with open_folder=true switches to parent folder and opens chapter.md
+        let confirm_stamp = state.register_request(None, None);
+        let confirmed = confirm_relative_markdown_with_stamp(token, true, confirm_stamp, &state)
+            .expect("confirmed folder switch");
+        assert_eq!(confirmed.workspace.kind, WorkspaceKind::Folder);
+        assert_eq!(confirmed.workspace.display_name, "book");
+        assert_eq!(confirmed.document.as_ref().unwrap().title, "Chapter");
+        assert_eq!(confirmed.fragment.as_deref(), Some("part2"));
+
+        // Re-open guide as SingleFile and confirm with open_folder=false -> switches to SingleFile(chapter.md)
+        open_workspace_internal(&guide, None, &state).unwrap();
+        let prompt2 =
+            open_relative_markdown_impl(&guide.to_string_lossy(), "chapter.md", &state).unwrap();
+        let token2 = match prompt2 {
+            RelativeOpenResponse::RequiresConfirmation { token, .. } => token,
+            other => panic!("expected RequiresConfirmation, got {other:?}"),
+        };
+        let confirm_stamp2 = state.register_request(None, None);
+        let single_res =
+            confirm_relative_markdown_with_stamp(token2, false, confirm_stamp2, &state)
+                .expect("confirmed single-file switch");
+        assert_eq!(single_res.workspace.kind, WorkspaceKind::SingleFile);
+        assert_eq!(single_res.document.as_ref().unwrap().title, "Chapter");
+    }
+
+    #[test]
+    fn allows_fresh_bootstrap_and_navigation_after_webview_reload() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let samples_dir = temp.path().join("samples");
+        let folder_a = temp.path().join("folder-a");
+        let folder_b = temp.path().join("folder-b");
+        fs::create_dir_all(&samples_dir).unwrap();
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        fs::write(samples_dir.join("welcome.md"), "# Welcome").unwrap();
+        let a1 = folder_a.join("a1.md");
+        let a2 = folder_a.join("a2.md");
+        let b1 = folder_b.join("b1.md");
+        fs::write(&a1, "# A1").unwrap();
+        fs::write(&a2, "# A2").unwrap();
+        fs::write(&b1, "# B1").unwrap();
+
+        let state = AppState::new(state_file);
+
+        // Session 1: initial bootstrap -> epoch=1, then advance request seq to 6
+        let boot1 = bootstrap_session_with_samples(Some(samples_dir.clone()), &state).unwrap();
+        assert_eq!(boot1.session_epoch, 1);
+
+        let s1_open_a = state.register_request(Some(1), Some(2));
+        open_workspace_internal_with_stamp(&folder_a, None, s1_open_a, &state).unwrap();
+
+        let s1_read_a2 = state.register_request(Some(1), Some(6));
+        read_markdown_file_with_stamp(&a2.to_string_lossy(), s1_read_a2, &state).unwrap();
+
+        // Simulate WebView reload without restarting Tauri process -> fresh session_epoch=2
+        let boot2 = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
+        assert_eq!(boot2.session_epoch, 2);
+        assert_eq!(
+            boot2.workspace.as_ref().unwrap().display_name,
+            "folder-a"
+        );
+        assert_eq!(boot2.active_document.as_ref().unwrap().title, "A2");
+
+        // Late in-flight request from epoch=1 (even with seq=99) must be rejected in epoch=2
+        let late_epoch1 = state.register_request(Some(1), Some(99));
+        let stale_err =
+            open_workspace_internal_with_stamp(&folder_b, None, late_epoch1, &state)
+                .expect_err("old epoch request must be rejected after reload");
+        assert_eq!(stale_err, STALE_REQUEST_ERR);
+        assert_eq!(
+            state.get_active_workspace().unwrap().snapshot.display_name,
+            "folder-a"
+        );
+
+        // Fresh navigation in epoch=2 starting with low client seq=2 must succeed immediately!
+        let fresh_epoch2 = state.register_request(Some(2), Some(2));
+        let opened_b =
+            open_workspace_internal_with_stamp(&folder_b, None, fresh_epoch2, &state)
+                .expect("fresh navigation in epoch=2 must not be treated as stale");
+        assert_eq!(opened_b.workspace.display_name, "folder-b");
+        assert_eq!(opened_b.document.as_ref().unwrap().title, "B1");
+    }
+}

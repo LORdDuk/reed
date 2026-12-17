@@ -1,0 +1,125 @@
+import { invoke } from '@tauri-apps/api/core';
+import { open } from '@tauri-apps/plugin-dialog';
+
+import type {
+  BootstrapPayload,
+  ConfirmRelativeResponse,
+  OpenTargetResponse,
+  ReadFileResponse,
+  ReaderPreferences,
+  ReadingPosition,
+  RelativeOpenResponse,
+  ThemeMode,
+} from './types';
+
+export async function pickMarkdownFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    filters: [
+      {
+        name: 'Markdown',
+        extensions: ['md', 'markdown', 'mdown', 'mkd'],
+      },
+    ],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickMarkdownFolder(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: true,
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export function bootstrapSession(): Promise<BootstrapPayload> {
+  return invoke<BootstrapPayload>('bootstrap_session');
+}
+
+export function openWorkspaceTarget(
+  path: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<OpenTargetResponse> {
+  return invoke<OpenTargetResponse>('open_workspace_target', {
+    path,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function openSampleWorkspace(
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<OpenTargetResponse> {
+  return invoke<OpenTargetResponse>('open_sample_workspace', {
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function readMarkdownFile(
+  path: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<ReadFileResponse> {
+  return invoke<ReadFileResponse>('read_markdown_file', {
+    path,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function openRelativeMarkdown(
+  basePath: string,
+  relativeHref: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<RelativeOpenResponse> {
+  return invoke<RelativeOpenResponse>('open_relative_markdown', {
+    basePath,
+    relativeHref,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function confirmRelativeMarkdown(
+  token: number,
+  openFolder: boolean,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<ConfirmRelativeResponse> {
+  return invoke<ConfirmRelativeResponse>('confirm_relative_markdown', {
+    token,
+    openFolder,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function openRecentFile(
+  path: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<OpenTargetResponse> {
+  return invoke<OpenTargetResponse>('open_recent_file', {
+    path,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function saveReadingPosition(path: string, position: ReadingPosition): Promise<void> {
+  return invoke<void>('save_reading_position', { path, position });
+}
+
+export function setTheme(theme: ThemeMode): Promise<ThemeMode> {
+  return invoke<ThemeMode>('set_theme', { theme });
+}
+
+export function setReaderPreferences(preferences: ReaderPreferences): Promise<ReaderPreferences> {
+  return invoke<ReaderPreferences>('set_reader_preferences', { preferences });
+}

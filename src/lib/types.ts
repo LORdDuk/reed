@@ -1,0 +1,125 @@
+export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
+export type WorkspaceKind = 'single-file' | 'folder';
+export type RawHtmlPolicy = 'omit' | 'allow-raw';
+
+export interface ReaderPreferences {
+  fontSize: number;
+  lineHeight: number;
+  contentWidth: number;
+}
+
+export interface DialectInfo {
+  id: string;
+  name: string;
+  rawHtmlPolicy: RawHtmlPolicy;
+  extensions: string[];
+}
+
+export interface TocItem {
+  id: string;
+  level: number;
+  title: string;
+  line: number;
+}
+
+export interface DocumentStats {
+  lines: number;
+  words: number;
+  chars: number;
+}
+
+export interface RenderedDocument {
+  path: string | null;
+  fileName: string | null;
+  title: string;
+  dialect: DialectInfo;
+  html: string;
+  toc: TocItem[];
+  stats: DocumentStats;
+}
+
+export interface WorkspaceNode {
+  name: string;
+  path: string;
+  isDir: boolean;
+  children: WorkspaceNode[];
+}
+
+export interface WorkspaceSnapshot {
+  kind: WorkspaceKind;
+  rootPath: string;
+  displayName: string;
+  tree: WorkspaceNode[];
+  fileCount: number;
+  truncated: boolean;
+  initialFile: string | null;
+}
+
+export interface RecentEntry {
+  path: string;
+  title: string;
+  fileName: string;
+  lastOpenedAt: number;
+  workspaceKind?: WorkspaceKind | null;
+  workspaceRoot?: string | null;
+}
+
+export interface ReadingPosition {
+  scrollTop: number;
+  scrollRatio: number;
+  activeHeadingId: string | null;
+  updatedAt: number;
+}
+
+export interface BootstrapPayload {
+  sessionEpoch: number;
+  theme: ThemeMode;
+  preferences: ReaderPreferences;
+  recentFiles: RecentEntry[];
+  workspace: WorkspaceSnapshot | null;
+  activeDocument: RenderedDocument | null;
+  activePosition: ReadingPosition | null;
+  samplesAvailable: boolean;
+}
+
+export interface OpenTargetResponse {
+  workspace: WorkspaceSnapshot;
+  document: RenderedDocument | null;
+  position: ReadingPosition | null;
+  recentFiles: RecentEntry[];
+}
+
+export interface ReadFileResponse {
+  document: RenderedDocument;
+  position: ReadingPosition | null;
+  recentFiles: RecentEntry[];
+}
+
+export interface PendingRelativePrompt {
+  status: 'requires-confirmation';
+  token: number;
+  targetPath: string;
+  targetFileName: string;
+  suggestedFolder: string;
+  suggestedFolderName: string;
+  fragment: string | null;
+  singleFileMode: boolean;
+}
+
+export type RelativeOpenResponse =
+  | {
+      status: 'opened';
+      document: RenderedDocument;
+      position: ReadingPosition | null;
+      recentFiles: RecentEntry[];
+      fragment: string | null;
+    }
+  | PendingRelativePrompt;
+
+export interface ConfirmRelativeResponse {
+  workspace: WorkspaceSnapshot;
+  document: RenderedDocument | null;
+  position: ReadingPosition | null;
+  recentFiles: RecentEntry[];
+  fragment: string | null;
+}

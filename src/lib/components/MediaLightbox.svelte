@@ -114,18 +114,21 @@
       </div>
 
       <div class="lightbox-stage">
-        {#if media.kind === 'image'}
-          <img
-            class="lightbox-img"
-            src={media.src}
-            alt={media.alt}
-            style={`transform: scale(${zoom});`}
-          />
-        {:else}
-          <div class="lightbox-svg" style={`transform: scale(${zoom});`}>
-            {@html media.svgHtml}
-          </div>
-        {/if}
+        <div class="lightbox-content">
+          {#if media.kind === 'image'}
+            <img
+              class="lightbox-img"
+              class:zoomed={zoom !== 1}
+              src={media.src}
+              alt={media.alt}
+              style={`zoom: ${zoom};`}
+            />
+          {:else}
+            <div class="lightbox-svg" class:zoomed={zoom !== 1} style={`zoom: ${zoom};`}>
+              {@html media.svgHtml}
+            </div>
+          {/if}
+        </div>
       </div>
     </div>
   </div>
@@ -232,29 +235,43 @@
     overflow: auto;
     padding: 24px;
     display: flex;
-    align-items: center;
-    justify-content: center;
     background: color-mix(in srgb, var(--bg-app) 35%, var(--bg-paper));
   }
 
-  .lightbox-img {
+  .lightbox-content {
+    margin: auto;
+    flex-shrink: 0;
     max-width: 100%;
-    max-height: 100%;
+  }
+
+  .lightbox-img {
+    display: block;
+    max-width: 100%;
+    max-height: calc(88vh - 96px);
     object-fit: contain;
-    transform-origin: center center;
-    transition: transform 0.14s ease;
     border-radius: var(--radius-sm);
+  }
+
+  .lightbox-img.zoomed {
+    max-width: none;
+    max-height: none;
   }
 
   .lightbox-svg {
     max-width: 100%;
-    transform-origin: center center;
-    transition: transform 0.14s ease;
+  }
+
+  .lightbox-svg.zoomed {
+    max-width: none;
   }
 
   .lightbox-svg :global(svg) {
     max-width: 100%;
     height: auto;
     display: block;
+  }
+
+  .lightbox-svg.zoomed :global(svg) {
+    max-width: none;
   }
 </style>

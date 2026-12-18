@@ -905,6 +905,9 @@ pub(crate) fn open_workspace_internal_with_stamp(
         .and_then(|doc| doc.path.as_deref())
         .and_then(|p| session.store.get_position(p));
     let recent_files = session.store.state().recent_files.clone();
+    drop(session);
+
+    let _ = state.take_pending_launch_target();
 
     Ok(OpenTargetResponse {
         workspace,
@@ -1616,5 +1619,23 @@ mod tests {
 
         let reloaded = AppState::new(state_file);
         assert_eq!(reloaded.get_raw_html_policy(), RawHtmlPolicy::Sanitized);
+    }
+
+    #[test]
+    fn open_workspace_clears_stale_pending_launch_target_before_reload() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("reload-launch-state.json");
+        let file_a = temp.path().join("file-a.md");
+        let file_b = temp.path().join("file-b.md");
+        fs::write(&file_a, "# File A").unwrap();
+        fs::write(&file_b, "# File B").unwrap();
+
+        let state = AppState::new(state_file);
+        state.set_pending_launch_target(file_a.clone());
+        open_workspace_internal(&file_a, None, &state).unwrap();
+        open_workspace_internal(&file_b, None, &state).unwrap();
+
+        let reboot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert_eq!(reboot.active_document.as_ref().unwrap().title, "File B");
     }
 }

@@ -4,6 +4,7 @@ import type { LightboxMedia, ThemeMode } from '../types';
 type ResolvedPaletteTheme = 'light' | 'sepia' | 'dark';
 
 let mermaidLoader: Promise<typeof import('mermaid')> | null = null;
+let mermaidRenderQueue: Promise<void> = Promise.resolve();
 let mermaidCounter = 0;
 
 function loadMermaid(): Promise<typeof import('mermaid')> {
@@ -11,6 +12,15 @@ function loadMermaid(): Promise<typeof import('mermaid')> {
     mermaidLoader = import('mermaid');
   }
   return mermaidLoader;
+}
+
+function enqueueMermaidTask<T>(task: () => Promise<T>): Promise<T> {
+  const next = mermaidRenderQueue.then(task, task);
+  mermaidRenderQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
 
 function resolvePaletteTheme(theme: ThemeMode): ResolvedPaletteTheme {
@@ -109,6 +119,7 @@ function cleanupMermaidOrphans(renderId: string) {
 }
 
 function createRenderedDiagramBlock(
+  renderId: string,
   source: string,
   svg: string,
   sourcepos: string | null,
@@ -140,8 +151,9 @@ function createRenderedDiagramBlock(
   canvas.className = 'reed-mermaid-canvas';
   canvas.innerHTML = svg;
 
+  const lightboxSvg = svg.replaceAll(renderId, `${renderId}-lb`);
   const triggerInspect = () => {
-    onInspectMedia?.({ kind: 'svg', svgHtml: svg, title: 'Mermaid 图表' });
+    onInspectMedia?.({ kind: 'svg', svgHtml: lightboxSvg, title: 'Mermaid 图表' });
   };
   inspectBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -159,89 +171,103 @@ export async function rerenderMermaidForTheme(
   isCancelled: () => boolean,
   onInspectMedia?: (media: LightboxMedia) => void,
 ): Promise<void> {
-  const blocks = Array.from(
-    container.querySelectorAll<HTMLElement>('.reed-mermaid-block[data-mermaid-source]'),
-  );
-  if (blocks.length === 0) return;
-
-  const mod = await loadMermaid();
-  if (isCancelled()) return;
-  const mermaid = mod.default;
-  mermaid.initialize(buildMermaidConfig(theme));
-
-  for (const block of blocks) {
+  return enqueueMermaidTask(async () => {
     if (isCancelled()) return;
-    const source = block.dataset.mermaidSource;
-    if (!source) continue;
+    const blocks = Array.from(
+      container.querySelectorAll<HTMLElement>('.reed-mermaid-block[data-mermaid-source]'),
+    );
+    if (blocks.length === 0) return;
 
-    const renderId = `reed-mmd-${++mermaidCounter}`;
-    try {
-      const { svg } = await mermaid.render(renderId, source);
-      if (isCancelled()) {
+    const mod = await loadMermaid();
+    if (isCancelled()) return;
+    const mermaid = mod.default;
+    mermaid.initialize(buildMermaidConfig(theme));
+
+    for (const block of blocks) {
+      if (isCancelled()) return;
+      const source = block.dataset.mermaidSource;
+      if (!source) continue;
+
+      const renderId = `reed-mmd-${++mermaidCounter}`;
+      try {
+        const { svg } = await mermaid.render(renderId, source);
+        if (isCancelled()) {
+          cleanupMermaidOrphans(renderId);
+          return;
+        }
+        const sourcepos = block.getAttribute('data-sourcepos');
+        const nextBlock = createRenderedDiagramBlock(
+          renderId,
+          source,
+          svg,
+          sourcepos,
+          onInspectMedia,
+        );
+        block.replaceWith(nextBlock);
+      } catch {
         cleanupMermaidOrphans(renderId);
-        return;
       }
-      const sourcepos = block.getAttribute('data-sourcepos');
-      const nextBlock = createRenderedDiagramBlock(source, svg, sourcepos, onInspectMedia);
-      block.replaceWith(nextBlock);
-    } catch {
-      cleanupMermaidOrphans(renderId);
     }
-  }
+  });
 }
 
 export const mermaidEnhancer: RenderEnhancer = {
   id: 'reed-mermaid-diagrams',
   async enhance(container: HTMLElement, _doc, ctx: EnhanceContext): Promise<void> {
-    const codeNodes = Array.from(
-      container.querySelectorAll<HTMLElement>('pre > code.language-mermaid'),
-    );
-    if (codeNodes.length === 0) return;
-
-    const mod = await loadMermaid();
-    if (ctx.isCancelled()) return;
-    const mermaid = mod.default;
-    mermaid.initialize(buildMermaidConfig(ctx.theme));
-
-    for (const codeEl of codeNodes) {
+    return enqueueMermaidTask(async () => {
       if (ctx.isCancelled()) return;
-      const preEl = codeEl.parentElement;
-      if (!preEl || preEl.tagName !== 'PRE') continue;
-      if (preEl.closest('.reed-mermaid-fallback')) continue;
+      const codeNodes = Array.from(
+        container.querySelectorAll<HTMLElement>('pre > code.language-mermaid'),
+      );
+      if (codeNodes.length === 0) return;
 
-      const source = codeEl.textContent ?? '';
-      if (!source.trim()) continue;
+      const mod = await loadMermaid();
+      if (ctx.isCancelled()) return;
+      const mermaid = mod.default;
+      mermaid.initialize(buildMermaidConfig(ctx.theme));
 
-      const renderId = `reed-mmd-${++mermaidCounter}`;
-      try {
-        const { svg } = await mermaid.render(renderId, source);
-        if (ctx.isCancelled()) {
-          cleanupMermaidOrphans(renderId);
-          return;
-        }
-        const sourcepos = preEl.getAttribute('data-sourcepos') ?? codeEl.getAttribute('data-sourcepos');
-        const renderedBlock = createRenderedDiagramBlock(
-          source,
-          svg,
-          sourcepos,
-          ctx.onInspectMedia,
-        );
-        preEl.replaceWith(renderedBlock);
-      } catch (err) {
-        cleanupMermaidOrphans(renderId);
+      for (const codeEl of codeNodes) {
         if (ctx.isCancelled()) return;
+        const preEl = codeEl.parentElement;
+        if (!preEl || preEl.tagName !== 'PRE') continue;
+        if (preEl.closest('.reed-mermaid-fallback')) continue;
 
-        const fallbackWrap = document.createElement('div');
-        fallbackWrap.className = 'reed-mermaid-fallback';
+        const source = codeEl.textContent ?? '';
+        if (!source.trim()) continue;
 
-        const banner = document.createElement('div');
-        banner.className = 'reed-mermaid-error-banner';
-        const reason = err instanceof Error ? err.message : String(err);
-        banner.textContent = `Mermaid 渲染失败，已回退源码：${reason}`;
+        const renderId = `reed-mmd-${++mermaidCounter}`;
+        try {
+          const { svg } = await mermaid.render(renderId, source);
+          if (ctx.isCancelled()) {
+            cleanupMermaidOrphans(renderId);
+            return;
+          }
+          const sourcepos =
+            preEl.getAttribute('data-sourcepos') ?? codeEl.getAttribute('data-sourcepos');
+          const renderedBlock = createRenderedDiagramBlock(
+            renderId,
+            source,
+            svg,
+            sourcepos,
+            ctx.onInspectMedia,
+          );
+          preEl.replaceWith(renderedBlock);
+        } catch (err) {
+          cleanupMermaidOrphans(renderId);
+          if (ctx.isCancelled()) return;
 
-        preEl.replaceWith(fallbackWrap);
-        fallbackWrap.append(banner, preEl);
+          const fallbackWrap = document.createElement('div');
+          fallbackWrap.className = 'reed-mermaid-fallback';
+
+          const banner = document.createElement('div');
+          banner.className = 'reed-mermaid-error-banner';
+          const reason = err instanceof Error ? err.message : String(err);
+          banner.textContent = `Mermaid 渲染失败，已回退源码：${reason}`;
+
+          preEl.replaceWith(fallbackWrap);
+          fallbackWrap.append(banner, preEl);
+        }
       }
-    }
+    });
   },
 };

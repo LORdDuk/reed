@@ -10,25 +10,30 @@ function extractCodeLanguage(codeEl: HTMLElement): string | null {
   return null;
 }
 
-async function copyTextToClipboard(text: string): Promise<void> {
+async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
-      return;
+      return true;
     } catch {
       // Fallback below
     }
   }
 
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
-  textarea.select();
-  document.execCommand('copy');
-  textarea.remove();
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export const codeBlocksEnhancer: RenderEnhancer = {
@@ -48,6 +53,22 @@ export const codeBlocksEnhancer: RenderEnhancer = {
     const needsHljs = candidates.some((el) => extractCodeLanguage(el) !== null);
     const hljs = needsHljs ? await loadHighlightJs() : null;
     if (ctx.isCancelled()) return;
+
+    const syncCallbacks = new Map<HTMLElement, () => void>();
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              syncCallbacks.get(entry.target as HTMLElement)?.();
+            }
+          })
+        : null;
+    if (ro) {
+      ctx.onCleanup?.(() => {
+        ro.disconnect();
+        syncCallbacks.clear();
+      });
+    }
 
     for (const codeEl of candidates) {
       if (ctx.isCancelled()) return;
@@ -81,9 +102,9 @@ export const codeBlocksEnhancer: RenderEnhancer = {
 
       let resetTimer: ReturnType<typeof setTimeout> | null = null;
       copyBtn.addEventListener('click', () => {
-        void copyTextToClipboard(rawText).then(() => {
-          copyBtn.textContent = '已复制';
-          copyBtn.classList.add('copied');
+        void copyTextToClipboard(rawText).then((ok) => {
+          copyBtn.textContent = ok ? '已复制' : '复制失败';
+          copyBtn.classList.toggle('copied', ok);
           if (resetTimer) clearTimeout(resetTimer);
           resetTimer = setTimeout(() => {
             copyBtn.textContent = '复制';
@@ -105,6 +126,10 @@ export const codeBlocksEnhancer: RenderEnhancer = {
 
       requestAnimationFrame(syncScrollHint);
       preEl.addEventListener('scroll', syncScrollHint, { passive: true });
+      if (ro) {
+        syncCallbacks.set(preEl, syncScrollHint);
+        ro.observe(preEl);
+      }
     }
   },
 };

@@ -239,6 +239,7 @@
     let unlistenHideToTray: (() => void) | null = null;
     let unlistenOpenExternal: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
+    let queuedExternalTarget: string | null = null;
 
     const refreshMaximized = async () => {
       const next = await getWindowMaximized();
@@ -292,7 +293,11 @@
     });
 
     void subscribeOpenExternalTarget((targetPath) => {
-      if (!active || loading) return;
+      if (!active) return;
+      if (loading) {
+        queuedExternalTarget = targetPath;
+        return;
+      }
       void loadWorkspacePath(targetPath);
     }).then((unlisten) => {
       if (active) {
@@ -347,7 +352,18 @@
         if (!active) return;
         errorMessage = err instanceof Error ? err.message : String(err);
       } finally {
-        if (active) loading = false;
+        if (active) {
+          loading = false;
+          if (queuedExternalTarget) {
+            const pendingTarget = queuedExternalTarget;
+            queuedExternalTarget = null;
+            const norm = (p: string | null | undefined) =>
+              (p ?? '').replace(/\\/g, '/').toLowerCase();
+            if (norm(pendingTarget) !== norm(activeDocument?.path)) {
+              void loadWorkspacePath(pendingTarget);
+            }
+          }
+        }
       }
     })();
 
@@ -598,6 +614,7 @@
 
   function handleChangeRawHtmlPolicy(nextPolicy: RawHtmlPolicy) {
     if (loading) return;
+    const prevPolicy = rawHtmlPolicy;
     rawHtmlPolicy = nextPolicy;
     const seq = ++rawHtmlSeq;
     rawHtmlSaveChain = rawHtmlSaveChain.then(async () => {
@@ -610,6 +627,13 @@
         const curPath = activeDocument?.path;
         if (activeDocument?.format === 'markdown' && curPath) {
           await flushCurrentPosition();
+          if (
+            seq !== rawHtmlSeq ||
+            activeDocument?.format !== 'markdown' ||
+            activeDocument.path !== curPath
+          ) {
+            return;
+          }
           const navSeq = ++requestSeq;
           const res = await readMarkdownFile(curPath, sessionEpoch, navSeq);
           if (navSeq === requestSeq) {
@@ -620,6 +644,7 @@
         }
       } catch (err) {
         if (seq === rawHtmlSeq) {
+          rawHtmlPolicy = prevPolicy;
           errorMessage = err instanceof Error ? err.message : String(err);
         }
       }

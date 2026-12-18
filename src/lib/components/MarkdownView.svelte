@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import MediaLightbox from './MediaLightbox.svelte';
   import { rerenderMermaidForTheme } from '../enhancers/mermaid';
   import { runRenderPipeline } from '../renderPipeline';
@@ -176,9 +176,10 @@
   $effect(() => {
     const currentDoc = doc;
     const pos = initialPosition;
-    const activeTheme = theme;
+    const activeTheme = untrack(() => theme);
 
     externalPromptUrl = null;
+    lightboxMedia = null;
     if (externalTimer) {
       clearTimeout(externalTimer);
       externalTimer = null;
@@ -192,6 +193,7 @@
     }
 
     let cancelled = false;
+    const cleanups: (() => void)[] = [];
     (async () => {
       await tick();
       if (cancelled || !articleEl) return;
@@ -201,6 +203,9 @@
         theme: activeTheme,
         onInspectMedia: (media) => {
           lightboxMedia = media;
+        },
+        onCleanup: (fn) => {
+          cleanups.push(fn);
         },
       });
       if (cancelled) return;
@@ -214,6 +219,9 @@
     return () => {
       cancelled = true;
       clearPendingTimers();
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
     };
   });
 
@@ -381,7 +389,13 @@
 
     if (href.startsWith('#')) {
       event.preventDefault();
-      const id = decodeURIComponent(href.slice(1));
+      const rawId = href.slice(1);
+      let id = rawId;
+      try {
+        id = decodeURIComponent(rawId);
+      } catch {
+        // Keep literal fragment when percent-encoding is malformed
+      }
       jumpToHeading(id);
       return;
     }

@@ -7,6 +7,7 @@ export interface EnhanceContext {
   isCancelled: () => boolean;
   theme: ThemeMode;
   onInspectMedia?: (media: LightboxMedia) => void;
+  onCleanup?: (fn: () => void) => void;
 }
 
 export interface RenderEnhancer {

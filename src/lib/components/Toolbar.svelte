@@ -352,11 +352,7 @@
   .brand-glyph {
     width: 16px;
     height: 16px;
-    fill: none;
-    stroke: var(--text-accent);
-    stroke-width: 1.5;
-    stroke-linecap: round;
-    stroke-linejoin: round;
+    display: block;
     flex-shrink: 0;
   }
 

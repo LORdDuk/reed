@@ -1049,6 +1049,7 @@ pub(crate) fn open_recent_file_with_stamp(
     }
 
     let canonical_target = canonical_display_path(target_file);
+    let canonical_target_str = normalize_display_path(&canonical_target);
     if let Some(active) = active {
         if active.scope.allows_markdown(&canonical_target)
             && Path::new(&active.snapshot.root_path).exists()
@@ -1078,10 +1079,10 @@ pub(crate) fn open_recent_file_with_stamp(
             let root_path = Path::new(root_str);
             if !is_unc_path(root_path) && root_path.is_dir() {
                 if let Ok(candidate_ws) = open_target(root_path) {
-                    if contains_file(&candidate_ws, &recent_entry.path) {
+                    if contains_file(&candidate_ws, &canonical_target_str) {
                         match open_workspace_internal_with_stamp(
                             root_path,
-                            Some(&recent_entry.path),
+                            Some(&canonical_target_str),
                             stamp,
                             state,
                         ) {
@@ -1090,9 +1091,7 @@ pub(crate) fn open_recent_file_with_stamp(
                                     .document
                                     .as_ref()
                                     .and_then(|d| d.path.as_deref())
-                                    .is_some_and(|p| {
-                                        paths_equal(Path::new(p), Path::new(&recent_entry.path))
-                                    })
+                                    .is_some_and(|p| paths_equal(Path::new(p), &canonical_target))
                                 {
                                     return Ok(opened);
                                 }
@@ -1106,7 +1105,7 @@ pub(crate) fn open_recent_file_with_stamp(
         }
     }
 
-    open_workspace_internal_with_stamp(target_file, Some(&recent_entry.path), stamp, state)
+    open_workspace_internal_with_stamp(target_file, Some(&canonical_target_str), stamp, state)
 }
 
 fn record_document_open(

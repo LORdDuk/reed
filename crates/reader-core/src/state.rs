@@ -173,31 +173,44 @@ impl PersistedState {
         workspace_target: Option<&WorkspaceTarget>,
     ) {
         let now = unix_timestamp_secs();
-        let target_key = path_compare_key(&path);
+        let normalized_path = normalize_persisted_path(&path);
+        let target_key = path_compare_key(&normalized_path);
+        let raw_key = path_compare_key(&path);
+        let normalized_root = workspace_target.map(|t| normalize_persisted_path(&t.path));
 
-        self.last_active_file = Some(path.clone());
-        self.recent_files
-            .retain(|entry| path_compare_key(&entry.path) != target_key);
+        self.last_active_file = Some(normalized_path.clone());
+        self.recent_files.retain(|entry| {
+            let entry_key = path_compare_key(&entry.path);
+            entry_key != target_key
+                && entry_key != raw_key
+                && persisted_path_compare_key(&entry.path) != target_key
+        });
 
         self.recent_files.insert(
             0,
             RecentEntry {
-                path,
+                path: normalized_path,
                 title,
                 file_name,
                 last_opened_at: now,
                 workspace_kind: workspace_target.map(|t| t.kind),
-                workspace_root: workspace_target.map(|t| t.path.clone()),
+                workspace_root: normalized_root,
             },
         );
         self.recent_files.truncate(MAX_RECENT_FILES);
     }
 
     pub fn find_recent(&self, path: &str) -> Option<RecentEntry> {
-        let key = path_compare_key(path);
+        let canonical_key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
         self.recent_files
             .iter()
-            .find(|entry| path_compare_key(&entry.path) == key)
+            .find(|entry| {
+                let entry_key = path_compare_key(&entry.path);
+                entry_key == canonical_key
+                    || entry_key == raw_key
+                    || persisted_path_compare_key(&entry.path) == canonical_key
+            })
             .cloned()
     }
 
@@ -206,7 +219,11 @@ impl PersistedState {
         if position.updated_at == 0 {
             position.updated_at = unix_timestamp_secs();
         }
-        let key = path_compare_key(path);
+        let key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        if raw_key != key {
+            self.positions.remove(&raw_key);
+        }
         self.positions.insert(key, position);
         self.prune_positions();
     }
@@ -228,8 +245,18 @@ impl PersistedState {
     }
 
     pub fn get_position(&self, path: &str) -> Option<ReadingPosition> {
-        let key = path_compare_key(path);
-        self.positions.get(&key).cloned()
+        let canonical_key = persisted_path_compare_key(path);
+        self.positions
+            .get(&canonical_key)
+            .or_else(|| {
+                let raw_key = path_compare_key(path);
+                if raw_key != canonical_key {
+                    self.positions.get(&raw_key)
+                } else {
+                    None
+                }
+            })
+            .cloned()
     }
 
     pub fn migrate_and_deduplicate(&mut self) {
@@ -285,7 +312,7 @@ impl PersistedState {
             HashMap::with_capacity(self.positions.len());
         for (raw_key, raw_pos) in self.positions.drain() {
             let pos = sanitize_reading_position(raw_pos);
-            let normalized_key = path_compare_key(&normalize_persisted_path(&raw_key));
+            let normalized_key = persisted_path_compare_key(&raw_key);
             match merged_positions.get_mut(&normalized_key) {
                 Some(existing) if pos.updated_at > existing.updated_at => {
                     *existing = pos;
@@ -327,6 +354,10 @@ fn normalize_persisted_path(raw: &str) -> String {
     } else {
         stripped
     }
+}
+
+fn persisted_path_compare_key(path: &str) -> String {
+    path_compare_key(&normalize_persisted_path(path))
 }
 
 /// File-backed store managing theme, preferences, recent files, and per-file reading positions.
@@ -862,5 +893,50 @@ mod tests {
         let mut restore_perms = fs::metadata(&state_path).unwrap().permissions();
         restore_perms.set_readonly(false);
         fs::set_permissions(&state_path, restore_perms).unwrap();
+    }
+
+    #[test]
+    fn find_recent_and_positions_match_canonical_and_alias_paths() {
+        let temp = TempDir::new().expect("tempdir");
+        let sub_dir = temp.path().join("sub");
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        let note = temp.path().join("note.md");
+        fs::write(&note, "# Note").expect("write note");
+
+        let canonical_note = normalize_display_path(&canonical_display_path(&note));
+        let alias_note = normalize_display_path(&sub_dir.join("..").join("note.md"));
+
+        let mut store = StateStore::load(temp.path().join("alias-lookup.json"));
+        store
+            .update_and_save(|s| {
+                s.record_open_file(
+                    alias_note.clone(),
+                    "Note".to_string(),
+                    "note.md".to_string(),
+                    None,
+                );
+                s.save_position(
+                    &alias_note,
+                    ReadingPosition {
+                        scroll_top: 120.0,
+                        scroll_ratio: 0.25,
+                        active_heading_id: Some("intro".to_string()),
+                        section_index: None,
+                        page_offset_ratio: None,
+                        updated_at: 300,
+                    },
+                );
+            })
+            .expect("save canonicalized alias entry");
+
+        let found_by_canonical = store.find_recent(&canonical_note).expect("find by canonical");
+        assert_eq!(found_by_canonical.path, canonical_note);
+        assert!(store.find_recent(&alias_note).is_some());
+
+        let pos_by_canonical = store
+            .get_position(&canonical_note)
+            .expect("get_position by canonical");
+        assert_eq!(pos_by_canonical.scroll_top, 120.0);
+        assert!(store.get_position(&alias_note).is_some());
     }
 }

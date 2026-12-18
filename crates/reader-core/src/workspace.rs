@@ -773,7 +773,25 @@ fn tree_contains(nodes: &[WorkspaceNode], target_key: &str) -> bool {
 }
 
 pub(crate) fn path_compare_key(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
+    let mut normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = normalized.strip_prefix("//?/UNC/") {
+            normalized = format!("//{stripped}");
+        } else if let Some(stripped) = normalized.strip_prefix("//?/") {
+            normalized = stripped.to_string();
+        }
+    }
+    while normalized.ends_with('/') {
+        let is_root = normalized == "/"
+            || (normalized.len() == 3
+                && normalized.as_bytes()[0].is_ascii_alphabetic()
+                && normalized.ends_with(":/"));
+        if is_root {
+            break;
+        }
+        normalized.pop();
+    }
     #[cfg(windows)]
     {
         normalized.to_lowercase()

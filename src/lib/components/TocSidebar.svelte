@@ -66,10 +66,10 @@
 
 <style>
   .toc-sidebar {
-    width: 232px;
+    width: 224px;
     flex-shrink: 0;
-    background: var(--bg-sidebar);
-    border-left: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-app) 28%, var(--bg-paper));
+    border-left: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -81,7 +81,9 @@
     bottom: 0;
     right: 0;
     z-index: 40;
-    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.16);
+    background: var(--bg-sidebar);
+    border-left: 1px solid var(--border-subtle);
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
   }
 
   .toc-header {

@@ -11,8 +11,8 @@ pub use markdown::{
     parse_markdown, parse_markdown_with_scope, DocumentStats, RenderedDocument, TocItem,
 };
 pub use state::{
-    PersistedState, ReaderPreferences, ReadingPosition, RecentEntry, StateStore, ThemeMode,
-    WorkspaceTarget,
+    CloseBehavior, PersistedState, ReaderPreferences, ReadingPosition, RecentEntry, StateStore,
+    ThemeMode, WorkspaceTarget,
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, contains_file, image_mime_for_path,

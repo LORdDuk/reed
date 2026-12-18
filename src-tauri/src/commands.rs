@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 
 use reader_core::{
     canonical_display_path, contains_file, inspect_relative_markdown, normalize_display_path,
-    open_target, read_document_in_scope, ReaderPreferences, ReadingPosition, RecentEntry,
-    RelativeMarkdownResolution, RenderedDocument, ThemeMode, WorkspaceKind, WorkspaceScope,
-    WorkspaceSnapshot, WorkspaceTarget,
+    open_target, read_document_in_scope, CloseBehavior, ReaderPreferences, ReadingPosition,
+    RecentEntry, RelativeMarkdownResolution, RenderedDocument, ThemeMode, WorkspaceKind,
+    WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
 };
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::state::{
     resolve_samples_dir, ActiveWorkspace, AppState, PendingRelativeLink, RequestStamp,
@@ -21,6 +21,8 @@ pub struct BootstrapPayload {
     pub session_epoch: u64,
     pub theme: ThemeMode,
     pub preferences: ReaderPreferences,
+    pub close_behavior: CloseBehavior,
+    pub tray_available: bool,
     pub recent_files: Vec<RecentEntry>,
     pub workspace: Option<WorkspaceSnapshot>,
     pub active_document: Option<RenderedDocument>,
@@ -93,17 +95,19 @@ pub(crate) fn bootstrap_session_with_samples(
     let stamp = state.begin_new_session();
     let samples_available = samples_dir.is_some();
 
-    let (theme, preferences, last_target, last_active_file, recent_files) = {
+    let (theme, preferences, close_behavior, last_target, last_active_file, recent_files) = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         let s = session.store.state();
         (
             s.theme,
             s.preferences,
+            s.close_behavior,
             s.last_target.clone(),
             s.last_active_file.clone(),
             s.recent_files.clone(),
         )
     };
+    let tray_available = state.is_tray_available();
 
     let restored_target = last_target
         .filter(|target| Path::new(&target.path).exists())
@@ -117,6 +121,8 @@ pub(crate) fn bootstrap_session_with_samples(
             session_epoch: stamp.session_epoch,
             theme,
             preferences,
+            close_behavior,
+            tray_available,
             recent_files,
             workspace: None,
             active_document: None,
@@ -130,6 +136,8 @@ pub(crate) fn bootstrap_session_with_samples(
             session_epoch: stamp.session_epoch,
             theme,
             preferences,
+            close_behavior,
+            tray_available,
             recent_files: opened.recent_files,
             workspace: Some(opened.workspace),
             active_document: opened.document,
@@ -143,6 +151,8 @@ pub(crate) fn bootstrap_session_with_samples(
                 session_epoch: stamp.session_epoch,
                 theme,
                 preferences,
+                close_behavior,
+                tray_available,
                 recent_files,
                 workspace: None,
                 active_document: None,
@@ -263,6 +273,43 @@ pub fn set_reader_preferences(
         .update_and_save(|persisted| persisted.set_preferences(sanitized))
         .map_err(|err| err.to_string())?;
     Ok(sanitized)
+}
+
+#[tauri::command]
+pub fn set_close_behavior(
+    behavior: CloseBehavior,
+    state: State<'_, AppState>,
+) -> Result<CloseBehavior, String> {
+    set_close_behavior_impl(behavior, &state)
+}
+
+pub(crate) fn set_close_behavior_impl(
+    behavior: CloseBehavior,
+    state: &AppState,
+) -> Result<CloseBehavior, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_close_behavior(behavior))
+        .map_err(|err| err.to_string())?;
+    Ok(behavior)
+}
+
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if !state.is_tray_available() {
+        return Err("System tray is currently unavailable.".to_string());
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        window.hide().map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn finalize_exit(app: AppHandle, state: State<'_, AppState>) {
+    state.mark_allow_exit();
+    app.exit(0);
 }
 
 pub(crate) fn read_markdown_file_with_stamp(
@@ -649,6 +696,8 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use crate::state::CloseIntent;
+
     use super::*;
 
     #[test]
@@ -983,5 +1032,46 @@ mod tests {
                 .expect("fresh navigation in epoch=2 must not be treated as stale");
         assert_eq!(opened_b.workspace.display_name, "folder-b");
         assert_eq!(opened_b.document.as_ref().unwrap().title, "B1");
+    }
+
+    #[test]
+    fn close_intent_handles_preferences_tray_fallback_and_exit_override() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("close-state.json");
+        let state = AppState::new(state_file.clone());
+
+        state.set_tray_available(true);
+        assert_eq!(state.resolve_close_intent(), CloseIntent::PromptUser);
+
+        set_close_behavior_impl(CloseBehavior::MinimizeToTray, &state)
+            .expect("save minimize-to-tray");
+        assert_eq!(state.resolve_close_intent(), CloseIntent::HideToTray);
+
+        // When tray is unavailable, MinimizeToTray safely falls back to exit rather than stranding hidden windows.
+        state.set_tray_available(false);
+        assert_eq!(
+            state.resolve_close_intent(),
+            CloseIntent::RequestFlushAndExit
+        );
+
+        // Transactional persistence failure keeps previous close_behavior unchanged.
+        let mut perms = fs::metadata(&state_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&state_file, perms).unwrap();
+        assert!(set_close_behavior_impl(CloseBehavior::Exit, &state).is_err());
+        assert_eq!(state.get_close_behavior(), CloseBehavior::MinimizeToTray);
+
+        let mut restore_perms = fs::metadata(&state_file).unwrap().permissions();
+        restore_perms.set_readonly(false);
+        fs::set_permissions(&state_file, restore_perms).unwrap();
+
+        set_close_behavior_impl(CloseBehavior::Exit, &state).expect("save exit");
+        assert_eq!(
+            state.resolve_close_intent(),
+            CloseIntent::RequestFlushAndExit
+        );
+
+        state.mark_allow_exit();
+        assert_eq!(state.resolve_close_intent(), CloseIntent::AllowExit);
     }
 }

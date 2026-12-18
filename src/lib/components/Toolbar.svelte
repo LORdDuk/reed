@@ -1,5 +1,7 @@
 <script lang="ts">
-  import type { ReaderPreferences, ThemeMode } from '../types';
+  import AppearancePopover from './AppearancePopover.svelte';
+  import OpenMenu from './OpenMenu.svelte';
+  import type { CloseBehavior, ReaderPreferences, ThemeMode } from '../types';
 
   interface Props {
     title: string;
@@ -7,13 +9,17 @@
     progress: number;
     theme: ThemeMode;
     preferences: ReaderPreferences;
+    closeBehavior: CloseBehavior;
+    trayAvailable: boolean;
     showFiles: boolean;
     showToc: boolean;
+    showCompactOpen?: boolean;
     focusMode: boolean;
     samplesAvailable: boolean;
     busyLabel: string | null;
     dialogPending: boolean;
     disabled?: boolean;
+    isMaximized?: boolean;
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenSamples: () => void;
@@ -22,6 +28,10 @@
     onToggleFocusMode: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
+    onChangeCloseBehavior: (behavior: CloseBehavior) => void;
+    onMinimize: () => void;
+    onToggleMaximize: () => void;
+    onCloseWindow: () => void;
   }
 
   let {
@@ -30,13 +40,17 @@
     progress,
     theme,
     preferences,
+    closeBehavior,
+    trayAvailable,
     showFiles,
     showToc,
+    showCompactOpen = false,
     focusMode,
     samplesAvailable,
     busyLabel,
     dialogPending,
     disabled = false,
+    isMaximized = false,
     onOpenFile,
     onOpenFolder,
     onOpenSamples,
@@ -45,37 +59,43 @@
     onToggleFocusMode,
     onChangeTheme,
     onChangePreferences,
+    onChangeCloseBehavior,
+    onMinimize,
+    onToggleMaximize,
+    onCloseWindow,
   }: Props = $props();
 
-  let typographyOpen = $state(false);
-  let popoverWrap = $state<HTMLDivElement | null>(null);
+  let appearanceOpen = $state(false);
+  let openMenuOpen = $state(false);
+  let appearanceWrap = $state<HTMLDivElement | null>(null);
+  let openMenuWrap = $state<HTMLDivElement | null>(null);
 
   const progressPercent = $derived(Math.round(Math.min(1, Math.max(0, progress)) * 100));
 
-  const widthPresets: { label: string; value: number }[] = [
-    { label: '窄', value: 680 },
-    { label: '标准', value: 760 },
-    { label: '宽', value: 900 },
-    { label: '超宽', value: 1060 },
-  ];
-
   $effect(() => {
-    if (disabled) {
-      typographyOpen = false;
+    if (disabled || dialogPending) {
+      appearanceOpen = false;
+      openMenuOpen = false;
     }
   });
 
   $effect(() => {
-    if (!typographyOpen) return;
+    if (!appearanceOpen && !openMenuOpen) return;
 
     const handleDocPointerDown = (event: MouseEvent) => {
-      if (popoverWrap && !popoverWrap.contains(event.target as Node)) {
-        typographyOpen = false;
+      const target = event.target as Node;
+      if (appearanceOpen && appearanceWrap && !appearanceWrap.contains(target)) {
+        appearanceOpen = false;
+      }
+      if (openMenuOpen && openMenuWrap && !openMenuWrap.contains(target)) {
+        openMenuOpen = false;
       }
     };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        typographyOpen = false;
+        appearanceOpen = false;
+        openMenuOpen = false;
       }
     };
 
@@ -87,279 +107,284 @@
     };
   });
 
-  function handleThemeSelect(event: Event) {
-    const target = event.currentTarget as HTMLSelectElement;
-    onChangeTheme(target.value as ThemeMode);
-  }
-
-  function stepFontSize(delta: number) {
-    const next = Math.min(24, Math.max(13, preferences.fontSize + delta));
-    if (next !== preferences.fontSize) {
-      onChangePreferences({ ...preferences, fontSize: next });
+  function handleHeaderDoubleClick(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, input, select, [role="menu"], [role="dialog"]')) {
+      return;
     }
-  }
-
-  function stepLineHeight(delta: number) {
-    const raw = Math.round((preferences.lineHeight + delta) * 100) / 100;
-    const next = Math.min(2.2, Math.max(1.4, raw));
-    if (next !== preferences.lineHeight) {
-      onChangePreferences({ ...preferences, lineHeight: next });
-    }
-  }
-
-  function selectWidth(contentWidth: number) {
-    if (contentWidth !== preferences.contentWidth) {
-      onChangePreferences({ ...preferences, contentWidth });
-    }
-  }
-
-  function resetPreferences() {
-    onChangePreferences({
-      fontSize: 16,
-      lineHeight: 1.85,
-      contentWidth: 760,
-    });
+    onToggleMaximize();
   }
 </script>
 
-<header class="toolbar">
-  <div class="toolbar-group">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<header class="titlebar" data-tauri-drag-region ondblclick={handleHeaderDoubleClick}>
+  <div class="titlebar-left" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region title="留白 · Reed">
+      <svg class="brand-glyph" viewBox="0 0 1024 1024" aria-hidden="true">
+        <path
+          d="M 82 68 C 198 68, 304 94, 386 148 L 386 956 L 82 956 Z"
+          fill="var(--brand-mark)"
+        />
+        <path
+          d="M 502 148 C 600 94, 734 68, 892 68 L 892 372 C 892 518, 824 614, 728 652 L 948 956 L 774 956 L 594 696 C 564 706, 532 712, 502 718 L 502 574 C 638 552, 748 488, 748 364 L 748 224 C 660 224, 568 258, 502 318 Z"
+          fill="var(--brand-mark)"
+        />
+        <circle cx="642" cy="408" r="64" fill="var(--brand-dot)" />
+      </svg>
+      <span class="brand-name">留白</span>
+    </div>
+
     <button
       type="button"
-      class="ghost-btn"
+      class="icon-btn"
       class:active={showFiles}
       {disabled}
       onclick={onToggleFiles}
-      title="切换文件栏"
+      title="切换文件栏 (Ctrl+B)"
       aria-label="切换文件栏"
     >
       <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-        <rect x="2" y="2.5" width="12" height="11" rx="1.8" />
-        <line x1="6" y1="2.5" x2="6" y2="13.5" />
+        <rect x="2" y="2.5" width="12" height="11" rx="2" />
+        <line x1="6.2" y1="2.5" x2="6.2" y2="13.5" />
       </svg>
-      <span>文件</span>
     </button>
 
-    <span class="divider" aria-hidden="true"></span>
+    {#if showCompactOpen}
+      <div class="popover-wrap" bind:this={openMenuWrap}>
+        <button
+          type="button"
+          class="compact-open-btn"
+          class:active={openMenuOpen}
+          disabled={disabled || dialogPending}
+          onclick={() => {
+            appearanceOpen = false;
+            openMenuOpen = !openMenuOpen;
+          }}
+          aria-expanded={openMenuOpen}
+          title="打开文件、文件夹或示例文档 (Ctrl+O)"
+          aria-label="打开文档或文件夹"
+        >
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3.2v9.6M3.2 8h9.6" />
+          </svg>
+          <span class="compact-open-label">打开</span>
+        </button>
 
-    <button
-      type="button"
-      class="primary-btn"
-      disabled={disabled || dialogPending}
-      onclick={onOpenFile}
-      title="打开 Markdown 文件"
-    >
-      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M4 2.5h5.2L12.5 5.8V13.5H4z" />
-        <path d="M9 2.5v3.5h3.5" />
-      </svg>
-      <span>打开文件</span>
-    </button>
-
-    <button
-      type="button"
-      class="primary-btn"
-      disabled={disabled || dialogPending}
-      onclick={onOpenFolder}
-      title="打开文档文件夹"
-    >
-      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.2 4.2h4.2l1.2 1.4h6.2v7.2H2.2z" />
-      </svg>
-      <span>打开文件夹</span>
-    </button>
-
-    {#if samplesAvailable}
-      <button
-        type="button"
-        class="ghost-btn subtle-btn"
-        disabled={disabled || dialogPending}
-        onclick={onOpenSamples}
-        title="加载内置示例文档"
-      >
-        <span>示例</span>
-      </button>
+        {#if openMenuOpen}
+          <OpenMenu
+            {samplesAvailable}
+            disabled={disabled || dialogPending}
+            placement="bottom-start"
+            {onOpenFile}
+            {onOpenFolder}
+            {onOpenSamples}
+            onClose={() => (openMenuOpen = false)}
+          />
+        {/if}
+      </div>
     {/if}
   </div>
 
-  <div class="toolbar-center">
+  <div class="titlebar-center" data-tauri-drag-region>
     <span class="doc-title" {title}>{title || '留白 · Reed'}</span>
     {#if busyLabel}
       <span class="busy-pill" role="status">{busyLabel}</span>
     {:else if hasDocument}
-      <span class="progress-text" title="当前阅读进度">{progressPercent}%</span>
+      <span class="progress-text" title="当前阅读进度">· {progressPercent}%</span>
     {/if}
   </div>
 
-  <div class="toolbar-group toolbar-right">
-    <div class="popover-wrap" bind:this={popoverWrap}>
+  <div class="titlebar-right" data-tauri-drag-region>
+    <div class="tool-icons">
+      <div class="popover-wrap" bind:this={appearanceWrap}>
+        <button
+          type="button"
+          class="icon-btn"
+          class:active={appearanceOpen}
+          {disabled}
+          onclick={() => {
+            openMenuOpen = false;
+            appearanceOpen = !appearanceOpen;
+          }}
+          aria-expanded={appearanceOpen}
+          title="外观与排版设置"
+          aria-label="外观与排版设置"
+        >
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 11.8L5.6 4.2l3.1 7.6" />
+            <path d="M3.5 9.5h4.2" />
+            <path d="M10.4 7.5a2.1 2.1 0 0 1 3.1 1.4v2.9" />
+            <path d="M13.5 9.6c-1.7 0-3.1.5-3.1 1.5s1 1.1 1.8 1.1c.8 0 1.3-.4 1.3-1.1" />
+          </svg>
+        </button>
+
+        {#if appearanceOpen}
+          <AppearancePopover
+            {theme}
+            {preferences}
+            {closeBehavior}
+            {trayAvailable}
+            placement="bottom-end"
+            {disabled}
+            {onChangeTheme}
+            {onChangePreferences}
+            {onChangeCloseBehavior}
+          />
+        {/if}
+      </div>
+
       <button
         type="button"
-        class="ghost-btn"
-        class:active={typographyOpen}
+        class="icon-btn"
+        class:active={focusMode}
         {disabled}
-        onclick={() => (typographyOpen = !typographyOpen)}
-        aria-expanded={typographyOpen}
-        title="调整字号、行距与正文宽度"
+        onclick={onToggleFocusMode}
+        title={focusMode ? '退出专注阅读 (Esc)' : '进入专注阅读模式'}
+        aria-label={focusMode ? '退出专注阅读模式' : '进入专注阅读模式'}
       >
-        <span class="aa-glyph" aria-hidden="true">Aa</span>
-        <span>排版</span>
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.8 5.8V2.8h3M10.2 2.8h3v3M13.2 10.2v3h-3M5.8 13.2h-3v-3" />
+        </svg>
       </button>
 
-      {#if typographyOpen}
-        <div class="typography-popover" role="dialog" aria-label="阅读排版调节">
-          <div class="pop-row">
-            <span class="pop-label">字号</span>
-            <div class="pop-stepper">
-              <button
-                type="button"
-                onclick={() => stepFontSize(-1)}
-                disabled={preferences.fontSize <= 13}
-                aria-label="减小字号"
-              >
-                -
-              </button>
-              <span class="pop-value">{preferences.fontSize}px</span>
-              <button
-                type="button"
-                onclick={() => stepFontSize(1)}
-                disabled={preferences.fontSize >= 24}
-                aria-label="增大字号"
-              >
-                +
-              </button>
-            </div>
-          </div>
-
-          <div class="pop-row">
-            <span class="pop-label">行距</span>
-            <div class="pop-stepper">
-              <button
-                type="button"
-                onclick={() => stepLineHeight(-0.1)}
-                disabled={preferences.lineHeight <= 1.4}
-                aria-label="减小行距"
-              >
-                -
-              </button>
-              <span class="pop-value">{preferences.lineHeight.toFixed(2)}</span>
-              <button
-                type="button"
-                onclick={() => stepLineHeight(0.1)}
-                disabled={preferences.lineHeight >= 2.2}
-                aria-label="增大行距"
-              >
-                +
-              </button>
-            </div>
-          </div>
-
-          <div class="pop-row pop-row-col">
-            <span class="pop-label">正文宽度（{preferences.contentWidth}px）</span>
-            <div class="pop-segments">
-              {#each widthPresets as preset}
-                <button
-                  type="button"
-                  class:selected={Math.abs(preferences.contentWidth - preset.value) <= 30}
-                  onclick={() => selectWidth(preset.value)}
-                >
-                  {preset.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="pop-footer">
-            <button type="button" class="reset-btn" onclick={resetPreferences}>恢复默认</button>
-          </div>
-        </div>
-      {/if}
+      <button
+        type="button"
+        class="icon-btn"
+        class:active={showToc}
+        {disabled}
+        onclick={onToggleToc}
+        title="切换目录大纲"
+        aria-label="切换目录大纲"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2" />
+          <line x1="9.8" y1="2.5" x2="9.8" y2="13.5" />
+        </svg>
+      </button>
     </div>
 
-    <label class="theme-picker" title="切换阅读主题">
-      <span class="sr-only">主题</span>
-      <select value={theme} {disabled} onchange={handleThemeSelect} aria-label="阅读主题">
-        <option value="system">跟随系统</option>
-        <option value="light">浅色</option>
-        <option value="sepia">护眼</option>
-        <option value="dark">深色</option>
-      </select>
-    </label>
+    <span class="caption-divider" aria-hidden="true"></span>
 
-    <button
-      type="button"
-      class="ghost-btn"
-      class:active={focusMode}
-      {disabled}
-      onclick={onToggleFocusMode}
-      title={focusMode ? '退出专注阅读 (Esc)' : '进入专注阅读模式'}
-    >
-      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.5 5.5V2.5h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" />
-      </svg>
-      <span>{focusMode ? '退出专注' : '专注'}</span>
-    </button>
+    <div class="window-controls">
+      <button
+        type="button"
+        class="caption-btn"
+        onclick={onMinimize}
+        title="最小化"
+        aria-label="最小化窗口"
+      >
+        <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
+          <line x1="1" y1="5" x2="9" y2="5" />
+        </svg>
+      </button>
 
-    <button
-      type="button"
-      class="ghost-btn"
-      class:active={showToc}
-      {disabled}
-      onclick={onToggleToc}
-      title="切换目录大纲"
-      aria-label="切换目录大纲"
-    >
-      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-        <line x1="3" y1="4" x2="13" y2="4" />
-        <line x1="5.5" y1="8" x2="13" y2="8" />
-        <line x1="5.5" y1="12" x2="13" y2="12" />
-      </svg>
-      <span>目录</span>
-    </button>
+      <button
+        type="button"
+        class="caption-btn"
+        onclick={onToggleMaximize}
+        title={isMaximized ? '向下还原' : '最大化'}
+        aria-label={isMaximized ? '向下还原窗口' : '最大化窗口'}
+      >
+        {#if isMaximized}
+          <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
+            <rect x="1.5" y="3" width="5.5" height="5.5" rx="0.5" />
+            <path d="M3 3V1.5h5.5V7H7" />
+          </svg>
+        {:else}
+          <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="7" height="7" rx="0.6" />
+          </svg>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="caption-btn close-btn"
+        onclick={onCloseWindow}
+        title="关闭"
+        aria-label="关闭窗口"
+      >
+        <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
+          <path d="M1.8 1.8l6.4 6.4M8.2 1.8L1.8 8.2" />
+        </svg>
+      </button>
+    </div>
   </div>
 </header>
 
 <style>
-  .toolbar {
-    height: 46px;
-    padding: 0 12px;
+  .titlebar {
+    height: 40px;
+    padding-left: 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    background: var(--bg-sidebar);
-    border-bottom: 1px solid var(--border-subtle);
+    gap: 10px;
+    background: var(--bg-app);
     flex-shrink: 0;
     position: relative;
-    z-index: 30;
+    z-index: 60;
+    user-select: none;
   }
 
-  .toolbar-group {
+  .titlebar-left,
+  .titlebar-right {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     flex-shrink: 0;
   }
 
-  .divider {
-    width: 1px;
-    height: 16px;
-    margin: 0 4px;
-    background: var(--border-subtle);
+  .titlebar-right {
+    height: 100%;
+    gap: 4px;
   }
 
-  .toolbar-center {
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-right: 4px;
+    color: var(--text-primary);
+    pointer-events: none;
+  }
+
+  .brand-glyph {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: var(--text-accent);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  .brand-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-secondary);
+  }
+
+  .titlebar-center {
     min-width: 0;
     flex: 1;
+    height: 100%;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 6px;
     padding: 0 8px;
   }
 
+  .doc-title,
+  .progress-text {
+    pointer-events: none;
+  }
+
   .doc-title {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
     color: var(--text-primary);
     overflow: hidden;
@@ -381,208 +406,143 @@
     color: var(--text-accent);
     background: var(--bg-active);
     flex-shrink: 0;
+    pointer-events: none;
   }
 
-  .icon {
-    width: 14px;
-    height: 14px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.6;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    flex-shrink: 0;
-  }
-
-  .aa-glyph {
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-  }
-
-  button,
-  select {
-    height: 29px;
-    border-radius: var(--radius-sm);
-    padding: 0 9px;
-    font-size: 12.5px;
-    cursor: pointer;
-    display: inline-flex;
+  .tool-icons {
+    display: flex;
     align-items: center;
-    gap: 5px;
-    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-    white-space: nowrap;
-  }
-
-  .primary-btn {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    font-weight: 500;
-  }
-
-  .primary-btn:not(:disabled):hover {
-    background: color-mix(in srgb, var(--bg-elevated) 70%, var(--border-strong));
-    border-color: var(--border-strong);
-  }
-
-  .ghost-btn,
-  select {
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--text-secondary);
-  }
-
-  .ghost-btn:not(:disabled):hover,
-  select:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .ghost-btn.active {
-    background: var(--bg-active);
-    color: var(--text-accent);
-    font-weight: 500;
-  }
-
-  .subtle-btn {
-    color: var(--text-muted);
-  }
-
-  select {
-    padding: 0 8px;
-  }
-
-  select option {
-    background: var(--bg-paper);
-    color: var(--text-primary);
-  }
-
-  button:disabled,
-  select:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
+    gap: 2px;
   }
 
   .popover-wrap {
     position: relative;
   }
 
-  .typography-popover {
-    position: absolute;
-    top: calc(100% + 8px);
-    right: 0;
-    width: 248px;
-    padding: 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-paper);
-    border: 1px solid var(--border-subtle);
-    box-shadow: var(--shadow-popover);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    z-index: 60;
-  }
-
-  .pop-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .pop-row-col {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-
-  .pop-label {
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .pop-stepper {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .pop-stepper button {
+  .icon-btn {
     width: 28px;
-    height: 26px;
+    height: 28px;
     padding: 0;
-    justify-content: center;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-sidebar);
-  }
-
-  .pop-stepper button:not(:disabled):hover {
-    background: var(--bg-hover);
-  }
-
-  .pop-value {
-    min-width: 44px;
-    text-align: center;
-    font-size: 12.5px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .pop-segments {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 4px;
-  }
-
-  .pop-segments button {
-    height: 26px;
-    padding: 0 4px;
-    font-size: 12px;
-    justify-content: center;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-sidebar);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
     color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.13s ease, color 0.13s ease;
   }
 
-  .pop-segments button:hover {
+  .icon-btn:not(:disabled):hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
 
-  .pop-segments button.selected {
+  .icon-btn.active {
     background: var(--bg-active);
     color: var(--text-accent);
-    border-color: color-mix(in srgb, var(--text-accent) 40%, var(--border-subtle));
-    font-weight: 500;
   }
 
-  .pop-footer {
-    display: flex;
-    justify-content: flex-end;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .reset-btn {
+  .compact-open-btn {
     height: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-paper) 60%, transparent);
+    color: var(--text-primary);
     font-size: 12px;
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--text-muted);
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: background-color 0.13s ease, border-color 0.13s ease;
   }
 
-  .reset-btn:hover {
+  .compact-open-btn:not(:disabled):hover,
+  .compact-open-btn.active {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+  }
+
+  .icon {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .caption-divider {
+    width: 1px;
+    height: 14px;
+    margin: 0 2px 0 4px;
+    background: var(--border-subtle);
+  }
+
+  .window-controls {
+    display: flex;
+    align-items: stretch;
+    height: 100%;
+  }
+
+  .caption-btn {
+    width: 44px;
+    height: 40px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .caption-btn:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
 
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
+  .caption-btn.close-btn:hover {
+    background: var(--window-close-hover);
+    color: #ffffff;
+  }
+
+  .caption-icon {
+    width: 10px;
+    height: 10px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.15;
+    stroke-linecap: square;
+    stroke-linejoin: miter;
+  }
+
+  @media (max-width: 900px) {
+    .brand-name,
+    .compact-open-label {
+      display: none;
+    }
+
+    .compact-open-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      justify-content: center;
+      border-color: transparent;
+      background: transparent;
+    }
   }
 </style>

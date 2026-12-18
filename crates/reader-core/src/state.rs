@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::error::CoreError;
-use crate::workspace::{path_compare_key, WorkspaceKind};
+use crate::workspace::{
+    canonical_display_path, normalize_display_path, path_compare_key, WorkspaceKind,
+};
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_RECENT_FILES: usize = 15;
@@ -22,6 +24,16 @@ pub enum ThemeMode {
     Light,
     Sepia,
     Dark,
+}
+
+/// Window close action preference when the user closes the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    MinimizeToTray,
+    Exit,
 }
 
 /// Persisted typography preferences for the reader viewport.
@@ -100,6 +112,8 @@ pub struct PersistedState {
     pub theme: ThemeMode,
     #[serde(default)]
     pub preferences: ReaderPreferences,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
     pub last_target: Option<WorkspaceTarget>,
     pub last_active_file: Option<String>,
     pub recent_files: Vec<RecentEntry>,
@@ -112,6 +126,7 @@ impl Default for PersistedState {
             version: STATE_SCHEMA_VERSION,
             theme: ThemeMode::System,
             preferences: ReaderPreferences::default(),
+            close_behavior: CloseBehavior::Ask,
             last_target: None,
             last_active_file: None,
             recent_files: Vec::new(),
@@ -127,6 +142,10 @@ impl PersistedState {
 
     pub fn set_preferences(&mut self, preferences: ReaderPreferences) {
         self.preferences = preferences.sanitized();
+    }
+
+    pub fn set_close_behavior(&mut self, behavior: CloseBehavior) {
+        self.close_behavior = behavior;
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -183,6 +202,84 @@ impl PersistedState {
         let key = path_compare_key(path);
         self.positions.get(&key).cloned()
     }
+
+    pub fn migrate_and_deduplicate(&mut self) {
+        self.preferences = self.preferences.sanitized();
+
+        if let Some(target) = self.last_target.as_mut() {
+            target.path = normalize_persisted_path(&target.path);
+        }
+        if let Some(active) = self.last_active_file.as_mut() {
+            *active = normalize_persisted_path(active);
+        }
+
+        let mut merged_recent: Vec<RecentEntry> = Vec::with_capacity(self.recent_files.len());
+        let mut recent_index: HashMap<String, usize> = HashMap::new();
+
+        for mut entry in self.recent_files.drain(..) {
+            entry.path = normalize_persisted_path(&entry.path);
+            entry.workspace_root = entry
+                .workspace_root
+                .take()
+                .map(|root| normalize_persisted_path(&root));
+
+            let key = path_compare_key(&entry.path);
+            if let Some(&idx) = recent_index.get(&key) {
+                let existing = &mut merged_recent[idx];
+                if entry.last_opened_at > existing.last_opened_at {
+                    if entry.workspace_kind.is_none() {
+                        entry.workspace_kind = existing.workspace_kind;
+                    }
+                    if entry.workspace_root.is_none() {
+                        entry.workspace_root = existing.workspace_root.clone();
+                    }
+                    *existing = entry;
+                } else {
+                    if existing.workspace_kind.is_none() {
+                        existing.workspace_kind = entry.workspace_kind;
+                    }
+                    if existing.workspace_root.is_none() {
+                        existing.workspace_root = entry.workspace_root;
+                    }
+                }
+            } else {
+                recent_index.insert(key, merged_recent.len());
+                merged_recent.push(entry);
+            }
+        }
+
+        merged_recent.sort_by(|a, b| b.last_opened_at.cmp(&a.last_opened_at));
+        merged_recent.truncate(MAX_RECENT_FILES);
+        self.recent_files = merged_recent;
+
+        let mut merged_positions: HashMap<String, ReadingPosition> =
+            HashMap::with_capacity(self.positions.len());
+        for (raw_key, mut pos) in self.positions.drain() {
+            pos.scroll_top = pos.scroll_top.max(0.0);
+            pos.scroll_ratio = pos.scroll_ratio.clamp(0.0, 1.0);
+            let normalized_key = path_compare_key(&normalize_persisted_path(&raw_key));
+            match merged_positions.get_mut(&normalized_key) {
+                Some(existing) if pos.updated_at > existing.updated_at => {
+                    *existing = pos;
+                }
+                Some(_) => {}
+                None => {
+                    merged_positions.insert(normalized_key, pos);
+                }
+            }
+        }
+        self.positions = merged_positions;
+    }
+}
+
+fn normalize_persisted_path(raw: &str) -> String {
+    let stripped = normalize_display_path(Path::new(raw));
+    let candidate = Path::new(&stripped);
+    if candidate.exists() {
+        normalize_display_path(&canonical_display_path(candidate))
+    } else {
+        stripped
+    }
 }
 
 /// File-backed store managing theme, preferences, recent files, and per-file reading positions.
@@ -199,7 +296,7 @@ impl StateStore {
             Ok(raw) => serde_json::from_str::<PersistedState>(&raw).unwrap_or_default(),
             Err(_) => PersistedState::default(),
         };
-        state.preferences = state.preferences.sanitized();
+        state.migrate_and_deduplicate();
 
         Self { state_file, state }
     }
@@ -214,6 +311,10 @@ impl StateStore {
 
     pub fn set_preferences(&mut self, preferences: ReaderPreferences) {
         self.state.set_preferences(preferences);
+    }
+
+    pub fn set_close_behavior(&mut self, behavior: CloseBehavior) {
+        self.state.set_close_behavior(behavior);
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -364,6 +465,7 @@ mod tests {
         let store = StateStore::load(state_path);
         assert_eq!(store.state().theme, ThemeMode::Dark);
         assert_eq!(store.state().preferences, ReaderPreferences::default());
+        assert_eq!(store.state().close_behavior, CloseBehavior::Ask);
     }
 
     #[test]
@@ -417,5 +519,155 @@ mod tests {
         let store = StateStore::load(state_path);
         assert_eq!(store.state().theme, ThemeMode::System);
         assert!(store.state().recent_files.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_legacy_recent_files_and_positions_with_verbatim_and_mixed_slashes() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("legacy-duplicates.json");
+
+        let legacy = PersistedState {
+            version: 1,
+            theme: ThemeMode::Sepia,
+            preferences: ReaderPreferences::default(),
+            close_behavior: CloseBehavior::Ask,
+            last_target: Some(WorkspaceTarget {
+                kind: WorkspaceKind::Folder,
+                path: r"\\?\C:\Docs\".to_string(),
+            }),
+            last_active_file: Some(r"\\?\C:\Docs\Guide.md".to_string()),
+            recent_files: vec![
+                RecentEntry {
+                    path: r"\\?\C:\Docs\Guide.md".to_string(),
+                    title: "Old Guide".to_string(),
+                    file_name: "Guide.md".to_string(),
+                    last_opened_at: 100,
+                    workspace_kind: Some(WorkspaceKind::Folder),
+                    workspace_root: Some(r"\\?\C:\Docs".to_string()),
+                },
+                RecentEntry {
+                    path: "c:/docs/guide.md".to_string(),
+                    title: "Latest Guide".to_string(),
+                    file_name: "Guide.md".to_string(),
+                    last_opened_at: 250,
+                    workspace_kind: None,
+                    workspace_root: None,
+                },
+            ],
+            positions: HashMap::from([
+                (
+                    r"\\?\c:\docs\guide.md".to_string(),
+                    ReadingPosition {
+                        scroll_top: 120.0,
+                        scroll_ratio: 0.25,
+                        active_heading_id: Some("old".to_string()),
+                        updated_at: 100,
+                    },
+                ),
+                (
+                    "c:/docs/guide.md".to_string(),
+                    ReadingPosition {
+                        scroll_top: 640.0,
+                        scroll_ratio: 0.8,
+                        active_heading_id: Some("latest".to_string()),
+                        updated_at: 300,
+                    },
+                ),
+            ]),
+        };
+
+        fs::write(&state_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let store = StateStore::load(state_path);
+        assert_eq!(store.state().recent_files.len(), 1);
+        let entry = &store.state().recent_files[0];
+        assert_eq!(entry.title, "Latest Guide");
+        assert_eq!(entry.last_opened_at, 250);
+        assert_eq!(entry.workspace_kind, Some(WorkspaceKind::Folder));
+        assert_eq!(entry.workspace_root.as_deref(), Some(r"C:\Docs"));
+        assert_eq!(
+            store.state().last_active_file.as_deref(),
+            Some(r"C:\Docs\Guide.md")
+        );
+
+        let pos = store
+            .get_position(r"C:\Docs\Guide.md")
+            .expect("merged position");
+        assert_eq!(pos.active_heading_id.as_deref(), Some("latest"));
+        assert!((pos.scroll_top - 640.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn canonicalizes_and_merges_existing_alias_recent_paths_on_load() {
+        let temp = TempDir::new().expect("tempdir");
+        let docs_dir = temp.path().join("docs");
+        let sub_dir = docs_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let note = docs_dir.join("note.md");
+        fs::write(&note, "# Note\n").unwrap();
+
+        let canonical_note = normalize_display_path(&canonical_display_path(&note));
+        let alias_note = sub_dir.join("..").join("note.md").to_string_lossy().into_owned();
+
+        let state_path = temp.path().join("alias-state.json");
+        let legacy = PersistedState {
+            version: 1,
+            theme: ThemeMode::System,
+            preferences: ReaderPreferences::default(),
+            close_behavior: CloseBehavior::Ask,
+            last_target: None,
+            last_active_file: None,
+            recent_files: vec![
+                RecentEntry {
+                    path: alias_note.clone(),
+                    title: "Alias Note".to_string(),
+                    file_name: "note.md".to_string(),
+                    last_opened_at: 400,
+                    workspace_kind: Some(WorkspaceKind::SingleFile),
+                    workspace_root: Some(alias_note),
+                },
+                RecentEntry {
+                    path: canonical_note.clone(),
+                    title: "Canonical Note".to_string(),
+                    file_name: "note.md".to_string(),
+                    last_opened_at: 200,
+                    workspace_kind: Some(WorkspaceKind::Folder),
+                    workspace_root: Some(normalize_display_path(&docs_dir)),
+                },
+            ],
+            positions: HashMap::new(),
+        };
+
+        fs::write(&state_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let store = StateStore::load(state_path);
+        assert_eq!(store.state().recent_files.len(), 1);
+        assert_eq!(store.state().recent_files[0].path, canonical_note);
+        assert_eq!(store.state().recent_files[0].title, "Alias Note");
+    }
+
+    #[test]
+    fn persists_and_reloads_close_behavior() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("close-behavior.json");
+
+        let mut store = StateStore::load(state_path.clone());
+        assert_eq!(store.state().close_behavior, CloseBehavior::Ask);
+
+        store
+            .update_and_save(|s| s.set_close_behavior(CloseBehavior::MinimizeToTray))
+            .expect("save minimize-to-tray");
+        let reloaded = StateStore::load(state_path.clone());
+        assert_eq!(
+            reloaded.state().close_behavior,
+            CloseBehavior::MinimizeToTray
+        );
+
+        let mut store2 = reloaded;
+        store2
+            .update_and_save(|s| s.set_close_behavior(CloseBehavior::Exit))
+            .expect("save exit");
+        let reloaded2 = StateStore::load(state_path);
+        assert_eq!(reloaded2.state().close_behavior, CloseBehavior::Exit);
     }
 }

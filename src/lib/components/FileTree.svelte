@@ -1,26 +1,68 @@
 <script lang="ts">
-  import type { RecentEntry, WorkspaceNode, WorkspaceSnapshot } from '../types';
+  import AppearancePopover from './AppearancePopover.svelte';
+  import OpenMenu from './OpenMenu.svelte';
+  import type {
+    CloseBehavior,
+    ReaderPreferences,
+    RecentEntry,
+    ThemeMode,
+    WorkspaceNode,
+    WorkspaceSnapshot,
+  } from '../types';
 
   const COLLAPSED_STORAGE_KEY = 'reed:collapsed-dirs';
+
+  const themeLabels: Record<ThemeMode, string> = {
+    system: '自动',
+    light: '浅色',
+    sepia: '护眼',
+    dark: '深色',
+  };
 
   interface Props {
     workspace: WorkspaceSnapshot | null;
     activeFilePath: string | null;
     recentFiles: RecentEntry[];
+    samplesAvailable: boolean;
+    theme: ThemeMode;
+    preferences: ReaderPreferences;
+    closeBehavior: CloseBehavior;
+    trayAvailable: boolean;
+    dialogPending?: boolean;
+    disabled?: boolean;
     overlay?: boolean;
     onClose?: () => void;
     onSelectFile: (path: string) => void;
     onSelectRecent: (path: string) => void;
+    onOpenFile: () => void;
+    onOpenFolder: () => void;
+    onOpenSamples: () => void;
+    onChangeTheme: (theme: ThemeMode) => void;
+    onChangePreferences: (prefs: ReaderPreferences) => void;
+    onChangeCloseBehavior: (behavior: CloseBehavior) => void;
   }
 
   let {
     workspace,
     activeFilePath,
     recentFiles,
+    samplesAvailable,
+    theme,
+    preferences,
+    closeBehavior,
+    trayAvailable,
+    dialogPending = false,
+    disabled = false,
     overlay = false,
     onClose,
     onSelectFile,
     onSelectRecent,
+    onOpenFile,
+    onOpenFolder,
+    onOpenSamples,
+    onChangeTheme,
+    onChangePreferences,
+    onChangeCloseBehavior,
   }: Props = $props();
 
   function loadInitialCollapsed(): Record<string, boolean> {
@@ -37,6 +79,10 @@
   let collapsedDirs = $state<Record<string, boolean>>(loadInitialCollapsed());
   let recentExpanded = $state(true);
   let filterQuery = $state('');
+  let openMenuOpen = $state(false);
+  let appearanceOpen = $state(false);
+  let openWrap = $state<HTMLDivElement | null>(null);
+  let appearanceWrap = $state<HTMLDivElement | null>(null);
 
   const trimmedQuery = $derived(filterQuery.trim().toLowerCase());
 
@@ -44,6 +90,50 @@
     if (!workspace) return [];
     if (!trimmedQuery) return workspace.tree;
     return filterNodes(workspace.tree, trimmedQuery);
+  });
+
+  const duplicateFileNames = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const item of recentFiles) {
+      const key = item.fileName.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  });
+
+  $effect(() => {
+    if (disabled || dialogPending) {
+      openMenuOpen = false;
+      appearanceOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (!openMenuOpen && !appearanceOpen) return;
+
+    const handleDocPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (openMenuOpen && openWrap && !openWrap.contains(target)) {
+        openMenuOpen = false;
+      }
+      if (appearanceOpen && appearanceWrap && !appearanceWrap.contains(target)) {
+        appearanceOpen = false;
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        openMenuOpen = false;
+        appearanceOpen = false;
+      }
+    };
+
+    window.addEventListener('mousedown', handleDocPointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleDocPointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   });
 
   function filterNodes(nodes: WorkspaceNode[], query: string): WorkspaceNode[] {
@@ -67,6 +157,16 @@
 
   function isActive(path: string): boolean {
     return normalizeKey(path) === normalizeKey(activeFilePath);
+  }
+
+  function formatRecentSubtitle(item: RecentEntry): string {
+    const count = duplicateFileNames.get(item.fileName.toLowerCase()) ?? 0;
+    if (count <= 1) return item.fileName;
+    const parts = item.path.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[parts.length - 2]}/${item.fileName}`;
+    }
+    return item.fileName;
   }
 
   function toggleDir(path: string) {
@@ -126,23 +226,61 @@
 {/snippet}
 
 <aside class="sidebar" class:overlay aria-label="文档与最近阅读">
+  <div class="sidebar-top">
+    <div class="open-wrap" bind:this={openWrap}>
+      <button
+        type="button"
+        class="open-primary-btn"
+        class:active={openMenuOpen}
+        disabled={disabled || dialogPending}
+        onclick={() => {
+          appearanceOpen = false;
+          openMenuOpen = !openMenuOpen;
+        }}
+        aria-expanded={openMenuOpen}
+        title="打开文件、文件夹或内置示例 (Ctrl+O)"
+      >
+        <span class="open-primary-left">
+          <svg class="open-plus-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3.2v9.6M3.2 8h9.6" />
+          </svg>
+          <span>打开文档或文件夹</span>
+        </span>
+        <svg class="open-chevron" viewBox="0 0 12 12" aria-hidden="true">
+          <path d="M3 4.5L6 7.5l3-3" />
+        </svg>
+      </button>
+
+      {#if openMenuOpen}
+        <OpenMenu
+          {samplesAvailable}
+          disabled={disabled || dialogPending}
+          placement="bottom-start"
+          {onOpenFile}
+          {onOpenFolder}
+          {onOpenSamples}
+          onClose={() => (openMenuOpen = false)}
+        />
+      {/if}
+    </div>
+
+    {#if overlay && onClose}
+      <button type="button" class="close-btn" onclick={onClose} aria-label="关闭文件栏">
+        <svg class="close-icon" viewBox="0 0 14 14" aria-hidden="true">
+          <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" />
+        </svg>
+      </button>
+    {/if}
+  </div>
+
   <div class="sidebar-section tree-section">
     <div class="section-header">
       <span class="section-title" title={workspace?.rootPath ?? ''}>
         {workspace ? workspace.displayName : '未打开工作区'}
       </span>
-      <div class="header-actions">
-        {#if workspace}
-          <span class="count">{workspace.fileCount}</span>
-        {/if}
-        {#if overlay && onClose}
-          <button type="button" class="close-btn" onclick={onClose} aria-label="关闭文件栏">
-            <svg class="close-icon" viewBox="0 0 14 14" aria-hidden="true">
-              <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" />
-            </svg>
-          </button>
-        {/if}
-      </div>
+      {#if workspace}
+        <span class="count">{workspace.fileCount}</span>
+      {/if}
     </div>
 
     {#if workspace && workspace.fileCount > 1}
@@ -182,7 +320,7 @@
       {:else if workspace}
         <p class="empty-hint">该文件夹下未找到 Markdown 文件。</p>
       {:else}
-        <p class="empty-hint">点击上方“打开文件”或“打开文件夹”开始阅读。</p>
+        <p class="empty-hint">点击上方“打开文档或文件夹”开始阅读。</p>
       {/if}
     </div>
   </div>
@@ -220,7 +358,7 @@
                 title={item.path}
               >
                 <span class="recent-title">{item.title || item.fileName}</span>
-                <span class="recent-file">{item.fileName}</span>
+                <span class="recent-file">{formatRecentSubtitle(item)}</span>
               </button>
             </li>
           {/each}
@@ -228,17 +366,55 @@
       {/if}
     </div>
   {/if}
+
+  <div class="sidebar-footer" bind:this={appearanceWrap}>
+    <button
+      type="button"
+      class="appearance-entry-btn"
+      class:active={appearanceOpen}
+      {disabled}
+      onclick={() => {
+        openMenuOpen = false;
+        appearanceOpen = !appearanceOpen;
+      }}
+      aria-expanded={appearanceOpen}
+      title="外观、排版与关闭行为设置"
+    >
+      <span class="appearance-entry-left">
+        <svg class="footer-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="2.2" />
+          <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+        </svg>
+        <span>外观与设置</span>
+      </span>
+      <span class="theme-chip">{themeLabels[theme]}</span>
+    </button>
+
+    {#if appearanceOpen}
+      <AppearancePopover
+        {theme}
+        {preferences}
+        {closeBehavior}
+        {trayAvailable}
+        placement="top-start"
+        {disabled}
+        {onChangeTheme}
+        {onChangePreferences}
+        {onChangeCloseBehavior}
+      />
+    {/if}
+  </div>
 </aside>
 
 <style>
   .sidebar {
-    width: 252px;
+    width: 244px;
     flex-shrink: 0;
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-subtle);
+    background: transparent;
     display: flex;
     flex-direction: column;
     min-height: 0;
+    padding: 2px 0 8px;
   }
 
   .sidebar.overlay {
@@ -246,8 +422,81 @@
     top: 0;
     bottom: 0;
     left: 0;
-    z-index: 40;
-    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.16);
+    z-index: 50;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border-subtle);
+    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.18);
+  }
+
+  .sidebar-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px 8px;
+    flex-shrink: 0;
+  }
+
+  .open-wrap {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .open-primary-btn {
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--border-strong) 55%, transparent);
+    background: color-mix(in srgb, var(--bg-paper) 55%, var(--bg-elevated));
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    transition: background-color 0.13s ease, border-color 0.13s ease;
+  }
+
+  .open-primary-btn:not(:disabled):hover,
+  .open-primary-btn.active {
+    background: var(--bg-paper);
+    border-color: var(--border-strong);
+  }
+
+  .open-primary-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .open-primary-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .open-plus-icon,
+  .open-chevron {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  .open-chevron {
+    width: 11px;
+    height: 11px;
+    opacity: 0.65;
   }
 
   .sidebar-section {
@@ -261,12 +510,14 @@
   }
 
   .recent-section {
-    border-top: 1px solid var(--border-subtle);
-    max-height: 36%;
+    border-top: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+    max-height: 34%;
+    margin-top: 4px;
+    padding-top: 2px;
   }
 
   .section-header {
-    height: 34px;
+    height: 32px;
     padding: 0 12px;
     display: flex;
     align-items: center;
@@ -280,7 +531,6 @@
     flex-shrink: 0;
   }
 
-  .header-actions,
   .recent-meta {
     display: flex;
     align-items: center;
@@ -289,8 +539,8 @@
   }
 
   .close-btn {
-    width: 22px;
-    height: 22px;
+    width: 26px;
+    height: 26px;
     padding: 0;
     display: inline-flex;
     align-items: center;
@@ -300,6 +550,7 @@
     background: transparent;
     color: var(--text-secondary);
     cursor: pointer;
+    flex-shrink: 0;
   }
 
   .close-btn:hover {
@@ -326,9 +577,9 @@
     width: 100%;
     height: 28px;
     padding: 0 26px 0 9px;
-    border-radius: var(--radius-sm);
+    border-radius: 7px;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-paper);
+    background: color-mix(in srgb, var(--bg-paper) 75%, transparent);
     color: var(--text-primary);
     font-size: 12px;
   }
@@ -339,6 +590,7 @@
 
   .filter-input:focus {
     outline: none;
+    background: var(--bg-paper);
     border-color: color-mix(in srgb, var(--text-accent) 60%, var(--border-strong));
   }
 
@@ -393,7 +645,7 @@
   .scroll-area {
     flex: 1;
     overflow-y: auto;
-    padding: 2px 0 8px;
+    padding: 2px 0 6px;
   }
 
   .tree-list,
@@ -405,15 +657,15 @@
 
   .recent-list {
     overflow-y: auto;
-    padding: 2px 0 8px;
+    padding: 2px 0 6px;
   }
 
   .tree-row,
   .recent-row {
-    width: calc(100% - 12px);
-    margin: 1px 6px;
+    width: calc(100% - 14px);
+    margin: 1px 7px;
     border: none;
-    border-radius: var(--radius-sm);
+    border-radius: 7px;
     background: transparent;
     text-align: left;
     cursor: pointer;
@@ -437,7 +689,6 @@
     background: var(--bg-active);
     color: var(--text-accent);
     font-weight: 500;
-    box-shadow: inset 2px 0 0 var(--text-accent);
   }
 
   .dir-row {
@@ -511,5 +762,66 @@
     background: var(--bg-paper);
     color: var(--text-secondary);
     border: 1px solid var(--border-subtle);
+  }
+
+  .sidebar-footer {
+    position: relative;
+    margin-top: 4px;
+    padding: 6px 8px 0;
+    border-top: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+    flex-shrink: 0;
+  }
+
+  .appearance-entry-btn {
+    width: 100%;
+    height: 32px;
+    padding: 0 9px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .appearance-entry-btn:not(:disabled):hover,
+  .appearance-entry-btn.active {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .appearance-entry-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .appearance-entry-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .footer-icon {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: 0.8;
+  }
+
+  .theme-chip {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
+    color: var(--text-muted);
   }
 </style>

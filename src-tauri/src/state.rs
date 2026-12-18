@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use reader_core::{MarkdownDialect, StateStore, WorkspaceScope, WorkspaceSnapshot};
+use reader_core::{CloseBehavior, MarkdownDialect, StateStore, WorkspaceScope, WorkspaceSnapshot};
 use tauri::{AppHandle, Manager};
 
 /// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
@@ -43,11 +44,23 @@ pub struct SessionState {
     pub pending_relative_link: Option<PendingRelativeLink>,
 }
 
+/// Resolved backend action when the user requests to close the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseIntent {
+    AllowExit,
+    PromptUser,
+    HideToTray,
+    RequestFlushAndExit,
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub session: Mutex<SessionState>,
     pub request_tracker: Mutex<RequestTracker>,
     pub dialect: MarkdownDialect,
+    pub tray_available: AtomicBool,
+    pub allow_exit: AtomicBool,
+    pub exit_in_progress: AtomicBool,
 }
 
 impl AppState {
@@ -61,6 +74,49 @@ impl AppState {
             }),
             request_tracker: Mutex::new(RequestTracker::default()),
             dialect: MarkdownDialect::default(),
+            tray_available: AtomicBool::new(false),
+            allow_exit: AtomicBool::new(false),
+            exit_in_progress: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_tray_available(&self, available: bool) {
+        self.tray_available.store(available, Ordering::SeqCst);
+    }
+
+    pub fn is_tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_allow_exit(&self) {
+        self.allow_exit.store(true, Ordering::SeqCst);
+    }
+
+    pub fn should_allow_exit(&self) -> bool {
+        self.allow_exit.load(Ordering::SeqCst)
+    }
+
+    pub fn try_begin_exit(&self) -> bool {
+        !self.exit_in_progress.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn get_close_behavior(&self) -> CloseBehavior {
+        self.session
+            .lock()
+            .map(|guard| guard.store.state().close_behavior)
+            .unwrap_or_default()
+    }
+
+    pub fn resolve_close_intent(&self) -> CloseIntent {
+        if self.should_allow_exit() {
+            return CloseIntent::AllowExit;
+        }
+        match (self.get_close_behavior(), self.is_tray_available()) {
+            (CloseBehavior::MinimizeToTray, true) => CloseIntent::HideToTray,
+            (CloseBehavior::MinimizeToTray, false) | (CloseBehavior::Exit, _) => {
+                CloseIntent::RequestFlushAndExit
+            }
+            (CloseBehavior::Ask, _) => CloseIntent::PromptUser,
         }
     }
 

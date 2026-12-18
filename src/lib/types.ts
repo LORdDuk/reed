@@ -1,4 +1,5 @@
 export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
+export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
 export type RawHtmlPolicy = 'omit' | 'allow-raw';
 
@@ -75,6 +76,8 @@ export interface BootstrapPayload {
   sessionEpoch: number;
   theme: ThemeMode;
   preferences: ReaderPreferences;
+  closeBehavior: CloseBehavior;
+  trayAvailable: boolean;
   recentFiles: RecentEntry[];
   workspace: WorkspaceSnapshot | null;
   activeDocument: RenderedDocument | null;

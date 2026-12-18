@@ -3,6 +3,8 @@
   import {
     bootstrapSession,
     confirmRelativeMarkdown,
+    finalizeExit,
+    hideToTray,
     openRecentFile,
     openRelativeMarkdown,
     openSampleWorkspace,
@@ -11,14 +13,27 @@
     pickMarkdownFolder,
     readMarkdownFile,
     saveReadingPosition,
+    setCloseBehavior,
     setReaderPreferences,
     setTheme,
   } from './lib/api';
+  import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import FileTree from './lib/components/FileTree.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
+  import {
+    closeWindow,
+    getWindowMaximized,
+    minimizeWindow,
+    subscribeCloseRequested,
+    subscribeExitFlush,
+    subscribeFlushPosition,
+    subscribeWindowResized,
+    toggleMaximizeWindow,
+  } from './lib/window';
   import type {
+    CloseBehavior,
     PendingRelativePrompt,
     ReaderPreferences,
     ReadingPosition,
@@ -43,6 +58,10 @@
     lineHeight: 1.85,
     contentWidth: 760,
   });
+  let closeBehavior = $state<CloseBehavior>('ask');
+  let trayAvailable = $state(true);
+  let closeDialogOpen = $state(false);
+  let closePending = $state(false);
   let workspace = $state<WorkspaceSnapshot | null>(null);
   let activeDocument = $state<RenderedDocument | null>(null);
   let initialPosition = $state<ReadingPosition | null>(null);
@@ -58,6 +77,7 @@
 
   let activeHeadingId = $state<string | null>(null);
   let progress = $state(0);
+  let isMaximized = $state(false);
 
   let markdownView = $state<MarkdownView | null>(null);
   let sessionEpoch = 0;
@@ -66,6 +86,8 @@
   let prefsSaveChain: Promise<void> = Promise.resolve();
   let themeSeq = 0;
   let themeSaveChain: Promise<void> = Promise.resolve();
+  let closeBehaviorSeq = 0;
+  let closeBehaviorSaveChain: Promise<void> = Promise.resolve();
   let fragmentJumpTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearFragmentJumpTimer() {
@@ -127,7 +149,26 @@
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const lower = event.key.toLowerCase();
+        if (lower === 'o') {
+          event.preventDefault();
+          if (event.shiftKey) {
+            void handleOpenFolder();
+          } else {
+            void handleOpenFile();
+          }
+          return;
+        }
+        if (lower === 'b' && !event.shiftKey) {
+          event.preventDefault();
+          handleToggleFiles();
+          return;
+        }
+      }
+
       if (event.key !== 'Escape') return;
+      if (closeDialogOpen) return;
       if (pendingRelativePrompt) {
         pendingRelativePrompt = null;
         return;
@@ -145,6 +186,61 @@
       void flushCurrentPosition();
     };
 
+    let unlistenWindowResize: (() => void) | null = null;
+    let unlistenCloseRequested: (() => void) | null = null;
+    let unlistenFlushPosition: (() => void) | null = null;
+    let unlistenExitFlush: (() => void) | null = null;
+
+    const refreshMaximized = async () => {
+      const next = await getWindowMaximized();
+      if (active) {
+        isMaximized = next;
+      }
+    };
+    void refreshMaximized();
+    void subscribeWindowResized(() => {
+      void refreshMaximized();
+    }).then((unlisten) => {
+      if (active) {
+        unlistenWindowResize = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    void subscribeCloseRequested(() => {
+      if (!active || closePending || closeDialogOpen) return;
+      closeDialogOpen = true;
+    }).then((unlisten) => {
+      if (active) {
+        unlistenCloseRequested = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    void subscribeFlushPosition(() => {
+      if (!active) return;
+      void flushCurrentPosition();
+    }).then((unlisten) => {
+      if (active) {
+        unlistenFlushPosition = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    void subscribeExitFlush(() => {
+      if (!active) return;
+      void performExit(false);
+    }).then((unlisten) => {
+      if (active) {
+        unlistenExitFlush = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -157,6 +253,8 @@
         requestSeq = 1;
         theme = payload.theme;
         preferences = payload.preferences;
+        closeBehavior = payload.closeBehavior;
+        trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
         activeDocument = payload.activeDocument;
         initialPosition = payload.activePosition;
@@ -173,6 +271,10 @@
     return () => {
       active = false;
       clearFragmentJumpTimer();
+      unlistenWindowResize?.();
+      unlistenCloseRequested?.();
+      unlistenFlushPosition?.();
+      unlistenExitFlush?.();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
@@ -386,6 +488,82 @@
     });
   }
 
+  function handleChangeCloseBehavior(nextBehavior: CloseBehavior) {
+    if (loading) return;
+    if (nextBehavior === 'minimize-to-tray' && !trayAvailable) {
+      errorMessage = '系统托盘当前不可用，无法设置为缩小至托盘。';
+      return;
+    }
+    closeBehavior = nextBehavior;
+    const seq = ++closeBehaviorSeq;
+    closeBehaviorSaveChain = closeBehaviorSaveChain.then(async () => {
+      if (seq !== closeBehaviorSeq) return;
+      try {
+        const saved = await setCloseBehavior(nextBehavior);
+        if (seq === closeBehaviorSeq) {
+          closeBehavior = saved;
+        }
+      } catch (err) {
+        if (seq === closeBehaviorSeq) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  function handleRequestClose() {
+    if (closePending || closeDialogOpen) return;
+    if (closeBehavior === 'minimize-to-tray' && trayAvailable) {
+      void performHideToTray(false);
+    } else if (closeBehavior === 'exit' || (closeBehavior === 'minimize-to-tray' && !trayAvailable)) {
+      void performExit(false);
+    } else {
+      closeDialogOpen = true;
+    }
+  }
+
+  async function performHideToTray(remember: boolean) {
+    if (closePending) return;
+    closePending = true;
+    try {
+      await flushCurrentPosition();
+      if (remember) {
+        const saved = await setCloseBehavior('minimize-to-tray');
+        closeBehavior = saved;
+      }
+      await hideToTray();
+      closeDialogOpen = false;
+    } catch (err) {
+      closeDialogOpen = false;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      closePending = false;
+    }
+  }
+
+  async function performExit(remember: boolean) {
+    if (closePending) return;
+    closePending = true;
+    try {
+      await flushCurrentPosition();
+      if (remember) {
+        try {
+          closeBehavior = await setCloseBehavior('exit');
+        } catch {
+          // Never block an explicit exit if persisting the preference fails
+        }
+      }
+      closeDialogOpen = false;
+      try {
+        await finalizeExit();
+      } catch {
+        await closeWindow();
+      }
+    } finally {
+      closePending = false;
+    }
+  }
+
   function handlePositionChange(path: string, position: ReadingPosition) {
     void saveReadingPosition(path, position).catch(() => {
       // Background scroll persistence should not disrupt reading
@@ -471,22 +649,30 @@
       showToc = false;
     }
   }
+
+  async function handleToggleMaximize() {
+    isMaximized = await toggleMaximizeWindow();
+  }
 </script>
 
-<div class="app-shell">
+<div class="app-shell" class:maximized={isMaximized}>
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
     {progress}
     {theme}
     {preferences}
+    {closeBehavior}
+    {trayAvailable}
     {showFiles}
     {showToc}
+    showCompactOpen={!showFiles || filesOverlayMode}
     {focusMode}
     {samplesAvailable}
     {busyLabel}
     {dialogPending}
     disabled={loading}
+    {isMaximized}
     onOpenFile={handleOpenFile}
     onOpenFolder={handleOpenFolder}
     onOpenSamples={handleOpenSamples}
@@ -495,100 +681,145 @@
     onToggleFocusMode={toggleFocusMode}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
+    onChangeCloseBehavior={handleChangeCloseBehavior}
+    onMinimize={() => void minimizeWindow()}
+    onToggleMaximize={() => void handleToggleMaximize()}
+    onCloseWindow={handleRequestClose}
   />
 
-  {#if pendingRelativePrompt}
-    <div class="scope-prompt" role="region" aria-label="确认切换阅读范围">
-      <div class="scope-prompt-text">
-        {#if pendingRelativePrompt.singleFileMode}
-          当前处于单文件模式（默认仅允许读取当前文件）。是否打开相邻文档「{pendingRelativePrompt.targetFileName}」？
-        {:else}
-          文档「{pendingRelativePrompt.targetFileName}」位于当前已打开文件夹之外。是否授权并切换过去？
-        {/if}
-      </div>
-      <div class="scope-prompt-actions">
-        <button
-          type="button"
-          class="scope-primary"
-          onclick={() => handleConfirmRelativeLink(true)}
-        >
-          打开所在文件夹（{pendingRelativePrompt.suggestedFolderName}）
-        </button>
-        <button
-          type="button"
-          class="scope-secondary"
-          onclick={() => handleConfirmRelativeLink(false)}
-        >
-          仅以单文件打开
-        </button>
-        <button
-          type="button"
-          class="scope-cancel"
-          onclick={() => (pendingRelativePrompt = null)}
-        >
-          取消
-        </button>
-      </div>
-    </div>
-  {/if}
+  <div class="workspace-body">
+    {#if showFiles && filesOverlayMode}
+      <button
+        type="button"
+        class="drawer-backdrop files-backdrop"
+        onclick={closeAllDrawers}
+        aria-label="关闭文件栏抽屉"
+      ></button>
+    {/if}
 
-  {#if errorMessage}
-    <div class="error-banner" role="alert">
-      <span>{errorMessage}</span>
-      <button type="button" onclick={() => (errorMessage = null)}>关闭</button>
-    </div>
-  {/if}
-
-  {#if loading}
-    <div class="loading-pane">正在加载文档...</div>
-  {:else}
-    <div class="workspace-body">
-      {#if hasActiveDrawer}
-        <button
-          type="button"
-          class="drawer-backdrop"
-          onclick={closeAllDrawers}
-          aria-label="关闭侧栏抽屉"
-        ></button>
-      {/if}
-
-      {#if showFiles}
-        <FileTree
-          {workspace}
-          activeFilePath={activeDocument?.path ?? null}
-          {recentFiles}
-          overlay={filesOverlayMode}
-          onClose={() => (showFiles = false)}
-          onSelectFile={handleSelectFile}
-          onSelectRecent={handleSelectRecent}
-        />
-      {/if}
-
-      <MarkdownView
-        bind:this={markdownView}
-        document={activeDocument}
-        {initialPosition}
-        {focusMode}
-        busy={busyLabel !== null}
-        onPositionChange={handlePositionChange}
-        onActiveHeadingChange={(id) => (activeHeadingId = id)}
-        onProgressChange={(ratio) => (progress = ratio)}
+    {#if showFiles}
+      <FileTree
+        {workspace}
+        activeFilePath={activeDocument?.path ?? null}
+        {recentFiles}
+        {samplesAvailable}
+        {theme}
+        {preferences}
+        {closeBehavior}
+        {trayAvailable}
+        {dialogPending}
+        disabled={loading}
+        overlay={filesOverlayMode}
+        onClose={() => (showFiles = false)}
+        onSelectFile={handleSelectFile}
+        onSelectRecent={handleSelectRecent}
         onOpenFile={handleOpenFile}
         onOpenFolder={handleOpenFolder}
-        onOpenRelativeFile={handleOpenRelativeFile}
+        onOpenSamples={handleOpenSamples}
+        onChangeTheme={handleChangeTheme}
+        onChangePreferences={handleChangePreferences}
+        onChangeCloseBehavior={handleChangeCloseBehavior}
       />
+    {/if}
 
-      {#if showToc && activeDocument}
-        <TocSidebar
-          toc={activeDocument.toc}
-          {activeHeadingId}
-          overlay={tocOverlayMode}
-          onClose={() => (showToc = false)}
-          onJump={handleJumpHeading}
-        />
+    <div
+      class="reading-canvas"
+      class:no-left-rail={!showFiles || filesOverlayMode}
+      class:focus-mode={focusMode}
+    >
+      {#if pendingRelativePrompt}
+        <div class="scope-prompt" role="region" aria-label="确认切换阅读范围">
+          <div class="scope-prompt-text">
+            {#if pendingRelativePrompt.singleFileMode}
+              当前处于单文件模式（默认仅允许读取当前文件）。是否打开相邻文档「{pendingRelativePrompt.targetFileName}」？
+            {:else}
+              文档「{pendingRelativePrompt.targetFileName}」位于当前已打开文件夹之外。是否授权并切换过去？
+            {/if}
+          </div>
+          <div class="scope-prompt-actions">
+            <button
+              type="button"
+              class="scope-primary"
+              onclick={() => handleConfirmRelativeLink(true)}
+            >
+              打开所在文件夹（{pendingRelativePrompt.suggestedFolderName}）
+            </button>
+            <button
+              type="button"
+              class="scope-secondary"
+              onclick={() => handleConfirmRelativeLink(false)}
+            >
+              仅以单文件打开
+            </button>
+            <button
+              type="button"
+              class="scope-cancel"
+              onclick={() => (pendingRelativePrompt = null)}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if errorMessage}
+        <div class="error-banner" role="alert">
+          <span>{errorMessage}</span>
+          <button type="button" onclick={() => (errorMessage = null)}>关闭</button>
+        </div>
+      {/if}
+
+      {#if loading}
+        <div class="loading-pane">正在加载文档...</div>
+      {:else}
+        <div class="canvas-body">
+          {#if showToc && tocOverlayMode && activeDocument}
+            <button
+              type="button"
+              class="drawer-backdrop toc-backdrop"
+              onclick={closeAllDrawers}
+              aria-label="关闭目录抽屉"
+            ></button>
+          {/if}
+
+          <MarkdownView
+            bind:this={markdownView}
+            document={activeDocument}
+            {initialPosition}
+            {focusMode}
+            busy={busyLabel !== null}
+            onPositionChange={handlePositionChange}
+            onActiveHeadingChange={(id) => (activeHeadingId = id)}
+            onProgressChange={(ratio) => (progress = ratio)}
+            onOpenFile={handleOpenFile}
+            onOpenFolder={handleOpenFolder}
+            onOpenRelativeFile={handleOpenRelativeFile}
+          />
+
+          {#if showToc && activeDocument}
+            <TocSidebar
+              toc={activeDocument.toc}
+              {activeHeadingId}
+              overlay={tocOverlayMode}
+              onClose={() => (showToc = false)}
+              onJump={handleJumpHeading}
+            />
+          {/if}
+        </div>
       {/if}
     </div>
-  {/if}
+  </div>
+
+  <CloseConfirmDialog
+    open={closeDialogOpen}
+    {trayAvailable}
+    busy={closePending}
+    onMinimizeToTray={(remember) => void performHideToTray(remember)}
+    onExit={(remember) => void performExit(remember)}
+    onCancel={() => {
+      if (!closePending) closeDialogOpen = false;
+    }}
+  />
 </div>
 
 <style>
@@ -599,10 +830,47 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--bg-app);
+    border: 1px solid var(--border-window);
+  }
+
+  .app-shell.maximized {
+    border: none;
   }
 
   .workspace-body {
     flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+  }
+
+  .reading-canvas {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-canvas);
+    border-radius: var(--radius-canvas);
+    margin: 0 8px 8px 0;
+    box-shadow: var(--shadow-canvas);
+    transition: margin 0.16s ease;
+  }
+
+  .reading-canvas.no-left-rail {
+    margin-left: 8px;
+  }
+
+  .app-shell.maximized .reading-canvas {
+    margin-bottom: 6px;
+    margin-right: 6px;
+  }
+
+  .canvas-body {
+    flex: 1;
+    min-width: 0;
     min-height: 0;
     display: flex;
     position: relative;
@@ -617,6 +885,17 @@
     margin: 0;
     background: rgba(15, 23, 42, 0.35);
     cursor: pointer;
+  }
+
+  .files-backdrop {
+    z-index: 45;
+  }
+
+  @media (max-width: 900px) {
+    .reading-canvas,
+    .reading-canvas.no-left-rail {
+      margin: 0 6px 6px 6px;
+    }
   }
 
   .scope-prompt {

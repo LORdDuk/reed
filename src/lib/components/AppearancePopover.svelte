@@ -1,0 +1,434 @@
+<script lang="ts">
+  import type { CloseBehavior, ReaderPreferences, ThemeMode } from '../types';
+
+  interface Props {
+    theme: ThemeMode;
+    preferences: ReaderPreferences;
+    closeBehavior: CloseBehavior;
+    trayAvailable: boolean;
+    placement?: 'bottom-end' | 'top-start';
+    disabled?: boolean;
+    onChangeTheme: (theme: ThemeMode) => void;
+    onChangePreferences: (prefs: ReaderPreferences) => void;
+    onChangeCloseBehavior: (behavior: CloseBehavior) => void;
+  }
+
+  let {
+    theme,
+    preferences,
+    closeBehavior,
+    trayAvailable,
+    placement = 'bottom-end',
+    disabled = false,
+    onChangeTheme,
+    onChangePreferences,
+    onChangeCloseBehavior,
+  }: Props = $props();
+
+  const themeOptions: { value: ThemeMode; label: string; swatchClass: string }[] = [
+    { value: 'system', label: '自动', swatchClass: 'swatch-system' },
+    { value: 'light', label: '浅色', swatchClass: 'swatch-light' },
+    { value: 'sepia', label: '护眼', swatchClass: 'swatch-sepia' },
+    { value: 'dark', label: '深色', swatchClass: 'swatch-dark' },
+  ];
+
+  const widthPresets: { label: string; value: number }[] = [
+    { label: '窄', value: 680 },
+    { label: '标准', value: 760 },
+    { label: '宽', value: 900 },
+    { label: '超宽', value: 1060 },
+  ];
+
+  function stepFontSize(delta: number) {
+    const next = Math.min(24, Math.max(13, preferences.fontSize + delta));
+    if (next !== preferences.fontSize) {
+      onChangePreferences({ ...preferences, fontSize: next });
+    }
+  }
+
+  function stepLineHeight(delta: number) {
+    const raw = Math.round((preferences.lineHeight + delta) * 100) / 100;
+    const next = Math.min(2.2, Math.max(1.4, raw));
+    if (next !== preferences.lineHeight) {
+      onChangePreferences({ ...preferences, lineHeight: next });
+    }
+  }
+
+  function selectWidth(contentWidth: number) {
+    if (contentWidth !== preferences.contentWidth) {
+      onChangePreferences({ ...preferences, contentWidth });
+    }
+  }
+
+  function resetPreferences() {
+    onChangePreferences({
+      fontSize: 16,
+      lineHeight: 1.85,
+      contentWidth: 760,
+    });
+  }
+</script>
+
+<div
+  class="appearance-popover"
+  class:top-start={placement === 'top-start'}
+  role="dialog"
+  aria-label="外观与排版设置"
+>
+  <div class="pop-section">
+    <span class="pop-section-title">主题</span>
+    <div class="theme-grid">
+      {#each themeOptions as option}
+        <button
+          type="button"
+          class="theme-pill"
+          class:selected={theme === option.value}
+          {disabled}
+          onclick={() => onChangeTheme(option.value)}
+        >
+          <span class={`swatch ${option.swatchClass}`} aria-hidden="true"></span>
+          <span>{option.label}</span>
+        </button>
+      {/each}
+    </div>
+  </div>
+
+  <div class="pop-divider" aria-hidden="true"></div>
+
+  <div class="pop-row">
+    <span class="pop-label">字号</span>
+    <div class="pop-stepper">
+      <button
+        type="button"
+        onclick={() => stepFontSize(-1)}
+        disabled={disabled || preferences.fontSize <= 13}
+        aria-label="减小字号"
+      >
+        -
+      </button>
+      <span class="pop-value">{preferences.fontSize}px</span>
+      <button
+        type="button"
+        onclick={() => stepFontSize(1)}
+        disabled={disabled || preferences.fontSize >= 24}
+        aria-label="增大字号"
+      >
+        +
+      </button>
+    </div>
+  </div>
+
+  <div class="pop-row">
+    <span class="pop-label">行距</span>
+    <div class="pop-stepper">
+      <button
+        type="button"
+        onclick={() => stepLineHeight(-0.1)}
+        disabled={disabled || preferences.lineHeight <= 1.4}
+        aria-label="减小行距"
+      >
+        -
+      </button>
+      <span class="pop-value">{preferences.lineHeight.toFixed(2)}</span>
+      <button
+        type="button"
+        onclick={() => stepLineHeight(0.1)}
+        disabled={disabled || preferences.lineHeight >= 2.2}
+        aria-label="增大行距"
+      >
+        +
+      </button>
+    </div>
+  </div>
+
+  <div class="pop-row pop-row-col">
+    <span class="pop-label">正文宽度（{preferences.contentWidth}px）</span>
+    <div class="pop-segments">
+      {#each widthPresets as preset}
+        <button
+          type="button"
+          class:selected={Math.abs(preferences.contentWidth - preset.value) <= 30}
+          {disabled}
+          onclick={() => selectWidth(preset.value)}
+        >
+          {preset.label}
+        </button>
+      {/each}
+    </div>
+  </div>
+
+  <div class="pop-footer">
+    <button type="button" class="reset-btn" {disabled} onclick={resetPreferences}>恢复默认排版</button>
+  </div>
+
+  <div class="pop-divider" aria-hidden="true"></div>
+
+  <div class="pop-row">
+    <span class="pop-label">关闭窗口</span>
+    <div class="pop-close-segments">
+      <button
+        type="button"
+        class:selected={closeBehavior === 'ask'}
+        {disabled}
+        onclick={() => onChangeCloseBehavior('ask')}
+      >
+        询问
+      </button>
+      <button
+        type="button"
+        class:selected={closeBehavior === 'minimize-to-tray'}
+        disabled={disabled || !trayAvailable}
+        title={trayAvailable ? '关闭主窗口时缩小至右下角托盘' : '系统托盘当前不可用'}
+        onclick={() => onChangeCloseBehavior('minimize-to-tray')}
+      >
+        托盘
+      </button>
+      <button
+        type="button"
+        class:selected={closeBehavior === 'exit'}
+        {disabled}
+        onclick={() => onChangeCloseBehavior('exit')}
+      >
+        退出
+      </button>
+    </div>
+  </div>
+</div>
+
+<style>
+  .appearance-popover {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 262px;
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    z-index: 90;
+    color: var(--text-primary);
+  }
+
+  .appearance-popover.top-start {
+    top: auto;
+    right: auto;
+    bottom: calc(100% + 8px);
+    left: 0;
+  }
+
+  .pop-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .pop-section-title,
+  .pop-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .theme-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+
+  .theme-pill {
+    height: 30px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .theme-pill:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .theme-pill.selected {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
+    font-weight: 500;
+  }
+
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    flex-shrink: 0;
+  }
+
+  .swatch-system {
+    background: linear-gradient(135deg, #fcfbf8 50%, #1b1c1f 50%);
+  }
+
+  .swatch-light {
+    background: #fcfbf8;
+  }
+
+  .swatch-sepia {
+    background: #f7f1e3;
+  }
+
+  .swatch-dark {
+    background: #1b1c1f;
+  }
+
+  .pop-divider {
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  .pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pop-row-col {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .pop-stepper {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .pop-stepper button {
+    width: 28px;
+    height: 26px;
+    padding: 0;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    cursor: pointer;
+  }
+
+  .pop-stepper button:not(:disabled):hover {
+    background: var(--bg-hover);
+  }
+
+  .pop-value {
+    min-width: 44px;
+    text-align: center;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pop-segments {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+
+  .pop-segments button {
+    height: 26px;
+    padding: 0 4px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+  }
+
+  .pop-segments button:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .pop-segments button.selected {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
+    font-weight: 500;
+  }
+
+  .pop-close-segments {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    min-width: 148px;
+  }
+
+  .pop-close-segments button {
+    height: 26px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+  }
+
+  .pop-close-segments button:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .pop-close-segments button.selected {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
+    font-weight: 500;
+  }
+
+  .pop-footer {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .reset-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .reset-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+</style>

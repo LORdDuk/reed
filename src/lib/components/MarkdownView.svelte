@@ -284,13 +284,13 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    background: var(--bg-app);
+    background: transparent;
   }
 
   .reader-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 24px 28px 80px;
+    padding: 28px 36px 84px;
     transition: opacity 0.14s ease;
   }
 
@@ -301,26 +301,24 @@
   .reader-container {
     max-width: var(--reader-max-width, 760px);
     margin: 0 auto;
-    background: var(--bg-paper);
-    border: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
-    border-radius: var(--radius-md);
-    padding: 40px 48px 56px;
-    box-shadow: var(--shadow-sm);
-    transition: max-width 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 8px 12px 48px;
+    box-shadow: none;
+    transition: max-width 0.18s ease, padding 0.18s ease;
   }
 
   .reader-pane.focus-mode {
-    background: var(--bg-paper);
+    background: transparent;
   }
 
   .reader-pane.focus-mode .reader-scroll {
-    padding: 36px 28px 96px;
+    padding: 40px 36px 96px;
   }
 
   .reader-pane.focus-mode .reader-container {
-    border-color: transparent;
-    box-shadow: none;
-    padding: 20px 24px 56px;
+    padding: 12px 16px 56px;
   }
 
   .doc-meta {

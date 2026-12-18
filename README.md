@@ -1,18 +1,20 @@
 <div align="center">
 
+<img src="./assets/logo.svg" width="76" alt="留白 · Reed" />
+
 # 留白 · Reed
 
 **一款安静、有纸感、以 Rust 为核心的本地 Markdown 阅读器**
 
 *A quiet, paper-like local Markdown reader built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square)](#下载与使用)
 
-[简介与理念](#简介与设计理念) · [核心特性](#核心特性v010) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
+[简介与理念](#简介与设计理念) · [核心特性](#核心特性v020) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
 
 </div>
 
@@ -26,16 +28,16 @@
 
 - **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、专注四套阅读预设配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心，而不是“像后台管理系统一样堆满卡片”。
 - **一个 Rust 核心统领解析与安全边界**：将 Markdown 解析、目录抽取、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
-- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪；安装程序约 **1.63 MiB**，绿色版可执行文件仅约 **5.3 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
+- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪；安装程序约 **1.73 MiB**，绿色版可执行文件仅约 **5.6 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
 
 ---
 
-## 核心特性（v0.1.0）
+## 核心特性（v0.2.0）
 
 ### 阅读体验与界面布局
 - **单工作区与文件夹浏览**：支持打开单个 `.md` / `.markdown` / `.mdx` 文件或整个本地文档目录，并内置 `samples/` 示例文档便于初次体验。
 - **双侧栏联动与窄窗自适应**：左侧文件树（含最近阅读列表）与右侧大纲目录实时同步阅读章节；窄窗口下自动切换为抽屉模式，不挤压正文阅读宽度。
-- **可调排版与专注模式**：支持浅色 / 护眼 / 深色主题切换、专注模式（一键隐去干扰）、字号 / 行距 / 正文宽度调节，自动记忆上次阅读的文档、滚动位置与标题锚点。
+- **可调排版、专注模式与系统托盘**：支持浅色 / 护眼 / 深色主题切换、专注模式（一键隐去干扰）、字号 / 行距 / 正文宽度调节，自动记忆上次阅读的文档、滚动位置与标题锚点；支持单实例运行、右下角系统托盘常驻与可记忆的关闭行为确认。
 
 ### 安全性、稳定性与性能约束
 - **事务化工作区切换与持久化**：状态文件写入采用 `NamedTempFile::persist` 原子替换策略，配合后端请求序号校验，避免快速切换文档或工作区时旧请求覆盖新状态，也防止启动恢复覆盖用户刚打开的文档。
@@ -46,14 +48,14 @@
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.1.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.2.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.1.0_x64-setup.exe` | Windows x64 安装程序（NSIS，约 1.63 MiB） | 希望直接安装、创建快捷方式使用 |
-| `reed-v0.1.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.2.0_x64-setup.exe` | Windows x64 安装程序（NSIS，约 1.73 MiB） | 希望直接安装、创建快捷方式使用 |
+| `reed-v0.2.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 快速上手
 1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
@@ -64,11 +66,11 @@
 
 ## Markdown 方言与安全边界
 
-为了确保文档解析可预期、大纲同步一致以及本地阅读安全，v0.1.0 固定采用 [`gfm-commonmark`](./crates/reader-core/src/dialect.rs) 解析配置：
+为了确保文档解析可预期、大纲同步一致以及本地阅读安全，当前版本固定采用 [`gfm-commonmark`](./crates/reader-core/src/dialect.rs) 解析配置：
 
 ### 1. 支持与保留的语法能力
 
-| 能力项 | v0.1.0 状态 | 说明 |
+| 能力项 | 当前状态 | 说明 |
 |---|---|---|
 | CommonMark 基础语法 | 已启用 | 标题、列表、引用、代码块、链接、图片等 |
 | GFM 扩展 | 已启用 | `table`、`tasklist`、`strikethrough`、`autolink`、`footnotes` |
@@ -95,6 +97,7 @@
 
 ```text
 reed/
+├── assets/                   # 品牌矢量 Logo 与自适应系统托盘原稿
 ├── crates/
 │   └── reader-core/          # 与 UI 无关的纯 Rust 核心库
 │       └── src/
@@ -104,15 +107,16 @@ reed/
 │           ├── state.rs      # 阅读位置/偏好持久化 (NamedTempFile::persist)
 │           ├── extensions.rs # 未来能力 trait 槽位定义
 │           └── error.rs      # 统一错误类型
-├── src-tauri/                # Tauri 2 桌面宿主层（IPC 命令、状态锁、mdasset 协议）
+├── src-tauri/                # Tauri 2 桌面宿主层（IPC 命令、单实例、托盘、mdasset 协议）
 │   └── src/
 │       ├── commands.rs       # 前端调用命令与工作区切换事务
 │       ├── protocol.rs       # mdasset:// 受限本地图片协议处理器
-│       └── state.rs          # 进程内并发与请求序号状态
+│       ├── state.rs          # 进程内并发与请求序号状态
+│       └── tray.rs           # 无底自适应系统托盘与优雅退出协调
 ├── src/                      # Svelte 5 + Vite + TypeScript 轻量阅读界面
 │   ├── App.svelte
 │   ├── app.css               # 纸感主题、排版变量与窄窗响应式规则
-│   └── lib/components/       # Toolbar, FileTree, MarkdownView, TocSidebar
+│   └── lib/components/       # Toolbar, FileTree, MarkdownView, TocSidebar, AppearancePopover, OpenMenu, CloseConfirmDialog
 └── samples/                  # 内置示例文档与架构图资源
 ```
 
@@ -142,7 +146,7 @@ npm install
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（21 项测试）
+# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（26 项测试）
 npm run check
 npm run build
 cargo test --workspace --locked
@@ -151,13 +155,14 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.1.0_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.2.0_x64-setup.exe`。
 
 ---
 
 ## 演进路线
 
 - [x] **v0.1.0**：Rust 单核解析与 TOC 同步、纸感多主题与排版调节、窄屏自适应、安全路径沙箱与 `mdasset://` 图片协议、阅读进度持久化、Windows x64 安装包与绿色版发布
+- [x] **v0.2.0**：无边框融合标题栏与嵌入式圆角阅读画布、全新几何书脊 R 品牌标识（C1）与无底深浅自适应托盘图标（N1）、单实例保护、系统托盘与关闭确认弹窗（含不再提醒及设置重设）、历史路径规范化去重
 - [ ] **文档增强**：接入 KaTeX 数学公式、Mermaid 图表渲染、代码块语法高亮与一键复制、图片灯箱放大
 - [ ] **知识工作流**：工作区全文检索、划词批注持久化、文件变更热更新、受控原始 HTML 沙箱模式与 PDF 导出
 - [ ] **多端支持**：面向 Android（Tauri Mobile + SAF 内容 URI 权限适配）完成移动端工程化配置

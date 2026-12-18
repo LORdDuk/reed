@@ -3,6 +3,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 
 import type {
   BootstrapPayload,
+  CloseBehavior,
   ConfirmRelativeResponse,
   OpenTargetResponse,
   ReadFileResponse,
@@ -122,4 +123,16 @@ export function setTheme(theme: ThemeMode): Promise<ThemeMode> {
 
 export function setReaderPreferences(preferences: ReaderPreferences): Promise<ReaderPreferences> {
   return invoke<ReaderPreferences>('set_reader_preferences', { preferences });
+}
+
+export function setCloseBehavior(behavior: CloseBehavior): Promise<CloseBehavior> {
+  return invoke<CloseBehavior>('set_close_behavior', { behavior });
+}
+
+export function hideToTray(): Promise<void> {
+  return invoke<void>('hide_to_tray');
+}
+
+export function finalizeExit(): Promise<void> {
+  return invoke<void>('finalize_exit');
 }

@@ -537,7 +537,11 @@ fn replace_common_xml_entities(input: &str) -> String {
     while let Some(amp_idx) = rest.find('&') {
         out.push_str(&rest[..amp_idx]);
         let after_amp = &rest[amp_idx + 1..];
-        if let Some(semi_rel) = after_amp[..after_amp.len().min(16)].find(';') {
+        let scan_len = after_amp.len().min(16);
+        if let Some(semi_rel) = after_amp.as_bytes()[..scan_len]
+            .iter()
+            .position(|&b| b == b';')
+        {
             let name = &after_amp[..semi_rel];
             if let Some(replacement) = map_html_named_entity(name) {
                 out.push_str(replacement);
@@ -1486,5 +1490,15 @@ mod tests {
             ),
             Err(CoreError::FileTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn replace_common_xml_entities_handles_multibyte_utf8_at_scan_boundary() {
+        let input = "<!-- &123456789012345中 -->&nbsp;A&mdash;B &1234567890123456中;";
+        let cleaned = replace_common_xml_entities(input);
+        assert_eq!(
+            cleaned,
+            "<!-- &123456789012345中 -->&#160;A&#8212;B &1234567890123456中;"
+        );
     }
 }

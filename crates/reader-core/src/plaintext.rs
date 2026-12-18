@@ -12,17 +12,19 @@ use crate::workspace::normalize_display_path;
 pub const MAX_TXT_BYTES: u64 = 50 * 1024 * 1024;
 pub const TXT_SECTION_THRESHOLD_BYTES: usize = 256 * 1024;
 pub const TXT_FALLBACK_CHUNK_BYTES: usize = 48 * 1024;
+pub const MAX_TXT_HEADINGS: usize = 50_000;
 
-struct TextLine<'a> {
+struct DetectedHeading {
+    byte_offset: usize,
     line_num: usize,
-    trimmed: &'a str,
-    byte_len: usize,
-    heading: Option<(u8, String)>,
+    level: u8,
+    title: String,
 }
 
-struct PlannedSection<'a> {
+struct SectionSlice {
     title: String,
-    lines: Vec<&'a TextLine<'a>>,
+    start_byte: usize,
+    end_byte: usize,
     start_line: usize,
 }
 
@@ -145,22 +147,33 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         .and_then(|p| p.file_name())
         .map(|name| name.to_string_lossy().into_owned());
 
-    let mut parsed_lines: Vec<TextLine<'_>> = Vec::new();
+    let mut headings: Vec<DetectedHeading> = Vec::new();
+    let mut total_headings = 0usize;
+    let mut first_visible: Option<(usize, usize)> = None;
+    let mut scan_offset = 0usize;
+
     for (idx, raw_line) in decoded.split('\n').enumerate() {
         let trimmed = raw_line.trim();
-        let heading = detect_txt_heading(trimmed);
-        parsed_lines.push(TextLine {
-            line_num: idx + 1,
-            trimmed,
-            byte_len: raw_line.len() + 1,
-            heading,
-        });
+        if !trimmed.is_empty() {
+            if first_visible.is_none() {
+                first_visible = Some((scan_offset, idx + 1));
+            }
+            if let Some((level, heading_title)) = detect_txt_heading(trimmed) {
+                total_headings += 1;
+                if headings.len() < MAX_TXT_HEADINGS {
+                    headings.push(DetectedHeading {
+                        byte_offset: scan_offset,
+                        line_num: idx + 1,
+                        level,
+                        title: heading_title,
+                    });
+                }
+            }
+        }
+        scan_offset = scan_offset.saturating_add(raw_line.len() + 1);
     }
 
-    let heading_count = parsed_lines.iter().filter(|l| l.heading.is_some()).count();
-    let first_heading_title = parsed_lines
-        .iter()
-        .find_map(|l| l.heading.as_ref().map(|(_, t)| t.clone()));
+    let first_heading_title = headings.first().map(|h| h.title.clone());
 
     let title = path
         .and_then(|p| p.file_stem())
@@ -177,37 +190,19 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
     };
 
     if decoded.len() <= section_threshold_bytes {
-        let mut toc = Vec::new();
-        let mut html = String::with_capacity(decoded.len().saturating_mul(2));
-        let mut h_idx = 0usize;
-
-        for line in &parsed_lines {
-            if let Some((level, heading_title)) = &line.heading {
-                let id = format!("txt-h-{h_idx}");
-                h_idx += 1;
-                let tag = if *level <= 1 { "h1" } else { "h2" };
-                let _ = write!(
-                    html,
-                    "<{tag} id=\"{id}\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</{tag}>\n",
-                    escape_html(heading_title),
-                    line_num = line.line_num
-                );
-                toc.push(TocItem {
-                    id,
-                    level: *level,
-                    title: heading_title.clone(),
-                    line: line.line_num,
-                    section_index: None,
-                });
-            } else if !line.trimmed.is_empty() {
-                let _ = write!(
-                    html,
-                    "<p class=\"txt-para\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</p>\n",
-                    escape_html(line.trimmed),
-                    line_num = line.line_num
-                );
-            }
+        let mut toc = Vec::with_capacity(headings.len());
+        for (h_idx, heading) in headings.iter().enumerate() {
+            toc.push(TocItem {
+                id: format!("txt-h-{h_idx}"),
+                level: heading.level,
+                title: heading.title.clone(),
+                line: heading.line_num,
+                section_index: None,
+            });
         }
+
+        let mut html = String::with_capacity(decoded.len().min(512 * 1024));
+        render_slice_html(&decoded, 0, 1, &headings, 0, &mut html);
 
         return RenderedDocument {
             path: normalized_path,
@@ -225,9 +220,11 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         };
     }
 
-    let sections = build_sections(
-        &parsed_lines,
-        heading_count,
+    let sections = build_sections_by_bytes(
+        &decoded,
+        &headings,
+        total_headings,
+        first_visible,
         section_threshold_bytes,
         chunk_bytes.max(1024),
     );
@@ -236,66 +233,62 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         .unwrap_or(0)
         .min(total_sections.saturating_sub(1));
 
+    let mut headings_by_section: Vec<Vec<(usize, &DetectedHeading)>> =
+        vec![Vec::new(); total_sections];
+    for (h_idx, h) in headings.iter().enumerate() {
+        let sec_idx = sections
+            .partition_point(|s| s.end_byte <= h.byte_offset)
+            .min(total_sections.saturating_sub(1));
+        headings_by_section[sec_idx].push((h_idx, h));
+    }
+
     let mut toc = Vec::new();
-    let mut active_html = String::new();
-    let mut global_heading_idx = 0usize;
-
     for (sec_idx, section) in sections.iter().enumerate() {
-        let is_active = sec_idx == active_idx;
-        let mut sec_had_heading = false;
-
-        if is_active {
-            let _ = write!(
-                active_html,
-                "<div id=\"txt-sec-{sec_idx}\" class=\"txt-section-anchor\"></div>\n"
-            );
-        }
-
-        for line in &section.lines {
-            if let Some((level, heading_title)) = &line.heading {
-                let id = format!("txt-h-{global_heading_idx}");
-                global_heading_idx += 1;
-                sec_had_heading = true;
-
+        let sec_headings = &headings_by_section[sec_idx];
+        if sec_headings.is_empty() {
+            if toc.len() < MAX_TXT_HEADINGS {
                 toc.push(TocItem {
-                    id: id.clone(),
-                    level: *level,
-                    title: heading_title.clone(),
-                    line: line.line_num,
+                    id: format!("txt-sec-{sec_idx}"),
+                    level: 1,
+                    title: section.title.clone(),
+                    line: section.start_line,
                     section_index: Some(sec_idx),
                 });
-
-                if is_active {
-                    let tag = if *level <= 1 { "h1" } else { "h2" };
-                    let _ = write!(
-                        active_html,
-                        "<{tag} id=\"{id}\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</{tag}>\n",
-                        escape_html(heading_title),
-                        line_num = line.line_num
-                    );
-                }
-            } else if is_active && !line.trimmed.is_empty() {
-                let _ = write!(
-                    active_html,
-                    "<p class=\"txt-para\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</p>\n",
-                    escape_html(line.trimmed),
-                    line_num = line.line_num
-                );
             }
-        }
-
-        if !sec_had_heading {
-            toc.push(TocItem {
-                id: format!("txt-sec-{sec_idx}"),
-                level: 1,
-                title: section.title.clone(),
-                line: section.start_line,
-                section_index: Some(sec_idx),
-            });
+        } else {
+            for &(h_idx, h) in sec_headings {
+                toc.push(TocItem {
+                    id: format!("txt-h-{h_idx}"),
+                    level: h.level,
+                    title: h.title.clone(),
+                    line: h.line_num,
+                    section_index: Some(sec_idx),
+                });
+            }
         }
     }
 
     let active_section = &sections[active_idx];
+    let active_slice = &decoded[active_section.start_byte..active_section.end_byte];
+    let first_heading_in_slice = headings_by_section[active_idx]
+        .first()
+        .map(|(h_idx, _)| *h_idx)
+        .unwrap_or(headings.len());
+
+    let mut active_html = String::with_capacity(active_slice.len().min(512 * 1024));
+    let _ = writeln!(
+        active_html,
+        "<div id=\"txt-sec-{active_idx}\" class=\"txt-section-anchor\"></div>"
+    );
+    render_slice_html(
+        active_slice,
+        active_section.start_byte,
+        active_section.start_line,
+        &headings,
+        first_heading_in_slice,
+        &mut active_html,
+    );
+
     RenderedDocument {
         path: normalized_path,
         file_name,
@@ -318,62 +311,96 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
     }
 }
 
-fn build_sections<'a>(
-    lines: &'a [TextLine<'a>],
-    heading_count: usize,
-    max_section_bytes: usize,
-    chunk_bytes: usize,
-) -> Vec<PlannedSection<'a>> {
-    if heading_count >= 2 {
-        let mut raw_groups: Vec<(String, Vec<&'a TextLine<'a>>)> = Vec::new();
-        let mut cur_title: Option<String> = None;
-        let mut cur_lines: Vec<&'a TextLine<'a>> = Vec::new();
-
-        for line in lines {
-            if let Some((_, heading_title)) = &line.heading {
-                if !cur_lines.is_empty() {
-                    let has_visible = cur_lines.iter().any(|l| !l.trimmed.is_empty());
-                    if cur_title.is_some() || has_visible {
-                        raw_groups.push((
-                            cur_title.take().unwrap_or_else(|| "正文开头".to_string()),
-                            std::mem::take(&mut cur_lines),
-                        ));
-                    } else {
-                        cur_lines.clear();
-                    }
-                }
-                cur_title = Some(heading_title.clone());
-                cur_lines.push(line);
+fn render_slice_html(
+    slice: &str,
+    base_byte_offset: usize,
+    base_line_num: usize,
+    headings: &[DetectedHeading],
+    mut heading_cursor: usize,
+    out: &mut String,
+) {
+    let mut offset = base_byte_offset;
+    for (rel_idx, raw_line) in slice.split('\n').enumerate() {
+        let line_num = base_line_num + rel_idx;
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() {
+            while heading_cursor < headings.len() && headings[heading_cursor].byte_offset < offset {
+                heading_cursor += 1;
+            }
+            if heading_cursor < headings.len() && headings[heading_cursor].byte_offset == offset {
+                let heading = &headings[heading_cursor];
+                let id = format!("txt-h-{heading_cursor}");
+                let tag = if heading.level <= 1 { "h1" } else { "h2" };
+                let _ = writeln!(
+                    out,
+                    "<{tag} id=\"{id}\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</{tag}>",
+                    escape_html(&heading.title)
+                );
+                heading_cursor += 1;
             } else {
-                cur_lines.push(line);
+                let _ = writeln!(
+                    out,
+                    "<p class=\"txt-para\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</p>",
+                    escape_html(trimmed)
+                );
             }
         }
-        if !cur_lines.is_empty() && (cur_title.is_some() || cur_lines.iter().any(|l| !l.trimmed.is_empty())) {
-            raw_groups.push((
-                cur_title.unwrap_or_else(|| "正文".to_string()),
-                cur_lines,
-            ));
+        offset = offset.saturating_add(raw_line.len() + 1);
+    }
+}
+
+fn build_sections_by_bytes(
+    decoded: &str,
+    headings: &[DetectedHeading],
+    total_headings: usize,
+    first_visible: Option<(usize, usize)>,
+    max_section_bytes: usize,
+    chunk_bytes: usize,
+) -> Vec<SectionSlice> {
+    if total_headings >= 2 && headings.len() >= 2 {
+        let mut raw_groups: Vec<(String, usize, usize, usize)> = Vec::new();
+        if let Some((fv_byte, fv_line)) = first_visible {
+            if fv_byte < headings[0].byte_offset {
+                raw_groups.push((
+                    "正文开头".to_string(),
+                    fv_byte,
+                    headings[0].byte_offset,
+                    fv_line,
+                ));
+            }
+        }
+
+        for (i, heading) in headings.iter().enumerate() {
+            let start = heading.byte_offset;
+            let end = if i + 1 < headings.len() {
+                headings[i + 1].byte_offset
+            } else {
+                decoded.len()
+            };
+            if start < end {
+                raw_groups.push((heading.title.clone(), start, end, heading.line_num));
+            }
         }
 
         let mut final_sections = Vec::new();
-        for (group_title, group_lines) in raw_groups {
-            let group_bytes: usize = group_lines.iter().map(|l| l.byte_len).sum();
-            if group_bytes <= max_section_bytes {
-                let start_line = group_lines.first().map(|l| l.line_num).unwrap_or(1);
-                final_sections.push(PlannedSection {
+        for (group_title, start, end, start_line) in raw_groups {
+            if end.saturating_sub(start) <= max_section_bytes {
+                final_sections.push(SectionSlice {
                     title: group_title,
-                    lines: group_lines,
+                    start_byte: start,
+                    end_byte: end,
                     start_line,
                 });
             } else {
-                let chunks = split_lines_into_chunks(&group_lines, chunk_bytes);
-                let total_parts = chunks.len();
-                for (part_idx, part_lines) in chunks.into_iter().enumerate() {
-                    let start_line = part_lines.first().map(|l| l.line_num).unwrap_or(1);
-                    final_sections.push(PlannedSection {
+                let sub_ranges =
+                    split_byte_range_on_newlines(decoded, start, end, start_line, chunk_bytes);
+                let total_parts = sub_ranges.len();
+                for (part_idx, (s_byte, e_byte, s_line)) in sub_ranges.into_iter().enumerate() {
+                    final_sections.push(SectionSlice {
                         title: format!("{group_title} ({}/{})", part_idx + 1, total_parts),
-                        lines: part_lines,
-                        start_line,
+                        start_byte: s_byte,
+                        end_byte: e_byte,
+                        start_line: s_line,
                     });
                 }
             }
@@ -384,44 +411,65 @@ fn build_sections<'a>(
         }
     }
 
-    let line_refs: Vec<&'a TextLine<'a>> = lines.iter().collect();
-    let chunks = split_lines_into_chunks(&line_refs, chunk_bytes);
+    let chunks = split_byte_range_on_newlines(decoded, 0, decoded.len(), 1, chunk_bytes);
+    if chunks.is_empty() {
+        return vec![SectionSlice {
+            title: "第 1 部分".to_string(),
+            start_byte: 0,
+            end_byte: decoded.len(),
+            start_line: 1,
+        }];
+    }
+
     chunks
         .into_iter()
         .enumerate()
-        .map(|(idx, part_lines)| {
-            let start_line = part_lines.first().map(|l| l.line_num).unwrap_or(1);
-            PlannedSection {
-                title: format!("第 {} 部分", idx + 1),
-                lines: part_lines,
-                start_line,
-            }
+        .map(|(idx, (start_byte, end_byte, start_line))| SectionSlice {
+            title: format!("第 {} 部分", idx + 1),
+            start_byte,
+            end_byte,
+            start_line,
         })
         .collect()
 }
 
-fn split_lines_into_chunks<'a>(
-    lines: &[&'a TextLine<'a>],
+fn split_byte_range_on_newlines(
+    decoded: &str,
+    range_start: usize,
+    range_end: usize,
+    start_line_num: usize,
     target_bytes: usize,
-) -> Vec<Vec<&'a TextLine<'a>>> {
-    if lines.is_empty() {
+) -> Vec<(usize, usize, usize)> {
+    let clamped_end = range_end.min(decoded.len());
+    if range_start >= clamped_end {
         return Vec::new();
     }
-    let mut chunks = Vec::new();
-    let mut current: Vec<&'a TextLine<'a>> = Vec::new();
-    let mut current_bytes = 0usize;
 
-    for &line in lines {
-        current.push(line);
-        current_bytes += line.byte_len;
-        if current_bytes >= target_bytes {
-            chunks.push(std::mem::take(&mut current));
-            current_bytes = 0;
+    let mut chunks = Vec::new();
+    let mut chunk_start = range_start;
+    let mut chunk_line = start_line_num;
+    let mut pos = range_start;
+    let mut line_num = start_line_num;
+
+    for raw_line in decoded[range_start..clamped_end].split('\n') {
+        let next_pos = pos.saturating_add(raw_line.len() + 1).min(clamped_end);
+        let next_line = line_num + 1;
+        if next_pos.saturating_sub(chunk_start) >= target_bytes && next_pos > chunk_start {
+            chunks.push((chunk_start, next_pos, chunk_line));
+            chunk_start = next_pos;
+            chunk_line = next_line;
+        }
+        pos = next_pos;
+        line_num = next_line;
+        if pos >= clamped_end {
+            break;
         }
     }
-    if !current.is_empty() {
-        chunks.push(current);
+
+    if chunk_start < clamped_end {
+        chunks.push((chunk_start, clamped_end, chunk_line));
     }
+
     chunks
 }
 
@@ -700,5 +748,18 @@ mod tests {
         assert!(!s2_info.has_next);
         assert!(sec2.html.contains("第二章正文内容"));
         assert!(!sec2.html.contains("第一段开场文字"));
+    }
+
+    #[test]
+    fn handles_newline_flood_without_per_line_allocation() {
+        let mut src = String::from("第一章 开始\n");
+        src.push_str(&"\n".repeat(2_000_000));
+        src.push_str("第二章 结尾\n正文。\n");
+
+        let doc = parse_plain_text_bytes(src.as_bytes(), Some(Path::new("C:/book/newlines.txt")), None);
+        assert!(doc.toc.len() < 64);
+        assert!(doc.toc[0].title.starts_with("第一章 开始"));
+        assert_eq!(doc.toc.last().unwrap().title, "第二章 结尾");
+        assert!(doc.section.is_some());
     }
 }

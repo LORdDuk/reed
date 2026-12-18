@@ -64,6 +64,7 @@
   let trayAvailable = $state(true);
   let closeDialogOpen = $state(false);
   let closePending = $state(false);
+  let closeSaveError = $state<string | null>(null);
   let workspace = $state<WorkspaceSnapshot | null>(null);
   let activeDocument = $state<RenderedDocument | null>(null);
   let initialPosition = $state<ReadingPosition | null>(null);
@@ -85,6 +86,7 @@
   type PdfViewHandle = {
     captureCurrentPosition: () => ReadingPosition | null;
     jumpToPage: (pageNumber: number) => void;
+    jumpToOutline: (item: TocItem) => void;
   };
 
   let markdownView = $state<MarkdownView | null>(null);
@@ -144,17 +146,18 @@
       });
   });
 
-  async function flushCurrentPosition() {
+  async function flushCurrentPosition(): Promise<string | null> {
     const path = activeDocument?.path;
     const pos =
       activeDocument?.format === 'pdf'
         ? pdfView?.captureCurrentPosition()
         : markdownView?.captureCurrentPosition();
-    if (!path || !pos) return;
+    if (!path || !pos) return null;
     try {
       await saveReadingPosition(path, pos);
-    } catch {
-      // Ignore save errors during rapid switches
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -243,6 +246,7 @@
 
     void subscribeCloseRequested(() => {
       if (!active || closePending || closeDialogOpen) return;
+      closeSaveError = null;
       closeDialogOpen = true;
     }).then((unlisten) => {
       if (active) {
@@ -254,7 +258,11 @@
 
     void subscribeFlushPosition(() => {
       if (!active) return;
-      void flushCurrentPosition();
+      void flushCurrentPosition().then((err) => {
+        if (err) {
+          errorMessage = `后台保存阅读进度失败：${err}`;
+        }
+      });
     }).then((unlisten) => {
       if (active) {
         unlistenFlushPosition = unlisten;
@@ -265,7 +273,7 @@
 
     void subscribeExitFlush(() => {
       if (!active) return;
-      void performExit(false);
+      void performExit(false, { fromTray: true });
     }).then((unlisten) => {
       if (active) {
         unlistenExitFlush = unlisten;
@@ -546,6 +554,7 @@
 
   function handleRequestClose() {
     if (closePending || closeDialogOpen) return;
+    closeSaveError = null;
     if (closeBehavior === 'minimize-to-tray' && trayAvailable) {
       void performHideToTray(false);
     } else if (closeBehavior === 'exit' || (closeBehavior === 'minimize-to-tray' && !trayAvailable)) {
@@ -559,7 +568,13 @@
     if (closePending) return;
     closePending = true;
     try {
-      await flushCurrentPosition();
+      const flushErr = await flushCurrentPosition();
+      if (flushErr) {
+        closeSaveError = flushErr;
+        errorMessage = `保存阅读进度失败，已取消隐藏至托盘：${flushErr}`;
+        return;
+      }
+      closeSaveError = null;
       if (remember) {
         const saved = await setCloseBehavior('minimize-to-tray');
         closeBehavior = saved;
@@ -574,11 +589,26 @@
     }
   }
 
-  async function performExit(remember: boolean) {
+  async function performExit(
+    remember: boolean,
+    options?: { force?: boolean; fromTray?: boolean },
+  ) {
     if (closePending) return;
     closePending = true;
     try {
-      await flushCurrentPosition();
+      if (!options?.force) {
+        const flushErr = await flushCurrentPosition();
+        if (flushErr) {
+          if (options?.fromTray) {
+            console.error('Failed to flush reading position during tray exit:', flushErr);
+          } else {
+            closeSaveError = flushErr;
+            closeDialogOpen = true;
+            return;
+          }
+        }
+      }
+      closeSaveError = null;
       if (remember) {
         try {
           closeBehavior = await setCloseBehavior('exit');
@@ -709,8 +739,7 @@
 
   function handleJumpHeading(item: TocItem) {
     if (activeDocument?.format === 'pdf') {
-      const pageNum = (item.sectionIndex ?? Math.max(0, item.line - 1)) + 1;
-      pdfView?.jumpToPage(pageNum);
+      pdfView?.jumpToOutline(item);
     } else if (
       item.sectionIndex != null &&
       activeDocument?.section &&
@@ -911,10 +940,14 @@
     open={closeDialogOpen}
     {trayAvailable}
     busy={closePending}
+    saveError={closeSaveError}
     onMinimizeToTray={(remember) => void performHideToTray(remember)}
-    onExit={(remember) => void performExit(remember)}
+    onExit={(remember, force) => void performExit(remember, { force })}
     onCancel={() => {
-      if (!closePending) closeDialogOpen = false;
+      if (!closePending) {
+        closeDialogOpen = false;
+        closeSaveError = null;
+      }
     }}
   />
 </div>

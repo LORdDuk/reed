@@ -5,8 +5,9 @@
     open: boolean;
     trayAvailable: boolean;
     busy?: boolean;
+    saveError?: string | null;
     onMinimizeToTray: (remember: boolean) => void;
-    onExit: (remember: boolean) => void;
+    onExit: (remember: boolean, force?: boolean) => void;
     onCancel: () => void;
   }
 
@@ -14,6 +15,7 @@
     open,
     trayAvailable,
     busy = false,
+    saveError = null,
     onMinimizeToTray,
     onExit,
     onCancel,
@@ -140,6 +142,12 @@
         </span>
       </label>
 
+      {#if saveError}
+        <div class="save-error-box" role="alert">
+          保存最新阅读进度失败（{saveError}）。你可以取消检查磁盘/文件权限，或点击「仍要退出」直接关闭。
+        </div>
+      {/if}
+
       <div class="modal-actions">
         <button type="button" class="btn-ghost" disabled={busy} onclick={onCancel}>
           取消
@@ -151,9 +159,9 @@
             class="btn-secondary"
             bind:this={exitBtnEl}
             disabled={busy}
-            onclick={() => onExit(remember)}
+            onclick={() => onExit(remember, Boolean(saveError))}
           >
-            直接退出
+            {saveError ? '仍要退出' : '直接退出'}
           </button>
 
           {#if trayAvailable}
@@ -260,6 +268,16 @@
   .remember-hint {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .save-error-box {
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, #b83a2d 42%, var(--border-subtle));
+    background: color-mix(in srgb, #b83a2d 10%, var(--bg-paper));
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.5;
   }
 
   .modal-actions {

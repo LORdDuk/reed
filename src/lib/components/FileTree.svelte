@@ -192,6 +192,7 @@
           <button
             type="button"
             class="tree-row dir-row"
+            aria-expanded={!collapsed}
             style={`padding-left: ${10 + depth * 13}px`}
             onclick={() => toggleDir(node.path)}
           >
@@ -337,6 +338,7 @@
       <button
         type="button"
         class="section-header clickable-header"
+        aria-expanded={recentExpanded}
         onclick={() => (recentExpanded = !recentExpanded)}
       >
         <span class="section-title">最近阅读</span>

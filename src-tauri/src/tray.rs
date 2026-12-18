@@ -110,6 +110,14 @@ pub fn refresh_tray_icon(app: &AppHandle) {
     }
 }
 
+fn cancel_timed_out_exit(state: &AppState, generation: u64) -> bool {
+    if !state.is_exit_generation_active(generation) {
+        return false;
+    }
+    state.cancel_exit();
+    true
+}
+
 pub fn begin_graceful_exit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         app.exit(0);
@@ -131,9 +139,10 @@ pub fn begin_graceful_exit(app: &AppHandle) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             let state = app_handle.state::<AppState>();
-            if state.is_exit_generation_active(exit_gen) {
-                state.mark_allow_exit();
-                app_handle.exit(0);
+            if cancel_timed_out_exit(&state, exit_gen) {
+                // Prefer leaving the reader available over dropping a slow or
+                // unacknowledged position flush.
+                show_and_focus_main_window(&app_handle);
             }
         });
     } else {
@@ -198,5 +207,31 @@ mod tests {
         assert_eq!(dark.width(), 32);
         assert_eq!(dark.height(), 32);
         assert_eq!(dark.rgba().len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn timed_out_graceful_exit_cancels_and_allows_retry() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("exit-timeout.json"));
+        let first = state.try_begin_exit().expect("exit starts");
+
+        assert!(cancel_timed_out_exit(&state, first));
+        assert!(!state.is_exit_generation_active(first));
+
+        let retry = state.try_begin_exit().expect("exit can be retried");
+        assert!(retry > first);
+        assert!(state.is_exit_generation_active(retry));
+    }
+
+    #[test]
+    fn stale_exit_timeout_does_not_cancel_a_newer_exit_attempt() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("stale-exit-timeout.json"));
+        let first = state.try_begin_exit().expect("first exit starts");
+        state.cancel_exit();
+        let retry = state.try_begin_exit().expect("retry starts");
+
+        assert!(!cancel_timed_out_exit(&state, first));
+        assert!(state.is_exit_generation_active(retry));
     }
 }

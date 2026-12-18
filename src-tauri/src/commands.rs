@@ -330,6 +330,11 @@ pub fn cancel_graceful_exit(app: AppHandle, state: State<'_, AppState>) {
     crate::tray::show_and_focus_main_window(&app);
 }
 
+#[tauri::command]
+pub fn show_main_window(app: AppHandle) {
+    crate::tray::show_and_focus_main_window(&app);
+}
+
 fn saved_section_for_path(state: &AppState, path: &Path) -> Option<usize> {
     let canonical = canonical_display_path(path);
     let key = normalize_display_path(&canonical);

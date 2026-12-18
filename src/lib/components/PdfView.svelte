@@ -35,6 +35,8 @@
     widthPt: number;
     heightPt: number;
     rotation: number;
+    viewBoxYMin: number;
+    viewBoxYMax: number;
     measured: boolean;
   }
 
@@ -58,11 +60,14 @@
   class ScopedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
     private readonly url: string;
     private readonly controller: AbortController;
+    private readonly onFatalError: (err: Error) => void;
+    private reportedError = false;
 
-    constructor(length: number, url: string) {
+    constructor(length: number, url: string, onFatalError: (err: Error) => void) {
       super(length, null);
       this.url = url;
       this.controller = new AbortController();
+      this.onFatalError = onFatalError;
     }
 
     override requestDataRange(begin: number, end: number): void {
@@ -82,8 +87,15 @@
           const buf = await res.arrayBuffer();
           this.onDataRange(begin, new Uint8Array(buf));
         })
-        .catch(() => {
-          // Ignore aborts on document switch or unmount
+        .catch((err) => {
+          if (this.controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            return;
+          }
+          if (!this.reportedError) {
+            this.reportedError = true;
+            this.abort();
+            this.onFatalError(err instanceof Error ? err : new Error(String(err)));
+          }
         });
     }
 
@@ -134,6 +146,8 @@
       widthPt: 595,
       heightPt: 842,
       rotation: 0,
+      viewBoxYMin: 0,
+      viewBoxYMax: 842,
       measured: false,
     };
     const effectiveRot = (meta.rotation + userRotation) % 360;
@@ -165,6 +179,8 @@
     widthPt: number,
     heightPt: number,
     rotation: number,
+    viewBoxYMin: number,
+    viewBoxYMax: number,
   ): Promise<void> {
     const idx = pageNum - 1;
     const prevMeta = pageMetas[idx];
@@ -173,7 +189,9 @@
     const dimsChanged =
       Math.abs(prevMeta.widthPt - widthPt) > 1 ||
       Math.abs(prevMeta.heightPt - heightPt) > 1 ||
-      prevMeta.rotation !== rotation;
+      prevMeta.rotation !== rotation ||
+      Math.abs(prevMeta.viewBoxYMin - viewBoxYMin) > 1 ||
+      Math.abs(prevMeta.viewBoxYMax - viewBoxYMax) > 1;
 
     if (!dimsChanged && prevMeta.measured) {
       return;
@@ -189,6 +207,8 @@
       widthPt,
       heightPt,
       rotation,
+      viewBoxYMin,
+      viewBoxYMax,
       measured: true,
     };
 
@@ -211,7 +231,10 @@
     try {
       const page = await pdfDoc.getPage(pageNum);
       const rawVp = page.getViewport({ scale: 1, rotation: 0 });
-      await applyMeasuredPageMeta(pageNum, rawVp.width, rawVp.height, page.rotate);
+      const vb = rawVp.viewBox;
+      const yMin = Array.isArray(vb) && vb.length >= 4 ? vb[1] : 0;
+      const yMax = Array.isArray(vb) && vb.length >= 4 ? vb[3] : rawVp.height;
+      await applyMeasuredPageMeta(pageNum, rawVp.width, rawVp.height, page.rotate, yMin, yMax);
     } catch {
       // Ignore measurement errors on aborted loads
     }
@@ -405,10 +428,21 @@
       if (epoch !== renderEpoch || !pdfDoc) return;
 
       const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
-      await applyMeasuredPageMeta(pageNum, rawViewport.width, rawViewport.height, page.rotate);
+      const vb = rawViewport.viewBox;
+      const yMin = Array.isArray(vb) && vb.length >= 4 ? vb[1] : 0;
+      const yMax = Array.isArray(vb) && vb.length >= 4 ? vb[3] : rawViewport.height;
+      await applyMeasuredPageMeta(
+        pageNum,
+        rawViewport.width,
+        rawViewport.height,
+        page.rotate,
+        yMin,
+        yMax,
+      );
       if (epoch !== renderEpoch || !pdfDoc) return;
 
       const finalScale = pageDisplaySize(pageNum).scale;
+      const finalRenderKey = `${finalScale.toFixed(4)}|${userRotation}|${dpr.toFixed(2)}`;
       const effectiveRot = (page.rotate + userRotation) % 360;
       const viewport = page.getViewport({ scale: finalScale, rotation: effectiveRot });
 
@@ -446,7 +480,7 @@
       activeTextLayers.delete(pageNum);
 
       if (epoch === renderEpoch) {
-        renderedKeys.set(pageNum, renderKey);
+        renderedKeys.set(pageNum, finalRenderKey);
       }
     } catch (err) {
       if (
@@ -465,12 +499,12 @@
     const meta = pageMetas[target.pageNum - 1];
     if (!meta) return 0;
     const effectiveRot = (meta.rotation + userRotation) % 360;
-    const h = Math.max(1, meta.heightPt);
+    const span = Math.max(1, meta.viewBoxYMax - meta.viewBoxYMin);
     if (effectiveRot === 0) {
-      return Math.min(0.98, Math.max(0, (h - target.topPt) / h));
+      return Math.min(0.98, Math.max(0, (meta.viewBoxYMax - target.topPt) / span));
     }
     if (effectiveRot === 180) {
-      return Math.min(0.98, Math.max(0, target.topPt / h));
+      return Math.min(0.98, Math.max(0, (target.topPt - meta.viewBoxYMin) / span));
     }
     return 0;
   }
@@ -572,7 +606,7 @@
     return out;
   }
 
-  function updateCurrentPageFromScroll() {
+  function syncScrollState(shouldPersist: boolean) {
     if (!viewportEl || totalPages === 0) return;
     const vpRect = viewportEl.getBoundingClientRect();
     const vpMid = vpRect.top + vpRect.height * 0.35;
@@ -609,7 +643,7 @@
           : 0;
     onProgressChange(ratio);
 
-    if (Date.now() < suppressScrollUntil) return;
+    if (!shouldPersist || Date.now() < suppressScrollUntil) return;
     const docPath = doc.path;
     if (!docPath) return;
 
@@ -630,6 +664,11 @@
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }, 300);
+  }
+
+  function handleScroll() {
+    if (Date.now() < suppressScrollUntil) return;
+    syncScrollState(true);
   }
 
   export function captureCurrentPosition(): ReadingPosition | null {
@@ -660,11 +699,11 @@
     const targetTop = slot ? Math.min(maxScroll, Math.max(0, slotTopInScroll(slot))) : 0;
     const activeId = resolveActiveOutlineId(targetTop, clamped);
 
-    suppressScrollUntil = Date.now() + 260;
+    suppressScrollUntil = Date.now() + 220;
     currentPage = clamped;
     pageInput = String(clamped);
     onActiveHeadingChange(activeId);
-    viewportEl.scrollTo({ top: targetTop, behavior: 'smooth' });
+    viewportEl.scrollTop = targetTop;
 
     if (doc.path) {
       const docPath = doc.path;
@@ -717,11 +756,11 @@
     const targetTop = Math.min(maxScroll, Math.max(0, rawTop));
     const pageOffset = slot ? computePageOffsetRatio(pageNum, targetTop) : 0;
 
-    suppressScrollUntil = Date.now() + 260;
+    suppressScrollUntil = Date.now() + 220;
     currentPage = pageNum;
     pageInput = String(pageNum);
     onActiveHeadingChange(item.id);
-    viewportEl.scrollTo({ top: targetTop, behavior: 'smooth' });
+    viewportEl.scrollTop = targetTop;
 
     if (doc.path) {
       const docPath = doc.path;
@@ -828,6 +867,7 @@
   });
 
   $effect(() => {
+    void doc;
     const resourceUrl = doc.resourceUrl;
     const knownSize = doc.fileSizeBytes ?? null;
     const pos = initialPosition;
@@ -888,7 +928,12 @@
             isEvalSupported: false,
           });
         } else {
-          const transport = new ScopedPdfRangeTransport(byteLength, resourceUrl);
+          const transport = new ScopedPdfRangeTransport(byteLength, resourceUrl, (err) => {
+            if (myEpoch !== loadEpoch) return;
+            pdfError = err.message;
+            pdfLoading = false;
+            void loadingTask?.destroy().catch(() => {});
+          });
           activeRangeTransport = transport;
           task = pdfjsLib.getDocument({
             length: byteLength,
@@ -913,10 +958,15 @@
         if (myEpoch !== loadEpoch) return;
 
         const vp1 = page1.getViewport({ scale: 1, rotation: 0 });
+        const vb1 = vp1.viewBox;
+        const yMin1 = Array.isArray(vb1) && vb1.length >= 4 ? vb1[1] : 0;
+        const yMax1 = Array.isArray(vb1) && vb1.length >= 4 ? vb1[3] : vp1.height;
         const initialMeta: PageLayoutMeta = {
           widthPt: vp1.width,
           heightPt: vp1.height,
           rotation: page1.rotate,
+          viewBoxYMin: yMin1,
+          viewBoxYMax: yMax1,
           measured: false,
         };
         pageMetas = Array.from({ length: loadedDoc.numPages }, (_, idx) => ({
@@ -1015,7 +1065,7 @@
           viewportEl.scrollTop = 0;
         }
 
-        updateCurrentPageFromScroll();
+        syncScrollState(false);
         scheduleVisibleRenders();
       } catch (err) {
         if (myEpoch !== loadEpoch) return;
@@ -1130,7 +1180,7 @@
     </div>
   </div>
 
-  <div class="pdf-scroll" bind:this={viewportEl} onscroll={updateCurrentPageFromScroll}>
+  <div class="pdf-scroll" bind:this={viewportEl} onscroll={handleScroll}>
     {#if pdfError}
       <div class="pdf-status-box is-error" role="alert">
         <p>无法加载 PDF：{pdfError}</p>

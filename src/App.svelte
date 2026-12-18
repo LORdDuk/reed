@@ -18,6 +18,7 @@
     setCloseBehavior,
     setReaderPreferences,
     setTheme,
+    showMainWindow,
   } from './lib/api';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import FileTree from './lib/components/FileTree.svelte';
@@ -30,7 +31,6 @@
     minimizeWindow,
     subscribeCloseRequested,
     subscribeExitFlush,
-    subscribeFlushPosition,
     subscribeHideToTray,
     subscribeWindowResized,
     toggleMaximizeWindow,
@@ -226,7 +226,6 @@
 
     let unlistenWindowResize: (() => void) | null = null;
     let unlistenCloseRequested: (() => void) | null = null;
-    let unlistenFlushPosition: (() => void) | null = null;
     let unlistenExitFlush: (() => void) | null = null;
     let unlistenHideToTray: (() => void) | null = null;
 
@@ -254,21 +253,6 @@
     }).then((unlisten) => {
       if (active) {
         unlistenCloseRequested = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    void subscribeFlushPosition(() => {
-      if (!active) return;
-      void flushCurrentPosition().then((err) => {
-        if (err) {
-          errorMessage = `后台保存阅读进度失败：${err}`;
-        }
-      });
-    }).then((unlisten) => {
-      if (active) {
-        unlistenFlushPosition = unlisten;
       } else {
         unlisten();
       }
@@ -328,7 +312,6 @@
       clearFragmentJumpTimer();
       unlistenWindowResize?.();
       unlistenCloseRequested?.();
-      unlistenFlushPosition?.();
       unlistenExitFlush?.();
       unlistenHideToTray?.();
       window.removeEventListener('resize', onResize);
@@ -585,6 +568,7 @@
     try {
       const flushErr = await flushCurrentPosition();
       if (flushErr) {
+        await showMainWindow().catch(() => {});
         closeSaveError = flushErr;
         closeDialogOpen = true;
         errorMessage = `保存阅读进度失败，已取消隐藏至托盘：${flushErr}`;
@@ -914,6 +898,20 @@
                 onProgressChange={(ratio) => (progress = ratio)}
                 onOutlineLoaded={(items) => (pdfToc = items)}
               />
+            {:else if pdfLoadFailed}
+              <div class="loading-pane pdf-engine-error" role="alert">
+                <span>PDF 渲染引擎加载失败，请检查内置资源后重试。</span>
+                <button
+                  type="button"
+                  class="retry-engine-btn"
+                  onclick={() => {
+                    pdfLoadFailed = false;
+                    errorMessage = null;
+                  }}
+                >
+                  重试加载
+                </button>
+              </div>
             {:else}
               <div class="loading-pane">正在加载 PDF 引擎...</div>
             {/if}
@@ -1135,5 +1133,25 @@
     justify-content: center;
     font-size: 14px;
     color: var(--text-secondary);
+  }
+
+  .pdf-engine-error {
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .retry-engine-btn {
+    height: 30px;
+    padding: 0 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .retry-engine-btn:hover {
+    background: var(--bg-hover);
   }
 </style>

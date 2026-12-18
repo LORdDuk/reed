@@ -144,6 +144,7 @@ pub fn handle_pdfdoc_request(
 
 fn allowed_pdf_origin(origin_header: Option<&str>) -> &str {
     match origin_header {
+        None => "*",
         Some(origin)
             if matches!(
                 origin,
@@ -156,7 +157,7 @@ fn allowed_pdf_origin(origin_header: Option<&str>) -> &str {
         {
             origin
         }
-        _ => "*",
+        Some(_) => "http://tauri.localhost",
     }
 }
 
@@ -467,9 +468,24 @@ mod tests {
 
         let bad_hex = "2e2e2f6f7574736964652f7365637265742e706466"; // "../outside/secret.pdf"
         assert_eq!(
-            handle_pdfdoc_request(Some(scope), &Method::GET, &format!("/{bad_hex}"), None, None)
+            handle_pdfdoc_request(Some(scope.clone()), &Method::GET, &format!("/{bad_hex}"), None, None)
                 .status(),
             StatusCode::FORBIDDEN
+        );
+
+        let unknown_origin = handle_pdfdoc_request(
+            Some(scope),
+            &Method::HEAD,
+            &format!("/{doc_hex}"),
+            None,
+            Some("https://evil.example"),
+        );
+        assert_eq!(
+            unknown_origin
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "http://tauri.localhost"
         );
     }
 }

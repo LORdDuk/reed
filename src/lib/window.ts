@@ -73,10 +73,6 @@ export function subscribeCloseRequested(callback: () => void): Promise<() => voi
   return subscribeEvent('reed://close-requested', callback);
 }
 
-export function subscribeFlushPosition(callback: () => void): Promise<() => void> {
-  return subscribeEvent('reed://flush-position', callback);
-}
-
 export function subscribeExitFlush(callback: () => void): Promise<() => void> {
   return subscribeEvent('reed://request-exit-flush', callback);
 }

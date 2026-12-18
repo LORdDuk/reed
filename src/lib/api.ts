@@ -170,3 +170,7 @@ export function finalizeExit(): Promise<void> {
 export function cancelGracefulExit(): Promise<void> {
   return invoke<void>('cancel_graceful_exit');
 }
+
+export function showMainWindow(): Promise<void> {
+  return invoke<void>('show_main_window');
+}

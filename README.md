@@ -8,13 +8,13 @@
 
 *A quiet, paper-like local reader for Markdown, TXT, EPUB, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.5.2-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.5.3-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square)](#下载与使用)
 
-[简介与理念](#简介与设计理念) · [核心特性](#核心特性v050) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
+[简介与理念](#简介与设计理念) · [核心特性](#核心特性) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
 
 </div>
 
@@ -28,11 +28,11 @@
 
 - **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、专注四套阅读预设配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心，而不是“像后台管理系统一样堆满卡片”。
 - **一个 Rust 核心统领解析与安全边界**：将 Markdown 解析、目录抽取、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
-- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（含内嵌 `pdf.js` 引擎与完整 CJK CMap 字体映射）；NSIS 安装程序约 **3.54 MiB**，绿色版主程序仅约 **8.2 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
+- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（含内嵌 `pdf.js` 引擎与完整 CJK CMap 字体映射）；NSIS 安装程序约 **3.55 MiB**，绿色版主程序仅约 **8.22 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
 
 ---
 
-## 核心特性（v0.5.0）
+## 核心特性
 
 ### 阅读体验与界面布局
 - **Markdown / TXT / EPUB / PDF 多格式阅读**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，内置 `samples/` 示例文档；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
@@ -48,14 +48,14 @@
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.5.2（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.5.3（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.5.2_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
-| `reed-v0.5.2-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.5.3_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
+| `reed-v0.5.3-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 快速上手
 1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
@@ -151,7 +151,7 @@ npm install
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（44 项测试）
+# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（47 项测试）
 npm run check
 npm run build
 cargo test --workspace --locked
@@ -160,7 +160,7 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.5.2_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.5.3_x64-setup.exe`。
 
 ---
 
@@ -170,7 +170,7 @@ npx tauri build --bundles nsis -- --locked
 - [x] **v0.2.0**：无边框融合标题栏与嵌入式圆角阅读画布、全新几何书脊 R 品牌标识（C1）与无底深浅自适应托盘图标（N1）、单实例保护、系统托盘与关闭确认弹窗（含不再提醒及设置重设）、历史路径规范化去重
 - [x] **v0.3.0**：核心多格式文档抽象 `DocumentFormat`，支持 TXT 阅读（UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、中英文章节 TOC 提取、>256 KiB 长文本按章分页与跨节跳转/进度恢复）
 - [x] **v0.4.0**：接入 EPUB 电子书阅读（纯 Rust ZIP/OPF/nav.xhtml/toc.ncx 目录抽取、ammonia HTML5 消毒、`bookasset://` 内嵌插图安全协议与跨章节引用跳转）
-- [x] **v0.5.0**：接入 PDF 固定版式阅读（Rust `pdfdoc://` Range 分片流协议、CORS/CSP 防护、懒加载 `pdf.js` 虚拟化高 DPI 渲染与书签大纲联动）
+- [x] **v0.5.0 – v0.5.3**：接入 PDF 固定版式阅读（Rust `pdfdoc://` Range 分片流协议、CORS/CSP 防护、懒加载 `pdf.js` 虚拟化高 DPI 渲染与书签大纲联动），并完成 TXT/EPUB/PDF 稳定性、混合页面尺寸坐标对齐及托盘/关闭进度保护打磨
 - [ ] **文档与知识增强**：KaTeX 公式、Mermaid 图表、代码块高亮复制、工作区全文检索、划词批注与 Android 适配
 
 ---

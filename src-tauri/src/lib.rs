@@ -111,6 +111,7 @@ pub fn run() {
             commands::hide_to_tray,
             commands::finalize_exit,
             commands::cancel_graceful_exit,
+            commands::show_main_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running reed");

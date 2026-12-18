@@ -1101,6 +1101,17 @@ fn expand_xhtml_self_closing_tags(input: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(rel_end) = input[i + 4..].find("-->") {
+                    let end_idx = i + 4 + rel_end + 3;
+                    out.push_str(&input[i..end_idx]);
+                    i = end_idx;
+                } else {
+                    out.push_str(&input[i..]);
+                    break;
+                }
+                continue;
+            }
             // Find matching closing `>` outside quotes
             let mut j = i + 1;
             let mut quote: Option<u8> = None;
@@ -1499,6 +1510,16 @@ mod tests {
         assert_eq!(
             cleaned,
             "<!-- &123456789012345中 -->&#160;A&#8212;B &1234567890123456中;"
+        );
+    }
+
+    #[test]
+    fn expand_xhtml_self_closing_tags_ignores_quotes_inside_comments() {
+        let input = "<!-- don't break <a /> --> <a id=\"x\" /> <p>ok</p>";
+        let expanded = expand_xhtml_self_closing_tags(input);
+        assert_eq!(
+            expanded,
+            "<!-- don't break <a /> --> <a id=\"x\"></a> <p>ok</p>"
         );
     }
 }

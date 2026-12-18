@@ -50,7 +50,7 @@
   <div class="toc-scroll" bind:this={scrollEl}>
     {#if toc.length > 0}
       <ul class="toc-list">
-        {#each toc as item (item.id)}
+        {#each toc as item, idx (`${item.sectionIndex ?? 'doc'}-${item.id}-${idx}`)}
           <li>
             <button
               type="button"
@@ -62,7 +62,9 @@
               data-toc-id={item.id}
               style={`padding-left: ${10 + Math.max(0, item.level - 1) * 11}px`}
               onclick={() => onJump(item)}
-              title={`${item.title} (line ${item.line})`}
+              title={item.sectionIndex != null
+                ? `${item.title} (第 ${item.sectionIndex + 1} 章/节)`
+                : `${item.title} (line ${item.line})`}
             >
               <span class="toc-text">{item.title}</span>
             </button>

@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::dialect::MarkdownDialect;
+use crate::epub::{parse_epub_file, MAX_EPUB_BYTES};
 use crate::error::CoreError;
 use crate::format::{is_supported_document_file, DocumentFormat};
 use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
@@ -220,7 +221,7 @@ pub fn open_target_with_limits(
     if resolved.is_file() {
         let Some(format) = DocumentFormat::from_path(&resolved) else {
             return Err(CoreError::InvalidPath(format!(
-                "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt): {root_path}"
+                "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub): {root_path}"
             )));
         };
 
@@ -321,7 +322,7 @@ fn read_document_in_scope_internal(
 
     let Some(format) = DocumentFormat::from_path(&resolved) else {
         return Err(CoreError::InvalidPath(format!(
-            "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt): {}",
+            "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub): {}",
             normalize_display_path(&resolved)
         )));
     };
@@ -333,6 +334,7 @@ fn read_document_in_scope_internal(
     let limit_bytes = explicit_max_bytes.unwrap_or(match format {
         DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
         DocumentFormat::PlainText => MAX_TXT_BYTES,
+        DocumentFormat::Epub => MAX_EPUB_BYTES,
     });
 
     let size_bytes = fs::metadata(&resolved)?.len();
@@ -344,16 +346,18 @@ fn read_document_in_scope_internal(
         });
     }
 
-    let bytes = fs::read(&resolved)?;
     match format {
         DocumentFormat::Markdown => {
+            let bytes = fs::read(&resolved)?;
             let content = String::from_utf8(bytes)
                 .map_err(|_| CoreError::NotUtf8(normalize_display_path(&resolved)))?;
             parse_markdown_with_scope(&content, Some(&resolved), Some(scope.asset_root()), dialect)
         }
         DocumentFormat::PlainText => {
+            let bytes = fs::read(&resolved)?;
             Ok(parse_plain_text_bytes(&bytes, Some(&resolved), section_index))
         }
+        DocumentFormat::Epub => parse_epub_file(&resolved, section_index, Some(scope.asset_root())),
     }
 }
 
@@ -669,7 +673,7 @@ pub fn percent_encode_path_segments(rel_posix: &str) -> String {
         .join("/")
 }
 
-fn percent_encode_segment(segment: &str) -> String {
+pub(crate) fn percent_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -719,7 +723,7 @@ fn hex_val(byte: u8) -> Result<u8, CoreError> {
     }
 }
 
-fn has_url_scheme(value: &str) -> bool {
+pub(crate) fn has_url_scheme(value: &str) -> bool {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -756,7 +760,7 @@ pub fn path_is_within(child: &Path, root: &Path) -> bool {
     strip_prefix_components(child, root).is_some()
 }
 
-fn strip_prefix_components(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_prefix_components(path: &Path, root: &Path) -> Option<PathBuf> {
     let mut path_components = path.components();
     for root_comp in root.components() {
         let next = path_components.next()?;

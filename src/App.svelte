@@ -835,7 +835,7 @@
             onOpenFile={handleOpenFile}
             onOpenFolder={handleOpenFolder}
             onOpenRelativeFile={handleOpenRelativeFile}
-            onSelectSection={(idx) => void handleSelectSection(idx)}
+            onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
           />
 
           {#if showToc && activeDocument}

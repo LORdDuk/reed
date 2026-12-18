@@ -1,4 +1,5 @@
 pub mod dialect;
+pub mod epub;
 pub mod error;
 pub mod extensions;
 pub mod format;
@@ -8,10 +9,14 @@ pub mod state;
 pub mod workspace;
 
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
+pub use epub::{
+    book_asset_url, parse_epub_file, read_scoped_epub_asset, read_scoped_epub_asset_with_limit,
+    BOOK_ASSET_PROTOCOL_SCHEME, MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
+};
 pub use error::CoreError;
 pub use format::{
-    is_markdown_file, is_supported_document_file, is_txt_file, DocumentFormat,
-    MARKDOWN_EXTENSIONS, TXT_EXTENSIONS,
+    is_epub_file, is_markdown_file, is_supported_document_file, is_txt_file, DocumentFormat,
+    EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, TXT_EXTENSIONS,
 };
 pub use markdown::{
     parse_markdown, parse_markdown_with_scope, DocumentSectionInfo, DocumentStats,

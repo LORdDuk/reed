@@ -1,7 +1,7 @@
 export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
 export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
-export type DocumentFormat = 'markdown' | 'plain-text';
+export type DocumentFormat = 'markdown' | 'plain-text' | 'epub';
 export type RawHtmlPolicy = 'omit' | 'allow-raw';
 
 export interface ReaderPreferences {

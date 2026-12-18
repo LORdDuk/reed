@@ -14,7 +14,7 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenRelativeFile?: (relativeHref: string) => void;
-    onSelectSection?: (sectionIndex: number) => void;
+    onSelectSection?: (sectionIndex: number, targetHeadingId?: string | null) => void;
   }
 
   let {
@@ -72,9 +72,12 @@
     const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
 
     const viewportTop = viewportEl.getBoundingClientRect().top;
-    let activeHeadingId: string | null = doc.toc[0]?.id ?? null;
+    const sectionToc = doc.section
+      ? doc.toc.filter((item) => item.sectionIndex === doc.section?.index)
+      : doc.toc;
+    let activeHeadingId: string | null = sectionToc[0]?.id ?? null;
 
-    for (const item of doc.toc) {
+    for (const item of sectionToc) {
       const headingEl = resolveHeadingElement(item.id);
       if (!headingEl) continue;
       const offsetFromTop = headingEl.getBoundingClientRect().top - viewportTop;
@@ -232,6 +235,35 @@
     const href = anchor.getAttribute('href');
     if (!href) return;
 
+    if (href.startsWith('#reed-epub-sec:')) {
+      event.preventDefault();
+      const rest = href.slice('#reed-epub-sec:'.length);
+      const colonIdx = rest.indexOf(':');
+      const secStr = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
+      const rawFrag = colonIdx >= 0 ? rest.slice(colonIdx + 1) : '';
+      const targetIdx = Number.parseInt(secStr, 10);
+      if (!Number.isNaN(targetIdx) && targetIdx >= 0) {
+        let targetId: string | null = null;
+        if (rawFrag) {
+          try {
+            targetId = decodeURIComponent(rawFrag);
+          } catch {
+            targetId = rawFrag;
+          }
+        }
+        if (doc?.section && targetIdx === doc.section.index) {
+          if (targetId) {
+            jumpToHeading(targetId);
+          } else {
+            viewportEl?.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        } else {
+          onSelectSection?.(targetIdx, targetId);
+        }
+      }
+      return;
+    }
+
     if (href.startsWith('#')) {
       event.preventDefault();
       const id = decodeURIComponent(href.slice(1));
@@ -243,7 +275,7 @@
 
     const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href);
     const pathPart = href.split('#')[0].split('?')[0];
-    if (!hasScheme && /\.(md|markdown|mdown|mkd|txt)$/i.test(pathPart)) {
+    if (!hasScheme && /\.(md|markdown|mdown|mkd|txt|epub)$/i.test(pathPart)) {
       onOpenRelativeFile?.(href);
       return;
     }
@@ -276,6 +308,7 @@
         <article
           class="md-prose"
           class:is-txt={doc.format === 'plain-text'}
+          class:is-epub={doc.format === 'epub'}
           bind:this={articleEl}
           onclick={handleArticleClick}
         >
@@ -284,6 +317,7 @@
 
         {#if doc.section}
           {@const sec = doc.section}
+          {@const unitLabel = doc.format === 'epub' ? '章' : '节'}
           <nav class="section-pager" aria-label="章节翻页">
             <button
               type="button"
@@ -291,10 +325,10 @@
               disabled={!sec.hasPrev || busy}
               onclick={() => onSelectSection?.(sec.index - 1)}
             >
-              ← 上一节
+              ← 上一{unitLabel}
             </button>
             <span class="pager-status" title={sec.title}>
-              第 {sec.index + 1} / {sec.total} 节 · {sec.title}
+              第 {sec.index + 1} / {sec.total} {unitLabel} · {sec.title}
             </span>
             <button
               type="button"
@@ -302,7 +336,7 @@
               disabled={!sec.hasNext || busy}
               onclick={() => onSelectSection?.(sec.index + 1)}
             >
-              下一节 →
+              下一{unitLabel} →
             </button>
           </nav>
         {/if}
@@ -311,7 +345,7 @@
   {:else}
     <div class="empty-state">
       <h2>留白 · Reed</h2>
-      <p>打开本地 Markdown 或 TXT 文件/文件夹开始阅读。</p>
+      <p>打开本地 Markdown、TXT 或 EPUB 文件/文件夹开始阅读。</p>
       <div class="empty-actions">
         <button type="button" onclick={onOpenFile}>打开文件</button>
         <button type="button" onclick={onOpenFolder}>打开文件夹</button>

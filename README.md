@@ -4,17 +4,17 @@
 
 # 留白 · Reed
 
-**一款安静、有纸感、以 Rust 为核心的本地 Markdown 阅读器**
+**一款安静、有纸感、以 Rust 为核心的本地多格式阅读器（Markdown / TXT / EPUB）**
 
-*A quiet, paper-like local Markdown reader built on a Rust core.*
+*A quiet, paper-like local reader for Markdown, TXT, and EPUB built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.4.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square)](#下载与使用)
 
-[简介与理念](#简介与设计理念) · [核心特性](#核心特性v030) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
+[简介与理念](#简介与设计理念) · [核心特性](#核心特性v040) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
 
 </div>
 
@@ -28,34 +28,34 @@
 
 - **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、专注四套阅读预设配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心，而不是“像后台管理系统一样堆满卡片”。
 - **一个 Rust 核心统领解析与安全边界**：将 Markdown 解析、目录抽取、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
-- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪；安装程序约 **1.73 MiB**，绿色版可执行文件仅约 **5.6 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
+- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪；NSIS 安装程序约 **2.15 MiB**，绿色版主程序仅约 **6.8 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
 
 ---
 
-## 核心特性（v0.3.0）
+## 核心特性（v0.4.0）
 
 ### 阅读体验与界面布局
-- **Markdown 与 TXT 多格式阅读**：支持打开单个 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` 文件或整个本地文档目录，内置 `samples/` 示例文档便于初次体验；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、中英文章节大纲抽取与长文按章分页加载（最高支持 `50 MiB` 单文件）。
-- **双侧栏联动与窄窗自适应**：左侧文件树（含最近阅读列表）与右侧大纲目录实时同步阅读章节；窄窗口下自动切换为抽屉模式，不挤压正文阅读宽度。
-- **可调排版、专注模式与系统托盘**：支持浅色 / 护眼 / 深色主题切换、专注模式（一键隐去干扰）、字号 / 行距 / 正文宽度调节，自动记忆上次阅读的文档、滚动位置与标题锚点；支持单实例运行、右下角系统托盘常驻与可记忆的关闭行为确认。
+- **Markdown / TXT / EPUB 多格式阅读**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` 文件或整个本地文档目录，内置 `samples/` 示例文档；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`），EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、按章流式解压（上限 `100 MiB`）、HTML5 消毒、跨章内链跳转与插图渲染。
+- **双侧栏联动与窄窗自适应**：左侧文件树（含最近阅读列表与格式角标）与右侧大纲目录实时同步阅读章节；窄窗口下自动切换为抽屉模式，不挤压正文阅读宽度。
+- **可调排版、专注模式与系统托盘**：支持浅色 / 护眼 / 深色主题切换、专注模式（一键隐去干扰）、字号 / 行距 / 正文宽度调节，自动记忆上次阅读的文档、章节位置、滚动位置与标题锚点；支持单实例运行、右下角系统托盘常驻与可记忆的关闭行为确认。
 
 ### 安全性、稳定性与性能约束
 - **事务化工作区切换与持久化**：状态文件写入采用 `NamedTempFile::persist` 原子替换策略，配合后端请求序号校验，避免快速切换文档或工作区时旧请求覆盖新状态，也防止启动恢复覆盖用户刚打开的文档。
-- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`）；相对文档链接与本地图片均由 Rust 端校验是否位于当前授权工作区内，图片通过自定义受限协议 `mdasset://` 加载，不开放全局 `file://` 权限。
-- **明确的读取与扫描上限**：针对超大仓库或异常文件提供防卡死边界与截断提示，保障界面响应流畅。
+- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`）；EPUB 章节正文经 Rust `ammonia` HTML5 白名单清洗，仅允许通过 `mdasset://` 与 `bookasset://` 自定义受限协议加载工作区内授权图片，不开放全局 `file://` 权限。
+- **明确的读取与扫描上限**：针对超大仓库、巨型文档或压缩包提供防卡死及防 ZIP 炸弹边界保护，保障界面响应流畅。
 
 ---
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.3.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.4.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.3.0_x64-setup.exe` | Windows x64 安装程序（NSIS，约 1.8 MiB） | 希望直接安装、创建快捷方式使用 |
-| `reed-v0.3.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.4.0_x64-setup.exe` | Windows x64 安装程序（NSIS，约 2.15 MiB） | 希望直接安装、创建快捷方式使用 |
+| `reed-v0.4.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 快速上手
 1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
@@ -88,7 +88,8 @@
 | 最大收录 Markdown 文件数 | `5,000` 篇（`MAX_SCAN_FILES`） | 超过后标记 `truncated` 并向前端提示 |
 | 单次扫描遍历条目上限 | `50,000` 条（`MAX_SCAN_ENTRIES`） | 避免含大量非 Markdown 文件的目录拖慢枚举 |
 | 单篇 Markdown 大小上限 | `10 MiB`（`MAX_DOCUMENT_BYTES`） | 防止超大文本一次性阻塞解析与 WebView 渲染 |
-| 单个本地图片资源上限 | `20 MiB`（`MAX_ASSET_BYTES`） | 通过 `mdasset://` 协议读取，限制在工作区白名单内 |
+| 单个 TXT / EPUB 大小上限 | `50 MiB` / `100 MiB` | TXT 超过 `256 KiB` 自动分页；EPUB 按单章解压渲染（单章上限 `8 MiB`） |
+| 单个本地/内嵌图片资源上限 | `20 MiB`（`MAX_ASSET_BYTES`） | 通过 `mdasset://` 与 `bookasset://` 协议读取并严格防 ZIP 炸弹，限制在工作区白名单内 |
 | 允许的本地图片扩展名 | `png` `jpg` `jpeg` `gif` `webp` `svg` `bmp` `ico` `avif` | 非白名单或跨出工作区路径一律拒绝 |
 
 ---
@@ -105,14 +106,15 @@ reed/
 │           ├── format.rs     # 多格式文件类型路由 (DocumentFormat)
 │           ├── markdown.rs   # comrak 单次 AST 解析与 TOC 抽取
 │           ├── plaintext.rs  # TXT 编码探测、章节识别与分页渲染
+│           ├── epub.rs       # 纯 Rust ZIP/OPF/NCX/XHTML 解析、ammonia 消毒与内嵌资源校验
 │           ├── workspace.rs  # 工作区扫描、路径沙箱、配额限制
 │           ├── state.rs      # 阅读位置/偏好持久化 (NamedTempFile::persist)
 │           ├── extensions.rs # 未来能力 trait 槽位定义
 │           └── error.rs      # 统一错误类型
-├── src-tauri/                # Tauri 2 桌面宿主层（IPC 命令、单实例、托盘、mdasset 协议）
+├── src-tauri/                # Tauri 2 桌面宿主层（IPC 命令、单实例、托盘、自定义资源协议）
 │   └── src/
 │       ├── commands.rs       # 前端调用命令与工作区切换事务
-│       ├── protocol.rs       # mdasset:// 受限本地图片协议处理器
+│       ├── protocol.rs       # mdasset:// 与 bookasset:// 受限资源协议处理器
 │       ├── state.rs          # 进程内并发与请求序号状态
 │       └── tray.rs           # 无底自适应系统托盘与优雅退出协调
 ├── src/                      # Svelte 5 + Vite + TypeScript 轻量阅读界面
@@ -148,7 +150,7 @@ npm install
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（31 项测试）
+# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（36 项测试）
 npm run check
 npm run build
 cargo test --workspace --locked
@@ -157,7 +159,7 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.3.0_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.4.0_x64-setup.exe`。
 
 ---
 
@@ -166,7 +168,7 @@ npx tauri build --bundles nsis -- --locked
 - [x] **v0.1.0**：Rust 单核解析与 TOC 同步、纸感多主题与排版调节、窄屏自适应、安全路径沙箱与 `mdasset://` 图片协议、阅读进度持久化、Windows x64 安装包与绿色版发布
 - [x] **v0.2.0**：无边框融合标题栏与嵌入式圆角阅读画布、全新几何书脊 R 品牌标识（C1）与无底深浅自适应托盘图标（N1）、单实例保护、系统托盘与关闭确认弹窗（含不再提醒及设置重设）、历史路径规范化去重
 - [x] **v0.3.0**：核心多格式文档抽象 `DocumentFormat`，支持 TXT 阅读（UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、中英文章节 TOC 提取、>256 KiB 长文本按章分页与跨节跳转/进度恢复）
-- [ ] **v0.4.0**：接入 EPUB 电子书阅读（Rust ZIP/OPF/XHTML 解析消毒与内嵌插图协议）
+- [x] **v0.4.0**：接入 EPUB 电子书阅读（纯 Rust ZIP/OPF/nav.xhtml/toc.ncx 目录抽取、ammonia HTML5 消毒、`bookasset://` 内嵌插图安全协议与跨章节引用跳转）
 - [ ] **v0.5.0**：接入 PDF 固定版式阅读（Rust Range 分片流协议与懒加载渲染）
 - [ ] **文档与知识增强**：KaTeX 公式、Mermaid 图表、代码块高亮复制、工作区全文检索、划词批注与 Android 适配
 

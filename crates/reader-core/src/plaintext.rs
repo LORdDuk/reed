@@ -585,7 +585,7 @@ fn is_heading_separator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, ':' | '：' | '·' | '-' | '—' | '–')
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
         match ch {

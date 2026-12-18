@@ -1,4 +1,6 @@
-use reader_core::{read_scoped_asset, CoreError, WorkspaceScope};
+use reader_core::{
+    read_scoped_asset, read_scoped_epub_asset, CoreError, ScopedAsset, WorkspaceScope,
+};
 use tauri::http::{header, Method, Response, StatusCode};
 
 /// Serve strictly scoped local image assets for the `mdasset` custom protocol.
@@ -16,7 +18,29 @@ pub fn handle_mdasset_request(
     };
 
     let rel_path = uri_path.trim_start_matches('/');
-    match read_scoped_asset(scope.asset_root(), rel_path) {
+    build_asset_response(read_scoped_asset(scope.asset_root(), rel_path))
+}
+
+/// Serve strictly scoped embedded images from within EPUB archives for the `bookasset` protocol.
+pub fn handle_bookasset_request(
+    scope: Option<WorkspaceScope>,
+    method: &Method,
+    uri_path: &str,
+) -> Response<Vec<u8>> {
+    if method != Method::GET {
+        return plain_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    }
+
+    let Some(scope) = scope else {
+        return plain_error_response(StatusCode::FORBIDDEN, "No active workspace");
+    };
+
+    let rel_path = uri_path.trim_start_matches('/');
+    build_asset_response(read_scoped_epub_asset(&scope, rel_path))
+}
+
+fn build_asset_response(result: Result<ScopedAsset, CoreError>) -> Response<Vec<u8>> {
+    match result {
         Ok(asset) => {
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
@@ -138,6 +162,86 @@ mod tests {
         );
         assert_eq!(
             handle_mdasset_request(Some(scope), &Method::GET, "/missing.png").status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn bookasset_serves_embedded_epub_images_and_blocks_disallowed_requests() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("books");
+        fs::create_dir_all(&root).unwrap();
+        let epub_path = root.join("sample.epub");
+
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("OEBPS/images/fig.svg", opts).unwrap();
+            zip.write_all(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+                .unwrap();
+            zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+            zip.write_all(b"<html><body>Hi</body></html>").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&root),
+        };
+        let book_hex = "73616d706c652e65707562"; // "sample.epub"
+
+        let svg_res = handle_bookasset_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{book_hex}/OEBPS/images/fig.svg"),
+        );
+        assert_eq!(svg_res.status(), StatusCode::OK);
+        assert_eq!(
+            svg_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+        assert!(svg_res
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY));
+
+        assert_eq!(
+            handle_bookasset_request(
+                None,
+                &Method::GET,
+                &format!("/{book_hex}/OEBPS/images/fig.svg")
+            )
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_bookasset_request(
+                Some(scope.clone()),
+                &Method::POST,
+                &format!("/{book_hex}/OEBPS/images/fig.svg")
+            )
+            .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            handle_bookasset_request(
+                Some(scope.clone()),
+                &Method::GET,
+                &format!("/{book_hex}/OEBPS/ch1.xhtml")
+            )
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_bookasset_request(
+                Some(scope),
+                &Method::GET,
+                &format!("/{book_hex}/OEBPS/missing.png")
+            )
+            .status(),
             StatusCode::NOT_FOUND
         );
     }

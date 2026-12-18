@@ -1237,4 +1237,96 @@ mod tests {
         let restored = open_workspace_internal(&txt_path, None, &reloaded).expect("reopen txt");
         assert_eq!(restored.document.unwrap().section.unwrap().index, 2);
     }
+
+    #[test]
+    fn epub_workspace_opens_switches_chapters_and_restores_saved_chapter() {
+        use std::io::Write;
+        use reader_core::DocumentFormat;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("epub-state.json");
+        let docs_dir = temp.path().join("library");
+        fs::create_dir_all(&docs_dir).unwrap();
+        let epub_path = docs_dir.join("reader-test.epub");
+
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            zip.start_file("mimetype", stored).unwrap();
+            zip.write_all(b"application/epub+zip").unwrap();
+
+            zip.start_file("META-INF/container.xml", deflated).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", deflated).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>电子书闭环测试</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/nav.xhtml", deflated).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+  <li><a href="c1.xhtml">第一章</a></li>
+  <li><a href="c2.xhtml">第二章</a></li>
+</ol></nav></body></html>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/c1.xhtml", deflated).unwrap();
+            zip.write_all(b"<html><body><h1>Ch 1</h1><p>First chapter</p></body></html>")
+                .unwrap();
+            zip.start_file("OEBPS/c2.xhtml", deflated).unwrap();
+            zip.write_all(b"<html><body><h1>Ch 2</h1><p>Second chapter body</p></body></html>")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let state = AppState::new(state_file.clone());
+        let opened = open_workspace_internal(&epub_path, None, &state).expect("open epub");
+        let doc0 = opened.document.as_ref().expect("doc0");
+        assert_eq!(doc0.format, DocumentFormat::Epub);
+        assert_eq!(doc0.toc.len(), 2);
+        assert_eq!(doc0.section.as_ref().unwrap().index, 0);
+
+        let stamp = state.register_request(None, None);
+        let switched = read_document_section_with_stamp(
+            &epub_path.to_string_lossy(),
+            1,
+            stamp,
+            &state,
+        )
+        .expect("switch to chapter 1");
+        assert_eq!(switched.document.section.as_ref().unwrap().index, 1);
+        assert!(switched.document.html.contains("Second chapter body"));
+
+        let reloaded = AppState::new(state_file);
+        let restored = open_workspace_internal(&epub_path, None, &reloaded).expect("reopen epub");
+        assert_eq!(restored.document.unwrap().section.unwrap().index, 1);
+    }
 }

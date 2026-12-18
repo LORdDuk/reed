@@ -21,6 +21,13 @@ pub fn run() {
                 .and_then(|app_state| app_state.get_active_scope());
             protocol::handle_mdasset_request(scope, request.method(), request.uri().path())
         })
+        .register_uri_scheme_protocol(reader_core::BOOK_ASSET_PROTOCOL_SCHEME, |ctx, request| {
+            let scope = ctx
+                .app_handle()
+                .try_state::<AppState>()
+                .and_then(|app_state| app_state.get_active_scope());
+            protocol::handle_bookasset_request(scope, request.method(), request.uri().path())
+        })
         .setup(|app| {
             let data_dir = app
                 .path()

@@ -6,10 +6,13 @@ license.workspace = true
 description = "Pure Rust core engine for Reed (留白): dialect, comrak AST/HTML parsing, workspace scanning, and persisted reading state"
 
 [dependencies]
+ammonia = "4"
 chardetng = "0.1"
 comrak = { version = "0.55", default-features = false }
 encoding_rs = "0.8"
+roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -396,3 +396,58 @@ a:focus-visible {
   margin: 0.85em 0;
   text-align: justify;
 }
+
+/* EPUB Book Typography */
+.md-prose.is-epub .epub-section-anchor {
+  display: block;
+  height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.md-prose.is-epub .epub-book-meta {
+  font-size: 0.84em;
+  color: var(--text-muted);
+  margin: 0 0 1.4em;
+  letter-spacing: 0.02em;
+}
+
+.md-prose.is-epub h1,
+.md-prose.is-epub h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+  margin-top: 1.8em;
+}
+
+.md-prose.is-epub h1:first-child,
+.md-prose.is-epub h2:first-child {
+  margin-top: 0.25em;
+}
+
+.md-prose.is-epub p {
+  margin: 0.9em 0;
+}
+
+.md-prose.is-epub figure {
+  margin: 1.6em auto;
+  text-align: center;
+}
+
+.md-prose.is-epub figcaption {
+  margin-top: 0.5em;
+  font-size: 0.85em;
+  color: var(--text-muted);
+}
+
+.md-prose.is-epub figure.epub-cover img {
+  max-height: 72vh;
+  width: auto;
+  margin: 0 auto;
+  display: block;
+  box-shadow: var(--shadow-sm);
+}
+
+.md-prose.is-epub ruby rt {
+  font-size: 0.68em;
+  color: var(--text-muted);
+}

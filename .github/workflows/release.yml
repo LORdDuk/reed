@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.6.2)'
+        required: true
+        type: string
+      draft:
+        description: 'Publish as a draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Validate release tag
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:RAW_TAG.Trim()
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "Invalid release tag '$tag'. Expected format: vX.Y.Z or vX.Y.Z-prerelease"
+          }
+          $version = $Matches[1]
+          $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
+
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Verify tag and manifest versions
+        run: |
+          $tag = $env:RELEASE_TAG
+          $expected = $env:RELEASE_VERSION
+
+          git rev-parse --verify "refs/tags/$tag" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tag refs/tags/$tag does not exist in repository"
+          }
+
+          $pkgVersion = (Get-Content -Raw -Path 'package.json' | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw -Path 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+          $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not parse [workspace.package] version from Cargo.toml'
+          }
+          $cargoVersion = $Matches[1]
+
+          if ($pkgVersion -ne $expected -or $tauriVersion -ne $expected -or $cargoVersion -ne $expected) {
+            throw "Version mismatch for tag $tag (expected $expected): package.json=$pkgVersion, tauri.conf.json=$tauriVersion, Cargo.toml=$cargoVersion"
+          }
+          Write-Host "Verified all manifests match version $expected ($tag)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies and type-check
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust workspace unit tests
+        run: |
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer and release binary
+        run: |
+          npx tauri build --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable zip and generate release notes
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $culture = [System.Globalization.CultureInfo]::InvariantCulture
+
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+
+          $exePath = Resolve-Path 'target/release/reed.exe'
+          $installerPath = Resolve-Path "target/release/bundle/nsis/Reed_${version}_x64-setup.exe"
+
+          $webviewLoader = Get-Item -Path 'target/release/WebView2Loader.dll' -ErrorAction SilentlyContinue
+          if (-not $webviewLoader) {
+            $webviewLoader = Get-ChildItem -Path 'target/release/build' -Filter 'WebView2Loader.dll' -Recurse |
+              Where-Object { $_.FullName -match '[\\/]out[\\/]x64[\\/]WebView2Loader\.dll$' } |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+          }
+          if (-not $webviewLoader) {
+            throw 'Could not locate x64 WebView2Loader.dll in target/release'
+          }
+
+          $releaseDir = Join-Path $PWD 'release'
+          if (Test-Path $releaseDir) {
+            Remove-Item -Path $releaseDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $releaseDir | Out-Null
+
+          $stageDir = Join-Path $releaseDir "portable-$version"
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+          Copy-Item -Path $exePath.Path -Destination (Join-Path $stageDir 'reed.exe')
+          Copy-Item -Path $webviewLoader.FullName -Destination (Join-Path $stageDir 'WebView2Loader.dll')
+          Copy-Item -Path 'samples' -Destination (Join-Path $stageDir 'samples') -Recurse
+
+          $portableName = "reed-$tag-win-x64-portable.zip"
+          $portablePath = Join-Path $releaseDir $portableName
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $portablePath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          $installerFile = Get-Item -Path $installerPath.Path
+          $portableFile = Get-Item -Path $portablePath
+
+          $installerBytes = [string]::Format($culture, '{0:N0}', $installerFile.Length)
+          $installerMiB = [string]::Format($culture, '{0:0.00}', $installerFile.Length / 1MB)
+          $installerSha = (Get-FileHash -Path $installerFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $portableBytes = [string]::Format($culture, '{0:N0}', $portableFile.Length)
+          $portableMiB = [string]::Format($culture, '{0:0.00}', $portableFile.Length / 1MB)
+          $portableSha = (Get-FileHash -Path $portableFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $prevTag = (git describe --tags --abbrev=0 "$tag^" 2>$null)
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag)) {
+            $prevTag = $prevTag.Trim()
+            $commits = git log "$prevTag..$tag" --no-merges --format='- %s (`%h`)'
+            $compareNote = "**Full Changelog**: https://github.com/$($env:GITHUB_REPOSITORY)/compare/$prevTag...$tag"
+          } else {
+            $commits = git log $tag -n 20 --no-merges --format='- %s (`%h`)'
+            $compareNote = ''
+          }
+          $commitSection = if ($commits) { ($commits -join "`n") } else { "- Release $tag" }
+
+          $notesLines = @(
+            "# 留白 · Reed $tag",
+            "",
+            "## 更新摘要",
+            "",
+            $commitSection
+          )
+          if ($compareNote) {
+            $notesLines += ""
+            $notesLines += $compareNote
+          }
+          $notesLines += @(
+            "",
+            "---",
+            "",
+            "## 下载与校验（Windows x64）",
+            "",
+            "| 文件名 | 大小 | SHA-256 | 说明 |",
+            "|---|---:|---|---|",
+            "| ``$($installerFile.Name)`` | $installerBytes 字节（``$installerMiB MiB``） | ``$installerSha`` | Windows x64 NSIS 安装程序 |",
+            "| ``$($portableFile.Name)`` | $portableBytes 字节（``$portableMiB MiB``） | ``$portableSha`` | 绿色便携版（内含 ``reed.exe``、``WebView2Loader.dll`` 与 ``samples/``） |",
+            "",
+            "> 需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。"
+          )
+
+          $notesPath = Join-Path $releaseDir 'notes.md'
+          [System.IO.File]::WriteAllText($notesPath, ($notesLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding $false))
+
+          "INSTALLER_PATH=$($installerFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PORTABLE_PATH=$($portableFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NOTES_PATH=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          Write-Host "Prepared $($installerFile.Name) ($installerSha) and $($portableFile.Name) ($portableSha)"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_DRAFT: ${{ inputs.draft || 'false' }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
+          $title = "留白 (Reed) $tag"
+          $installer = $env:INSTALLER_PATH
+          $portable = $env:PORTABLE_PATH
+          $notes = $env:NOTES_PATH
+
+          gh release view $tag --repo $repo *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+
+          if ($releaseExists) {
+            gh release upload $tag $installer $portable --repo $repo --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $editArgs = @(
+              'release', 'edit', $tag,
+              '--repo', $repo,
+              '--title', $title,
+              '--notes-file', $notes
+            )
+            if ($env:IS_DRAFT -eq 'true') {
+              $editArgs += '--draft=true'
+            } else {
+              $editArgs += '--draft=false'
+              if ($env:IS_PRERELEASE -eq 'true') {
+                $editArgs += '--prerelease=true'
+              } else {
+                $editArgs += '--prerelease=false'
+                $editArgs += '--latest'
+              }
+            }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @(
+              'release', 'create', $tag,
+              $installer, $portable,
+              '--repo', $repo,
+              '--title', $title,
+              '--notes-file', $notes
+            )
+            if ($env:IS_DRAFT -eq 'true') {
+              $createArgs += '--draft'
+            } elseif ($env:IS_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            } else {
+              $createArgs += '--latest'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

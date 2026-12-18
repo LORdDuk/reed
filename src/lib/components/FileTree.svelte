@@ -218,6 +218,9 @@
               <path d="M3.5 2h4.4L10.5 4.6V12h-7z" />
             </svg>
             <span class="node-name">{node.name}</span>
+            {#if node.format === 'plain-text'}
+              <span class="format-badge">TXT</span>
+            {/if}
           </button>
         </li>
       {/if}
@@ -310,7 +313,7 @@
     <div class="scroll-area">
       {#if workspace?.truncated}
         <p class="truncated-hint">
-          目录层级或条目数已达上限，当前仅展示前 {workspace.fileCount} 篇 Markdown。
+          目录层级或条目数已达上限，当前仅展示前 {workspace.fileCount} 篇文档。
         </p>
       {/if}
       {#if workspace && filteredTree.length > 0}
@@ -318,7 +321,7 @@
       {:else if workspace && trimmedQuery}
         <p class="empty-hint">未找到匹配 “{filterQuery.trim()}” 的文档。</p>
       {:else if workspace}
-        <p class="empty-hint">该文件夹下未找到 Markdown 文件。</p>
+        <p class="empty-hint">该文件夹下未找到 Markdown 或 TXT 文件。</p>
       {:else}
         <p class="empty-hint">点击上方“打开文档或文件夹”开始阅读。</p>
       {/if}
@@ -717,9 +720,22 @@
   }
 
   .node-name {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .format-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
+    color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .recent-row {

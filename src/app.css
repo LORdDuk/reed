@@ -376,3 +376,23 @@ a:focus-visible {
   font-size: 0.88em;
   color: var(--text-secondary);
 }
+
+/* Editorial Plain-Text (TXT) Book Typography */
+.md-prose.is-txt h1,
+.md-prose.is-txt h2 {
+  font-size: 1.32em;
+  margin: 1.9em 0 0.85em;
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.md-prose.is-txt h1:first-child,
+.md-prose.is-txt h2:first-child {
+  margin-top: 0.2em;
+}
+
+.md-prose.is-txt p.txt-para {
+  text-indent: 2em;
+  margin: 0.85em 0;
+  text-align: justify;
+}

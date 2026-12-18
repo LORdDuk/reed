@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialect::{DialectInfo, MarkdownDialect};
 use crate::error::CoreError;
+use crate::format::DocumentFormat;
 use crate::workspace::{normalize_display_path, rewrite_relative_image, ImageRewrite};
 
-/// Single heading item extracted directly from the `comrak` AST.
+/// Single heading item extracted directly from the `comrak` AST or chapter detector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TocItem {
@@ -16,9 +17,22 @@ pub struct TocItem {
     pub level: u8,
     pub title: String,
     pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_index: Option<usize>,
 }
 
-/// Basic reading statistics computed alongside Markdown parsing.
+/// Section navigation metadata for paginated long documents (e.g. multi-chapter TXT).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSectionInfo {
+    pub index: usize,
+    pub total: usize,
+    pub title: String,
+    pub has_prev: bool,
+    pub has_next: bool,
+}
+
+/// Basic reading statistics computed alongside document parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentStats {
@@ -27,17 +41,23 @@ pub struct DocumentStats {
     pub chars: usize,
 }
 
-/// Authoritative parsed Markdown output returned to Tauri and the WebView UI.
+/// Authoritative parsed document output returned to Tauri and the WebView UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderedDocument {
     pub path: Option<String>,
     pub file_name: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub format: DocumentFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     pub dialect: DialectInfo,
     pub html: String,
     pub toc: Vec<TocItem>,
     pub stats: DocumentStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<DocumentSectionInfo>,
 }
 
 /// Parse Markdown into sanitized HTML, TOC items, title, and document stats using `comrak`
@@ -94,10 +114,13 @@ pub fn parse_markdown_with_scope(
         path: normalized_path,
         file_name,
         title,
+        format: DocumentFormat::Markdown,
+        encoding: Some("UTF-8".to_string()),
         dialect: dialect.info(),
         html,
         toc,
         stats,
+        section: None,
     })
 }
 
@@ -132,6 +155,7 @@ fn extract_toc<'a>(root: &'a AstNode<'a>, header_id_prefix: &str) -> Vec<TocItem
                 level: heading.level,
                 title,
                 line,
+                section_index: None,
             });
         }
     }
@@ -139,7 +163,7 @@ fn extract_toc<'a>(root: &'a AstNode<'a>, header_id_prefix: &str) -> Vec<TocItem
     toc
 }
 
-fn compute_stats(source: &str) -> DocumentStats {
+pub(crate) fn compute_stats(source: &str) -> DocumentStats {
     let lines = if source.is_empty() {
         0
     } else {

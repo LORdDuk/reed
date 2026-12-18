@@ -4,12 +4,20 @@
   interface Props {
     toc: TocItem[];
     activeHeadingId: string | null;
+    activeSectionIndex?: number | null;
     overlay?: boolean;
     onClose?: () => void;
-    onJump: (id: string) => void;
+    onJump: (item: TocItem) => void;
   }
 
-  let { toc, activeHeadingId, overlay = false, onClose, onJump }: Props = $props();
+  let {
+    toc,
+    activeHeadingId,
+    activeSectionIndex = null,
+    overlay = false,
+    onClose,
+    onJump,
+  }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
 
@@ -47,10 +55,13 @@
             <button
               type="button"
               class="toc-item"
-              class:active={activeHeadingId === item.id}
+              class:active={activeHeadingId === item.id ||
+                (activeHeadingId === null &&
+                  activeSectionIndex !== null &&
+                  item.sectionIndex === activeSectionIndex)}
               data-toc-id={item.id}
               style={`padding-left: ${10 + Math.max(0, item.level - 1) * 11}px`}
-              onclick={() => onJump(item.id)}
+              onclick={() => onJump(item)}
               title={`${item.title} (line ${item.line})`}
             >
               <span class="toc-text">{item.title}</span>

@@ -73,6 +73,7 @@ pub fn run() {
             commands::open_workspace_target,
             commands::open_sample_workspace,
             commands::read_markdown_file,
+            commands::read_document_section,
             commands::open_relative_markdown,
             commands::confirm_relative_markdown,
             commands::open_recent_file,

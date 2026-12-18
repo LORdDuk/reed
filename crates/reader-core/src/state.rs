@@ -101,6 +101,8 @@ pub struct ReadingPosition {
     pub scroll_top: f64,
     pub scroll_ratio: f64,
     pub active_heading_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_index: Option<usize>,
     pub updated_at: u64,
 }
 
@@ -423,6 +425,7 @@ mod tests {
                         scroll_top: 420.5,
                         scroll_ratio: 1.4,
                         active_heading_id: Some("intro".to_string()),
+                        section_index: Some(2),
                         updated_at: 100,
                     },
                 );
@@ -450,6 +453,7 @@ mod tests {
         assert!((pos.scroll_top - 420.5).abs() < f64::EPSILON);
         assert!((pos.scroll_ratio - 1.0).abs() < f64::EPSILON);
         assert_eq!(pos.active_heading_id.as_deref(), Some("intro"));
+        assert_eq!(pos.section_index, Some(2));
     }
 
     #[test]
@@ -561,6 +565,7 @@ mod tests {
                         scroll_top: 120.0,
                         scroll_ratio: 0.25,
                         active_heading_id: Some("old".to_string()),
+                        section_index: None,
                         updated_at: 100,
                     },
                 ),
@@ -570,6 +575,7 @@ mod tests {
                         scroll_top: 640.0,
                         scroll_ratio: 0.8,
                         active_heading_id: Some("latest".to_string()),
+                        section_index: None,
                         updated_at: 300,
                     },
                 ),

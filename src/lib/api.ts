@@ -19,8 +19,16 @@ export async function pickMarkdownFile(): Promise<string | null> {
     directory: false,
     filters: [
       {
+        name: '支持的文档 (Markdown / TXT)',
+        extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt'],
+      },
+      {
         name: 'Markdown',
         extensions: ['md', 'markdown', 'mdown', 'mkd'],
+      },
+      {
+        name: '纯文本 (TXT)',
+        extensions: ['txt'],
       },
     ],
   });
@@ -68,6 +76,20 @@ export function readMarkdownFile(
 ): Promise<ReadFileResponse> {
   return invoke<ReadFileResponse>('read_markdown_file', {
     path,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function readDocumentSection(
+  path: string,
+  sectionIndex: number,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<ReadFileResponse> {
+  return invoke<ReadFileResponse>('read_document_section', {
+    path,
+    sectionIndex,
     sessionEpoch,
     requestSeq,
   });

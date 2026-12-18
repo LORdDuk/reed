@@ -14,6 +14,7 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenRelativeFile?: (relativeHref: string) => void;
+    onSelectSection?: (sectionIndex: number) => void;
   }
 
   let {
@@ -27,6 +28,7 @@
     onOpenFile,
     onOpenFolder,
     onOpenRelativeFile,
+    onSelectSection,
   }: Props = $props();
 
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -93,6 +95,7 @@
       scrollTop: current.scrollTop,
       scrollRatio: current.scrollRatio,
       activeHeadingId: current.activeHeadingId,
+      sectionIndex: doc.section?.index ?? null,
       updatedAt: Math.floor(Date.now() / 1000),
     };
   }
@@ -115,7 +118,11 @@
         const snapshot = captureCurrentPosition();
         if (snapshot) {
           onProgressChange(snapshot.scrollRatio);
-          onPositionChange(docPath, { ...snapshot, activeHeadingId: id });
+          onPositionChange(docPath, {
+            ...snapshot,
+            activeHeadingId: id,
+            sectionIndex: doc?.section?.index ?? null,
+          });
         }
       }, 280);
     }
@@ -127,7 +134,12 @@
     suppressScrollUntil = Date.now() + 180;
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
 
-    if (pos) {
+    const sameSection =
+      !doc.section ||
+      pos?.sectionIndex == null ||
+      pos.sectionIndex === doc.section.index;
+
+    if (pos && sameSection) {
       if (maxScroll > 0 && pos.scrollRatio > 0) {
         viewportEl.scrollTop = pos.scrollRatio * maxScroll;
       } else if (pos.scrollTop > 0) {
@@ -190,6 +202,7 @@
     if (!docPath) return;
 
     if (saveTimer) clearTimeout(saveTimer);
+    const activeSectionIdx = doc.section?.index ?? null;
     saveTimer = setTimeout(() => {
       saveTimer = null;
       if (doc?.path !== docPath) return;
@@ -197,6 +210,7 @@
         scrollTop: current.scrollTop,
         scrollRatio: current.scrollRatio,
         activeHeadingId: current.activeHeadingId,
+        sectionIndex: activeSectionIdx,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }, 300);
@@ -229,7 +243,7 @@
 
     const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href);
     const pathPart = href.split('#')[0].split('?')[0];
-    if (!hasScheme && /\.(md|markdown|mdown|mkd)$/i.test(pathPart)) {
+    if (!hasScheme && /\.(md|markdown|mdown|mkd|txt)$/i.test(pathPart)) {
       onOpenRelativeFile?.(href);
       return;
     }
@@ -249,7 +263,7 @@
         <div class="doc-meta">
           <span class="meta-name" title={doc.path ?? ''}>{doc.fileName ?? doc.title}</span>
           <span class="meta-right">
-            <span class="meta-dialect" title={`方言: ${doc.dialect.id}`}>
+            <span class="meta-dialect" title={`格式: ${doc.dialect.id}`}>
               {doc.dialect.name}
             </span>
             <span aria-hidden="true">·</span>
@@ -259,15 +273,45 @@
 
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <article class="md-prose" bind:this={articleEl} onclick={handleArticleClick}>
+        <article
+          class="md-prose"
+          class:is-txt={doc.format === 'plain-text'}
+          bind:this={articleEl}
+          onclick={handleArticleClick}
+        >
           {@html doc.html}
         </article>
+
+        {#if doc.section}
+          {@const sec = doc.section}
+          <nav class="section-pager" aria-label="章节翻页">
+            <button
+              type="button"
+              class="pager-btn"
+              disabled={!sec.hasPrev || busy}
+              onclick={() => onSelectSection?.(sec.index - 1)}
+            >
+              ← 上一节
+            </button>
+            <span class="pager-status" title={sec.title}>
+              第 {sec.index + 1} / {sec.total} 节 · {sec.title}
+            </span>
+            <button
+              type="button"
+              class="pager-btn"
+              disabled={!sec.hasNext || busy}
+              onclick={() => onSelectSection?.(sec.index + 1)}
+            >
+              下一节 →
+            </button>
+          </nav>
+        {/if}
       </div>
     </div>
   {:else}
     <div class="empty-state">
       <h2>留白 · Reed</h2>
-      <p>打开本地 Markdown 文件或文件夹开始阅读。</p>
+      <p>打开本地 Markdown 或 TXT 文件/文件夹开始阅读。</p>
       <div class="empty-actions">
         <button type="button" onclick={onOpenFile}>打开文件</button>
         <button type="button" onclick={onOpenFolder}>打开文件夹</button>
@@ -405,6 +449,47 @@
 
   .empty-actions button:hover {
     background: var(--bg-hover);
+  }
+
+  .section-pager {
+    margin-top: 40px;
+    padding-top: 18px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .pager-btn {
+    height: 32px;
+    padding: 0 13px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.13s ease, border-color 0.13s ease;
+  }
+
+  .pager-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .pager-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .pager-status {
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   @media (max-width: 900px) {

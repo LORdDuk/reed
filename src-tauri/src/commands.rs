@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use reader_core::{
     canonical_display_path, contains_file, inspect_relative_markdown, normalize_display_path,
-    open_target, read_document_in_scope, CloseBehavior, ReaderPreferences, ReadingPosition,
-    RecentEntry, RelativeMarkdownResolution, RenderedDocument, ThemeMode, WorkspaceKind,
-    WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
+    open_target, read_document_in_scope_at_section, CloseBehavior, ReaderPreferences,
+    ReadingPosition, RecentEntry, RelativeMarkdownResolution, RenderedDocument, ThemeMode,
+    WorkspaceKind, WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -204,6 +204,18 @@ pub fn read_markdown_file(
 }
 
 #[tauri::command]
+pub fn read_document_section(
+    path: String,
+    section_index: usize,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<ReadFileResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    read_document_section_with_stamp(&path, section_index, stamp, &state)
+}
+
+#[tauri::command]
 pub fn open_relative_markdown(
     base_path: String,
     relative_href: String,
@@ -312,6 +324,17 @@ pub fn finalize_exit(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+fn saved_section_for_path(state: &AppState, path: &Path) -> Option<usize> {
+    let canonical = canonical_display_path(path);
+    let key = normalize_display_path(&canonical);
+    state
+        .session
+        .lock()
+        .ok()
+        .and_then(|guard| guard.store.get_position(&key))
+        .and_then(|pos| pos.section_index)
+}
+
 pub(crate) fn read_markdown_file_with_stamp(
     path: &str,
     stamp: RequestStamp,
@@ -325,11 +348,95 @@ pub(crate) fn read_markdown_file_with_stamp(
         .get_active_workspace()
         .ok_or_else(|| "No active workspace is open.".to_string())?;
 
-    let document = read_document_in_scope(Path::new(path), &active.scope, &state.dialect)
-        .map_err(|err| err.to_string())?;
+    let target_path = Path::new(path);
+    let saved_section = saved_section_for_path(state, target_path);
+    let document = read_document_in_scope_at_section(
+        target_path,
+        saved_section,
+        &active.scope,
+        &state.dialect,
+    )
+    .map_err(|err| err.to_string())?;
 
     let (position, recent_files) = record_document_open(state, &document, &active.snapshot, stamp)?;
 
+    Ok(ReadFileResponse {
+        document,
+        position,
+        recent_files,
+    })
+}
+
+pub(crate) fn read_document_section_with_stamp(
+    path: &str,
+    section_index: usize,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<ReadFileResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let active = state
+        .get_active_workspace()
+        .ok_or_else(|| "No active workspace is open.".to_string())?;
+
+    let document = read_document_in_scope_at_section(
+        Path::new(path),
+        Some(section_index),
+        &active.scope,
+        &state.dialect,
+    )
+    .map_err(|err| err.to_string())?;
+
+    let actual_section = document
+        .section
+        .as_ref()
+        .map(|s| s.index)
+        .unwrap_or(section_index);
+    let initial_heading = document
+        .toc
+        .iter()
+        .find(|item| item.section_index == Some(actual_section))
+        .map(|item| item.id.clone());
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let same_active_workspace = session.active.as_ref().is_some_and(|cur| {
+        cur.snapshot.kind == active.snapshot.kind
+            && cur.snapshot.root_path == active.snapshot.root_path
+    });
+    if !same_active_workspace {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+
+    let doc_path = document
+        .path
+        .clone()
+        .unwrap_or_else(|| normalize_display_path(Path::new(path)));
+    let next_pos = ReadingPosition {
+        scroll_top: 0.0,
+        scroll_ratio: 0.0,
+        active_heading_id: initial_heading,
+        section_index: document.section.as_ref().map(|s| s.index),
+        updated_at: 0,
+    };
+
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.save_position(&doc_path, next_pos);
+        })
+        .map_err(|err| err.to_string())?;
+
+    session.pending_relative_link = None;
+    session.last_committed = stamp;
+
+    let position = session.store.get_position(&doc_path);
+    let recent_files = session.store.state().recent_files.clone();
     Ok(ReadFileResponse {
         document,
         position,
@@ -355,8 +462,18 @@ pub(crate) fn open_relative_markdown_with_stamp(
         .map_err(|err| err.to_string())?
     {
         RelativeMarkdownResolution::InScope { path, fragment } => {
-            let document = read_document_in_scope(&path, &active.scope, &state.dialect)
-                .map_err(|err| err.to_string())?;
+            let saved_section = if fragment.is_some() {
+                None
+            } else {
+                saved_section_for_path(state, &path)
+            };
+            let document = read_document_in_scope_at_section(
+                &path,
+                saved_section,
+                &active.scope,
+                &state.dialect,
+            )
+            .map_err(|err| err.to_string())?;
             let (position, recent_files) =
                 record_document_open(state, &document, &active.snapshot, stamp)?;
 
@@ -480,9 +597,14 @@ pub(crate) fn open_recent_file_with_stamp(
         if active.scope.allows_markdown(&canonical_target)
             && Path::new(&active.snapshot.root_path).exists()
         {
-            let document =
-                read_document_in_scope(&canonical_target, &active.scope, &state.dialect)
-                    .map_err(|err| err.to_string())?;
+            let saved_section = saved_section_for_path(state, &canonical_target);
+            let document = read_document_in_scope_at_section(
+                &canonical_target,
+                saved_section,
+                &active.scope,
+                &state.dialect,
+            )
+            .map_err(|err| err.to_string())?;
             let (position, recent_files) =
                 record_document_open(state, &document, &active.snapshot, stamp)?;
             return Ok(OpenTargetResponse {
@@ -596,10 +718,14 @@ pub(crate) fn open_workspace_internal_with_stamp(
         .or_else(|| workspace.initial_file.clone());
 
     let document = match selected_file.as_deref() {
-        Some(file_path) => Some(
-            read_document_in_scope(Path::new(file_path), &scope, &state.dialect)
-                .map_err(|e| e.to_string())?,
-        ),
+        Some(file_path) => {
+            let target_path = Path::new(file_path);
+            let saved_section = saved_section_for_path(state, target_path);
+            Some(
+                read_document_in_scope_at_section(target_path, saved_section, &scope, &state.dialect)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
         None => None,
     };
 
@@ -1073,5 +1199,42 @@ mod tests {
 
         state.mark_allow_exit();
         assert_eq!(state.resolve_close_intent(), CloseIntent::AllowExit);
+    }
+
+    #[test]
+    fn opens_txt_document_and_switches_sections_with_saved_progress() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("txt-state.json");
+        let docs_dir = temp.path().join("books");
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        let txt_path = docs_dir.join("story.txt");
+        let filler = "这是用于填充分节阈值的正文段落文字。\n".repeat(4500);
+        let full_txt = format!("第一章 开始\n{filler}\n第二章 转折\n{filler}\n第三章 尾声\n最终结局段落。\n");
+        fs::write(&txt_path, full_txt.as_bytes()).unwrap();
+
+        let state = AppState::new(state_file.clone());
+        let opened = open_workspace_internal(&txt_path, None, &state).expect("open txt");
+        let doc0 = opened.document.as_ref().expect("doc0 present");
+        assert_eq!(doc0.toc.len(), 3);
+        let sec0 = doc0.section.as_ref().expect("section info present");
+        assert_eq!(sec0.index, 0);
+        assert_eq!(sec0.total, 3);
+
+        let stamp = state.register_request(None, None);
+        let switched = read_document_section_with_stamp(
+            &txt_path.to_string_lossy(),
+            2,
+            stamp,
+            &state,
+        )
+        .expect("switch to section 2");
+        assert_eq!(switched.document.section.as_ref().unwrap().index, 2);
+        assert!(switched.document.html.contains("最终结局段落。"));
+
+        // Reload AppState from disk and verify re-opening restores section 2 automatically
+        let reloaded = AppState::new(state_file);
+        let restored = open_workspace_internal(&txt_path, None, &reloaded).expect("reopen txt");
+        assert_eq!(restored.document.unwrap().section.unwrap().index, 2);
     }
 }

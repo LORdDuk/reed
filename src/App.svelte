@@ -11,6 +11,7 @@
     openWorkspaceTarget,
     pickMarkdownFile,
     pickMarkdownFolder,
+    readDocumentSection,
     readMarkdownFile,
     saveReadingPosition,
     setCloseBehavior,
@@ -40,6 +41,7 @@
     RecentEntry,
     RenderedDocument,
     ThemeMode,
+    TocItem,
     WorkspaceSnapshot,
   } from './lib/types';
 
@@ -643,8 +645,47 @@
     }
   }
 
-  function handleJumpHeading(id: string) {
-    markdownView?.jumpToHeading(id);
+  async function handleSelectSection(sectionIndex: number, targetHeadingId?: string | null) {
+    if (loading || !activeDocument?.path) return;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    clearFragmentJumpTimer();
+    const docPath = activeDocument.path;
+    const seq = ++requestSeq;
+    busyLabel = '正在加载章节...';
+    void flushCurrentPosition();
+    try {
+      const res = await readDocumentSection(docPath, sectionIndex, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (targetHeadingId) {
+        fragmentJumpTimer = setTimeout(() => {
+          fragmentJumpTimer = null;
+          if (seq === requestSeq) {
+            markdownView?.jumpToHeading(targetHeadingId);
+          }
+        }, 80);
+      }
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  function handleJumpHeading(item: TocItem) {
+    if (
+      item.sectionIndex != null &&
+      activeDocument?.section &&
+      item.sectionIndex !== activeDocument.section.index
+    ) {
+      void handleSelectSection(item.sectionIndex, item.id);
+    } else {
+      markdownView?.jumpToHeading(item.id);
+    }
     if (tocOverlayMode) {
       showToc = false;
     }
@@ -794,12 +835,14 @@
             onOpenFile={handleOpenFile}
             onOpenFolder={handleOpenFolder}
             onOpenRelativeFile={handleOpenRelativeFile}
+            onSelectSection={(idx) => void handleSelectSection(idx)}
           />
 
           {#if showToc && activeDocument}
             <TocSidebar
               toc={activeDocument.toc}
               {activeHeadingId}
+              activeSectionIndex={activeDocument.section?.index ?? null}
               overlay={tocOverlayMode}
               onClose={() => (showToc = false)}
               onJump={handleJumpHeading}

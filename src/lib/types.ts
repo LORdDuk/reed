@@ -1,6 +1,7 @@
 export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
 export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
+export type DocumentFormat = 'markdown' | 'plain-text';
 export type RawHtmlPolicy = 'omit' | 'allow-raw';
 
 export interface ReaderPreferences {
@@ -21,6 +22,15 @@ export interface TocItem {
   level: number;
   title: string;
   line: number;
+  sectionIndex?: number | null;
+}
+
+export interface DocumentSectionInfo {
+  index: number;
+  total: number;
+  title: string;
+  hasPrev: boolean;
+  hasNext: boolean;
 }
 
 export interface DocumentStats {
@@ -33,16 +43,20 @@ export interface RenderedDocument {
   path: string | null;
   fileName: string | null;
   title: string;
+  format: DocumentFormat;
+  encoding?: string | null;
   dialect: DialectInfo;
   html: string;
   toc: TocItem[];
   stats: DocumentStats;
+  section?: DocumentSectionInfo | null;
 }
 
 export interface WorkspaceNode {
   name: string;
   path: string;
   isDir: boolean;
+  format?: DocumentFormat;
   children: WorkspaceNode[];
 }
 
@@ -69,6 +83,7 @@ export interface ReadingPosition {
   scrollTop: number;
   scrollRatio: number;
   activeHeadingId: string | null;
+  sectionIndex?: number | null;
   updatedAt: number;
 }
 

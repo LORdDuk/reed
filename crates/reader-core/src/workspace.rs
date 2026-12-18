@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialect::MarkdownDialect;
 use crate::error::CoreError;
+use crate::format::{is_supported_document_file, DocumentFormat};
 use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
+use crate::plaintext::{parse_plain_text_bytes, MAX_TXT_BYTES};
 
 pub const MAX_SCAN_DEPTH: usize = 12;
 pub const MAX_SCAN_FILES: usize = 5_000;
@@ -33,7 +35,6 @@ impl Default for ScanLimits {
     }
 }
 
-const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd"];
 const IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist"];
 
 /// Whether the user opened a single Markdown file or a folder workspace.
@@ -44,13 +45,15 @@ pub enum WorkspaceKind {
     Folder,
 }
 
-/// Tree node representing a folder or Markdown file inside the workspace sidebar.
+/// Tree node representing a folder or supported document file inside the workspace sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceNode {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<DocumentFormat>,
     pub children: Vec<WorkspaceNode>,
 }
 
@@ -111,11 +114,15 @@ impl WorkspaceScope {
         }
     }
 
-    pub fn allows_markdown(&self, canonical_path: &Path) -> bool {
+    pub fn allows_document(&self, canonical_path: &Path) -> bool {
         match self {
             Self::SingleFile { file, .. } => paths_equal(canonical_path, file),
             Self::Folder { root } => path_is_within(canonical_path, root),
         }
+    }
+
+    pub fn allows_markdown(&self, canonical_path: &Path) -> bool {
+        self.allows_document(canonical_path)
     }
 
     pub fn allows_asset(&self, canonical_path: &Path) -> bool {
@@ -157,18 +164,6 @@ pub fn normalize_display_path(path: &Path) -> String {
 pub fn canonical_display_path(path: &Path) -> PathBuf {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     PathBuf::from(normalize_display_path(&canonical))
-}
-
-/// Return true if `path` has a supported Markdown extension.
-pub fn is_markdown_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| {
-            MARKDOWN_EXTENSIONS
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
-        .unwrap_or(false)
 }
 
 /// Return the strict MIME type for supported local image extensions.
@@ -223,16 +218,17 @@ pub fn open_target_with_limits(
         .unwrap_or_else(|| root_path.clone());
 
     if resolved.is_file() {
-        if !is_markdown_file(&resolved) {
+        let Some(format) = DocumentFormat::from_path(&resolved) else {
             return Err(CoreError::InvalidPath(format!(
-                "Unsupported file type (expected .md / .markdown / .mdown / .mkd): {root_path}"
+                "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt): {root_path}"
             )));
-        }
+        };
 
         let node = WorkspaceNode {
             name: display_name.clone(),
             path: root_path.clone(),
             is_dir: false,
+            format: Some(format),
             children: Vec::new(),
         };
 
@@ -275,21 +271,41 @@ pub fn open_target_with_limits(
     })
 }
 
-/// Read a UTF-8 Markdown file constrained to `scope` and `MAX_DOCUMENT_BYTES`.
+/// Read a supported document file constrained to `scope` and default format byte limits.
 pub fn read_document_in_scope(
     path: &Path,
     scope: &WorkspaceScope,
     dialect: &MarkdownDialect,
 ) -> Result<RenderedDocument, CoreError> {
-    read_document_in_scope_with_limit(path, scope, dialect, MAX_DOCUMENT_BYTES)
+    read_document_in_scope_at_section(path, None, scope, dialect)
 }
 
-/// Read a UTF-8 Markdown file constrained to `scope` and an explicit byte limit.
+/// Read a supported document file at an optional section index constrained to `scope`.
+pub fn read_document_in_scope_at_section(
+    path: &Path,
+    section_index: Option<usize>,
+    scope: &WorkspaceScope,
+    dialect: &MarkdownDialect,
+) -> Result<RenderedDocument, CoreError> {
+    read_document_in_scope_internal(path, section_index, scope, dialect, None)
+}
+
+/// Read a supported document file constrained to `scope` and an explicit byte limit.
 pub fn read_document_in_scope_with_limit(
     path: &Path,
     scope: &WorkspaceScope,
     dialect: &MarkdownDialect,
     max_bytes: u64,
+) -> Result<RenderedDocument, CoreError> {
+    read_document_in_scope_internal(path, None, scope, dialect, Some(max_bytes))
+}
+
+fn read_document_in_scope_internal(
+    path: &Path,
+    section_index: Option<usize>,
+    scope: &WorkspaceScope,
+    dialect: &MarkdownDialect,
+    explicit_max_bytes: Option<u64>,
 ) -> Result<RenderedDocument, CoreError> {
     if !path.exists() {
         return Err(CoreError::NotFound(normalize_display_path(path)));
@@ -303,31 +319,42 @@ pub fn read_document_in_scope_with_limit(
         return Err(CoreError::InvalidPath(normalize_display_path(&resolved)));
     }
 
-    if !is_markdown_file(&resolved) {
+    let Some(format) = DocumentFormat::from_path(&resolved) else {
         return Err(CoreError::InvalidPath(format!(
-            "Unsupported file type (expected .md / .markdown / .mdown / .mkd): {}",
+            "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt): {}",
             normalize_display_path(&resolved)
         )));
-    }
+    };
 
-    if !scope.allows_markdown(&resolved) {
+    if !scope.allows_document(&resolved) {
         return Err(CoreError::OutOfScope(normalize_display_path(&resolved)));
     }
 
+    let limit_bytes = explicit_max_bytes.unwrap_or(match format {
+        DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
+        DocumentFormat::PlainText => MAX_TXT_BYTES,
+    });
+
     let size_bytes = fs::metadata(&resolved)?.len();
-    if size_bytes > max_bytes {
+    if size_bytes > limit_bytes {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(&resolved),
             size_bytes,
-            limit_bytes: max_bytes,
+            limit_bytes,
         });
     }
 
     let bytes = fs::read(&resolved)?;
-    let content = String::from_utf8(bytes)
-        .map_err(|_| CoreError::NotUtf8(normalize_display_path(&resolved)))?;
-
-    parse_markdown_with_scope(&content, Some(&resolved), Some(scope.asset_root()), dialect)
+    match format {
+        DocumentFormat::Markdown => {
+            let content = String::from_utf8(bytes)
+                .map_err(|_| CoreError::NotUtf8(normalize_display_path(&resolved)))?;
+            parse_markdown_with_scope(&content, Some(&resolved), Some(scope.asset_root()), dialect)
+        }
+        DocumentFormat::PlainText => {
+            Ok(parse_plain_text_bytes(&bytes, Some(&resolved), section_index))
+        }
+    }
 }
 
 /// Read a standalone UTF-8 Markdown file (enforcing extension check, size limit, and self-scope).
@@ -444,9 +471,9 @@ pub fn inspect_relative_markdown(
     if !resolved.is_file() {
         return Err(CoreError::InvalidPath(normalize_display_path(&resolved)));
     }
-    if !is_markdown_file(&resolved) {
+    if !is_supported_document_file(&resolved) {
         return Err(CoreError::InvalidPath(format!(
-            "Target is not a supported Markdown file: {}",
+            "Target is not a supported document file: {}",
             normalize_display_path(&resolved)
         )));
     }
@@ -856,7 +883,7 @@ fn scan_directory_with_limits(
                     is_dir: true,
                 });
             }
-        } else if file_type.is_file() && is_markdown_file(&entry_path) {
+        } else if file_type.is_file() && is_supported_document_file(&entry_path) {
             candidates.push(CandidateEntry {
                 name,
                 path: entry_path,
@@ -896,6 +923,7 @@ fn scan_directory_with_limits(
                     name: candidate.name,
                     path: normalize_display_path(&candidate.path),
                     is_dir: true,
+                    format: None,
                     children,
                 });
             }
@@ -906,6 +934,7 @@ fn scan_directory_with_limits(
                 name: candidate.name,
                 path: normalize_display_path(&candidate.path),
                 is_dir: false,
+                format: DocumentFormat::from_path(&candidate.path),
                 children: Vec::new(),
             });
         }
@@ -943,7 +972,7 @@ fn has_unscanned_content(
         if file_type.is_dir() && !should_ignore_dir(&name) {
             return Ok(true);
         }
-        if file_type.is_file() && is_markdown_file(&entry_path) {
+        if file_type.is_file() && is_supported_document_file(&entry_path) {
             return Ok(true);
         }
     }
@@ -1000,7 +1029,7 @@ mod tests {
         fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         fs::write(root.join("node_modules/pkg/ignored.md"), "# Ignored").unwrap();
         fs::create_dir_all(root.join("empty_dir")).unwrap();
-        fs::write(root.join("empty_dir/notes.txt"), "plain text").unwrap();
+        fs::write(root.join("empty_dir/notes.bin"), "binary blob").unwrap();
 
         fs::create_dir_all(root.join("guides")).unwrap();
         fs::write(root.join("guides/02-second.markdown"), "# Second").unwrap();
@@ -1064,7 +1093,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let root = temp.path();
         for i in 1..=10 {
-            fs::write(root.join(format!("blob-{i}.txt")), "non-md").unwrap();
+            fs::write(root.join(format!("blob-{i}.bin")), "non-doc").unwrap();
         }
         fs::write(root.join("z-last.md"), "# Last").unwrap();
 
@@ -1090,12 +1119,12 @@ mod tests {
 
         let base_md = workspace_dir.join("sub/index.md");
         let target_md = workspace_dir.join("guide.md");
-        let txt_file = workspace_dir.join("notes.txt");
+        let bin_file = workspace_dir.join("notes.bin");
         let outside_md = sibling_dir.join("secret.md");
 
         fs::write(&base_md, "# Index").unwrap();
         fs::write(&target_md, "# Guide").unwrap();
-        fs::write(&txt_file, "secret text").unwrap();
+        fs::write(&bin_file, "binary").unwrap();
         fs::write(&outside_md, "# Secret").unwrap();
 
         let scope = WorkspaceScope::Folder {
@@ -1113,10 +1142,10 @@ mod tests {
             .expect_err("must block out-of-scope escape");
         assert!(matches!(err, CoreError::OutOfScope(_)));
 
-        // Non-markdown files cannot be opened via read_document_in_scope or relative link
-        let txt_err = read_document_in_scope(&txt_file, &scope, &MarkdownDialect::default())
-            .expect_err("must reject non-markdown");
-        assert!(matches!(txt_err, CoreError::InvalidPath(_)));
+        // Unsupported files cannot be opened via read_document_in_scope or relative link
+        let bin_err = read_document_in_scope(&bin_file, &scope, &MarkdownDialect::default())
+            .expect_err("must reject unsupported file");
+        assert!(matches!(bin_err, CoreError::InvalidPath(_)));
 
         // Size limit rejects oversized files before loading full content
         let size_err = read_document_in_scope_with_limit(
@@ -1186,12 +1215,12 @@ mod tests {
 
         let guide = dir_a.join("guide.md");
         let chapter = dir_a.join("sub/chapter.md");
-        let notes_txt = dir_a.join("notes.txt");
+        let notes_bin = dir_a.join("notes.bin");
         let other = dir_b.join("doc.md");
 
         fs::write(&guide, "# Guide").unwrap();
         fs::write(&chapter, "# Chapter").unwrap();
-        fs::write(&notes_txt, "plain").unwrap();
+        fs::write(&notes_bin, "binary").unwrap();
         fs::write(&other, "# Other").unwrap();
 
         let single_scope = WorkspaceScope::from_single_file(&guide).expect("single scope");
@@ -1222,8 +1251,36 @@ mod tests {
             }
         );
 
-        let txt_err = inspect_relative_markdown(&guide, "notes.txt", &single_scope)
-            .expect_err("non-markdown must still be hard rejected");
-        assert!(matches!(txt_err, CoreError::InvalidPath(_)));
+        let bin_err = inspect_relative_markdown(&guide, "notes.bin", &single_scope)
+            .expect_err("unsupported extension must still be hard rejected");
+        assert!(matches!(bin_err, CoreError::InvalidPath(_)));
+    }
+
+    #[test]
+    fn scans_and_reads_txt_documents_with_gbk_encoding_in_scope() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+
+        let (gbk_bytes, _, _) =
+            encoding_rs::GB18030.encode("第一卷 墨香\r\n第一章 青苇\r\n　　清晨读一本旧书。\r\n");
+        let txt_path = root.join("novel.txt");
+        fs::write(&txt_path, &gbk_bytes).unwrap();
+
+        let snapshot = open_target(root).expect("scan txt folder");
+        assert_eq!(snapshot.file_count, 1);
+        assert_eq!(snapshot.tree[0].format, Some(DocumentFormat::PlainText));
+
+        let scope = WorkspaceScope::from_snapshot(&snapshot).expect("scope");
+        let doc = read_document_in_scope_at_section(
+            &txt_path,
+            None,
+            &scope,
+            &MarkdownDialect::default(),
+        )
+        .expect("read gbk txt");
+        assert_eq!(doc.format, DocumentFormat::PlainText);
+        assert_eq!(doc.encoding.as_deref(), Some("GB18030"));
+        assert!(doc.html.contains("清晨读一本旧书。"));
+        assert_eq!(doc.toc.len(), 2);
     }
 }

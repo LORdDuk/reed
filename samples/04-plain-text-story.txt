@@ -1,0 +1,19 @@
+第一卷 初见
+
+序
+　　这是 留白 · Reed 内置的纯文本（TXT）阅读示例文档，用于演示自动编码识别、中文与英文章节大纲抽取，以及贴合纸感排版的多格式阅读体验。
+
+第一章 纸与留白
+　　许多人读长篇小说或技术笔记时，手头保存的往往是纯文本 `.txt` 文件。以往在桌面端打开 TXT，要么是记事本里密密麻麻没有段落呼吸的纯文字，要么是旧软件识别不了 GBK / GB18030 编码，直接铺出满屏乱码。
+　　在 留白 · Reed 中，所有本地 TXT 文件都会经过纯 Rust 文本解码引擎：先识别 UTF-8 / UTF-16 BOM，再检测无 BOM 的 UTF-8 与常见中文编码（自动升级 GBK 到超集 GB18030），并统一换行符与段落缩进。
+
+第二章 编码与章节识别
+　　当你打开一篇结构清晰的小说或长文时，右侧的「目录大纲」会自动识别中英文常见章节标记，包括「第一卷」「第一章」「第十二回」「Chapter 3」「序言」「后记」等形式。
+　　同时，引擎会过滤正文里带有句末标点的长句子（例如对话中提到的“第一章说过的话。”），避免把普通剧情误识别成目录标题。
+
+Chapter 3 Calm Reading
+　　For ultra-long plain text books exceeding 256 KiB, Reed automatically paginates the document by detected chapters or paragraph boundaries while keeping the complete cross-section Table of Contents available at any time.
+　　Switching chapters or scrolling inside any section persists both your active section index and exact scroll offset, so reopening the book picks up right where you left off.
+
+后记
+　　接下来，留白 · Reed 还将沿着多格式阅读器路线继续接入 EPUB 电子书与 PDF 固定版式文档。你可以在「外观与设置」中试试浅色、护眼或深色主题来感受不同的纸面阅读质感。

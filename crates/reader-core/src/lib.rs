@@ -1,14 +1,25 @@
 pub mod dialect;
 pub mod error;
 pub mod extensions;
+pub mod format;
 pub mod markdown;
+pub mod plaintext;
 pub mod state;
 pub mod workspace;
 
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use error::CoreError;
+pub use format::{
+    is_markdown_file, is_supported_document_file, is_txt_file, DocumentFormat,
+    MARKDOWN_EXTENSIONS, TXT_EXTENSIONS,
+};
 pub use markdown::{
-    parse_markdown, parse_markdown_with_scope, DocumentStats, RenderedDocument, TocItem,
+    parse_markdown, parse_markdown_with_scope, DocumentSectionInfo, DocumentStats,
+    RenderedDocument, TocItem,
+};
+pub use plaintext::{
+    decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,
+    TXT_SECTION_THRESHOLD_BYTES,
 };
 pub use state::{
     CloseBehavior, PersistedState, ReaderPreferences, ReadingPosition, RecentEntry, StateStore,
@@ -16,12 +27,12 @@ pub use state::{
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, contains_file, image_mime_for_path,
-    inspect_relative_markdown, is_markdown_file, normalize_display_path, open_target,
-    open_target_with_limit, open_target_with_limits, path_is_within, paths_equal,
-    percent_decode_str, percent_encode_path_segments, read_document, read_document_in_scope,
-    read_document_in_scope_with_limit, read_scoped_asset, read_scoped_asset_with_limit,
-    resolve_relative_markdown, rewrite_relative_image, ImageRewrite, RelativeMarkdownResolution,
-    ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
-    ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
-    MAX_SCAN_FILES,
+    inspect_relative_markdown, normalize_display_path, open_target, open_target_with_limit,
+    open_target_with_limits, path_is_within, paths_equal, percent_decode_str,
+    percent_encode_path_segments, read_document, read_document_in_scope,
+    read_document_in_scope_at_section, read_document_in_scope_with_limit, read_scoped_asset,
+    read_scoped_asset_with_limit, resolve_relative_markdown, rewrite_relative_image, ImageRewrite,
+    RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode,
+    WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
 };

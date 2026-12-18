@@ -3,6 +3,7 @@
   import OpenMenu from './OpenMenu.svelte';
   import type {
     CloseBehavior,
+    RawHtmlPolicy,
     ReaderPreferences,
     RecentEntry,
     ThemeMode,
@@ -27,6 +28,7 @@
     theme: ThemeMode;
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
+    rawHtmlPolicy: RawHtmlPolicy;
     trayAvailable: boolean;
     dialogPending?: boolean;
     disabled?: boolean;
@@ -40,6 +42,7 @@
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
+    onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
   }
 
   let {
@@ -50,6 +53,7 @@
     theme,
     preferences,
     closeBehavior,
+    rawHtmlPolicy,
     trayAvailable,
     dialogPending = false,
     disabled = false,
@@ -63,6 +67,7 @@
     onChangeTheme,
     onChangePreferences,
     onChangeCloseBehavior,
+    onChangeRawHtmlPolicy,
   }: Props = $props();
 
   function loadInitialCollapsed(): Record<string, boolean> {
@@ -404,12 +409,14 @@
         {theme}
         {preferences}
         {closeBehavior}
+        {rawHtmlPolicy}
         {trayAvailable}
         placement="top-start"
         {disabled}
         {onChangeTheme}
         {onChangePreferences}
         {onChangeCloseBehavior}
+        {onChangeRawHtmlPolicy}
       />
     {/if}
   </div>

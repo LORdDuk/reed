@@ -10,8 +10,21 @@ use crate::state::{AppState, CloseIntent};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             tray::show_and_focus_main_window(app);
+            if let Some(target) =
+                state::extract_launch_target(&args, Some(std::path::Path::new(&cwd)))
+            {
+                if let Some(app_state) = app.try_state::<AppState>() {
+                    app_state.set_pending_launch_target(target.clone());
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.emit(
+                        "reed://open-external-target",
+                        reader_core::normalize_display_path(&target),
+                    );
+                }
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .register_uri_scheme_protocol(reader_core::ASSET_PROTOCOL_SCHEME, |ctx, request| {
@@ -55,7 +68,12 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("reed"));
             let state_file = data_dir.join("reader-state.json");
-            app.manage(AppState::new(state_file));
+            let app_state = AppState::new(state_file);
+            let launch_args: Vec<String> = std::env::args().collect();
+            if let Some(target) = state::extract_launch_target(&launch_args, None) {
+                app_state.set_pending_launch_target(target);
+            }
+            app.manage(app_state);
 
             match tray::setup_tray(app) {
                 Ok(()) => app.state::<AppState>().set_tray_available(true),
@@ -108,6 +126,8 @@ pub fn run() {
             commands::set_theme,
             commands::set_reader_preferences,
             commands::set_close_behavior,
+            commands::set_raw_html_policy,
+            commands::open_external_url,
             commands::hide_to_tray,
             commands::finalize_exit,
             commands::cancel_graceful_exit,

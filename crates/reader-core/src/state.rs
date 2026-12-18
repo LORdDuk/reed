@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::dialect::RawHtmlPolicy;
 use crate::error::CoreError;
 use crate::workspace::{
     canonical_display_path, normalize_display_path, path_compare_key, WorkspaceKind,
@@ -118,6 +119,8 @@ pub struct PersistedState {
     pub preferences: ReaderPreferences,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
+    #[serde(default)]
+    pub raw_html_policy: RawHtmlPolicy,
     pub last_target: Option<WorkspaceTarget>,
     pub last_active_file: Option<String>,
     pub recent_files: Vec<RecentEntry>,
@@ -131,6 +134,7 @@ impl Default for PersistedState {
             theme: ThemeMode::System,
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
+            raw_html_policy: RawHtmlPolicy::Omit,
             last_target: None,
             last_active_file: None,
             recent_files: Vec::new(),
@@ -150,6 +154,10 @@ impl PersistedState {
 
     pub fn set_close_behavior(&mut self, behavior: CloseBehavior) {
         self.close_behavior = behavior;
+    }
+
+    pub fn set_raw_html_policy(&mut self, policy: RawHtmlPolicy) {
+        self.raw_html_policy = policy;
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -329,6 +337,10 @@ impl StateStore {
         self.state.set_close_behavior(behavior);
     }
 
+    pub fn set_raw_html_policy(&mut self, policy: RawHtmlPolicy) {
+        self.state.set_raw_html_policy(policy);
+    }
+
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
         self.state.record_open_target(target);
     }
@@ -481,6 +493,7 @@ mod tests {
         assert_eq!(store.state().theme, ThemeMode::Dark);
         assert_eq!(store.state().preferences, ReaderPreferences::default());
         assert_eq!(store.state().close_behavior, CloseBehavior::Ask);
+        assert_eq!(store.state().raw_html_policy, RawHtmlPolicy::Omit);
     }
 
     #[test]
@@ -546,6 +559,7 @@ mod tests {
             theme: ThemeMode::Sepia,
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
+            raw_html_policy: RawHtmlPolicy::Omit,
             last_target: Some(WorkspaceTarget {
                 kind: WorkspaceKind::Folder,
                 path: r"\\?\C:\Docs\".to_string(),
@@ -634,6 +648,7 @@ mod tests {
             theme: ThemeMode::System,
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
+            raw_html_policy: RawHtmlPolicy::Omit,
             last_target: None,
             last_active_file: None,
             recent_files: vec![
@@ -688,5 +703,20 @@ mod tests {
             .expect("save exit");
         let reloaded2 = StateStore::load(state_path);
         assert_eq!(reloaded2.state().close_behavior, CloseBehavior::Exit);
+    }
+
+    #[test]
+    fn persists_and_reloads_raw_html_policy() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("raw-html-policy.json");
+
+        let mut store = StateStore::load(state_path.clone());
+        assert_eq!(store.state().raw_html_policy, RawHtmlPolicy::Omit);
+
+        store
+            .update_and_save(|s| s.set_raw_html_policy(RawHtmlPolicy::Sanitized))
+            .expect("save sanitized");
+        let reloaded = StateStore::load(state_path);
+        assert_eq!(reloaded.state().raw_html_policy, RawHtmlPolicy::Sanitized);
     }
 }

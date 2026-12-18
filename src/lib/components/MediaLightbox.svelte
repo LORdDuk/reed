@@ -1,0 +1,260 @@
+<script lang="ts">
+  import { tick } from 'svelte';
+  import type { LightboxMedia } from '../types';
+
+  interface Props {
+    media: LightboxMedia | null;
+    onClose: () => void;
+  }
+
+  let { media, onClose }: Props = $props();
+
+  let zoom = $state(1);
+  let closeBtnEl = $state<HTMLButtonElement | null>(null);
+  let previouslyFocused: HTMLElement | null = null;
+
+  function clampZoom(next: number): number {
+    return Math.min(3, Math.max(0.5, Math.round(next * 100) / 100));
+  }
+
+  $effect(() => {
+    if (!media) return;
+
+    zoom = 1;
+    previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    void tick().then(() => {
+      closeBtnEl?.focus();
+    });
+
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && (event.key === '=' || event.key === '+')) {
+        event.preventDefault();
+        zoom = clampZoom(zoom * 1.15);
+      } else if ((event.ctrlKey || event.metaKey) && event.key === '-') {
+        event.preventDefault();
+        zoom = clampZoom(zoom / 1.15);
+      } else if ((event.ctrlKey || event.metaKey) && event.key === '0') {
+        event.preventDefault();
+        zoom = 1;
+      }
+    };
+
+    window.addEventListener('keydown', handleCaptureKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+      previouslyFocused = null;
+    };
+  });
+</script>
+
+{#if media}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="lightbox-backdrop" onclick={onClose}>
+    <div
+      class="lightbox-shell"
+      role="dialog"
+      tabindex="-1"
+      aria-modal="true"
+      aria-label={media.kind === 'image' ? media.alt : media.title}
+      onclick={(event) => event.stopPropagation()}
+    >
+      <div class="lightbox-toolbar">
+        <span class="lightbox-title">
+          {media.kind === 'image' ? media.alt || '图片预览' : media.title}
+        </span>
+
+        <div class="lightbox-actions">
+          <button
+            type="button"
+            class="lb-btn"
+            onclick={() => (zoom = clampZoom(zoom / 1.15))}
+            disabled={zoom <= 0.5}
+            aria-label="缩小"
+            title="缩小"
+          >
+            −
+          </button>
+          <span class="lb-zoom">{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            class="lb-btn"
+            onclick={() => (zoom = clampZoom(zoom * 1.15))}
+            disabled={zoom >= 3}
+            aria-label="放大"
+            title="放大"
+          >
+            +
+          </button>
+          <button type="button" class="lb-btn text" onclick={() => (zoom = 1)} title="适应窗口">
+            适应窗口
+          </button>
+          <button
+            type="button"
+            class="lb-btn close"
+            bind:this={closeBtnEl}
+            onclick={onClose}
+            aria-label="关闭预览 (Esc)"
+            title="关闭 (Esc)"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      <div class="lightbox-stage">
+        {#if media.kind === 'image'}
+          <img
+            class="lightbox-img"
+            src={media.src}
+            alt={media.alt}
+            style={`transform: scale(${zoom});`}
+          />
+        {:else}
+          <div class="lightbox-svg" style={`transform: scale(${zoom});`}>
+            {@html media.svgHtml}
+          </div>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 130;
+    background: rgba(14, 16, 20, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .lightbox-shell {
+    width: min(92vw, 1080px);
+    height: min(88vh, 820px);
+    border-radius: 12px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .lightbox-toolbar {
+    height: 42px;
+    padding: 0 12px 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    flex-shrink: 0;
+  }
+
+  .lightbox-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lightbox-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .lb-btn {
+    height: 26px;
+    min-width: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-paper);
+    color: var(--text-secondary);
+    font-size: 13px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .lb-btn.text {
+    font-size: 12px;
+  }
+
+  .lb-btn.close {
+    font-size: 16px;
+    margin-left: 4px;
+  }
+
+  .lb-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .lb-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .lb-zoom {
+    min-width: 44px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lightbox-stage {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: color-mix(in srgb, var(--bg-app) 35%, var(--bg-paper));
+  }
+
+  .lightbox-img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    transform-origin: center center;
+    transition: transform 0.14s ease;
+    border-radius: var(--radius-sm);
+  }
+
+  .lightbox-svg {
+    max-width: 100%;
+    transform-origin: center center;
+    transition: transform 0.14s ease;
+  }
+
+  .lightbox-svg :global(svg) {
+    max-width: 100%;
+    height: auto;
+    display: block;
+  }
+</style>

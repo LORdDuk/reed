@@ -2,7 +2,11 @@ export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
 export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
 export type DocumentFormat = 'markdown' | 'plain-text' | 'epub' | 'pdf';
-export type RawHtmlPolicy = 'omit' | 'allow-raw';
+export type RawHtmlPolicy = 'omit' | 'sanitized';
+
+export type LightboxMedia =
+  | { kind: 'image'; src: string; alt: string }
+  | { kind: 'svg'; svgHtml: string; title: string };
 
 export interface ReaderPreferences {
   fontSize: number;
@@ -95,6 +99,7 @@ export interface BootstrapPayload {
   theme: ThemeMode;
   preferences: ReaderPreferences;
   closeBehavior: CloseBehavior;
+  rawHtmlPolicy: RawHtmlPolicy;
   trayAvailable: boolean;
   recentFiles: RecentEntry[];
   workspace: WorkspaceSnapshot | null;

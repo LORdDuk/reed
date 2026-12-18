@@ -6,6 +6,7 @@ import type {
   CloseBehavior,
   ConfirmRelativeResponse,
   OpenTargetResponse,
+  RawHtmlPolicy,
   ReadFileResponse,
   ReaderPreferences,
   ReadingPosition,
@@ -173,4 +174,12 @@ export function cancelGracefulExit(): Promise<void> {
 
 export function showMainWindow(): Promise<void> {
   return invoke<void>('show_main_window');
+}
+
+export function setRawHtmlPolicy(policy: RawHtmlPolicy): Promise<RawHtmlPolicy> {
+  return invoke<RawHtmlPolicy>('set_raw_html_policy', { policy });
+}
+
+export function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>('open_external_url', { url });
 }

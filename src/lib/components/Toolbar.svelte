@@ -1,7 +1,7 @@
 <script lang="ts">
   import AppearancePopover from './AppearancePopover.svelte';
   import OpenMenu from './OpenMenu.svelte';
-  import type { CloseBehavior, ReaderPreferences, ThemeMode } from '../types';
+  import type { CloseBehavior, RawHtmlPolicy, ReaderPreferences, ThemeMode } from '../types';
 
   interface Props {
     title: string;
@@ -10,6 +10,7 @@
     theme: ThemeMode;
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
+    rawHtmlPolicy: RawHtmlPolicy;
     trayAvailable: boolean;
     showFiles: boolean;
     showToc: boolean;
@@ -29,6 +30,7 @@
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
+    onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
     onMinimize: () => void;
     onToggleMaximize: () => void;
     onCloseWindow: () => void;
@@ -41,6 +43,7 @@
     theme,
     preferences,
     closeBehavior,
+    rawHtmlPolicy,
     trayAvailable,
     showFiles,
     showToc,
@@ -60,6 +63,7 @@
     onChangeTheme,
     onChangePreferences,
     onChangeCloseBehavior,
+    onChangeRawHtmlPolicy,
     onMinimize,
     onToggleMaximize,
     onCloseWindow,
@@ -223,12 +227,14 @@
             {theme}
             {preferences}
             {closeBehavior}
+            {rawHtmlPolicy}
             {trayAvailable}
             placement="bottom-end"
             {disabled}
             {onChangeTheme}
             {onChangePreferences}
             {onChangeCloseBehavior}
+            {onChangeRawHtmlPolicy}
           />
         {/if}
       </div>

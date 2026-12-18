@@ -1,28 +1,32 @@
 <script lang="ts">
-  import type { CloseBehavior, ReaderPreferences, ThemeMode } from '../types';
+  import type { CloseBehavior, RawHtmlPolicy, ReaderPreferences, ThemeMode } from '../types';
 
   interface Props {
     theme: ThemeMode;
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
+    rawHtmlPolicy: RawHtmlPolicy;
     trayAvailable: boolean;
     placement?: 'bottom-end' | 'top-start';
     disabled?: boolean;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
+    onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
   }
 
   let {
     theme,
     preferences,
     closeBehavior,
+    rawHtmlPolicy,
     trayAvailable,
     placement = 'bottom-end',
     disabled = false,
     onChangeTheme,
     onChangePreferences,
     onChangeCloseBehavior,
+    onChangeRawHtmlPolicy,
   }: Props = $props();
 
   const themeOptions: { value: ThemeMode; label: string; swatchClass: string }[] = [
@@ -190,6 +194,32 @@
         onclick={() => onChangeCloseBehavior('exit')}
       >
         退出
+      </button>
+    </div>
+  </div>
+
+  <div class="pop-row">
+    <span class="pop-label" title="是否保留 Markdown 中的安全 HTML 标签（脚本与事件会被过滤）">
+      内嵌 HTML
+    </span>
+    <div class="pop-html-segments">
+      <button
+        type="button"
+        class:selected={rawHtmlPolicy === 'omit'}
+        {disabled}
+        title="默认关闭：忽略 Markdown 内的原始 HTML"
+        onclick={() => onChangeRawHtmlPolicy('omit')}
+      >
+        关闭
+      </button>
+      <button
+        type="button"
+        class:selected={rawHtmlPolicy === 'sanitized'}
+        {disabled}
+        title="启用 HTML5 白名单清洗后安全渲染（details、kbd、mark 等），禁用脚本与危险标签"
+        onclick={() => onChangeRawHtmlPolicy('sanitized')}
+      >
+        安全渲染
       </button>
     </div>
   </div>
@@ -378,7 +408,15 @@
     min-width: 148px;
   }
 
-  .pop-close-segments button {
+  .pop-html-segments {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    min-width: 148px;
+  }
+
+  .pop-close-segments button,
+  .pop-html-segments button {
     height: 26px;
     padding: 0 6px;
     border-radius: var(--radius-sm);
@@ -392,12 +430,14 @@
     color: var(--text-secondary);
   }
 
-  .pop-close-segments button:not(:disabled):hover {
+  .pop-close-segments button:not(:disabled):hover,
+  .pop-html-segments button:not(:disabled):hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
 
-  .pop-close-segments button.selected {
+  .pop-close-segments button.selected,
+  .pop-html-segments button.selected {
     background: var(--bg-active);
     color: var(--text-accent);
     border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));

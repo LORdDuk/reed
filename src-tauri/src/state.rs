@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use reader_core::{CloseBehavior, MarkdownDialect, StateStore, WorkspaceScope, WorkspaceSnapshot};
+use reader_core::{
+    canonical_display_path, is_supported_document_file, CloseBehavior, MarkdownDialect,
+    RawHtmlPolicy, StateStore, WorkspaceScope, WorkspaceSnapshot,
+};
 use tauri::{AppHandle, Manager};
 
 /// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
@@ -57,7 +60,7 @@ pub enum CloseIntent {
 pub struct AppState {
     pub session: Mutex<SessionState>,
     pub request_tracker: Mutex<RequestTracker>,
-    pub dialect: MarkdownDialect,
+    pub pending_launch_target: Mutex<Option<PathBuf>>,
     pub tray_available: AtomicBool,
     pub allow_exit: AtomicBool,
     pub exit_in_progress: AtomicBool,
@@ -74,11 +77,38 @@ impl AppState {
                 pending_relative_link: None,
             }),
             request_tracker: Mutex::new(RequestTracker::default()),
-            dialect: MarkdownDialect::default(),
+            pending_launch_target: Mutex::new(None),
             tray_available: AtomicBool::new(false),
             allow_exit: AtomicBool::new(false),
             exit_in_progress: AtomicBool::new(false),
             exit_generation: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_pending_launch_target(&self, path: PathBuf) {
+        if let Ok(mut slot) = self.pending_launch_target.lock() {
+            *slot = Some(path);
+        }
+    }
+
+    pub fn take_pending_launch_target(&self) -> Option<PathBuf> {
+        self.pending_launch_target
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    pub fn get_raw_html_policy(&self) -> RawHtmlPolicy {
+        self.session
+            .lock()
+            .map(|guard| guard.store.state().raw_html_policy)
+            .unwrap_or_default()
+    }
+
+    pub fn current_dialect(&self) -> MarkdownDialect {
+        MarkdownDialect {
+            raw_html: self.get_raw_html_policy(),
+            ..MarkdownDialect::default()
         }
     }
 
@@ -265,4 +295,83 @@ pub fn resolve_samples_dir(app: &AppHandle) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Inspect CLI / single-instance arguments and return the first existing directory or supported document.
+pub fn extract_launch_target(args: &[String], cwd: Option<&Path>) -> Option<PathBuf> {
+    let base_dir = cwd
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+
+    for raw in args.iter().skip(1) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let candidate_raw = Path::new(trimmed);
+        let candidate = if candidate_raw.is_absolute() {
+            candidate_raw.to_path_buf()
+        } else if let Some(ref base) = base_dir {
+            base.join(candidate_raw)
+        } else {
+            candidate_raw.to_path_buf()
+        };
+
+        if candidate.exists() && (candidate.is_dir() || is_supported_document_file(&candidate)) {
+            return Some(canonical_display_path(&candidate));
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn extract_launch_target_resolves_docs_and_folders_and_skips_flags() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("readme.md");
+        let pdf = docs.join("paper.pdf");
+        let exe = docs.join("helper.exe");
+        fs::write(&note, "# Hello").unwrap();
+        fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+
+        let args_with_flag = vec![
+            "reed.exe".to_string(),
+            "--minimized".to_string(),
+            note.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            extract_launch_target(&args_with_flag, None),
+            Some(canonical_display_path(&note))
+        );
+
+        let args_rel_pdf = vec!["reed.exe".to_string(), "paper.pdf".to_string()];
+        assert_eq!(
+            extract_launch_target(&args_rel_pdf, Some(&docs)),
+            Some(canonical_display_path(&pdf))
+        );
+
+        let args_folder = vec!["reed.exe".to_string(), docs.to_string_lossy().into_owned()];
+        assert_eq!(
+            extract_launch_target(&args_folder, None),
+            Some(canonical_display_path(&docs))
+        );
+
+        let args_unsupported = vec![
+            "reed.exe".to_string(),
+            exe.to_string_lossy().into_owned(),
+            docs.join("missing.md").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(extract_launch_target(&args_unsupported, None), None);
+    }
 }

@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use reader_core::{
     canonical_display_path, contains_file, inspect_relative_markdown, normalize_display_path,
-    open_target, read_document_in_scope_at_section, CloseBehavior, ReaderPreferences,
-    ReadingPosition, RecentEntry, RelativeMarkdownResolution, RenderedDocument, ThemeMode,
-    WorkspaceKind, WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
+    open_target, read_document_in_scope_at_section, CloseBehavior, RawHtmlPolicy,
+    ReaderPreferences, ReadingPosition, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
+    ThemeMode, WorkspaceKind, WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -22,6 +22,7 @@ pub struct BootstrapPayload {
     pub theme: ThemeMode,
     pub preferences: ReaderPreferences,
     pub close_behavior: CloseBehavior,
+    pub raw_html_policy: RawHtmlPolicy,
     pub tray_available: bool,
     pub recent_files: Vec<RecentEntry>,
     pub workspace: Option<WorkspaceSnapshot>,
@@ -95,13 +96,22 @@ pub(crate) fn bootstrap_session_with_samples(
     let stamp = state.begin_new_session();
     let samples_available = samples_dir.is_some();
 
-    let (theme, preferences, close_behavior, last_target, last_active_file, recent_files) = {
+    let (
+        theme,
+        preferences,
+        close_behavior,
+        raw_html_policy,
+        last_target,
+        last_active_file,
+        recent_files,
+    ) = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         let s = session.store.state();
         (
             s.theme,
             s.preferences,
             s.close_behavior,
+            s.raw_html_policy,
             s.last_target.clone(),
             s.last_active_file.clone(),
             s.recent_files.clone(),
@@ -109,11 +119,15 @@ pub(crate) fn bootstrap_session_with_samples(
     };
     let tray_available = state.is_tray_available();
 
+    let launch_target = state
+        .take_pending_launch_target()
+        .filter(|target| target.exists());
+
     let restored_target = last_target
         .filter(|target| Path::new(&target.path).exists())
         .map(|target| Path::new(&target.path).to_path_buf());
 
-    let target_path = restored_target.or(samples_dir);
+    let target_path = launch_target.or(restored_target).or(samples_dir);
 
     let Some(path) = target_path else {
         state.clear_active_workspace_if_current(stamp);
@@ -122,6 +136,7 @@ pub(crate) fn bootstrap_session_with_samples(
             theme,
             preferences,
             close_behavior,
+            raw_html_policy,
             tray_available,
             recent_files,
             workspace: None,
@@ -137,6 +152,7 @@ pub(crate) fn bootstrap_session_with_samples(
             theme,
             preferences,
             close_behavior,
+            raw_html_policy,
             tray_available,
             recent_files: opened.recent_files,
             workspace: Some(opened.workspace),
@@ -152,6 +168,7 @@ pub(crate) fn bootstrap_session_with_samples(
                 theme,
                 preferences,
                 close_behavior,
+                raw_html_policy,
                 tray_available,
                 recent_files,
                 workspace: None,
@@ -308,6 +325,108 @@ pub(crate) fn set_close_behavior_impl(
 }
 
 #[tauri::command]
+pub fn set_raw_html_policy(
+    policy: RawHtmlPolicy,
+    state: State<'_, AppState>,
+) -> Result<RawHtmlPolicy, String> {
+    set_raw_html_policy_impl(policy, &state)
+}
+
+pub(crate) fn set_raw_html_policy_impl(
+    policy: RawHtmlPolicy,
+    state: &AppState,
+) -> Result<RawHtmlPolicy, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_raw_html_policy(policy))
+        .map_err(|err| err.to_string())?;
+    Ok(policy)
+}
+
+pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("External URL is empty or too long.".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("External URL contains invalid whitespace or control characters.".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() {
+            return Err("External HTTP(S) URL is missing a host.".to_string());
+        }
+        return Ok(trimmed);
+    }
+
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        if rest.is_empty() {
+            return Err("External mailto URL is missing an address.".to_string());
+        }
+        return Ok(trimmed);
+    }
+
+    Err("Only http://, https://, and mailto: URLs can be opened externally.".to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let valid = validate_external_url(&url)?;
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let open_op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = valid.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Both `open_op` and `target` are null-terminated UTF-16 buffers,
+        // and null pointers are passed for unused window/parameter/directory args.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                open_op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(format!(
+                "Failed to open URL in system browser (ShellExecute code {}).",
+                result as isize
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(valid)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("Failed to open URL: {err}"))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(valid)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("Failed to open URL: {err}"))
+    }
+}
+
+#[tauri::command]
 pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if !state.is_tray_available() {
         return Err("System tray is currently unavailable.".to_string());
@@ -361,11 +480,12 @@ pub(crate) fn read_markdown_file_with_stamp(
 
     let target_path = Path::new(path);
     let saved_section = saved_section_for_path(state, target_path);
+    let dialect = state.current_dialect();
     let document = read_document_in_scope_at_section(
         target_path,
         saved_section,
         &active.scope,
-        &state.dialect,
+        &dialect,
     )
     .map_err(|err| err.to_string())?;
 
@@ -392,11 +512,12 @@ pub(crate) fn read_document_section_with_stamp(
         .get_active_workspace()
         .ok_or_else(|| "No active workspace is open.".to_string())?;
 
+    let dialect = state.current_dialect();
     let document = read_document_in_scope_at_section(
         Path::new(path),
         Some(section_index),
         &active.scope,
-        &state.dialect,
+        &dialect,
     )
     .map_err(|err| err.to_string())?;
 
@@ -479,11 +600,12 @@ pub(crate) fn open_relative_markdown_with_stamp(
             } else {
                 saved_section_for_path(state, &path)
             };
+            let dialect = state.current_dialect();
             let document = read_document_in_scope_at_section(
                 &path,
                 saved_section,
                 &active.scope,
-                &state.dialect,
+                &dialect,
             )
             .map_err(|err| err.to_string())?;
             let (position, recent_files) =
@@ -610,11 +732,12 @@ pub(crate) fn open_recent_file_with_stamp(
             && Path::new(&active.snapshot.root_path).exists()
         {
             let saved_section = saved_section_for_path(state, &canonical_target);
+            let dialect = state.current_dialect();
             let document = read_document_in_scope_at_section(
                 &canonical_target,
                 saved_section,
                 &active.scope,
-                &state.dialect,
+                &dialect,
             )
             .map_err(|err| err.to_string())?;
             let (position, recent_files) =
@@ -729,12 +852,13 @@ pub(crate) fn open_workspace_internal_with_stamp(
         .map(str::to_string)
         .or_else(|| workspace.initial_file.clone());
 
+    let dialect = state.current_dialect();
     let document = match selected_file.as_deref() {
         Some(file_path) => {
             let target_path = Path::new(file_path);
             let saved_section = saved_section_for_path(state, target_path);
             Some(
-                read_document_in_scope_at_section(target_path, saved_section, &scope, &state.dialect)
+                read_document_in_scope_at_section(target_path, saved_section, &scope, &dialect)
                     .map_err(|e| e.to_string())?,
             )
         }
@@ -1423,5 +1547,74 @@ mod tests {
 
         state.mark_allow_exit();
         assert!(!state.is_exit_generation_active(gen2));
+    }
+
+    #[test]
+    fn validate_external_url_allows_web_and_mailto_and_blocks_dangerous_schemes() {
+        assert_eq!(
+            validate_external_url(" https://github.com/LORdDuk/reed ").unwrap(),
+            "https://github.com/LORdDuk/reed"
+        );
+        assert_eq!(
+            validate_external_url("http://example.com").unwrap(),
+            "http://example.com"
+        );
+        assert_eq!(
+            validate_external_url("mailto:reader@example.com").unwrap(),
+            "mailto:reader@example.com"
+        );
+
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_external_url("ms-msdt:/id").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn bootstrap_prioritizes_pending_launch_target_over_last_target() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("launch-state.json");
+        let last_dir = temp.path().join("last-dir");
+        let cli_doc = temp.path().join("cli-note.md");
+        fs::create_dir_all(&last_dir).unwrap();
+        fs::write(last_dir.join("old.md"), "# Old").unwrap();
+        fs::write(&cli_doc, "# CLI Launch").unwrap();
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&last_dir, None, &state).unwrap();
+
+        state.set_pending_launch_target(cli_doc.clone());
+        let boot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert_eq!(boot.active_document.as_ref().unwrap().title, "CLI Launch");
+        assert!(state.take_pending_launch_target().is_none());
+    }
+
+    #[test]
+    fn set_raw_html_policy_persists_and_affects_markdown_rendering() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("html-policy-state.json");
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("note.md");
+        fs::write(
+            &note,
+            "# Title\n\n<details><summary>Open</summary><p>Safe</p></details>\n<script>alert(1)</script>\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(state_file.clone());
+        let first = open_workspace_internal(&note, None, &state).unwrap();
+        assert!(!first.document.unwrap().html.contains("<details>"));
+
+        let saved = set_raw_html_policy_impl(RawHtmlPolicy::Sanitized, &state).unwrap();
+        assert_eq!(saved, RawHtmlPolicy::Sanitized);
+
+        let updated = read_markdown_file_impl(&note.to_string_lossy(), &state).unwrap();
+        assert!(updated.document.html.contains("<details><summary>Open</summary>"));
+        assert!(!updated.document.html.contains("<script"));
+
+        let reloaded = AppState::new(state_file);
+        assert_eq!(reloaded.get_raw_html_policy(), RawHtmlPolicy::Sanitized);
     }
 }

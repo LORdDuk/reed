@@ -8,7 +8,7 @@
 
 *A quiet, paper-like local reader for Markdown, TXT, EPUB, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.5.3-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.6.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -28,34 +28,34 @@
 
 - **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、专注四套阅读预设配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心，而不是“像后台管理系统一样堆满卡片”。
 - **一个 Rust 核心统领解析与安全边界**：将 Markdown 解析、目录抽取、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
-- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（含内嵌 `pdf.js` 引擎与完整 CJK CMap 字体映射）；NSIS 安装程序约 **3.55 MiB**，绿色版主程序仅约 **8.22 MiB**。同时在 `reader-core` 中为后续的 KaTeX、Mermaid、全文检索、批注与 PDF 导出预留了扩展 trait。
+- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（含按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）；NSIS 安装程序约 **5.47 MiB**，绿色版主程序仅约 **10.16 MiB**。同时在 `reader-core` 中为后续的全文检索、批注与 PDF 导出预留了扩展 trait。
 
 ---
 
 ## 核心特性
 
 ### 阅读体验与界面布局
-- **Markdown / TXT / EPUB / PDF 多格式阅读**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，内置 `samples/` 示例文档；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
+- **Markdown / TXT / EPUB / PDF 多格式与富文档渲染**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，并支持**窗口拖拽打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档（含 `07-rich-markdown-demo.md`）；Markdown 原生启用 **LaTeX 数学公式**（按需懒加载 KaTeX）、**Mermaid 图表**（懒加载 + 主题联动 + 灯箱放大）、**26+ 语言代码块高亮/复制/横向溢出提示**、**图片点击灯箱缩放**、**外链一键在默认浏览器打开**，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
 - **双侧栏联动与窄窗自适应**：左侧文件树（含最近阅读列表与格式角标）与右侧大纲目录实时同步阅读章节与页码；窄窗口下自动切换为抽屉模式，不挤压正文阅读宽度。
 - **可调排版、专注模式与系统托盘**：支持浅色 / 护眼 / 深色主题切换、专注模式（一键隐去干扰）、字号 / 行距 / 正文宽度调节，自动记忆上次阅读的文档、章节/页码位置、滚动位置与标题锚点；支持单实例运行、右下角系统托盘常驻与可记忆的关闭行为确认。
 
 ### 安全性、稳定性与性能约束
 - **事务化工作区切换与持久化**：状态文件写入采用 `NamedTempFile::persist` 原子替换策略，配合后端请求序号校验，避免快速切换文档或工作区时旧请求覆盖新状态，也防止启动恢复覆盖用户刚打开的文档。
-- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`）；EPUB 章节经 `ammonia` HTML5 白名单清洗，仅通过受限自定义协议加载工作区内授权资源（`mdasset://` 图片、`bookasset://` EPUB 内嵌插图、`pdfdoc://` 带严格范围校验的 PDF `Range` 分片流），不开放全局 `file://` 权限；PDF 引擎仅在打开 `.pdf` 时懒加载且禁用 `eval`。
+- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`），开启「安全内嵌 HTML」时亦统一经 `ammonia` HTML5 白名单清洗；EPUB 章节同样经 `ammonia` 清洗，仅通过受限自定义协议加载工作区内授权资源（`mdasset://` 图片、`bookasset://` EPUB 内嵌插图、`pdfdoc://` 带严格范围校验的 PDF `Range` 分片流），不开放全局 `file://` 权限；外链仅允许 `http://` / `https://` / `mailto:` 经用户确认后调用系统浏览器打开；PDF、KaTeX、Mermaid 与高亮引擎均按需懒加载且禁用 `eval`。
 - **明确的读取与扫描上限**：针对超大仓库、巨型文档或压缩包提供防卡死、虚拟化分页卸载及防 ZIP 炸弹边界保护，保障界面响应流畅。
 
 ---
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.5.3（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.6.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.5.3_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
-| `reed-v0.5.3-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.6.0_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
+| `reed-v0.6.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 快速上手
 1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
@@ -75,8 +75,8 @@
 | CommonMark 基础语法 | 已启用 | 标题、列表、引用、代码块、链接、图片等 |
 | GFM 扩展 | 已启用 | `table`、`tasklist`、`strikethrough`、`autolink`、`footnotes` |
 | 源码位置与标题锚点 | 已启用 | 启用 `sourcepos`（`data-sourcepos`）与 `header_id_prefix`，与 TOC 共用一次遍历 |
-| 原始内嵌 HTML | **默认关闭** | `RawHtmlPolicy::Omit`（`r#unsafe = false`），忽略原始 HTML 避免脚本与样式注入 |
-| LaTeX 数学公式 / Mermaid | 预留扩展 | `math_dollars = false`、`math_code = false`，将在后续版本通过渲染管线接入 |
+| LaTeX 数学公式 / Mermaid | **已启用** | `math_dollars` + `math_code` 启用，前端按需懒加载 KaTeX 与主题联动 Mermaid |
+| 原始内嵌 HTML | **可选（默认关闭）** | 默认 `omit`；开启「安全渲染」后经 `ammonia` HTML5 白名单清洗（支持 `<details>`、`<kbd>`、`<mark>` 等）并过滤脚本与危险标签 |
 
 ### 2. 资源配额与沙箱边界
 
@@ -151,7 +151,7 @@ npm install
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（47 项测试）
+# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（54 项测试）
 npm run check
 npm run build
 cargo test --workspace --locked
@@ -160,7 +160,7 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.5.3_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.6.0_x64-setup.exe`。
 
 ---
 
@@ -171,7 +171,8 @@ npx tauri build --bundles nsis -- --locked
 - [x] **v0.3.0**：核心多格式文档抽象 `DocumentFormat`，支持 TXT 阅读（UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、中英文章节 TOC 提取、>256 KiB 长文本按章分页与跨节跳转/进度恢复）
 - [x] **v0.4.0**：接入 EPUB 电子书阅读（纯 Rust ZIP/OPF/nav.xhtml/toc.ncx 目录抽取、ammonia HTML5 消毒、`bookasset://` 内嵌插图安全协议与跨章节引用跳转）
 - [x] **v0.5.0 – v0.5.3**：接入 PDF 固定版式阅读（Rust `pdfdoc://` Range 分片流协议、CORS/CSP 防护、懒加载 `pdf.js` 虚拟化高 DPI 渲染与书签大纲联动），并完成 TXT/EPUB/PDF 稳定性、混合页面尺寸坐标对齐及托盘/关闭进度保护打磨
-- [ ] **文档与知识增强**：KaTeX 公式、Mermaid 图表、代码块高亮复制、工作区全文检索、划词批注与 Android 适配
+- [x] **v0.6.0**：接入 LaTeX 数学公式（KaTeX 懒加载）、Mermaid 图表（主题联动与放大）、代码块语法高亮/复制/横向滚动提示、图片与图表灯箱预览、外链在默认浏览器打开、受控安全内嵌 HTML 开关（`ammonia` 白名单）、窗口拖拽及 CLI/单实例直接打开文档
+- [ ] **检索、批注与跨平台**：`Ctrl+F` 文内查找、工作区全文检索、文件变更监听（`notify`）、非侵入式划词批注、原生导出 PDF 与 Android 适配
 
 ---
 

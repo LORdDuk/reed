@@ -14,8 +14,9 @@ pub enum RawHtmlPolicy {
     /// Safe-by-default: raw HTML and unsafe URLs are omitted (`<!-- raw HTML omitted -->`).
     #[default]
     Omit,
-    /// Reserved for a future trusted-workspace mode with frontend sanitization.
-    AllowRaw,
+    /// Render embedded HTML after strict `ammonia` HTML5 whitelist sanitization.
+    #[serde(alias = "allow-raw")]
+    Sanitized,
 }
 
 /// Single authoritative Markdown dialect configuration used by Rust parsing and UI metadata.
@@ -23,6 +24,7 @@ pub enum RawHtmlPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct MarkdownDialect {
     pub raw_html: RawHtmlPolicy,
+    pub math: bool,
     pub sourcepos: bool,
     pub header_id_prefix: String,
 }
@@ -31,6 +33,7 @@ impl Default for MarkdownDialect {
     fn default() -> Self {
         Self {
             raw_html: RawHtmlPolicy::Omit,
+            math: true,
             sourcepos: true,
             header_id_prefix: String::new(),
         }
@@ -60,32 +63,36 @@ impl MarkdownDialect {
         options.extension.footnotes = true;
         options.extension.header_id_prefix = Some(self.header_id_prefix.clone());
 
-        // Future KaTeX phase: keep math syntax disabled in v0.1 so `$` prices/text stay literal.
-        options.extension.math_dollars = false;
-        options.extension.math_code = false;
+        // Enable LaTeX `$...$` / `$$...$$` / ``$`...`$`` / ```` ```math ```` when `math` is active.
+        options.extension.math_dollars = self.math;
+        options.extension.math_code = self.math;
 
         // Emit `data-sourcepos` for future annotation anchoring and line mapping.
         options.render.sourcepos = self.sourcepos;
-        options.render.r#unsafe = matches!(self.raw_html, RawHtmlPolicy::AllowRaw);
+        options.render.r#unsafe = matches!(self.raw_html, RawHtmlPolicy::Sanitized);
 
         options
     }
 
     /// Return serializable dialect metadata for display in the reader UI.
     pub fn info(&self) -> DialectInfo {
+        let mut extensions = vec![
+            "tables".to_string(),
+            "tasklist".to_string(),
+            "strikethrough".to_string(),
+            "autolink".to_string(),
+            "footnotes".to_string(),
+            "header-ids".to_string(),
+            "sourcepos".to_string(),
+        ];
+        if self.math {
+            extensions.push("math".to_string());
+        }
         DialectInfo {
             id: DIALECT_ID.to_string(),
             name: DIALECT_NAME.to_string(),
             raw_html_policy: self.raw_html,
-            extensions: vec![
-                "tables".to_string(),
-                "tasklist".to_string(),
-                "strikethrough".to_string(),
-                "autolink".to_string(),
-                "footnotes".to_string(),
-                "header-ids".to_string(),
-                "sourcepos".to_string(),
-            ],
+            extensions,
         }
     }
 }

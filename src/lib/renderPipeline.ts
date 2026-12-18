@@ -1,17 +1,17 @@
-import type { RenderedDocument } from './types';
+import { codeBlocksEnhancer } from './enhancers/codeBlocks';
+import { mathEnhancer } from './enhancers/math';
+import { mermaidEnhancer } from './enhancers/mermaid';
+import type { LightboxMedia, RenderedDocument, ThemeMode } from './types';
 
-/**
- * Post-render DOM enhancement slot.
- *
- * v0.1 deliberately registers zero enhancers here.
- * Future milestones can register enhancers for:
- * - KaTeX math rendering
- * - Mermaid lazy diagram rendering
- * - Annotation highlight re-anchoring
- */
+export interface EnhanceContext {
+  isCancelled: () => boolean;
+  theme: ThemeMode;
+  onInspectMedia?: (media: LightboxMedia) => void;
+}
+
 export interface RenderEnhancer {
   id: string;
-  enhance(container: HTMLElement, doc: RenderedDocument): Promise<void> | void;
+  enhance(container: HTMLElement, doc: RenderedDocument, ctx: EnhanceContext): Promise<void> | void;
 }
 
 const enhancers: RenderEnhancer[] = [];
@@ -22,11 +22,17 @@ export function registerEnhancer(enhancer: RenderEnhancer): void {
   }
 }
 
+registerEnhancer(mathEnhancer);
+registerEnhancer(mermaidEnhancer);
+registerEnhancer(codeBlocksEnhancer);
+
 export async function runRenderPipeline(
   container: HTMLElement,
   doc: RenderedDocument,
+  ctx: EnhanceContext,
 ): Promise<void> {
   for (const enhancer of enhancers) {
-    await enhancer.enhance(container, doc);
+    if (ctx.isCancelled()) return;
+    await enhancer.enhance(container, doc, ctx);
   }
 }

@@ -1,4 +1,4 @@
-# Markdown 方言规范（v0.1）
+# Markdown 方言规范（v0.6）
 
 为避免“同一份 Markdown 在 Rust 目录提取和前端正文渲染里理解不一致”，**留白（Reed）** 明确采用 **单一解析来源 + 明确方言定义**。
 
@@ -20,8 +20,8 @@
 | 脚注（`footnotes`） | 启用 | 支持 `[^id]` 定义与文末汇总 |
 | 标题锚点（`header_ids`） | 启用 | 通过 `comrak::Anchorizer` 生成确定性 ID |
 | 源码行号映射（`sourcepos`） | 启用 | 为块级节点注入 `data-sourcepos` 属性 |
-| 数学公式（`math_dollars`） | 关闭 | 保留给后续 KaTeX 阶段，避免误伤普通 `$` 文本 |
-| 原始 HTML（`r#unsafe`） | 关闭 | 默认采用 `RawHtmlPolicy::Omit`，过滤未授权原生 HTML |
+| 数学公式（`math_dollars` / `math_code`） | 启用 | 解析 `$...$`、`$$...$$`、``$`...`$`` 与 ```` ```math ````，前端按需懒加载 KaTeX 渲染 |
+| 内嵌 HTML（`raw_html_policy`） | 可选（默认关闭） | 默认 `omit`；开启「安全渲染」后经 Rust `ammonia` HTML5 白名单清洗，禁用脚本与危险事件 |
 
 ## 单一解析来源的保障方式
 

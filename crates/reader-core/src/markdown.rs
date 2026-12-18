@@ -1,10 +1,12 @@
-use std::path::Path;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
+use ammonia::{Builder, UrlRelative};
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::{format_html, parse_document, Anchorizer, Arena};
 use serde::{Deserialize, Serialize};
 
-use crate::dialect::{DialectInfo, MarkdownDialect};
+use crate::dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy};
 use crate::error::CoreError;
 use crate::format::DocumentFormat;
 use crate::workspace::{normalize_display_path, rewrite_relative_image, ImageRewrite};
@@ -97,6 +99,10 @@ pub fn parse_markdown_with_scope(
     let mut html = String::with_capacity(clean_source.len().saturating_mul(2));
     format_html(root, &options, &mut html).map_err(|err| CoreError::Render(err.to_string()))?;
 
+    if matches!(dialect.raw_html, RawHtmlPolicy::Sanitized) {
+        html = sanitize_markdown_html(&html, path, asset_root);
+    }
+
     let normalized_path = path.map(normalize_display_path);
     let file_name = path
         .and_then(|p| p.file_name())
@@ -141,6 +147,150 @@ fn rewrite_image_nodes<'a>(root: &'a AstNode<'a>, doc_path: &Path, asset_root: &
             }
         }
     }
+}
+
+fn sanitize_markdown_html(
+    raw_html: &str,
+    doc_path: Option<&Path>,
+    asset_root: Option<&Path>,
+) -> String {
+    let doc_path_owned: Option<PathBuf> = doc_path.map(Path::to_path_buf);
+    let asset_root_owned: Option<PathBuf> = asset_root.map(Path::to_path_buf);
+
+    let mut builder = Builder::default();
+    builder
+        .add_clean_content_tags([
+            "script",
+            "style",
+            "iframe",
+            "object",
+            "embed",
+            "applet",
+            "form",
+            "textarea",
+            "select",
+            "button",
+            "noscript",
+            "template",
+            "svg",
+        ])
+        .add_tags([
+            "details",
+            "summary",
+            "kbd",
+            "mark",
+            "section",
+            "article",
+            "header",
+            "footer",
+            "aside",
+            "nav",
+            "main",
+            "figure",
+            "figcaption",
+            "ruby",
+            "rt",
+            "rp",
+            "rb",
+            "rtc",
+            "bdi",
+            "bdo",
+            "small",
+            "s",
+            "u",
+            "cite",
+            "q",
+            "dfn",
+            "abbr",
+            "time",
+            "wbr",
+            "div",
+            "span",
+            "input",
+        ])
+        .add_generic_attributes([
+            "id",
+            "title",
+            "lang",
+            "dir",
+            "align",
+            "data-sourcepos",
+            "data-math-style",
+        ])
+        .add_tag_attributes(
+            "a",
+            [
+                "href",
+                "aria-hidden",
+                "data-footnote-ref",
+                "data-footnote-backref",
+            ],
+        )
+        .add_allowed_classes("a", ["anchor", "footnote-backref"])
+        .add_tag_attributes("section", ["data-footnotes"])
+        .add_allowed_classes("section", ["footnotes"])
+        .add_allowed_classes("sup", ["footnote-ref"])
+        .add_tag_attributes("code", ["class"])
+        .add_tag_attributes("details", ["open"])
+        .add_tag_attributes("img", ["src", "alt", "width", "height", "title"])
+        .add_tag_attributes("td", ["align", "colspan", "rowspan"])
+        .add_tag_attributes("th", ["align", "colspan", "rowspan"])
+        .add_tag_attributes("ol", ["start"])
+        .add_tag_attributes("input", ["checked"])
+        .set_tag_attribute_value("input", "type", "checkbox")
+        .set_tag_attribute_value("input", "disabled", "")
+        .add_url_schemes(["http", "https", "mailto", "mdasset"])
+        .url_relative(UrlRelative::PassThrough)
+        .link_rel(None)
+        .attribute_filter(move |element, attribute, value| -> Option<Cow<'_, str>> {
+            if element == "code" && attribute == "class" {
+                let filtered: Vec<&str> = value
+                    .split_whitespace()
+                    .filter(|token| {
+                        token.strip_prefix("language-").is_some_and(|lang| {
+                            !lang.is_empty()
+                                && lang.chars().all(|c| {
+                                    c.is_ascii_alphanumeric()
+                                        || matches!(c, '-' | '_' | '+' | '#')
+                                })
+                        })
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    return None;
+                }
+                return Some(Cow::Owned(filtered.join(" ")));
+            }
+
+            if element == "img" && attribute == "src" {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if let (Some(doc_p), Some(root_p)) =
+                    (doc_path_owned.as_deref(), asset_root_owned.as_deref())
+                {
+                    return match rewrite_relative_image(doc_p, trimmed, root_p) {
+                        ImageRewrite::Keep => Some(Cow::Borrowed(trimmed)),
+                        ImageRewrite::Rewritten(url) => Some(Cow::Owned(url)),
+                        ImageRewrite::Blocked => None,
+                    };
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mdasset://")
+                    || lower.starts_with("http://mdasset.localhost/")
+                {
+                    return Some(Cow::Borrowed(trimmed));
+                }
+                return None;
+            }
+
+            Some(Cow::Borrowed(value))
+        });
+
+    builder.clean(raw_html).to_string()
 }
 
 fn extract_toc<'a>(root: &'a AstNode<'a>, header_id_prefix: &str) -> Vec<TocItem> {
@@ -276,5 +426,75 @@ mod tests {
                 doc.html
             );
         }
+    }
+
+    #[test]
+    fn renders_math_inline_display_and_code_blocks() {
+        let md = "Inline $a+b$ and inline code $`x^2`$ math.\n\n\
+                  $$\n\\int_0^1 x\\,dx = \\frac{1}{2}\n$$\n\n\
+                  ```math\nE = mc^2\n```\n";
+
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse math");
+        assert!(doc.dialect.extensions.contains(&"math".to_string()));
+        assert!(doc.html.contains("data-math-style=\"inline\""));
+        assert!(doc.html.contains("data-math-style=\"display\""));
+        assert!(doc.html.contains("language-math"));
+        assert!(doc.html.contains("data-sourcepos=\""));
+        assert!(doc.html.contains("a+b"));
+        assert!(doc.html.contains("x^2"));
+        assert!(doc.html.contains("E = mc^2"));
+    }
+
+    #[test]
+    fn sanitized_raw_html_allows_safe_tags_rewrites_images_and_strips_xss() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("docs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let doc_path = workspace.join("note.md");
+        fs::write(workspace.join("pic.png"), b"\x89PNG").unwrap();
+        fs::write(outside.join("secret.png"), b"\x89PNG").unwrap();
+
+        let md = "# Safe HTML\n\n\
+                  - [x] Task done\n\n\
+                  Note[^1].\n\n\
+                  ```rust\nfn main() {}\n```\n\n\
+                  <details open><summary>More</summary><p><kbd>Ctrl</kbd><sub>2</sub><mark>hi</mark></p></details>\n\n\
+                  <img src=\"./pic.png\" width=\"200\" onerror=\"alert(1)\" />\n\
+                  <img src=\"../outside/secret.png\" />\n\
+                  <script>alert('xss')</script>\n\
+                  <iframe src=\"https://evil.example\"></iframe>\n\
+                  <a href=\"javascript:alert(1)\">bad</a>\n\
+                  <input type=\"password\" value=\"secret\" />\n\n\
+                  [^1]: Footnote text.\n";
+
+        let dialect = MarkdownDialect {
+            raw_html: RawHtmlPolicy::Sanitized,
+            ..MarkdownDialect::default()
+        };
+        let doc = parse_markdown_with_scope(md, Some(&doc_path), Some(&workspace), &dialect)
+            .expect("parse sanitized html");
+
+        assert_eq!(doc.dialect.raw_html_policy, RawHtmlPolicy::Sanitized);
+        assert!(doc.html.contains("<details open=\"\"><summary>More</summary>") || doc.html.contains("<details open><summary>More</summary>"));
+        assert!(doc.html.contains("<kbd>Ctrl</kbd><sub>2</sub><mark>hi</mark>"));
+        assert!(doc.html.contains("mdasset.localhost/pic.png"));
+        assert!(doc.html.contains("width=\"200\""));
+        assert!(doc.html.contains("type=\"checkbox\""));
+        assert!(doc.html.contains("language-rust"));
+        assert!(doc.html.contains("footnote-ref"));
+
+        assert!(!doc.html.contains("secret.png"));
+        assert!(!doc.html.contains("<script"));
+        assert!(!doc.html.contains("<iframe"));
+        assert!(!doc.html.contains("onerror"));
+        assert!(!doc.html.contains("javascript:"));
+        assert!(!doc.html.contains("type=\"password\""));
+        assert!(doc.html.contains("disabled=\"\""));
     }
 }

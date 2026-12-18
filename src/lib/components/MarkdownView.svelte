@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import MediaLightbox from './MediaLightbox.svelte';
+  import { rerenderMermaidForTheme } from '../enhancers/mermaid';
   import { runRenderPipeline } from '../renderPipeline';
-  import type { ReadingPosition, RenderedDocument } from '../types';
+  import type { LightboxMedia, ReadingPosition, RenderedDocument, ThemeMode } from '../types';
 
   interface Props {
     document: RenderedDocument | null;
     initialPosition: ReadingPosition | null;
+    theme: ThemeMode;
     focusMode?: boolean;
     busy?: boolean;
     onPositionChange: (path: string, position: ReadingPosition) => void;
@@ -14,12 +17,14 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenRelativeFile?: (relativeHref: string) => void;
+    onOpenExternalUrl: (url: string) => Promise<void>;
     onSelectSection?: (sectionIndex: number, targetHeadingId?: string | null) => void;
   }
 
   let {
     document: doc,
     initialPosition,
+    theme,
     focusMode = false,
     busy = false,
     onPositionChange,
@@ -28,17 +33,23 @@
     onOpenFile,
     onOpenFolder,
     onOpenRelativeFile,
+    onOpenExternalUrl,
     onSelectSection,
   }: Props = $props();
 
   let viewportEl = $state<HTMLDivElement | null>(null);
   let articleEl = $state<HTMLElement | null>(null);
   let linkNotice = $state<string | null>(null);
+  let externalPromptUrl = $state<string | null>(null);
+  let lightboxMedia = $state<LightboxMedia | null>(null);
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let externalTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressScrollUntil = 0;
+  let renderedForTheme: ThemeMode | null = null;
+  let themeRenderToken = 0;
 
   function clearPendingTimers() {
     if (saveTimer) {
@@ -165,8 +176,16 @@
   $effect(() => {
     const currentDoc = doc;
     const pos = initialPosition;
+    const activeTheme = theme;
+
+    externalPromptUrl = null;
+    if (externalTimer) {
+      clearTimeout(externalTimer);
+      externalTimer = null;
+    }
 
     if (!currentDoc) {
+      renderedForTheme = null;
       onProgressChange(0);
       onActiveHeadingChange(null);
       return;
@@ -176,7 +195,14 @@
     (async () => {
       await tick();
       if (cancelled || !articleEl) return;
-      await runRenderPipeline(articleEl, currentDoc);
+      renderedForTheme = activeTheme;
+      await runRenderPipeline(articleEl, currentDoc, {
+        isCancelled: () => cancelled,
+        theme: activeTheme,
+        onInspectMedia: (media) => {
+          lightboxMedia = media;
+        },
+      });
       if (cancelled) return;
       requestAnimationFrame(() => {
         if (!cancelled) {
@@ -188,6 +214,49 @@
     return () => {
       cancelled = true;
       clearPendingTimers();
+    };
+  });
+
+  $effect(() => {
+    const activeTheme = theme;
+    const currentDoc = doc;
+    if (!currentDoc || !articleEl) return;
+    if (renderedForTheme === null || renderedForTheme === activeTheme) return;
+
+    renderedForTheme = activeTheme;
+    const token = ++themeRenderToken;
+    const targetArticle = articleEl;
+    void rerenderMermaidForTheme(
+      targetArticle,
+      activeTheme,
+      () => token !== themeRenderToken || targetArticle !== articleEl,
+      (media) => {
+        lightboxMedia = media;
+      },
+    );
+  });
+
+  onMount(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSchemeChange = () => {
+      if (theme !== 'system' || !doc || !articleEl) return;
+      const token = ++themeRenderToken;
+      const targetArticle = articleEl;
+      void rerenderMermaidForTheme(
+        targetArticle,
+        'system',
+        () => token !== themeRenderToken || targetArticle !== articleEl,
+        (media) => {
+          lightboxMedia = media;
+        },
+      );
+    };
+    mq.addEventListener('change', onSchemeChange);
+    return () => {
+      mq.removeEventListener('change', onSchemeChange);
+      if (noticeTimer) clearTimeout(noticeTimer);
+      if (externalTimer) clearTimeout(externalTimer);
     };
   });
 
@@ -220,6 +289,11 @@
   }
 
   function showNotice(text: string) {
+    externalPromptUrl = null;
+    if (externalTimer) {
+      clearTimeout(externalTimer);
+      externalTimer = null;
+    }
     linkNotice = text;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = setTimeout(() => {
@@ -227,10 +301,51 @@
     }, 2800);
   }
 
+  function showExternalPrompt(url: string) {
+    linkNotice = null;
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    externalPromptUrl = url;
+    if (externalTimer) clearTimeout(externalTimer);
+    externalTimer = setTimeout(() => {
+      externalPromptUrl = null;
+      externalTimer = null;
+    }, 8000);
+  }
+
+  function closeExternalPrompt() {
+    externalPromptUrl = null;
+    if (externalTimer) {
+      clearTimeout(externalTimer);
+      externalTimer = null;
+    }
+  }
+
+  async function copyExternalUrl(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      showNotice('已复制链接到剪贴板');
+    } catch {
+      showNotice('复制链接失败，请手动复制');
+    }
+  }
+
   function handleArticleClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest('a') as HTMLAnchorElement | null;
-    if (!anchor) return;
+    if (!anchor) {
+      const img = target?.closest('img') as HTMLImageElement | null;
+      if (img && img.currentSrc) {
+        lightboxMedia = {
+          kind: 'image',
+          src: img.currentSrc,
+          alt: img.alt || '图片预览',
+        };
+      }
+      return;
+    }
 
     const href = anchor.getAttribute('href');
     if (!href) return;
@@ -280,12 +395,49 @@
       return;
     }
 
-    showNotice(`已拦截外部或非文档链接，保持阅读视图: ${href}`);
+    if (/^(https?:|mailto:)/i.test(href)) {
+      showExternalPrompt(href);
+      return;
+    }
+
+    showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
   }
 </script>
 
 <main class="reader-pane" class:focus-mode={focusMode} aria-busy={busy}>
-  {#if linkNotice}
+  {#if externalPromptUrl}
+    {@const pendingUrl = externalPromptUrl}
+    <div class="link-notice is-external" role="status">
+      <span class="notice-url" title={pendingUrl}>外链：{pendingUrl}</span>
+      <div class="notice-actions">
+        <button
+          type="button"
+          class="notice-btn primary"
+          onclick={() => {
+            closeExternalPrompt();
+            void onOpenExternalUrl(pendingUrl);
+          }}
+        >
+          在浏览器打开
+        </button>
+        <button
+          type="button"
+          class="notice-btn"
+          onclick={() => void copyExternalUrl(pendingUrl)}
+        >
+          复制
+        </button>
+        <button
+          type="button"
+          class="notice-btn icon"
+          onclick={closeExternalPrompt}
+          aria-label="关闭外链提示"
+        >
+          ×
+        </button>
+      </div>
+    </div>
+  {:else if linkNotice}
     <div class="link-notice" role="status">{linkNotice}</div>
   {/if}
 
@@ -352,6 +504,8 @@
       </div>
     </div>
   {/if}
+
+  <MediaLightbox media={lightboxMedia} onClose={() => (lightboxMedia = null)} />
 </main>
 
 <style>
@@ -435,17 +589,68 @@
     top: 12px;
     right: 20px;
     z-index: 20;
-    max-width: 440px;
+    max-width: min(520px, calc(100% - 40px));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     padding: 6px 12px;
-    border-radius: 6px;
+    border-radius: 8px;
     font-size: 12px;
-    background: var(--bg-elevated);
+    background: var(--bg-paper);
     color: var(--text-secondary);
     border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--shadow-popover);
+  }
+
+  .link-notice.is-external {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: normal;
+  }
+
+  .notice-url {
+    min-width: 0;
+    max-width: 250px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .notice-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .notice-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .notice-btn.primary {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 42%, var(--border-subtle));
+    font-weight: 500;
+  }
+
+  .notice-btn.icon {
+    padding: 0 6px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .notice-btn:hover {
+    background: var(--bg-hover);
   }
 
   .empty-state {

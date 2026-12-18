@@ -10,12 +10,14 @@
     openRelativeMarkdown,
     openSampleWorkspace,
     openWorkspaceTarget,
+    openExternalUrl,
     pickMarkdownFile,
     pickMarkdownFolder,
     readDocumentSection,
     readMarkdownFile,
     saveReadingPosition,
     setCloseBehavior,
+    setRawHtmlPolicy,
     setReaderPreferences,
     setTheme,
     showMainWindow,
@@ -30,14 +32,17 @@
     getWindowMaximized,
     minimizeWindow,
     subscribeCloseRequested,
+    subscribeDragDrop,
     subscribeExitFlush,
     subscribeHideToTray,
+    subscribeOpenExternalTarget,
     subscribeWindowResized,
     toggleMaximizeWindow,
   } from './lib/window';
   import type {
     CloseBehavior,
     PendingRelativePrompt,
+    RawHtmlPolicy,
     ReaderPreferences,
     ReadingPosition,
     RecentEntry,
@@ -63,7 +68,9 @@
     contentWidth: 760,
   });
   let closeBehavior = $state<CloseBehavior>('ask');
+  let rawHtmlPolicy = $state<RawHtmlPolicy>('omit');
   let trayAvailable = $state(true);
+  let dragActive = $state(false);
   let closeDialogOpen = $state(false);
   let closePending = $state(false);
   let closeSaveError = $state<string | null>(null);
@@ -104,6 +111,8 @@
   let themeSaveChain: Promise<void> = Promise.resolve();
   let closeBehaviorSeq = 0;
   let closeBehaviorSaveChain: Promise<void> = Promise.resolve();
+  let rawHtmlSeq = 0;
+  let rawHtmlSaveChain: Promise<void> = Promise.resolve();
   let fragmentJumpTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearFragmentJumpTimer() {
@@ -228,6 +237,8 @@
     let unlistenCloseRequested: (() => void) | null = null;
     let unlistenExitFlush: (() => void) | null = null;
     let unlistenHideToTray: (() => void) | null = null;
+    let unlistenOpenExternal: (() => void) | null = null;
+    let unlistenDragDrop: (() => void) | null = null;
 
     const refreshMaximized = async () => {
       const next = await getWindowMaximized();
@@ -280,6 +291,38 @@
       }
     });
 
+    void subscribeOpenExternalTarget((targetPath) => {
+      if (!active || loading) return;
+      void loadWorkspacePath(targetPath);
+    }).then((unlisten) => {
+      if (active) {
+        unlistenOpenExternal = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    void subscribeDragDrop({
+      onDragActiveChange: (isActive) => {
+        if (active) {
+          dragActive = isActive;
+        }
+      },
+      onDropPaths: (paths) => {
+        if (!active || loading) return;
+        const firstPath = paths[0];
+        if (firstPath) {
+          void loadWorkspacePath(firstPath);
+        }
+      },
+    }).then((unlisten) => {
+      if (active) {
+        unlistenDragDrop = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -293,6 +336,7 @@
         theme = payload.theme;
         preferences = payload.preferences;
         closeBehavior = payload.closeBehavior;
+        rawHtmlPolicy = payload.rawHtmlPolicy;
         trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
         activeDocument = payload.activeDocument;
@@ -314,6 +358,8 @@
       unlistenCloseRequested?.();
       unlistenExitFlush?.();
       unlistenHideToTray?.();
+      unlistenOpenExternal?.();
+      unlistenDragDrop?.();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
@@ -550,6 +596,44 @@
     });
   }
 
+  function handleChangeRawHtmlPolicy(nextPolicy: RawHtmlPolicy) {
+    if (loading) return;
+    rawHtmlPolicy = nextPolicy;
+    const seq = ++rawHtmlSeq;
+    rawHtmlSaveChain = rawHtmlSaveChain.then(async () => {
+      if (seq !== rawHtmlSeq) return;
+      try {
+        const saved = await setRawHtmlPolicy(nextPolicy);
+        if (seq !== rawHtmlSeq) return;
+        rawHtmlPolicy = saved;
+
+        const curPath = activeDocument?.path;
+        if (activeDocument?.format === 'markdown' && curPath) {
+          await flushCurrentPosition();
+          const navSeq = ++requestSeq;
+          const res = await readMarkdownFile(curPath, sessionEpoch, navSeq);
+          if (navSeq === requestSeq) {
+            activeDocument = res.document;
+            initialPosition = res.position;
+            recentFiles = res.recentFiles;
+          }
+        }
+      } catch (err) {
+        if (seq === rawHtmlSeq) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  async function handleOpenExternalUrl(url: string) {
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      errorMessage = `无法打开外部链接：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   function handleRequestClose() {
     if (closePending || closeDialogOpen) return;
     closeSaveError = null;
@@ -766,6 +850,7 @@
     {theme}
     {preferences}
     {closeBehavior}
+    {rawHtmlPolicy}
     {trayAvailable}
     {showFiles}
     {showToc}
@@ -785,6 +870,7 @@
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
     onChangeCloseBehavior={handleChangeCloseBehavior}
+    onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
     onMinimize={() => void minimizeWindow()}
     onToggleMaximize={() => void handleToggleMaximize()}
     onCloseWindow={handleRequestClose}
@@ -809,6 +895,7 @@
         {theme}
         {preferences}
         {closeBehavior}
+        {rawHtmlPolicy}
         {trayAvailable}
         {dialogPending}
         disabled={loading}
@@ -822,6 +909,7 @@
         onChangeTheme={handleChangeTheme}
         onChangePreferences={handleChangePreferences}
         onChangeCloseBehavior={handleChangeCloseBehavior}
+        onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
       />
     {/if}
 
@@ -830,6 +918,15 @@
       class:no-left-rail={!showFiles || filesOverlayMode}
       class:focus-mode={focusMode}
     >
+      {#if dragActive}
+        <div class="drop-overlay" aria-live="polite">
+          <div class="drop-card">
+            <span class="drop-title">松开以打开文档或文件夹</span>
+            <span class="drop-sub">支持 Markdown · TXT · EPUB · PDF</span>
+          </div>
+        </div>
+      {/if}
+
       {#if pendingRelativePrompt}
         <div class="scope-prompt" role="region" aria-label="确认切换阅读范围">
           <div class="scope-prompt-text">
@@ -920,6 +1017,7 @@
               bind:this={markdownView}
               document={activeDocument}
               {initialPosition}
+              {theme}
               {focusMode}
               busy={busyLabel !== null}
               onPositionChange={handlePositionChange}
@@ -928,6 +1026,7 @@
               onOpenFile={handleOpenFile}
               onOpenFolder={handleOpenFolder}
               onOpenRelativeFile={handleOpenRelativeFile}
+              onOpenExternalUrl={handleOpenExternalUrl}
               onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
             />
           {/if}
@@ -988,6 +1087,7 @@
   }
 
   .reading-canvas {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -1153,5 +1253,41 @@
 
   .retry-engine-btn:hover {
     background: var(--bg-hover);
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 10px;
+    z-index: 80;
+    border-radius: var(--radius-canvas);
+    border: 2px dashed color-mix(in srgb, var(--text-accent) 60%, var(--border-strong));
+    background: color-mix(in srgb, var(--bg-paper) 88%, var(--bg-active));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .drop-card {
+    padding: 18px 28px;
+    border-radius: 10px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .drop-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .drop-sub {
+    font-size: 12px;
+    color: var(--text-muted);
   }
 </style>

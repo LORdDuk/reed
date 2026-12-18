@@ -453,3 +453,328 @@ a:focus-visible {
   font-size: 0.68em;
   color: var(--text-muted);
 }
+
+/* Phase 1 (v0.6.0): KaTeX Math, Mermaid Diagrams, Code Block Wrapper, Lightbox & Safe HTML */
+.md-prose img {
+  cursor: zoom-in;
+}
+
+.md-prose .reed-math-inline {
+  padding: 0 0.14em;
+}
+
+.md-prose .reed-math-block {
+  margin: 1.3em 0;
+  padding: 0.4em 0.6em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.md-prose .katex-display {
+  margin: 0;
+}
+
+.md-prose .reed-code-block {
+  position: relative;
+  margin: 1.25em 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+
+.md-prose .reed-code-header {
+  height: 30px;
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid color-mix(in srgb, var(--code-border) 85%, transparent);
+  background: color-mix(in srgb, var(--bg-sidebar) 65%, var(--code-bg));
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.md-prose .reed-code-lang {
+  text-transform: lowercase;
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
+  letter-spacing: 0.02em;
+}
+
+.md-prose .reed-copy-btn {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.md-prose .reed-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.md-prose .reed-copy-btn.copied {
+  background: var(--bg-active);
+  color: var(--text-accent);
+  border-color: color-mix(in srgb, var(--text-accent) 40%, transparent);
+}
+
+.md-prose .reed-code-block pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0.9em 1.15em;
+}
+
+.md-prose .reed-code-block.has-scroll-right::after {
+  content: '';
+  position: absolute;
+  top: 30px;
+  right: 0;
+  bottom: 0;
+  width: 26px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--code-bg));
+}
+
+.md-prose .reed-mermaid-block {
+  margin: 1.35em 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-sidebar) 32%, var(--bg-paper));
+  overflow: hidden;
+}
+
+.md-prose .reed-mermaid-toolbar {
+  height: 30px;
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.md-prose .reed-mermaid-zoom-btn {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.md-prose .reed-mermaid-zoom-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.md-prose .reed-mermaid-canvas {
+  padding: 16px;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  cursor: zoom-in;
+}
+
+.md-prose .reed-mermaid-canvas svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.md-prose .reed-mermaid-fallback {
+  margin: 1.25em 0;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, #b83a2d 38%, var(--border-subtle));
+  overflow: hidden;
+}
+
+.md-prose .reed-mermaid-error-banner {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  color: #9f2d20;
+  background: color-mix(in srgb, #b83a2d 9%, var(--bg-paper));
+  border-bottom: 1px solid color-mix(in srgb, #b83a2d 22%, var(--border-subtle));
+}
+
+.md-prose .reed-mermaid-fallback pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+/* Safe Embedded HTML Elements */
+.md-prose details {
+  margin: 1.05em 0;
+  padding: 0.65em 0.95em;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-sidebar) 45%, var(--bg-paper));
+}
+
+.md-prose details > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--text-primary);
+  user-select: none;
+}
+
+.md-prose details[open] > summary {
+  margin-bottom: 0.55em;
+}
+
+.md-prose kbd {
+  display: inline-block;
+  padding: 0.1em 0.42em;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 0.8em;
+  line-height: 1.35;
+  color: var(--text-primary);
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+}
+
+.md-prose mark {
+  padding: 0.08em 0.25em;
+  border-radius: 3px;
+  background: color-mix(in srgb, #e3b341 34%, transparent);
+  color: inherit;
+}
+
+/* Editorial Muted Syntax Highlighting Tokens (Light & Sepia) */
+.md-prose .hljs {
+  color: var(--text-primary);
+}
+
+.md-prose .hljs-comment,
+.md-prose .hljs-quote {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.md-prose .hljs-keyword,
+.md-prose .hljs-selector-tag,
+.md-prose .hljs-subst {
+  color: #7b3e82;
+  font-weight: 500;
+}
+
+.md-prose .hljs-string,
+.md-prose .hljs-doctag,
+.md-prose .hljs-regexp {
+  color: #2f6f4e;
+}
+
+.md-prose .hljs-number,
+.md-prose .hljs-literal,
+.md-prose .hljs-variable,
+.md-prose .hljs-template-variable,
+.md-prose .hljs-tag .hljs-attr {
+  color: #a65322;
+}
+
+.md-prose .hljs-title,
+.md-prose .hljs-section,
+.md-prose .hljs-selector-id,
+.md-prose .hljs-type,
+.md-prose .hljs-class .hljs-title {
+  color: #275896;
+}
+
+.md-prose .hljs-built_in,
+.md-prose .hljs-attribute,
+.md-prose .hljs-meta {
+  color: #8b6518;
+}
+
+.md-prose .hljs-addition {
+  color: #2f6f4e;
+  background: rgba(47, 111, 78, 0.1);
+}
+
+.md-prose .hljs-deletion {
+  color: #9f2d20;
+  background: rgba(159, 45, 32, 0.1);
+}
+
+:root[data-theme='dark'] .md-prose .hljs-keyword,
+:root[data-theme='dark'] .md-prose .hljs-selector-tag,
+:root[data-theme='dark'] .md-prose .hljs-subst {
+  color: #c89ad6;
+}
+
+:root[data-theme='dark'] .md-prose .hljs-string,
+:root[data-theme='dark'] .md-prose .hljs-doctag,
+:root[data-theme='dark'] .md-prose .hljs-regexp {
+  color: #87bf98;
+}
+
+:root[data-theme='dark'] .md-prose .hljs-number,
+:root[data-theme='dark'] .md-prose .hljs-literal,
+:root[data-theme='dark'] .md-prose .hljs-variable,
+:root[data-theme='dark'] .md-prose .hljs-template-variable,
+:root[data-theme='dark'] .md-prose .hljs-tag .hljs-attr {
+  color: #df9b6c;
+}
+
+:root[data-theme='dark'] .md-prose .hljs-title,
+:root[data-theme='dark'] .md-prose .hljs-section,
+:root[data-theme='dark'] .md-prose .hljs-selector-id,
+:root[data-theme='dark'] .md-prose .hljs-type,
+:root[data-theme='dark'] .md-prose .hljs-class .hljs-title {
+  color: #8ab4e8;
+}
+
+:root[data-theme='dark'] .md-prose .hljs-built_in,
+:root[data-theme='dark'] .md-prose .hljs-attribute,
+:root[data-theme='dark'] .md-prose .hljs-meta {
+  color: #d6b66f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='system'] .md-prose .hljs-keyword,
+  :root[data-theme='system'] .md-prose .hljs-selector-tag,
+  :root[data-theme='system'] .md-prose .hljs-subst {
+    color: #c89ad6;
+  }
+
+  :root[data-theme='system'] .md-prose .hljs-string,
+  :root[data-theme='system'] .md-prose .hljs-doctag,
+  :root[data-theme='system'] .md-prose .hljs-regexp {
+    color: #87bf98;
+  }
+
+  :root[data-theme='system'] .md-prose .hljs-number,
+  :root[data-theme='system'] .md-prose .hljs-literal,
+  :root[data-theme='system'] .md-prose .hljs-variable,
+  :root[data-theme='system'] .md-prose .hljs-template-variable,
+  :root[data-theme='system'] .md-prose .hljs-tag .hljs-attr {
+    color: #df9b6c;
+  }
+
+  :root[data-theme='system'] .md-prose .hljs-title,
+  :root[data-theme='system'] .md-prose .hljs-section,
+  :root[data-theme='system'] .md-prose .hljs-selector-id,
+  :root[data-theme='system'] .md-prose .hljs-type,
+  :root[data-theme='system'] .md-prose .hljs-class .hljs-title {
+    color: #8ab4e8;
+  }
+
+  :root[data-theme='system'] .md-prose .hljs-built_in,
+  :root[data-theme='system'] .md-prose .hljs-attribute,
+  :root[data-theme='system'] .md-prose .hljs-meta {
+    color: #d6b66f;
+  }
+}

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use ammonia::{Builder, UrlRelative};
 use roxmltree::{Document, Node, ParsingOptions};
@@ -16,9 +16,9 @@ use crate::format::{is_epub_file, DocumentFormat};
 use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
 use crate::plaintext::{decode_text_bytes, escape_html};
 use crate::workspace::{
-    has_url_scheme, image_mime_for_path, normalize_display_path, path_is_within,
-    percent_decode_str, percent_encode_path_segments, percent_encode_segment,
-    strip_prefix_components, ScopedAsset, WorkspaceScope, MAX_ASSET_BYTES,
+    compute_relative_hex, has_url_scheme, hex_decode_utf8, image_mime_for_path,
+    normalize_display_path, percent_decode_str, percent_encode_path_segments,
+    percent_encode_segment, ScopedAsset, WorkspaceScope, MAX_ASSET_BYTES,
 };
 
 pub const MAX_EPUB_BYTES: u64 = 100 * 1024 * 1024;
@@ -300,7 +300,7 @@ pub fn parse_epub_file(
     )?;
     let (chapter_raw_html, encoding_label) = decode_text_bytes(&chapter_bytes);
 
-    let book_hex = compute_book_hex(epub_path, asset_root);
+    let book_hex = compute_relative_hex(epub_path, asset_root);
     let sanitized_body = sanitize_epub_chapter_html(
         &chapter_raw_html,
         active_idx,
@@ -366,6 +366,8 @@ pub fn parse_epub_file(
             has_prev: active_idx > 0,
             has_next: active_idx + 1 < spine_paths.len(),
         }),
+        resource_url: None,
+        file_size_bytes: None,
     })
 }
 
@@ -401,13 +403,13 @@ pub fn read_scoped_epub_asset_with_limit(
         || rel_path.is_absolute()
         || rel_path
             .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
     {
         return Err(CoreError::OutOfScope(book_rel_posix));
     }
 
     let canonical_root = fs::canonicalize(scope.asset_root())
-        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
         .map_err(|_| CoreError::NotFound(normalize_display_path(scope.asset_root())))?;
 
     let candidate = canonical_root.join(rel_path);
@@ -416,7 +418,7 @@ pub fn read_scoped_epub_asset_with_limit(
     }
 
     let canonical_book = fs::canonicalize(&candidate)
-        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
         .map_err(CoreError::Io)?;
 
     if !canonical_book.is_file() {
@@ -1201,66 +1203,6 @@ fn resolve_zip_relative_path(base_dir: &str, rel: &str) -> String {
     }
 }
 
-fn compute_book_hex(epub_path: &Path, asset_root: Option<&Path>) -> Option<String> {
-    let root = asset_root?;
-    let canonical_root = fs::canonicalize(root)
-        .map(|p| PathBuf::from(normalize_display_path(&p)))
-        .ok()?;
-    let canonical_book = fs::canonicalize(epub_path)
-        .map(|p| PathBuf::from(normalize_display_path(&p)))
-        .ok()?;
-    if !path_is_within(&canonical_book, &canonical_root) {
-        return None;
-    }
-    let rel = strip_prefix_components(&canonical_book, &canonical_root)?;
-    let rel_posix = rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    if rel_posix.is_empty() {
-        None
-    } else {
-        Some(hex_encode(rel_posix.as_bytes()))
-    }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn hex_decode_utf8(hex: &str) -> Result<String, CoreError> {
-    if hex.len() % 2 != 0 {
-        return Err(CoreError::InvalidPath("Invalid hex book token".to_string()));
-    }
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = from_hex_digit(pair[0])?;
-        let lo = from_hex_digit(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    String::from_utf8(out).map_err(|_| CoreError::InvalidPath("Invalid UTF-8 book path".to_string()))
-}
-
-fn from_hex_digit(b: u8) -> Result<u8, CoreError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(CoreError::InvalidPath(
-            "Invalid hex digit in EPUB asset URL".to_string(),
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1509,9 +1451,9 @@ mod tests {
         write_test_epub3(&out_book);
 
         let scope = WorkspaceScope::Folder {
-            root: PathBuf::from(normalize_display_path(&fs::canonicalize(&docs).unwrap())),
+            root: std::path::PathBuf::from(normalize_display_path(&fs::canonicalize(&docs).unwrap())),
         };
-        let book_hex = hex_encode(b"novel.epub");
+        let book_hex = crate::workspace::hex_encode(b"novel.epub");
 
         let ok = read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/images/cover.png"))
             .expect("serves valid embedded png");
@@ -1529,7 +1471,7 @@ mod tests {
             read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/../OEBPS/images/cover.png")),
             Err(CoreError::OutOfScope(_))
         ));
-        let outside_hex = hex_encode(b"../outside/secret.epub");
+        let outside_hex = crate::workspace::hex_encode(b"../outside/secret.epub");
         assert!(matches!(
             read_scoped_epub_asset(&scope, &format!("/{outside_hex}/OEBPS/images/cover.png")),
             Err(CoreError::OutOfScope(_))

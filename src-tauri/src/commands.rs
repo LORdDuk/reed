@@ -1329,4 +1329,57 @@ mod tests {
         let restored = open_workspace_internal(&epub_path, None, &reloaded).expect("reopen epub");
         assert_eq!(restored.document.unwrap().section.unwrap().index, 1);
     }
+
+    #[test]
+    fn pdf_workspace_opens_and_persists_saved_page_position() {
+        use reader_core::DocumentFormat;
+
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("pdf-state.json");
+        let docs_dir = temp.path().join("library");
+        fs::create_dir_all(&docs_dir).unwrap();
+        let pdf_path = docs_dir.join("manual.pdf");
+        let pdf_bytes = b"%PDF-1.4\n%minimal pdf stream\n%%EOF\n";
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+
+        let state = AppState::new(state_file.clone());
+        let opened = open_workspace_internal(&pdf_path, None, &state).expect("open pdf");
+        let doc = opened.document.as_ref().expect("pdf document");
+        assert_eq!(doc.format, DocumentFormat::Pdf);
+        assert_eq!(doc.title, "manual");
+        assert_eq!(doc.file_size_bytes, Some(pdf_bytes.len() as u64));
+        assert!(doc
+            .resource_url
+            .as_deref()
+            .is_some_and(|url| url.contains("pdfdoc")));
+
+        let canonical_key = doc.path.clone().unwrap();
+        {
+            let mut session = state.session.lock().unwrap();
+            session
+                .store
+                .update_and_save(|persisted| {
+                    persisted.save_position(
+                        &canonical_key,
+                        ReadingPosition {
+                            scroll_top: 420.0,
+                            scroll_ratio: 0.45,
+                            active_heading_id: Some("pdf-page-5".to_string()),
+                            section_index: Some(4),
+                            updated_at: 1700000555,
+                        },
+                    );
+                })
+                .expect("save pdf position");
+        }
+
+        let reloaded = AppState::new(state_file);
+        let restored = open_workspace_internal(&pdf_path, None, &reloaded).expect("reopen pdf");
+        let restored_pos = restored.position.expect("saved pdf position");
+        assert_eq!(restored_pos.section_index, Some(4));
+        assert_eq!(
+            restored_pos.active_heading_id.as_deref(),
+            Some("pdf-page-5")
+        );
+    }
 }

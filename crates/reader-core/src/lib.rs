@@ -4,6 +4,7 @@ pub mod error;
 pub mod extensions;
 pub mod format;
 pub mod markdown;
+pub mod pdf;
 pub mod plaintext;
 pub mod state;
 pub mod workspace;
@@ -15,12 +16,17 @@ pub use epub::{
 };
 pub use error::CoreError;
 pub use format::{
-    is_epub_file, is_markdown_file, is_supported_document_file, is_txt_file, DocumentFormat,
-    EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, TXT_EXTENSIONS,
+    is_epub_file, is_markdown_file, is_pdf_file, is_supported_document_file, is_txt_file,
+    DocumentFormat, EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, PDF_EXTENSIONS, TXT_EXTENSIONS,
 };
 pub use markdown::{
     parse_markdown, parse_markdown_with_scope, DocumentSectionInfo, DocumentStats,
     RenderedDocument, TocItem,
+};
+pub use pdf::{
+    parse_http_range_header, parse_pdf_metadata, pdf_doc_url, read_scoped_pdf_slice,
+    PdfRangeRequest, ScopedPdfSlice, MAX_PDF_BYTES, MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES,
+    PDF_PROTOCOL_SCHEME,
 };
 pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,

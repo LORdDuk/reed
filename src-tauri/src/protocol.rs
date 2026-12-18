@@ -1,5 +1,6 @@
 use reader_core::{
-    read_scoped_asset, read_scoped_epub_asset, CoreError, ScopedAsset, WorkspaceScope,
+    parse_http_range_header, read_scoped_asset, read_scoped_epub_asset, read_scoped_pdf_slice,
+    CoreError, PdfRangeRequest, ScopedAsset, WorkspaceScope,
 };
 use tauri::http::{header, Method, Response, StatusCode};
 
@@ -37,6 +38,157 @@ pub fn handle_bookasset_request(
 
     let rel_path = uri_path.trim_start_matches('/');
     build_asset_response(read_scoped_epub_asset(&scope, rel_path))
+}
+
+/// Serve strictly scoped PDF byte slices with HTTP `Range`, `HEAD`, and CORS support (`pdfdoc://`).
+pub fn handle_pdfdoc_request(
+    scope: Option<WorkspaceScope>,
+    method: &Method,
+    uri_path: &str,
+    range_header: Option<&str>,
+    origin_header: Option<&str>,
+) -> Response<Vec<u8>> {
+    let allow_origin = allowed_pdf_origin(origin_header);
+
+    if method == Method::OPTIONS {
+        return with_pdf_cors(Response::builder().status(StatusCode::NO_CONTENT), allow_origin)
+            .body(Vec::new())
+            .expect("static preflight response");
+    }
+
+    if method != Method::GET && method != Method::HEAD {
+        return pdf_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method Not Allowed",
+            allow_origin,
+        );
+    }
+
+    let Some(scope) = scope else {
+        return pdf_error_response(StatusCode::FORBIDDEN, "No active workspace", allow_origin);
+    };
+
+    let range_req = if method == Method::HEAD {
+        PdfRangeRequest::Head
+    } else if let Some(raw_range) = range_header {
+        match parse_http_range_header(raw_range) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return pdf_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Malformed Range header",
+                    allow_origin,
+                );
+            }
+        }
+    } else {
+        PdfRangeRequest::Full
+    };
+
+    let rel_path = uri_path.trim_start_matches('/');
+    match read_scoped_pdf_slice(&scope, rel_path, range_req) {
+        Ok(slice) => {
+            let mut builder = if let Some((start, end)) = slice.range {
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", slice.total_size),
+                    )
+                    .header(header::CONTENT_LENGTH, slice.bytes.len().to_string())
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, slice.total_size.to_string())
+            };
+
+            builder = with_pdf_cors(builder, allow_origin)
+                .header(header::CONTENT_TYPE, "application/pdf")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::CACHE_CONTROL, "no-store");
+
+            builder.body(slice.bytes).unwrap_or_else(|_| {
+                pdf_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Response build error",
+                    allow_origin,
+                )
+            })
+        }
+        Err(CoreError::InvalidRange { total_size }) => with_pdf_cors(
+            Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            allow_origin,
+        )
+        .body(b"Range Not Satisfiable".to_vec())
+        .expect("static 416 response"),
+        Err(CoreError::NotFound(_)) => {
+            pdf_error_response(StatusCode::NOT_FOUND, "Not Found", allow_origin)
+        }
+        Err(CoreError::OutOfScope(_)) | Err(CoreError::InvalidPath(_)) => {
+            pdf_error_response(StatusCode::FORBIDDEN, "Forbidden", allow_origin)
+        }
+        Err(CoreError::FileTooLarge { .. }) => {
+            pdf_error_response(StatusCode::PAYLOAD_TOO_LARGE, "PDF Too Large", allow_origin)
+        }
+        Err(_) => pdf_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            allow_origin,
+        ),
+    }
+}
+
+fn allowed_pdf_origin(origin_header: Option<&str>) -> &str {
+    match origin_header {
+        Some(origin)
+            if matches!(
+                origin,
+                "http://tauri.localhost"
+                    | "https://tauri.localhost"
+                    | "tauri://localhost"
+                    | "http://localhost:1420"
+                    | "http://127.0.0.1:1420"
+            ) =>
+        {
+            origin
+        }
+        _ => "*",
+    }
+}
+
+fn with_pdf_cors(
+    builder: tauri::http::response::Builder,
+    allow_origin: &str,
+) -> tauri::http::response::Builder {
+    builder
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin)
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Accept-Ranges, Content-Encoding, Content-Length, Content-Range",
+        )
+        .header(header::VARY, "Origin")
+}
+
+fn pdf_error_response(
+    status: StatusCode,
+    message: &'static str,
+    allow_origin: &str,
+) -> Response<Vec<u8>> {
+    with_pdf_cors(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        allow_origin,
+    )
+    .body(message.as_bytes().to_vec())
+    .expect("static pdf error response")
 }
 
 fn build_asset_response(result: Result<ScopedAsset, CoreError>) -> Response<Vec<u8>> {
@@ -243,6 +395,81 @@ mod tests {
             )
             .status(),
             StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn pdfdoc_supports_cors_head_partial_range_416_and_scope_checks() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("library");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let bytes = b"%PDF-1.4\nhello-pdf-range-streaming\n%%EOF\n";
+        fs::write(root.join("doc.pdf"), bytes).unwrap();
+        fs::write(outside.join("secret.pdf"), bytes).unwrap();
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&root),
+        };
+        let doc_hex = "646f632e706466"; // "doc.pdf"
+
+        let opts = handle_pdfdoc_request(
+            Some(scope.clone()),
+            &Method::OPTIONS,
+            &format!("/{doc_hex}"),
+            None,
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(opts.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opts.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "http://tauri.localhost"
+        );
+
+        let head = handle_pdfdoc_request(
+            Some(scope.clone()),
+            &Method::HEAD,
+            &format!("/{doc_hex}"),
+            None,
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(
+            head.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &bytes.len().to_string()
+        );
+        assert!(head.body().is_empty());
+
+        let partial = handle_pdfdoc_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{doc_hex}"),
+            Some("bytes=0-7"),
+            None,
+        );
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.body(), b"%PDF-1.4");
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 0-7/{}", bytes.len())
+        );
+
+        let oob = handle_pdfdoc_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{doc_hex}"),
+            Some("bytes=99999-"),
+            None,
+        );
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let bad_hex = "2e2e2f6f7574736964652f7365637265742e706466"; // "../outside/secret.pdf"
+        assert_eq!(
+            handle_pdfdoc_request(Some(scope), &Method::GET, &format!("/{bad_hex}"), None, None)
+                .status(),
+            StatusCode::FORBIDDEN
         );
     }
 }

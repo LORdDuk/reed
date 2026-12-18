@@ -9,6 +9,7 @@ use crate::epub::{parse_epub_file, MAX_EPUB_BYTES};
 use crate::error::CoreError;
 use crate::format::{is_supported_document_file, DocumentFormat};
 use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
+use crate::pdf::{parse_pdf_metadata, MAX_PDF_BYTES};
 use crate::plaintext::{parse_plain_text_bytes, MAX_TXT_BYTES};
 
 pub const MAX_SCAN_DEPTH: usize = 12;
@@ -221,7 +222,7 @@ pub fn open_target_with_limits(
     if resolved.is_file() {
         let Some(format) = DocumentFormat::from_path(&resolved) else {
             return Err(CoreError::InvalidPath(format!(
-                "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub): {root_path}"
+                "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub / .pdf): {root_path}"
             )));
         };
 
@@ -322,7 +323,7 @@ fn read_document_in_scope_internal(
 
     let Some(format) = DocumentFormat::from_path(&resolved) else {
         return Err(CoreError::InvalidPath(format!(
-            "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub): {}",
+            "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub / .pdf): {}",
             normalize_display_path(&resolved)
         )));
     };
@@ -335,6 +336,7 @@ fn read_document_in_scope_internal(
         DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
         DocumentFormat::PlainText => MAX_TXT_BYTES,
         DocumentFormat::Epub => MAX_EPUB_BYTES,
+        DocumentFormat::Pdf => MAX_PDF_BYTES,
     });
 
     let size_bytes = fs::metadata(&resolved)?.len();
@@ -358,6 +360,7 @@ fn read_document_in_scope_internal(
             Ok(parse_plain_text_bytes(&bytes, Some(&resolved), section_index))
         }
         DocumentFormat::Epub => parse_epub_file(&resolved, section_index, Some(scope.asset_root())),
+        DocumentFormat::Pdf => parse_pdf_metadata(&resolved, Some(scope.asset_root())),
     }
 }
 
@@ -721,6 +724,56 @@ fn hex_val(byte: u8) -> Result<u8, CoreError> {
             "Invalid hex digit in percent-encoded path".to_string(),
         )),
     }
+}
+
+pub(crate) fn compute_relative_hex(file_path: &Path, asset_root: Option<&Path>) -> Option<String> {
+    let root = asset_root?;
+    let canonical_root = fs::canonicalize(root)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .ok()?;
+    let canonical_file = fs::canonicalize(file_path)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .ok()?;
+    if !path_is_within(&canonical_file, &canonical_root) {
+        return None;
+    }
+    let rel = strip_prefix_components(&canonical_file, &canonical_root)?;
+    let rel_posix = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_posix.is_empty() {
+        None
+    } else {
+        Some(hex_encode(rel_posix.as_bytes()))
+    }
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn hex_decode_utf8(hex: &str) -> Result<String, CoreError> {
+    if hex.len() % 2 != 0 {
+        return Err(CoreError::InvalidPath("Invalid hex path token".to_string()));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    String::from_utf8(out).map_err(|_| CoreError::InvalidPath("Invalid UTF-8 path".to_string()))
 }
 
 pub(crate) fn has_url_scheme(value: &str) -> bool {

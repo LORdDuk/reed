@@ -30,4 +30,7 @@ pub enum CoreError {
 
     #[error("Markdown render error: {0}")]
     Render(String),
+
+    #[error("Requested byte range is out of bounds for file of {total_size} bytes")]
+    InvalidRange { total_size: u64 },
 }

@@ -275,7 +275,7 @@
 
     const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href);
     const pathPart = href.split('#')[0].split('?')[0];
-    if (!hasScheme && /\.(md|markdown|mdown|mkd|txt|epub)$/i.test(pathPart)) {
+    if (!hasScheme && /\.(md|markdown|mdown|mkd|txt|epub|pdf)$/i.test(pathPart)) {
       onOpenRelativeFile?.(href);
       return;
     }
@@ -345,7 +345,7 @@
   {:else}
     <div class="empty-state">
       <h2>留白 · Reed</h2>
-      <p>打开本地 Markdown、TXT 或 EPUB 文件/文件夹开始阅读。</p>
+      <p>打开本地 Markdown、TXT、EPUB 或 PDF 文件/文件夹开始阅读。</p>
       <div class="empty-actions">
         <button type="button" onclick={onOpenFile}>打开文件</button>
         <button type="button" onclick={onOpenFolder}>打开文件夹</button>

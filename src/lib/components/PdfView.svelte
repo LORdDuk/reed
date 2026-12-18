@@ -1,0 +1,1090 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+  import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+  import type {
+    PDFDocumentLoadingTask,
+    PDFDocumentProxy,
+    RenderTask,
+  } from 'pdfjs-dist';
+
+  import type { ReadingPosition, RenderedDocument, TocItem } from '../types';
+
+  if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+  }
+
+  const SMALL_PDF_THRESHOLD = 2 * 1024 * 1024;
+  const MAX_RENDERED_PAGES = 10;
+
+  interface Props {
+    document: RenderedDocument;
+    initialPosition: ReadingPosition | null;
+    focusMode?: boolean;
+    busy?: boolean;
+    onPositionChange: (path: string, position: ReadingPosition) => void;
+    onActiveHeadingChange: (headingId: string | null) => void;
+    onProgressChange: (ratio: number) => void;
+    onOutlineLoaded: (items: TocItem[]) => void;
+  }
+
+  interface PageLayoutMeta {
+    widthPt: number;
+    heightPt: number;
+    rotation: number;
+  }
+
+  let {
+    document: doc,
+    initialPosition,
+    focusMode = false,
+    busy = false,
+    onPositionChange,
+    onActiveHeadingChange,
+    onProgressChange,
+    onOutlineLoaded,
+  }: Props = $props();
+
+  class ScopedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+    private readonly url: string;
+    private readonly controller: AbortController;
+
+    constructor(length: number, url: string) {
+      super(length, null);
+      this.url = url;
+      this.controller = new AbortController();
+    }
+
+    override requestDataRange(begin: number, end: number): void {
+      if (end <= begin) return;
+      const inclusiveEnd = Math.max(begin, end - 1);
+      fetch(this.url, {
+        method: 'GET',
+        headers: {
+          Range: `bytes=${begin}-${inclusiveEnd}`,
+        },
+        signal: this.controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok && res.status !== 206) {
+            throw new Error(`PDF range request failed: ${res.status}`);
+          }
+          const buf = await res.arrayBuffer();
+          this.onDataRange(begin, new Uint8Array(buf));
+        })
+        .catch(() => {
+          // Ignore aborts on document switch or unmount
+        });
+    }
+
+    override abort(): void {
+      this.controller.abort();
+    }
+  }
+
+  let viewportEl = $state<HTMLDivElement | null>(null);
+  let viewportWidth = $state(760);
+
+  let pdfLoading = $state(true);
+  let pdfError = $state<string | null>(null);
+  let totalPages = $state(0);
+  let currentPage = $state(1);
+  let pageInput = $state('1');
+
+  let zoomMode = $state<'fit-width' | 'custom'>('fit-width');
+  let customScale = $state(1.0);
+  let userRotation = $state<0 | 90 | 180 | 270>(0);
+  let invertPages = $state(false);
+  let pageMetas = $state<PageLayoutMeta[]>([]);
+
+  let pdfDoc: PDFDocumentProxy | null = null;
+  let loadingTask: PDFDocumentLoadingTask | null = null;
+  let activeRangeTransport: ScopedPdfRangeTransport | null = null;
+  let fetchAbort: AbortController | null = null;
+
+  let loadEpoch = 0;
+  let renderEpoch = 0;
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressScrollUntil = 0;
+
+  const slotEls = new Map<number, HTMLDivElement>();
+  const canvasEls = new Map<number, HTMLCanvasElement>();
+  const textEls = new Map<number, HTMLDivElement>();
+  const activeRenderTasks = new Map<number, RenderTask>();
+  const activeTextLayers = new Map<number, InstanceType<typeof pdfjsLib.TextLayer>>();
+  const renderedKeys = new Map<number, string>();
+  const queuedPages = new Set<number>();
+  const visiblePages = new Set<number>();
+  let observer: IntersectionObserver | null = null;
+
+  function pageDisplaySize(pageNum: number): { width: number; height: number; scale: number } {
+    const meta = pageMetas[pageNum - 1] ?? { widthPt: 595, heightPt: 842, rotation: 0 };
+    const effectiveRot = (meta.rotation + userRotation) % 360;
+    const baseW = effectiveRot === 90 || effectiveRot === 270 ? meta.heightPt : meta.widthPt;
+    const baseH = effectiveRot === 90 || effectiveRot === 270 ? meta.widthPt : meta.heightPt;
+    const availableW = Math.max(320, viewportWidth - 64);
+    const scale =
+      zoomMode === 'fit-width'
+        ? Math.min(2.4, Math.max(0.45, availableW / Math.max(1, baseW)))
+        : customScale;
+    return {
+      width: Math.round(baseW * scale),
+      height: Math.round(baseH * scale),
+      scale,
+    };
+  }
+
+  const displayZoomPercent = $derived.by(() => {
+    if (totalPages === 0) return 100;
+    return Math.round(pageDisplaySize(currentPage).scale * 100);
+  });
+
+  function clearSaveTimer() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+  }
+
+  function cancelPageRender(pageNum: number) {
+    const renderTask = activeRenderTasks.get(pageNum);
+    if (renderTask) {
+      try {
+        renderTask.cancel();
+      } catch {
+        // Ignore already-completed cancellation
+      }
+      activeRenderTasks.delete(pageNum);
+    }
+    const textLayer = activeTextLayers.get(pageNum);
+    if (textLayer) {
+      try {
+        textLayer.cancel();
+      } catch {
+        // Ignore text layer cancel errors
+      }
+      activeTextLayers.delete(pageNum);
+    }
+  }
+
+  function evictPage(pageNum: number) {
+    cancelPageRender(pageNum);
+    renderedKeys.delete(pageNum);
+    queuedPages.delete(pageNum);
+    const canvas = canvasEls.get(pageNum);
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    const textEl = textEls.get(pageNum);
+    if (textEl) {
+      textEl.replaceChildren();
+    }
+  }
+
+  function resetAllPageTasks() {
+    renderEpoch += 1;
+    for (const pageNum of Array.from(activeRenderTasks.keys())) {
+      cancelPageRender(pageNum);
+    }
+    renderedKeys.clear();
+    queuedPages.clear();
+    for (const pageNum of Array.from(canvasEls.keys())) {
+      evictPage(pageNum);
+    }
+  }
+
+  async function cleanupDocument() {
+    clearSaveTimer();
+    visiblePages.clear();
+    resetAllPageTasks();
+
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (fetchAbort) {
+      fetchAbort.abort();
+      fetchAbort = null;
+    }
+    if (activeRangeTransport) {
+      activeRangeTransport.abort();
+      activeRangeTransport = null;
+    }
+    if (loadingTask) {
+      try {
+        await loadingTask.destroy();
+      } catch {
+        // Ignore destroy errors during rapid switches
+      }
+      loadingTask = null;
+    }
+    if (pdfDoc) {
+      try {
+        await pdfDoc.destroy();
+      } catch {
+        // Ignore destroy errors
+      }
+      pdfDoc = null;
+    }
+  }
+
+  function registerSlot(node: HTMLDivElement, pageNum: number) {
+    slotEls.set(pageNum, node);
+    observer?.observe(node);
+    return {
+      destroy() {
+        observer?.unobserve(node);
+        slotEls.delete(pageNum);
+      },
+    };
+  }
+
+  function registerCanvas(node: HTMLCanvasElement, pageNum: number) {
+    canvasEls.set(pageNum, node);
+    return {
+      destroy() {
+        cancelPageRender(pageNum);
+        canvasEls.delete(pageNum);
+      },
+    };
+  }
+
+  function registerTextLayer(node: HTMLDivElement, pageNum: number) {
+    textEls.set(pageNum, node);
+    return {
+      destroy() {
+        const layer = activeTextLayers.get(pageNum);
+        layer?.cancel();
+        activeTextLayers.delete(pageNum);
+        textEls.delete(pageNum);
+      },
+    };
+  }
+
+  function computeDesiredRenderSet(): number[] {
+    if (totalPages === 0) return [];
+    const want = new Set<number>();
+    const anchors = visiblePages.size > 0 ? Array.from(visiblePages) : [currentPage];
+    for (const p of anchors) {
+      for (let delta = -1; delta <= 1; delta += 1) {
+        const candidate = p + delta;
+        if (candidate >= 1 && candidate <= totalPages) {
+          want.add(candidate);
+        }
+      }
+    }
+    return Array.from(want).sort((a, b) => Math.abs(a - currentPage) - Math.abs(b - currentPage));
+  }
+
+  function evictDistantPages(keepSet: Set<number>) {
+    if (renderedKeys.size <= MAX_RENDERED_PAGES) return;
+    const candidates = Array.from(renderedKeys.keys())
+      .filter((p) => !keepSet.has(p))
+      .sort((a, b) => Math.abs(b - currentPage) - Math.abs(a - currentPage));
+    for (const p of candidates) {
+      if (renderedKeys.size <= MAX_RENDERED_PAGES) break;
+      evictPage(p);
+    }
+  }
+
+  function scheduleVisibleRenders() {
+    if (!pdfDoc || totalPages === 0) return;
+    const ordered = computeDesiredRenderSet();
+    const keepSet = new Set(ordered);
+    evictDistantPages(keepSet);
+
+    for (const pageNum of ordered) {
+      void renderPage(pageNum, renderEpoch);
+    }
+  }
+
+  async function renderPage(pageNum: number, epoch: number) {
+    if (!pdfDoc || epoch !== renderEpoch) return;
+    const canvas = canvasEls.get(pageNum);
+    const textEl = textEls.get(pageNum);
+    if (!canvas || !textEl) return;
+
+    const { scale } = pageDisplaySize(pageNum);
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2.5);
+    const renderKey = `${scale.toFixed(4)}|${userRotation}|${dpr.toFixed(2)}`;
+    if (renderedKeys.get(pageNum) === renderKey || queuedPages.has(pageNum)) {
+      return;
+    }
+
+    queuedPages.add(pageNum);
+    cancelPageRender(pageNum);
+
+    try {
+      const page = await pdfDoc.getPage(pageNum);
+      if (epoch !== renderEpoch || !pdfDoc) return;
+
+      const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
+      const prevMeta = pageMetas[pageNum - 1];
+      if (
+        prevMeta &&
+        (Math.abs(prevMeta.widthPt - rawViewport.width) > 1 ||
+          Math.abs(prevMeta.heightPt - rawViewport.height) > 1 ||
+          prevMeta.rotation !== page.rotate)
+      ) {
+        pageMetas[pageNum - 1] = {
+          widthPt: rawViewport.width,
+          heightPt: rawViewport.height,
+          rotation: page.rotate,
+        };
+      }
+
+      const finalScale = pageDisplaySize(pageNum).scale;
+      const effectiveRot = (page.rotate + userRotation) % 360;
+      const viewport = page.getViewport({ scale: finalScale, rotation: effectiveRot });
+
+      canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+      canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+      canvas.style.width = `${Math.floor(viewport.width)}px`;
+      canvas.style.height = `${Math.floor(viewport.height)}px`;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const task = page.render({
+        canvasContext: ctx,
+        viewport,
+        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+      });
+      activeRenderTasks.set(pageNum, task);
+      await task.promise;
+      activeRenderTasks.delete(pageNum);
+
+      if (epoch !== renderEpoch) return;
+
+      textEl.replaceChildren();
+      textEl.style.setProperty('--scale-factor', String(viewport.scale));
+      textEl.style.setProperty('--scale-round-x', '1px');
+      textEl.style.setProperty('--scale-round-y', '1px');
+      pdfjsLib.setLayerDimensions(textEl, viewport);
+      const textLayer = new pdfjsLib.TextLayer({
+        textContentSource: page.streamTextContent(),
+        container: textEl,
+        viewport,
+      });
+      activeTextLayers.set(pageNum, textLayer);
+      await textLayer.render();
+      activeTextLayers.delete(pageNum);
+
+      if (epoch === renderEpoch) {
+        renderedKeys.set(pageNum, renderKey);
+      }
+    } catch (err) {
+      if (
+        err instanceof pdfjsLib.RenderingCancelledException ||
+        (err instanceof Error && err.name === 'AbortException')
+      ) {
+        return;
+      }
+    } finally {
+      queuedPages.delete(pageNum);
+    }
+  }
+
+  async function extractOutlineItems(documentProxy: PDFDocumentProxy): Promise<TocItem[]> {
+    const rawOutline = await documentProxy.getOutline();
+    if (!rawOutline || rawOutline.length === 0) return [];
+
+    const out: TocItem[] = [];
+    const walk = async (nodes: typeof rawOutline, level: number) => {
+      for (const node of nodes) {
+        let pageIndex: number | null = null;
+        try {
+          let destArray: unknown[] | null = null;
+          if (typeof node.dest === 'string') {
+            destArray = await documentProxy.getDestination(node.dest);
+          } else if (Array.isArray(node.dest)) {
+            destArray = node.dest;
+          }
+          if (destArray && destArray[0]) {
+            pageIndex = await documentProxy.getPageIndex(destArray[0] as never);
+          }
+        } catch {
+          pageIndex = null;
+        }
+
+        if (pageIndex !== null && pageIndex >= 0) {
+          const pageNum = pageIndex + 1;
+          out.push({
+            id: `pdf-page-${pageNum}`,
+            level: Math.min(6, Math.max(1, level)),
+            title: node.title?.trim() || `第 ${pageNum} 页`,
+            line: pageNum,
+            sectionIndex: pageIndex,
+          });
+        }
+
+        if (node.items && node.items.length > 0) {
+          await walk(node.items, level + 1);
+        }
+      }
+    };
+
+    await walk(rawOutline, 1);
+    return out;
+  }
+
+  function updateCurrentPageFromScroll() {
+    if (!viewportEl || totalPages === 0) return;
+    const vpRect = viewportEl.getBoundingClientRect();
+    const vpMid = vpRect.top + vpRect.height * 0.35;
+
+    let bestPage = currentPage;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const [pageNum, el] of slotEls.entries()) {
+      const rect = el.getBoundingClientRect();
+      const dist = Math.abs(rect.top - vpRect.top);
+      if (rect.top <= vpMid && rect.bottom >= vpRect.top) {
+        bestPage = pageNum;
+        break;
+      }
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = pageNum;
+      }
+    }
+
+    if (bestPage !== currentPage) {
+      currentPage = bestPage;
+      pageInput = String(bestPage);
+      onActiveHeadingChange(`pdf-page-${bestPage}`);
+    }
+
+    const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+    const ratio =
+      maxScroll > 0
+        ? Math.min(1, Math.max(0, viewportEl.scrollTop / maxScroll))
+        : totalPages > 1
+          ? (currentPage - 1) / (totalPages - 1)
+          : 0;
+    onProgressChange(ratio);
+
+    if (Date.now() < suppressScrollUntil) return;
+    const docPath = doc.path;
+    if (!docPath) return;
+
+    clearSaveTimer();
+    const savedPage = bestPage;
+    const savedTop = viewportEl.scrollTop;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      if (doc.path !== docPath) return;
+      onPositionChange(docPath, {
+        scrollTop: savedTop,
+        scrollRatio: ratio,
+        activeHeadingId: `pdf-page-${savedPage}`,
+        sectionIndex: savedPage - 1,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+    }, 300);
+  }
+
+  export function captureCurrentPosition(): ReadingPosition | null {
+    if (!viewportEl || totalPages === 0) return null;
+    const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+    const scrollTop = viewportEl.scrollTop;
+    const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
+    return {
+      scrollTop,
+      scrollRatio,
+      activeHeadingId: `pdf-page-${currentPage}`,
+      sectionIndex: currentPage - 1,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+  }
+
+  export function jumpToPage(pageNumber: number): void {
+    if (totalPages === 0) return;
+    const clamped = Math.min(totalPages, Math.max(1, Math.round(pageNumber)));
+    currentPage = clamped;
+    pageInput = String(clamped);
+    onActiveHeadingChange(`pdf-page-${clamped}`);
+    const slot = slotEls.get(clamped);
+    if (slot) {
+      slot.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    if (doc.path) {
+      const docPath = doc.path;
+      const ratio = totalPages > 1 ? (clamped - 1) / (totalPages - 1) : 0;
+      onProgressChange(ratio);
+      onPositionChange(docPath, {
+        scrollTop: slot?.offsetTop ?? 0,
+        scrollRatio: ratio,
+        activeHeadingId: `pdf-page-${clamped}`,
+        sectionIndex: clamped - 1,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+    }
+    scheduleVisibleRenders();
+  }
+
+  function applyZoomScale(nextScale: number) {
+    zoomMode = 'custom';
+    customScale = Math.min(3.0, Math.max(0.5, Math.round(nextScale * 100) / 100));
+    resetAllPageTasks();
+    void tick().then(() => scheduleVisibleRenders());
+  }
+
+  function zoomIn() {
+    applyZoomScale(pageDisplaySize(currentPage).scale * 1.15);
+  }
+
+  function zoomOut() {
+    applyZoomScale(pageDisplaySize(currentPage).scale / 1.15);
+  }
+
+  function setFitWidth() {
+    zoomMode = 'fit-width';
+    resetAllPageTasks();
+    void tick().then(() => scheduleVisibleRenders());
+  }
+
+  function rotateClockwise() {
+    userRotation = ((userRotation + 90) % 360) as 0 | 90 | 180 | 270;
+    resetAllPageTasks();
+    void tick().then(() => scheduleVisibleRenders());
+  }
+
+  function commitPageInput() {
+    const parsed = Number.parseInt(pageInput.trim(), 10);
+    if (Number.isNaN(parsed)) {
+      pageInput = String(currentPage);
+      return;
+    }
+    jumpToPage(parsed);
+  }
+
+  onMount(() => {
+    const updateViewportWidth = () => {
+      if (!viewportEl) return;
+      const next = viewportEl.clientWidth;
+      if (next > 0 && Math.abs(next - viewportWidth) > 2) {
+        viewportWidth = next;
+        if (zoomMode === 'fit-width' && totalPages > 0) {
+          resetAllPageTasks();
+          scheduleVisibleRenders();
+        }
+      }
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      updateViewportWidth();
+    });
+    if (viewportEl) {
+      resizeObserver.observe(viewportEl);
+      viewportWidth = viewportEl.clientWidth || 760;
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (event.key === '=' || event.key === '+') {
+        event.preventDefault();
+        zoomIn();
+      } else if (event.key === '-') {
+        event.preventDefault();
+        zoomOut();
+      } else if (event.key === '0') {
+        event.preventDefault();
+        setFitWidth();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      resizeObserver.disconnect();
+      window.removeEventListener('keydown', onKeyDown);
+      void cleanupDocument();
+    };
+  });
+
+  $effect(() => {
+    const resourceUrl = doc.resourceUrl;
+    const knownSize = doc.fileSizeBytes ?? null;
+    const pos = initialPosition;
+    const myEpoch = ++loadEpoch;
+
+    pdfLoading = true;
+    pdfError = null;
+    totalPages = 0;
+    pageMetas = [];
+    currentPage = 1;
+    pageInput = '1';
+    onProgressChange(0);
+    onActiveHeadingChange(null);
+    onOutlineLoaded([]);
+
+    if (!resourceUrl) {
+      pdfLoading = false;
+      pdfError = '当前 PDF 缺少可流式读取的资源地址。';
+      return;
+    }
+
+    (async () => {
+      await cleanupDocument();
+      if (myEpoch !== loadEpoch) return;
+
+      try {
+        let byteLength = knownSize;
+        const controller = new AbortController();
+        fetchAbort = controller;
+
+        if (byteLength === null || byteLength <= 0) {
+          const headRes = await fetch(resourceUrl, { method: 'HEAD', signal: controller.signal });
+          if (!headRes.ok) {
+            throw new Error(`无法读取 PDF 头信息 (${headRes.status})`);
+          }
+          const lenHdr = headRes.headers.get('Content-Length');
+          byteLength = lenHdr ? Number.parseInt(lenHdr, 10) : 0;
+        }
+
+        if (myEpoch !== loadEpoch) return;
+
+        if (!byteLength || byteLength <= 0) {
+          throw new Error('PDF 文件为空或无法读取文件大小');
+        }
+
+        let task: PDFDocumentLoadingTask;
+        if (byteLength <= SMALL_PDF_THRESHOLD) {
+          const fullRes = await fetch(resourceUrl, { method: 'GET', signal: controller.signal });
+          if (!fullRes.ok) {
+            throw new Error(`读取 PDF 文件失败 (${fullRes.status})`);
+          }
+          const buf = await fullRes.arrayBuffer();
+          if (myEpoch !== loadEpoch) return;
+          task = pdfjsLib.getDocument({
+            data: new Uint8Array(buf),
+            cMapUrl: '/pdfjs/cmaps/',
+            cMapPacked: true,
+            isEvalSupported: false,
+          });
+        } else {
+          const transport = new ScopedPdfRangeTransport(byteLength, resourceUrl);
+          activeRangeTransport = transport;
+          task = pdfjsLib.getDocument({
+            length: byteLength,
+            range: transport,
+            rangeChunkSize: 65536,
+            disableAutoFetch: true,
+            cMapUrl: '/pdfjs/cmaps/',
+            cMapPacked: true,
+            isEvalSupported: false,
+          });
+        }
+
+        loadingTask = task;
+        const loadedDoc = await task.promise;
+        if (myEpoch !== loadEpoch) {
+          await loadedDoc.destroy();
+          return;
+        }
+
+        pdfDoc = loadedDoc;
+        const page1 = await loadedDoc.getPage(1);
+        if (myEpoch !== loadEpoch) return;
+
+        const vp1 = page1.getViewport({ scale: 1, rotation: 0 });
+        const initialMeta: PageLayoutMeta = {
+          widthPt: vp1.width,
+          heightPt: vp1.height,
+          rotation: page1.rotate,
+        };
+        pageMetas = Array.from({ length: loadedDoc.numPages }, () => ({ ...initialMeta }));
+        totalPages = loadedDoc.numPages;
+
+        const outline = await extractOutlineItems(loadedDoc);
+        if (myEpoch !== loadEpoch) return;
+        if (outline.length > 0) {
+          onOutlineLoaded(outline);
+        } else {
+          onOutlineLoaded(
+            Array.from({ length: loadedDoc.numPages }, (_, i) => ({
+              id: `pdf-page-${i + 1}`,
+              level: 1,
+              title: `第 ${i + 1} 页`,
+              line: i + 1,
+              sectionIndex: i,
+            })),
+          );
+        }
+
+        pdfLoading = false;
+        await tick();
+        if (myEpoch !== loadEpoch || !viewportEl) return;
+
+        viewportWidth = viewportEl.clientWidth || 760;
+        observer = new IntersectionObserver(
+          (entries) => {
+            let changed = false;
+            for (const entry of entries) {
+              const rawPage = (entry.target as HTMLElement).dataset.page;
+              const pageNum = rawPage ? Number.parseInt(rawPage, 10) : NaN;
+              if (Number.isNaN(pageNum)) continue;
+              if (entry.isIntersecting) {
+                if (!visiblePages.has(pageNum)) {
+                  visiblePages.add(pageNum);
+                  changed = true;
+                }
+              } else if (visiblePages.delete(pageNum)) {
+                changed = true;
+              }
+            }
+            if (changed) {
+              scheduleVisibleRenders();
+            }
+          },
+          {
+            root: viewportEl,
+            rootMargin: '480px 0px',
+            threshold: 0.01,
+          },
+        );
+
+        for (const [, el] of slotEls) {
+          observer.observe(el);
+        }
+
+        const targetPage =
+          pos?.sectionIndex != null
+            ? Math.min(loadedDoc.numPages, Math.max(1, pos.sectionIndex + 1))
+            : 1;
+        suppressScrollUntil = Date.now() + 260;
+        currentPage = targetPage;
+        pageInput = String(targetPage);
+        onActiveHeadingChange(`pdf-page-${targetPage}`);
+
+        const targetSlot = slotEls.get(targetPage);
+        if (targetPage > 1 && targetSlot) {
+          targetSlot.scrollIntoView({ behavior: 'auto', block: 'start' });
+        } else if (pos && pos.scrollTop > 0 && targetPage === 1) {
+          viewportEl.scrollTop = pos.scrollTop;
+        } else {
+          viewportEl.scrollTop = 0;
+        }
+
+        updateCurrentPageFromScroll();
+        scheduleVisibleRenders();
+      } catch (err) {
+        if (myEpoch !== loadEpoch) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        pdfError = err instanceof Error ? err.message : String(err);
+        pdfLoading = false;
+      }
+    })();
+
+    return () => {
+      void cleanupDocument();
+    };
+  });
+</script>
+
+<main class="pdf-pane" class:focus-mode={focusMode} aria-busy={busy || pdfLoading}>
+  <div class="pdf-controls">
+    <div class="control-group">
+      <button
+        type="button"
+        class="ctrl-btn"
+        disabled={pdfLoading || currentPage <= 1}
+        onclick={() => jumpToPage(currentPage - 1)}
+        title="上一页"
+        aria-label="上一页"
+      >
+        ←
+      </button>
+      <div class="page-jump">
+        <input
+          type="text"
+          class="page-input"
+          bind:value={pageInput}
+          disabled={pdfLoading || totalPages === 0}
+          aria-label="当前页码"
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              commitPageInput();
+              (e.currentTarget as HTMLInputElement).blur();
+            }
+          }}
+          onblur={commitPageInput}
+        />
+        <span class="page-total">/ {totalPages || '-'}</span>
+      </div>
+      <button
+        type="button"
+        class="ctrl-btn"
+        disabled={pdfLoading || currentPage >= totalPages}
+        onclick={() => jumpToPage(currentPage + 1)}
+        title="下一页"
+        aria-label="下一页"
+      >
+        →
+      </button>
+    </div>
+
+    <div class="control-group">
+      <button
+        type="button"
+        class="ctrl-btn"
+        disabled={pdfLoading || totalPages === 0}
+        onclick={zoomOut}
+        title="缩小 (Ctrl+-)"
+        aria-label="缩小"
+      >
+        −
+      </button>
+      <span class="zoom-readout">{displayZoomPercent}%</span>
+      <button
+        type="button"
+        class="ctrl-btn"
+        disabled={pdfLoading || totalPages === 0}
+        onclick={zoomIn}
+        title="放大 (Ctrl+=)"
+        aria-label="放大"
+      >
+        +
+      </button>
+      <button
+        type="button"
+        class="ctrl-btn text-btn"
+        class:active={zoomMode === 'fit-width'}
+        disabled={pdfLoading || totalPages === 0}
+        onclick={setFitWidth}
+        title="适合页面宽度 (Ctrl+0)"
+      >
+        适合宽度
+      </button>
+    </div>
+
+    <div class="control-group">
+      <button
+        type="button"
+        class="ctrl-btn text-btn"
+        disabled={pdfLoading || totalPages === 0}
+        onclick={rotateClockwise}
+        title="顺时针旋转 90°"
+      >
+        旋转
+      </button>
+      <button
+        type="button"
+        class="ctrl-btn text-btn"
+        class:active={invertPages}
+        disabled={pdfLoading || totalPages === 0}
+        onclick={() => (invertPages = !invertPages)}
+        title="柔和反色（夜间护眼）"
+      >
+        反色
+      </button>
+    </div>
+  </div>
+
+  <div class="pdf-scroll" bind:this={viewportEl} onscroll={updateCurrentPageFromScroll}>
+    {#if pdfError}
+      <div class="pdf-status-box is-error" role="alert">
+        <p>无法加载 PDF：{pdfError}</p>
+      </div>
+    {:else if pdfLoading}
+      <div class="pdf-status-box">正在按需解析 PDF 页面与目录...</div>
+    {:else}
+      <div class="pdf-pages" class:inverted={invertPages}>
+        {#each pageMetas as _, idx (idx)}
+          {@const pageNum = idx + 1}
+          {@const dims = pageDisplaySize(pageNum)}
+          <div
+            class="pdf-page-slot"
+            data-page={pageNum}
+            style={`width:${dims.width}px;height:${dims.height}px`}
+            use:registerSlot={pageNum}
+          >
+            <div class="pdf-page-sheet" style={`width:${dims.width}px;height:${dims.height}px`}>
+              <canvas class="pdf-canvas" use:registerCanvas={pageNum}></canvas>
+              <div class="textLayer" use:registerTextLayer={pageNum}></div>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+</main>
+
+<style>
+  .pdf-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: transparent;
+  }
+
+  .pdf-controls {
+    height: 38px;
+    padding: 0 14px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+    background: color-mix(in srgb, var(--bg-paper) 82%, var(--bg-sidebar));
+  }
+
+  .control-group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ctrl-btn {
+    height: 26px;
+    min-width: 26px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .ctrl-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .ctrl-btn.active {
+    background: var(--bg-active);
+    color: var(--text-accent);
+  }
+
+  .ctrl-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+
+  .text-btn {
+    font-size: 12px;
+    padding: 0 9px;
+  }
+
+  .page-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .page-input {
+    width: 38px;
+    height: 24px;
+    padding: 0 4px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    text-align: center;
+    font-size: 12px;
+  }
+
+  .page-input:focus {
+    outline: none;
+    border-color: var(--text-accent);
+  }
+
+  .page-total,
+  .zoom-readout {
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    min-width: 36px;
+    text-align: center;
+  }
+
+  .pdf-scroll {
+    flex: 1;
+    overflow: auto;
+    padding: 20px 24px 56px;
+    background: color-mix(in srgb, var(--bg-app) 35%, var(--bg-paper));
+  }
+
+  .pdf-pages {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+  }
+
+  .pdf-page-slot {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .pdf-page-sheet {
+    position: relative;
+    background: #ffffff;
+    border-radius: 4px;
+    overflow: hidden;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+    transition: filter 0.18s ease;
+  }
+
+  .pdf-pages.inverted .pdf-page-sheet {
+    filter: invert(0.88) hue-rotate(180deg) contrast(0.95);
+  }
+
+  .pdf-canvas {
+    display: block;
+  }
+
+  .pdf-status-box {
+    margin: 48px auto;
+    max-width: 420px;
+    padding: 16px 20px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-paper);
+    color: var(--text-secondary);
+    font-size: 13px;
+    text-align: center;
+  }
+
+  .pdf-status-box.is-error {
+    color: #9f2d20;
+    border-color: color-mix(in srgb, #9f2d20 35%, var(--border-subtle));
+  }
+
+  /* Aligned with pdfjs-dist 4.10.38 TextLayer layout */
+  :global(.textLayer) {
+    position: absolute;
+    text-align: initial;
+    inset: 0;
+    overflow: clip;
+    opacity: 1;
+    line-height: 1;
+    -webkit-text-size-adjust: none;
+    text-size-adjust: none;
+    forced-color-adjust: none;
+    transform-origin: 0 0;
+    z-index: 2;
+  }
+
+  :global(.textLayer :is(span, br)) {
+    color: transparent;
+    position: absolute;
+    white-space: pre;
+    cursor: text;
+    transform-origin: 0% 0%;
+  }
+
+  :global(.textLayer ::selection) {
+    background: rgba(47, 94, 158, 0.28);
+  }
+</style>

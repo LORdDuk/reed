@@ -222,6 +222,8 @@
               <span class="format-badge">TXT</span>
             {:else if node.format === 'epub'}
               <span class="format-badge is-epub">EPUB</span>
+            {:else if node.format === 'pdf'}
+              <span class="format-badge is-pdf">PDF</span>
             {/if}
           </button>
         </li>
@@ -323,7 +325,7 @@
       {:else if workspace && trimmedQuery}
         <p class="empty-hint">未找到匹配 “{filterQuery.trim()}” 的文档。</p>
       {:else if workspace}
-        <p class="empty-hint">该文件夹下未找到 Markdown、TXT 或 EPUB 文件。</p>
+        <p class="empty-hint">该文件夹下未找到 Markdown、TXT、EPUB 或 PDF 文件。</p>
       {:else}
         <p class="empty-hint">点击上方“打开文档或文件夹”开始阅读。</p>
       {/if}
@@ -743,6 +745,11 @@
   .format-badge.is-epub {
     color: var(--text-accent);
     background: color-mix(in srgb, var(--text-accent) 11%, transparent);
+  }
+
+  .format-badge.is-pdf {
+    color: var(--brand-dot, #c86a3b);
+    background: color-mix(in srgb, var(--brand-dot, #c86a3b) 12%, transparent);
   }
 
   .recent-row {

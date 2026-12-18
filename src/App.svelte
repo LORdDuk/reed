@@ -81,7 +81,17 @@
   let progress = $state(0);
   let isMaximized = $state(false);
 
+  type PdfViewComponent = typeof import('./lib/components/PdfView.svelte').default;
+  type PdfViewHandle = {
+    captureCurrentPosition: () => ReadingPosition | null;
+    jumpToPage: (pageNumber: number) => void;
+  };
+
   let markdownView = $state<MarkdownView | null>(null);
+  let PdfViewComp = $state<PdfViewComponent | null>(null);
+  let pdfView = $state<PdfViewHandle | null>(null);
+  let pdfLoadFailed = $state(false);
+  let pdfToc = $state<TocItem[] | null>(null);
   let sessionEpoch = 0;
   let requestSeq = 0;
   let prefsSeq = 0;
@@ -116,9 +126,30 @@
     rootStyle.setProperty('--reader-max-width', `${preferences.contentWidth}px`);
   });
 
+  $effect(() => {
+    const isPdf = activeDocument?.format === 'pdf';
+    if (!isPdf) {
+      pdfToc = null;
+      return;
+    }
+    pdfToc = null;
+    if (PdfViewComp || pdfLoadFailed) return;
+    void import('./lib/components/PdfView.svelte')
+      .then((mod) => {
+        PdfViewComp = mod.default;
+      })
+      .catch((err) => {
+        pdfLoadFailed = true;
+        errorMessage = err instanceof Error ? err.message : String(err);
+      });
+  });
+
   async function flushCurrentPosition() {
     const path = activeDocument?.path;
-    const pos = markdownView?.captureCurrentPosition();
+    const pos =
+      activeDocument?.format === 'pdf'
+        ? pdfView?.captureCurrentPosition()
+        : markdownView?.captureCurrentPosition();
     if (!path || !pos) return;
     try {
       await saveReadingPosition(path, pos);
@@ -677,7 +708,10 @@
   }
 
   function handleJumpHeading(item: TocItem) {
-    if (
+    if (activeDocument?.format === 'pdf') {
+      const pageNum = (item.sectionIndex ?? Math.max(0, item.line - 1)) + 1;
+      pdfView?.jumpToPage(pageNum);
+    } else if (
       item.sectionIndex != null &&
       activeDocument?.section &&
       item.sectionIndex !== activeDocument.section.index
@@ -823,26 +857,46 @@
             ></button>
           {/if}
 
-          <MarkdownView
-            bind:this={markdownView}
-            document={activeDocument}
-            {initialPosition}
-            {focusMode}
-            busy={busyLabel !== null}
-            onPositionChange={handlePositionChange}
-            onActiveHeadingChange={(id) => (activeHeadingId = id)}
-            onProgressChange={(ratio) => (progress = ratio)}
-            onOpenFile={handleOpenFile}
-            onOpenFolder={handleOpenFolder}
-            onOpenRelativeFile={handleOpenRelativeFile}
-            onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
-          />
+          {#if activeDocument?.format === 'pdf'}
+            {#if PdfViewComp}
+              <PdfViewComp
+                bind:this={pdfView}
+                document={activeDocument}
+                {initialPosition}
+                {focusMode}
+                busy={busyLabel !== null}
+                onPositionChange={handlePositionChange}
+                onActiveHeadingChange={(id) => (activeHeadingId = id)}
+                onProgressChange={(ratio) => (progress = ratio)}
+                onOutlineLoaded={(items) => (pdfToc = items)}
+              />
+            {:else}
+              <div class="loading-pane">正在加载 PDF 引擎...</div>
+            {/if}
+          {:else}
+            <MarkdownView
+              bind:this={markdownView}
+              document={activeDocument}
+              {initialPosition}
+              {focusMode}
+              busy={busyLabel !== null}
+              onPositionChange={handlePositionChange}
+              onActiveHeadingChange={(id) => (activeHeadingId = id)}
+              onProgressChange={(ratio) => (progress = ratio)}
+              onOpenFile={handleOpenFile}
+              onOpenFolder={handleOpenFolder}
+              onOpenRelativeFile={handleOpenRelativeFile}
+              onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
+            />
+          {/if}
 
           {#if showToc && activeDocument}
             <TocSidebar
-              toc={activeDocument.toc}
+              toc={activeDocument.format === 'pdf' ? (pdfToc ?? []) : activeDocument.toc}
               {activeHeadingId}
-              activeSectionIndex={activeDocument.section?.index ?? null}
+              activeSectionIndex={activeDocument.format === 'pdf'
+                ? null
+                : (activeDocument.section?.index ?? null)}
               overlay={tocOverlayMode}
               onClose={() => (showToc = false)}
               onJump={handleJumpHeading}

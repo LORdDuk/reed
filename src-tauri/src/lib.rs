@@ -28,6 +28,27 @@ pub fn run() {
                 .and_then(|app_state| app_state.get_active_scope());
             protocol::handle_bookasset_request(scope, request.method(), request.uri().path())
         })
+        .register_uri_scheme_protocol(reader_core::PDF_PROTOCOL_SCHEME, |ctx, request| {
+            let scope = ctx
+                .app_handle()
+                .try_state::<AppState>()
+                .and_then(|app_state| app_state.get_active_scope());
+            let range_hdr = request
+                .headers()
+                .get(tauri::http::header::RANGE)
+                .and_then(|v| v.to_str().ok());
+            let origin_hdr = request
+                .headers()
+                .get(tauri::http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            protocol::handle_pdfdoc_request(
+                scope,
+                request.method(),
+                request.uri().path(),
+                range_hdr,
+                origin_hdr,
+            )
+        })
         .setup(|app| {
             let data_dir = app
                 .path()

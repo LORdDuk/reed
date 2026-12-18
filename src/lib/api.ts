@@ -19,12 +19,16 @@ export async function pickMarkdownFile(): Promise<string | null> {
     directory: false,
     filters: [
       {
-        name: '支持的文档 (Markdown / TXT / EPUB)',
-        extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt', 'epub'],
+        name: '支持的文档 (Markdown / TXT / EPUB / PDF)',
+        extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt', 'epub', 'pdf'],
       },
       {
         name: 'Markdown',
         extensions: ['md', 'markdown', 'mdown', 'mkd'],
+      },
+      {
+        name: 'PDF 文档',
+        extensions: ['pdf'],
       },
       {
         name: 'EPUB 电子书',

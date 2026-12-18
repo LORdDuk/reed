@@ -1,7 +1,7 @@
 export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
 export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
-export type DocumentFormat = 'markdown' | 'plain-text' | 'epub';
+export type DocumentFormat = 'markdown' | 'plain-text' | 'epub' | 'pdf';
 export type RawHtmlPolicy = 'omit' | 'allow-raw';
 
 export interface ReaderPreferences {
@@ -50,6 +50,8 @@ export interface RenderedDocument {
   toc: TocItem[];
   stats: DocumentStats;
   section?: DocumentSectionInfo | null;
+  resourceUrl?: string | null;
+  fileSizeBytes?: number | null;
 }
 
 export interface WorkspaceNode {

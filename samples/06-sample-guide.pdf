@@ -1,0 +1,100 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R /PageMode /UseOutlines >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 7 0 R >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 11 0 R >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+7 0 obj
+<< /Length 689 >>
+stream
+BT
+/F2 22 Tf
+56 760 Td
+(Reed PDF Reader - Range Streaming Guide) Tj
+/F1 11 Tf
+0 -28 Td
+(Version 0.5.0  |  Rust pdfdoc:// Protocol  |  Lazy pdf.js Engine) Tj
+0 -32 Td
+(1. Architecture Overview) Tj
+/F1 10.5 Tf
+0 -20 Td
+(Reed separates PDF access control from WebView canvas rendering:) Tj
+0 -17 Td
+(- reader-core validates %PDF- magic bytes and workspace sandbox boundaries.) Tj
+0 -17 Td
+(- Tauri pdfdoc:// answers HEAD, OPTIONS preflight, and HTTP 206 Range requests.) Tj
+0 -17 Td
+(- PdfView loads pdfjs-dist on demand and virtualizes nearby pages at high DPI.) Tj
+0 -30 Td
+(Use Ctrl+= / Ctrl+- / Ctrl+0 to zoom, or click Bookmarks in the right outline bar.) Tj
+0 -22 Td
+(Page 1 of 2) Tj
+ET
+endstream
+endobj
+8 0 obj
+<< /Type /Outlines /First 9 0 R /Last 10 0 R /Count 2 >>
+endobj
+9 0 obj
+<< /Title (1. Reed PDF Reader Overview) /Parent 8 0 R /Next 10 0 R /Dest [3 0 R /FitH 800] >>
+endobj
+10 0 obj
+<< /Title (2. Range Streaming & Security) /Parent 8 0 R /Prev 9 0 R /Dest [4 0 R /FitH 800] >>
+endobj
+11 0 obj
+<< /Length 630 >>
+stream
+BT
+/F2 18 Tf
+56 760 Td
+(2. Range Streaming & Security Boundaries) Tj
+/F1 10.5 Tf
+0 -28 Td
+(Every byte requested by pdf.js passes through Rust read_scoped_pdf_slice:) Tj
+0 -20 Td
+(- File cap: 200 MiB maximum per PDF document (MAX_PDF_BYTES).) Tj
+0 -17 Td
+(- Range chunk cap: 8 MiB per 206 Partial Content slice (MAX_PDF_RANGE_BYTES).) Tj
+0 -17 Td
+(- Strict path confinement: rejects traversal and non-workspace PDF files.) Tj
+0 -17 Td
+(- CSP protection: isEvalSupported=false with isolated blob Web Worker.) Tj
+0 -30 Td
+(Page and scroll positions are saved automatically when navigating or closing.) Tj
+0 -22 Td
+(Page 2 of 2) Tj
+ET
+endstream
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000009 00000 n 
+0000000097 00000 n 
+0000000160 00000 n 
+0000000296 00000 n 
+0000000433 00000 n 
+0000000503 00000 n 
+0000000578 00000 n 
+0000001318 00000 n 
+0000001390 00000 n 
+0000001499 00000 n 
+0000001610 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+2292
+%%EOF

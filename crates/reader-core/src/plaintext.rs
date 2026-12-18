@@ -220,6 +220,8 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
             toc,
             stats,
             section: None,
+            resource_url: None,
+            file_size_bytes: None,
         };
     }
 
@@ -311,6 +313,8 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
             has_prev: active_idx > 0,
             has_next: active_idx + 1 < total_sections,
         }),
+        resource_url: None,
+        file_size_bytes: None,
     }
 }
 

@@ -58,6 +58,10 @@ pub struct RenderedDocument {
     pub stats: DocumentStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<DocumentSectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
 }
 
 /// Parse Markdown into sanitized HTML, TOC items, title, and document stats using `comrak`
@@ -121,6 +125,8 @@ pub fn parse_markdown_with_scope(
         toc,
         stats,
         section: None,
+        resource_url: None,
+        file_size_bytes: None,
     })
 }
 

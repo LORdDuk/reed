@@ -1,9 +1,11 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use ammonia::{Builder, UrlRelative};
 use roxmltree::{Document, Node, ParsingOptions};
@@ -16,7 +18,8 @@ use crate::format::{is_epub_file, DocumentFormat};
 use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
 use crate::plaintext::{decode_text_bytes, escape_html};
 use crate::workspace::{
-    compute_relative_hex, has_url_scheme, hex_decode_utf8, image_mime_for_path,
+    compute_relative_hex, contains_control_or_url_ws, has_url_scheme, hex_decode_utf8,
+    image_mime_for_path, is_internal_protocol_url, is_protocol_relative_or_backslash_url,
     normalize_display_path, percent_decode_str, percent_encode_path_segments,
     percent_encode_segment, ScopedAsset, WorkspaceScope, MAX_ASSET_BYTES,
 };
@@ -24,6 +27,12 @@ use crate::workspace::{
 pub const MAX_EPUB_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_EPUB_XML_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_EPUB_CHAPTER_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_EPUB_ENTRIES: usize = 50_000;
+const MAX_EPUB_XML_NODES: u32 = 200_000;
+const MAX_EPUB_XML_DEPTH: usize = 256;
+const MAX_EPUB_TOC_DEPTH: usize = 32;
+const MAX_EPUB_TOC_ITEMS: usize = 50_000;
+const MAX_EPUB_INDEX_CACHE: usize = 4;
 pub const BOOK_ASSET_PROTOCOL_SCHEME: &str = "bookasset";
 
 #[derive(Debug, Clone)]
@@ -35,23 +44,24 @@ struct ManifestItem {
 
 #[derive(Debug, Clone)]
 struct ArchiveEntryIndex {
-    exact: HashSet<String>,
-    lower_to_actual: HashMap<String, String>,
+    exact: HashMap<String, String>,
+    lower_to_actual: HashMap<String, (String, String)>,
 }
 
 impl ArchiveEntryIndex {
     fn from_archive<R: std::io::Read + std::io::Seek>(archive: &ZipArchive<R>) -> Self {
-        let mut exact = HashSet::with_capacity(archive.len());
+        let mut exact = HashMap::with_capacity(archive.len());
         let mut lower_to_actual = HashMap::with_capacity(archive.len());
         for raw_name in archive.file_names() {
             let normalized = normalize_zip_path(raw_name);
             if normalized.is_empty() {
                 continue;
             }
+            let raw_owned = raw_name.to_string();
             lower_to_actual
                 .entry(normalized.to_ascii_lowercase())
-                .or_insert_with(|| normalized.clone());
-            exact.insert(normalized);
+                .or_insert_with(|| (normalized.clone(), raw_owned.clone()));
+            exact.entry(normalized).or_insert(raw_owned);
         }
         Self {
             exact,
@@ -59,16 +69,61 @@ impl ArchiveEntryIndex {
         }
     }
 
-    fn resolve(&self, candidate: &str) -> Option<String> {
+    fn resolve_entry(&self, candidate: &str) -> Option<(String, String)> {
         let norm = normalize_zip_path(candidate);
         if norm.is_empty() {
             return None;
         }
-        if self.exact.contains(&norm) {
-            return Some(norm);
+        if let Some(raw_name) = self.exact.get(&norm) {
+            return Some((norm, raw_name.clone()));
         }
         self.lower_to_actual.get(&norm.to_ascii_lowercase()).cloned()
     }
+
+    fn resolve(&self, candidate: &str) -> Option<String> {
+        self.resolve_entry(candidate).map(|(norm, _)| norm)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EpubIndexCacheKey {
+    path: PathBuf,
+    file_size: u64,
+    modified: Option<SystemTime>,
+}
+
+type EpubIndexCache = Mutex<VecDeque<(EpubIndexCacheKey, Arc<ArchiveEntryIndex>)>>;
+
+static EPUB_INDEX_CACHE: OnceLock<EpubIndexCache> = OnceLock::new();
+
+fn epub_index_cache() -> &'static EpubIndexCache {
+    EPUB_INDEX_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_EPUB_INDEX_CACHE)))
+}
+
+fn get_or_build_entry_index<R: std::io::Read + std::io::Seek>(
+    key: &EpubIndexCacheKey,
+    archive: &ZipArchive<R>,
+) -> Arc<ArchiveEntryIndex> {
+    if let Ok(mut cache) = epub_index_cache().lock() {
+        if let Some(pos) = cache.iter().position(|(cached_key, _)| cached_key == key) {
+            if let Some(entry) = cache.remove(pos) {
+                let index = Arc::clone(&entry.1);
+                cache.push_back(entry);
+                return index;
+            }
+        }
+    }
+
+    let built = Arc::new(ArchiveEntryIndex::from_archive(archive));
+    if let Ok(mut cache) = epub_index_cache().lock() {
+        if let Some(pos) = cache.iter().position(|(cached_key, _)| cached_key == key) {
+            cache.remove(pos);
+        } else if cache.len() >= MAX_EPUB_INDEX_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((key.clone(), Arc::clone(&built)));
+    }
+    built
 }
 
 /// Build the `bookasset` URL used by WebView2 / custom schemes to load embedded EPUB images.
@@ -90,7 +145,9 @@ pub fn parse_epub_file(
     section_index: Option<usize>,
     asset_root: Option<&Path>,
 ) -> Result<RenderedDocument, CoreError> {
-    let size_bytes = fs::metadata(epub_path)?.len();
+    let file = fs::File::open(epub_path)?;
+    let meta = file.metadata()?;
+    let size_bytes = meta.len();
     if size_bytes > MAX_EPUB_BYTES {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(epub_path),
@@ -99,10 +156,20 @@ pub fn parse_epub_file(
         });
     }
 
-    let file = fs::File::open(epub_path)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| CoreError::Render(format!("Invalid EPUB archive: {err}")))?;
-    let entry_index = ArchiveEntryIndex::from_archive(&archive);
+    if archive.len() > MAX_EPUB_ENTRIES {
+        return Err(CoreError::Render(format!(
+            "EPUB archive exceeds entry limit ({} > {MAX_EPUB_ENTRIES})",
+            archive.len()
+        )));
+    }
+    let cache_key = EpubIndexCacheKey {
+        path: PathBuf::from(normalize_display_path(epub_path)),
+        file_size: size_bytes,
+        modified: meta.modified().ok(),
+    };
+    let entry_index = get_or_build_entry_index(&cache_key, &archive);
 
     let container_bytes = read_zip_entry_bounded(
         &mut archive,
@@ -432,7 +499,9 @@ pub fn read_scoped_epub_asset_with_limit(
         )));
     }
 
-    let epub_size = fs::metadata(&canonical_book)?.len();
+    let file = fs::File::open(&canonical_book)?;
+    let meta = file.metadata()?;
+    let epub_size = meta.len();
     if epub_size > MAX_EPUB_BYTES {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(&canonical_book),
@@ -457,43 +526,48 @@ pub fn read_scoped_epub_asset_with_limit(
         )));
     };
 
-    let file = fs::File::open(&canonical_book)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| CoreError::Render(format!("Invalid EPUB archive: {err}")))?;
-    let entry_index = ArchiveEntryIndex::from_archive(&archive);
+    if archive.len() > MAX_EPUB_ENTRIES {
+        return Err(CoreError::Render(format!(
+            "EPUB archive exceeds entry limit ({} > {MAX_EPUB_ENTRIES})",
+            archive.len()
+        )));
+    }
 
-    let bytes = read_zip_entry_bounded(&mut archive, &entry_index, &normalized_entry, max_bytes)?;
-    Ok(ScopedAsset { bytes, mime_type })
-}
-
-fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
-    archive: &mut ZipArchive<R>,
-    entry_index: &ArchiveEntryIndex,
-    candidate_path: &str,
-    max_bytes: u64,
-) -> Result<Vec<u8>, CoreError> {
-    let resolved = entry_index
-        .resolve(candidate_path)
-        .ok_or_else(|| CoreError::NotFound(format!("EPUB entry not found: {candidate_path}")))?;
-
-    let entry = match archive.by_name(&resolved) {
-        Ok(entry) => entry,
-        Err(ZipError::FileNotFound) => {
-            return Err(CoreError::NotFound(format!(
-                "EPUB entry not found: {resolved}"
-            )));
-        }
+    let direct_bytes = match archive.by_name(&normalized_entry) {
+        Ok(entry) => Some(read_zip_file_bounded(entry, &normalized_entry, max_bytes)?),
+        Err(ZipError::FileNotFound) => None,
         Err(err) => {
             return Err(CoreError::Render(format!(
-                "Failed to read EPUB entry `{resolved}`: {err}"
+                "Failed to read EPUB entry `{normalized_entry}`: {err}"
             )));
         }
     };
+    let bytes = match direct_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let cache_key = EpubIndexCacheKey {
+                path: canonical_book,
+                file_size: epub_size,
+                modified: meta.modified().ok(),
+            };
+            let entry_index = get_or_build_entry_index(&cache_key, &archive);
+            read_zip_entry_bounded(&mut archive, &entry_index, &normalized_entry, max_bytes)?
+        }
+    };
+    Ok(ScopedAsset { bytes, mime_type })
+}
 
+fn read_zip_file_bounded<R: std::io::Read>(
+    entry: zip::read::ZipFile<'_, R>,
+    display_path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
     let declared_size = entry.size();
     if declared_size > max_bytes {
         return Err(CoreError::FileTooLarge {
-            path: resolved,
+            path: display_path.to_string(),
             size_bytes: declared_size,
             limit_bytes: max_bytes,
         });
@@ -507,7 +581,7 @@ fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
 
     if (buf.len() as u64) > max_bytes {
         return Err(CoreError::FileTooLarge {
-            path: resolved,
+            path: display_path.to_string(),
             size_bytes: buf.len() as u64,
             limit_bytes: max_bytes,
         });
@@ -516,16 +590,183 @@ fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
     Ok(buf)
 }
 
+fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_index: &ArchiveEntryIndex,
+    candidate_path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
+    let (resolved, raw_name) = entry_index
+        .resolve_entry(candidate_path)
+        .ok_or_else(|| CoreError::NotFound(format!("EPUB entry not found: {candidate_path}")))?;
+
+    let entry = match archive.by_name(&raw_name) {
+        Ok(entry) => entry,
+        Err(ZipError::FileNotFound) => {
+            return Err(CoreError::NotFound(format!(
+                "EPUB entry not found: {resolved}"
+            )));
+        }
+        Err(err) => {
+            return Err(CoreError::Render(format!(
+                "Failed to read EPUB entry `{resolved}`: {err}"
+            )));
+        }
+    };
+
+    read_zip_file_bounded(entry, &resolved, max_bytes)
+}
+
 fn parse_xml_doc<'a>(input: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
     let clean = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
+    check_xml_nesting_depth(clean, MAX_EPUB_XML_DEPTH, label)?;
     Document::parse_with_options(
         clean,
         ParsingOptions {
             allow_dtd: true,
-            ..Default::default()
+            nodes_limit: MAX_EPUB_XML_NODES,
         },
     )
     .map_err(|err| CoreError::Render(format!("Failed to parse XML `{label}`: {err}")))
+}
+
+fn check_xml_nesting_depth(input: &str, max_depth: usize, label: &str) -> Result<(), CoreError> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel_end) = input[i + 4..].find("-->") {
+                i = i + 4 + rel_end + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(rel_end) = input[i + 9..].find("]]>") {
+                i = i + 9 + rel_end + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            if let Some(rel_end) = input[i + 2..].find("?>") {
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+            break;
+        }
+        if bytes[i..].starts_with(b"<!") {
+            if bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"<!entity") {
+                return Err(CoreError::Render(format!(
+                    "XML `{label}` contains disallowed internal DTD or entity declarations"
+                )));
+            }
+            let mut j = i + 2;
+            let mut quote: Option<u8> = None;
+            let mut closed = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if bytes[j..].starts_with(b"<!--") {
+                    if let Some(rel_end) = input[j + 4..].find("-->") {
+                        j = j + 4 + rel_end + 3;
+                        continue;
+                    }
+                    return Err(CoreError::Render(format!(
+                        "XML `{label}` contains unterminated comment in DTD declaration"
+                    )));
+                }
+                if bytes[j..].starts_with(b"<?") {
+                    if let Some(rel_end) = input[j + 2..].find("?>") {
+                        j = j + 2 + rel_end + 2;
+                        continue;
+                    }
+                    return Err(CoreError::Render(format!(
+                        "XML `{label}` contains unterminated processing instruction in DTD declaration"
+                    )));
+                }
+                if bytes[j..].len() >= 8 && bytes[j..j + 8].eq_ignore_ascii_case(b"<!entity") {
+                    return Err(CoreError::Render(format!(
+                        "XML `{label}` contains disallowed internal DTD or entity declarations"
+                    )));
+                }
+                if b == b'[' {
+                    return Err(CoreError::Render(format!(
+                        "XML `{label}` contains disallowed internal DTD or entity declarations"
+                    )));
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return Err(CoreError::Render(format!(
+                    "XML `{label}` contains unterminated DTD declaration"
+                )));
+            }
+            i = j;
+            continue;
+        }
+
+        let is_closing = bytes.get(i + 1) == Some(&b'/');
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        let mut last_non_ws: Option<u8> = None;
+        let mut found_gt = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                last_non_ws = Some(b);
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                last_non_ws = Some(b);
+            } else if b == b'>' {
+                found_gt = true;
+                break;
+            } else if !b.is_ascii_whitespace() {
+                last_non_ws = Some(b);
+            }
+            j += 1;
+        }
+
+        if !found_gt {
+            break;
+        }
+
+        if is_closing {
+            depth = depth.saturating_sub(1);
+        } else if last_non_ws != Some(b'/') {
+            depth += 1;
+            if depth > max_depth {
+                return Err(CoreError::Render(format!(
+                    "XML `{label}` exceeds maximum nesting depth ({max_depth})"
+                )));
+            }
+        }
+        i = j + 1;
+    }
+
+    Ok(())
 }
 
 fn replace_common_xml_entities(input: &str) -> String {
@@ -663,46 +904,68 @@ fn walk_epub3_ol(
     spine_index_by_path: &HashMap<String, usize>,
     toc: &mut Vec<TocItem>,
 ) {
-    for li in ol
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("li"))
-    {
-        if let Some(link) = li
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("a"))
-        {
-            let title = collect_node_text(link);
-            if let Some(href) = attr_ci(link, "href") {
-                if let Some((sec_idx, fragment)) =
-                    resolve_href_to_spine(nav_dir, href, spine_index_by_path)
-                {
-                    let display_title = if title.is_empty() {
-                        format!("第 {} 章", sec_idx + 1)
-                    } else {
-                        title
-                    };
-                    toc.push(TocItem {
-                        id: make_epub_anchor_id(sec_idx, fragment.as_deref()),
-                        level: level.clamp(1, 6),
-                        title: display_title,
-                        line: sec_idx + 1,
-                        section_index: Some(sec_idx),
-                    });
+    enum Epub3Work<'a, 'input> {
+        Ol(Node<'a, 'input>, usize),
+        Li(Node<'a, 'input>, usize),
+    }
+
+    let mut stack = vec![Epub3Work::Ol(ol, usize::from(level))];
+    while let Some(work) = stack.pop() {
+        if toc.len() >= MAX_EPUB_TOC_ITEMS {
+            break;
+        }
+        match work {
+            Epub3Work::Ol(ol_node, lvl) => {
+                if lvl > MAX_EPUB_TOC_DEPTH {
+                    continue;
+                }
+                let lis: Vec<Node<'_, '_>> = ol_node
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("li"))
+                    .collect();
+                for li in lis.into_iter().rev() {
+                    stack.push(Epub3Work::Li(li, lvl));
                 }
             }
-        }
+            Epub3Work::Li(li_node, lvl) => {
+                if let Some(link) = li_node
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("a"))
+                {
+                    let title = collect_node_text(link);
+                    if let Some(href) = attr_ci(link, "href") {
+                        if let Some((sec_idx, fragment)) =
+                            resolve_href_to_spine(nav_dir, href, spine_index_by_path)
+                        {
+                            let display_title = if title.is_empty() {
+                                format!("第 {} 章", sec_idx + 1)
+                            } else {
+                                title
+                            };
+                            toc.push(TocItem {
+                                id: make_epub_anchor_id(sec_idx, fragment.as_deref()),
+                                level: u8::try_from(lvl).unwrap_or(6).clamp(1, 6),
+                                title: display_title,
+                                line: sec_idx + 1,
+                                section_index: Some(sec_idx),
+                            });
+                            if toc.len() >= MAX_EPUB_TOC_ITEMS {
+                                break;
+                            }
+                        }
+                    }
+                }
 
-        for child in li
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ol"))
-        {
-            walk_epub3_ol(
-                child,
-                level.saturating_add(1).min(6),
-                nav_dir,
-                spine_index_by_path,
-                toc,
-            );
+                if lvl < MAX_EPUB_TOC_DEPTH {
+                    let sub_ols: Vec<Node<'_, '_>> = li_node
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ol"))
+                        .collect();
+                    for sub_ol in sub_ols.into_iter().rev() {
+                        stack.push(Epub3Work::Ol(sub_ol, lvl + 1));
+                    }
+                }
+            }
         }
     }
 }
@@ -731,10 +994,23 @@ fn walk_ncx_nav_points(
     spine_index_by_path: &HashMap<String, usize>,
     toc: &mut Vec<TocItem>,
 ) {
-    for point in parent
+    let mut stack: Vec<(Node<'_, '_>, usize)> = Vec::new();
+    let initial_points: Vec<Node<'_, '_>> = parent
         .children()
         .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("navPoint"))
-    {
+        .collect();
+    for point in initial_points.into_iter().rev() {
+        stack.push((point, usize::from(level)));
+    }
+
+    while let Some((point, lvl)) = stack.pop() {
+        if toc.len() >= MAX_EPUB_TOC_ITEMS {
+            break;
+        }
+        if lvl > MAX_EPUB_TOC_DEPTH {
+            continue;
+        }
+
         let label = point
             .children()
             .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("navLabel"))
@@ -756,21 +1032,26 @@ fn walk_ncx_nav_points(
                 };
                 toc.push(TocItem {
                     id: make_epub_anchor_id(sec_idx, fragment.as_deref()),
-                    level: level.clamp(1, 6),
+                    level: u8::try_from(lvl).unwrap_or(6).clamp(1, 6),
                     title: display_title,
                     line: sec_idx + 1,
                     section_index: Some(sec_idx),
                 });
+                if toc.len() >= MAX_EPUB_TOC_ITEMS {
+                    break;
+                }
             }
         }
 
-        walk_ncx_nav_points(
-            point,
-            level.saturating_add(1).min(6),
-            ncx_dir,
-            spine_index_by_path,
-            toc,
-        );
+        if lvl < MAX_EPUB_TOC_DEPTH {
+            let children: Vec<Node<'_, '_>> = point
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("navPoint"))
+                .collect();
+            for child in children.into_iter().rev() {
+                stack.push((child, lvl + 1));
+            }
+        }
     }
 }
 
@@ -875,7 +1156,7 @@ fn sanitize_epub_chapter_html(
         ])
         .add_generic_attributes(["id", "title", "lang", "dir"])
         .add_allowed_classes("figure", ["epub-cover"])
-        .add_url_schemes(["bookasset", "http", "https", "mailto"])
+        .url_schemes(HashSet::from(["bookasset", "http", "https", "mailto"]))
         .url_relative(UrlRelative::PassThrough)
         .link_rel(None)
         .attribute_filter(move |element, attribute, value| -> Option<Cow<'_, str>> {
@@ -947,6 +1228,9 @@ fn rewrite_epub_anchor_href<'u>(
     chapter_dir: &str,
     spine_index_by_path: &HashMap<String, usize>,
 ) -> Option<Cow<'u, str>> {
+    if contains_control_or_url_ws(raw_href) {
+        return None;
+    }
     let trimmed = raw_href.trim();
     if trimmed.is_empty() {
         return None;
@@ -963,13 +1247,14 @@ fn rewrite_epub_anchor_href<'u>(
         return Some(Cow::Owned(format!("#{}", percent_encode_segment(&target_id))));
     }
 
-    if has_url_scheme(trimmed) || trimmed.starts_with("//") {
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("mailto:")
-        {
-            return Some(Cow::Borrowed(trimmed));
+    if has_url_scheme(trimmed) || is_protocol_relative_or_backslash_url(trimmed) {
+        if is_protocol_relative_or_backslash_url(trimmed) || is_internal_protocol_url(trimmed) {
+            return None;
+        }
+        if let Ok(parsed) = ammonia::Url::parse(trimmed) {
+            if matches!(parsed.scheme(), "http" | "https" | "mailto") {
+                return Some(Cow::Borrowed(trimmed));
+            }
         }
         return None;
     }
@@ -990,19 +1275,115 @@ fn rewrite_epub_anchor_href<'u>(
     None
 }
 
+fn is_tag_name_boundary(byte: Option<u8>) -> bool {
+    matches!(
+        byte,
+        None | Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+    )
+}
+
+fn find_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_tag(lower: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let needle = format!("</{tag_name}");
+    let bytes = lower.as_bytes();
+    let mut search = start;
+    while let Some(rel) = lower[search..].find(&needle) {
+        let abs = search + rel;
+        let mut cur = abs + needle.len();
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if bytes.get(cur) == Some(&b'>') {
+            return Some((abs, cur + 1));
+        }
+        search = abs + needle.len();
+    }
+    None
+}
+
+fn find_last_closing_tag(lower: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let needle = format!("</{tag_name}");
+    let bytes = lower.as_bytes();
+    let mut last_match: Option<usize> = None;
+    let mut search = start;
+    while let Some(rel) = lower[search..].find(&needle) {
+        let abs = search + rel;
+        let mut cur = abs + needle.len();
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if bytes.get(cur) == Some(&b'>') {
+            last_match = Some(abs);
+        }
+        search = abs + needle.len();
+    }
+    last_match
+}
+
 fn extract_html_body_inner(raw: &str) -> &str {
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let lower = clean.to_ascii_lowercase();
-    let Some(body_open_start) = lower.find("<body") else {
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    let mut body_open_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel_end) = lower[i + 4..].find("-->") {
+                i = i + 4 + rel_end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"<head") && is_tag_name_boundary(bytes.get(i + 5).copied()) {
+            if let Some((_, close_end)) = find_closing_tag(&lower, i + 5, "head") {
+                i = close_end;
+                continue;
+            }
+        }
+        if bytes[i..].starts_with(b"<body") && is_tag_name_boundary(bytes.get(i + 5).copied()) {
+            body_open_start = Some(i);
+            break;
+        }
+        i += 1;
+    }
+
+    let Some(open_start) = body_open_start else {
         return clean;
     };
-    let Some(after_open) = clean[body_open_start..].find('>') else {
+    let Some(gt_idx) = find_tag_end(clean, open_start + 5) else {
         return clean;
     };
-    let content_start = body_open_start + after_open + 1;
-    let remaining_lower = &lower[content_start..];
-    if let Some(close_rel) = remaining_lower.rfind("</body>") {
-        &clean[content_start..content_start + close_rel]
+    if clean[open_start..gt_idx].trim_end().ends_with('/') {
+        return "";
+    }
+    let content_start = gt_idx + 1;
+    if let Some(close_start) = find_last_closing_tag(&lower, content_start, "body") {
+        &clean[content_start..close_start]
     } else {
         &clean[content_start..]
     }
@@ -1016,43 +1397,156 @@ fn replace_cover_svg_images(input: &str) -> String {
         return input.to_string();
     }
 
+    let bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
 
-    while let Some(rel_start) = lower[cursor..].find("<svg") {
-        let abs_start = cursor + rel_start;
-        out.push_str(&input[cursor..abs_start]);
-
-        if let Some(rel_end) = lower[abs_start..].find("</svg>") {
-            let abs_end = abs_start + rel_end + "</svg>".len();
-            let block = &input[abs_start..abs_end];
-            if let Some(src) = extract_svg_image_href(block) {
-                let _ = write!(
-                    out,
-                    "<figure class=\"epub-cover\"><img src=\"{}\" alt=\"Cover\" /></figure>",
-                    escape_html(&src)
-                );
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel_end) = lower[i + 4..].find("-->") {
+                i = i + 4 + rel_end + 3;
             } else {
-                out.push_str(block);
+                break;
             }
-            cursor = abs_end;
-        } else {
-            out.push_str(&input[abs_start..]);
-            cursor = input.len();
+            continue;
+        }
+        if bytes[i..].starts_with(b"<svg") && is_tag_name_boundary(bytes.get(i + 4).copied()) {
+            let Some(open_gt) = find_tag_end(input, i + 4) else {
+                break;
+            };
+            if input[i..open_gt].trim_end().ends_with('/') {
+                i = open_gt + 1;
+                continue;
+            }
+
+            // Track nested <svg> tags inside this SVG wrapper to find its matching </svg>.
+            let mut depth = 1usize;
+            let mut scan = open_gt + 1;
+            let mut matched_end: Option<usize> = None;
+            while scan < bytes.len() {
+                if bytes[scan] != b'<' {
+                    scan += 1;
+                    continue;
+                }
+                if bytes[scan..].starts_with(b"<!--") {
+                    if let Some(rel_end) = lower[scan + 4..].find("-->") {
+                        scan = scan + 4 + rel_end + 3;
+                        continue;
+                    }
+                    break;
+                }
+                if bytes[scan..].starts_with(b"<svg")
+                    && is_tag_name_boundary(bytes.get(scan + 4).copied())
+                {
+                    let Some(nested_gt) = find_tag_end(input, scan + 4) else {
+                        break;
+                    };
+                    if !input[scan..nested_gt].trim_end().ends_with('/') {
+                        depth += 1;
+                    }
+                    scan = nested_gt + 1;
+                    continue;
+                }
+                if bytes[scan..].starts_with(b"</svg") {
+                    let mut close_cur = scan + 5;
+                    while close_cur < bytes.len() && bytes[close_cur].is_ascii_whitespace() {
+                        close_cur += 1;
+                    }
+                    if bytes.get(close_cur) == Some(&b'>') {
+                        depth = depth.saturating_sub(1);
+                        scan = close_cur + 1;
+                        if depth == 0 {
+                            matched_end = Some(scan);
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                scan += 1;
+            }
+
+            if let Some(abs_end) = matched_end {
+                let block = &input[i..abs_end];
+                if let Some(src) = extract_svg_image_href(block) {
+                    let decoded_src = decode_basic_xml_entities(&src);
+                    out.push_str(&input[copied_until..i]);
+                    let _ = write!(
+                        out,
+                        "<figure class=\"epub-cover\"><img src=\"{}\" alt=\"Cover\" /></figure>",
+                        escape_html(&decoded_src)
+                    );
+                    copied_until = abs_end;
+                }
+                i = abs_end;
+                continue;
+            }
             break;
         }
+        i += 1;
     }
 
-    out.push_str(&input[cursor..]);
+    out.push_str(&input[copied_until..]);
+    out
+}
+
+fn decode_basic_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let scan_len = after.len().min(8);
+        if let Some(semi) = after.as_bytes()[..scan_len].iter().position(|&b| b == b';') {
+            let decoded = match &after[..semi] {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" | "#34" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
 fn extract_svg_image_href(svg_block: &str) -> Option<String> {
     let lower = svg_block.to_ascii_lowercase();
-    let img_start = lower.find("<image")?;
-    let tag_end_rel = svg_block[img_start..].find('>')?;
-    let tag = &svg_block[img_start..img_start + tag_end_rel + 1];
-    extract_attr_value(tag, "xlink:href").or_else(|| extract_attr_value(tag, "href"))
+    let bytes = lower.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<image") {
+        let img_start = search + rel;
+        if is_tag_name_boundary(bytes.get(img_start + 6).copied()) {
+            let tag_gt = find_tag_end(svg_block, img_start + 6)?;
+            let tag = &svg_block[img_start..=tag_gt];
+            if let Some(href) = extract_attr_value(tag, "xlink:href")
+                .or_else(|| extract_attr_value(tag, "href"))
+                .filter(|v| !v.is_empty())
+            {
+                return Some(href);
+            }
+            search = tag_gt + 1;
+        } else {
+            search = img_start + 6;
+        }
+    }
+    None
 }
 
 fn extract_attr_value(tag: &str, attr_name: &str) -> Option<String> {
@@ -1094,10 +1588,12 @@ fn expand_xhtml_self_closing_tags(input: &str) -> String {
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
         "source", "track", "wbr",
     ];
+    const MAX_TAG_SCAN_BYTES: usize = 8192;
 
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + 64);
     let mut i = 0usize;
+    let mut no_gt_from: Option<usize> = None;
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -1112,51 +1608,75 @@ fn expand_xhtml_self_closing_tags(input: &str) -> String {
                 }
                 continue;
             }
-            // Find matching closing `>` outside quotes
-            let mut j = i + 1;
-            let mut quote: Option<u8> = None;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                if let Some(rel_end) = input[i + 9..].find("]]>") {
+                    let end_idx = i + 9 + rel_end + 3;
+                    out.push_str(&input[i..end_idx]);
+                    i = end_idx;
+                } else {
+                    out.push_str(&input[i..]);
                     break;
                 }
-                j += 1;
+                continue;
             }
 
-            if j < bytes.len() && bytes[j] == b'>' {
-                let tag_slice = &input[i..=j];
-                let inner = &input[i + 1..j];
-                let trimmed_end = inner.trim_end();
-                if let Some(without_slash) = trimmed_end.strip_suffix('/') {
-                    let trimmed = without_slash.trim_start();
-                    let tag_name: String = trimmed
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
-                        .collect();
-                    let tag_lower = tag_name.to_ascii_lowercase();
-                    if !tag_name.is_empty()
-                        && !trimmed.starts_with('!')
-                        && !trimmed.starts_with('?')
-                        && !VOID_TAGS.contains(&tag_lower.as_str())
-                    {
-                        out.push('<');
-                        out.push_str(without_slash.trim_end());
-                        out.push_str("></");
-                        out.push_str(&tag_name);
-                        out.push('>');
-                        i = j + 1;
-                        continue;
+            if no_gt_from.is_none() && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic()) {
+                // Find matching closing `>` outside quotes in bounded O(1) window
+                let scan_limit = bytes.len().min(i + MAX_TAG_SCAN_BYTES);
+                let mut j = i + 1;
+                let mut quote: Option<u8> = None;
+                let mut hit_unquoted_lt = false;
+                while j < scan_limit {
+                    let b = bytes[j];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'<' {
+                        hit_unquoted_lt = true;
+                        break;
+                    } else if b == b'>' {
+                        break;
                     }
+                    j += 1;
                 }
-                out.push_str(tag_slice);
-                i = j + 1;
-                continue;
+
+                if !hit_unquoted_lt && j == bytes.len() {
+                    no_gt_from = Some(i);
+                } else if !hit_unquoted_lt && j < scan_limit && bytes[j] == b'>' {
+                    let tag_slice = &input[i..=j];
+                    let inner = &input[i + 1..j];
+                    let trimmed_end = inner.trim_end();
+                    if let Some(without_slash) = trimmed_end.strip_suffix('/') {
+                        let trimmed = without_slash.trim_start();
+                        let tag_name: String = trimmed
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                            .collect();
+                        let tag_lower = tag_name.to_ascii_lowercase();
+                        let safe_slash_boundary = trimmed.len() == tag_name.len()
+                            || without_slash.as_bytes().last().is_some_and(|b| {
+                                b.is_ascii_whitespace() || matches!(b, b'"' | b'\'')
+                            });
+                        if !tag_name.is_empty()
+                            && safe_slash_boundary
+                            && !VOID_TAGS.contains(&tag_lower.as_str())
+                        {
+                            out.push('<');
+                            out.push_str(without_slash.trim_end());
+                            out.push_str("></");
+                            out.push_str(&tag_name);
+                            out.push('>');
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                    out.push_str(tag_slice);
+                    i = j + 1;
+                    continue;
+                }
             }
         }
 
@@ -1521,5 +2041,212 @@ mod tests {
             expanded,
             "<!-- don't break <a /> --> <a id=\"x\"></a> <p>ok</p>"
         );
+    }
+
+    #[test]
+    fn expand_xhtml_self_closing_tags_stays_linear_and_preserves_cdata_and_unquoted_urls() {
+        let mut pathological = String::from("/>");
+        pathological.push_str(&"<a".repeat(50_000));
+        let out = expand_xhtml_self_closing_tags(&pathological);
+        assert_eq!(out, pathological);
+
+        let mixed = "<![CDATA[<a id=\"x\" />]]><a href=https://example.com/><div/>";
+        assert_eq!(
+            expand_xhtml_self_closing_tags(mixed),
+            "<![CDATA[<a id=\"x\" />]]><a href=https://example.com/><div></div>"
+        );
+    }
+
+    #[test]
+    fn handles_deeply_nested_ncx_toc_and_backslash_zip_entries_and_blocks_internal_links() {
+        let temp = TempDir::new().unwrap();
+        let epub_path = temp.path().join("edge-cases.epub");
+
+        let mut ncx = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><navMap>",
+        );
+        for i in 0..100 {
+            let _ = write!(
+                ncx,
+                "<navPoint id=\"n{i}\" playOrder=\"{}\"><navLabel><text>L{i}</text></navLabel><content src=\"ch1.xhtml\"/>",
+                i + 1
+            );
+        }
+        for _ in 0..100 {
+            ncx.push_str("</navPoint>");
+        }
+        ncx.push_str("</navMap></ncx>");
+
+        let mut extreme_ncx = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><navMap>",
+        );
+        for i in 0..2_000 {
+            let _ = write!(
+                extreme_ncx,
+                "<navPoint id=\"x{i}\" playOrder=\"{}\"><navLabel><text>X{i}</text></navLabel><content src=\"ch1.xhtml\"/>",
+                i + 1
+            );
+        }
+        for _ in 0..2_000 {
+            extreme_ncx.push_str("</navPoint>");
+        }
+        extreme_ncx.push_str("</navMap></ncx>");
+        assert!(parse_xml_doc(&extreme_ncx, "extreme.ncx").is_err());
+
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            zip.start_file("META-INF\\container.xml", deflated).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS\content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS\\content.opf", deflated).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Deep Book</dc:title></metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img1" href="images/cover.png" media-type="image/png"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="c1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS\\toc.ncx", deflated).unwrap();
+            zip.write_all(ncx.as_bytes()).unwrap();
+
+            zip.start_file("OEBPS\\ch1.xhtml", deflated).unwrap();
+            zip.write_all(
+                br#"<html><body>
+<img src="images/cover.png" alt="Cover"/>
+<a href="ftp://files.example/a">ftp</a>
+<a href="ssh://host">ssh</a>
+<a href="http://mdasset.localhost/pic.png">internal</a>
+<a href="https://example.com">ok</a>
+</body></html>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS\\images\\cover.png", deflated).unwrap();
+            zip.write_all(b"\x89PNG\r\n\x1a\nOK").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let doc = parse_epub_file(&epub_path, Some(0), Some(temp.path())).expect("parse epub");
+        assert_eq!(doc.toc.len(), MAX_EPUB_TOC_DEPTH);
+        assert!(!doc.html.contains("ftp://"));
+        assert!(!doc.html.contains("ssh://"));
+        assert!(!doc.html.contains("mdasset.localhost"));
+        assert!(doc.html.contains("href=\"https://example.com\""));
+        assert!(doc.html.contains("OEBPS/images/cover.png"));
+
+        let book_hex = crate::workspace::hex_encode(b"edge-cases.epub");
+        let scope = WorkspaceScope::Folder {
+            root: std::path::PathBuf::from(normalize_display_path(&fs::canonicalize(temp.path()).unwrap())),
+        };
+        let asset = read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/images/cover.png"))
+            .expect("backslash zip entry readable via normalized path");
+        assert_eq!(asset.bytes, b"\x89PNG\r\n\x1a\nOK");
+    }
+
+    #[test]
+    fn reads_epub_asset_via_direct_fast_path_and_case_insensitive_fallback() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let epub_path = temp.path().join("asset-fastpath.epub");
+
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("OEBPS/images/fig.png", opts).unwrap();
+            zip.write_all(b"\x89PNG-EXACT").unwrap();
+            zip.start_file("OEBPS/IMAGES/FIG2.PNG", opts).unwrap();
+            zip.write_all(b"\x89PNG-UPPER").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let book_hex = crate::workspace::hex_encode(b"asset-fastpath.epub");
+        let scope = WorkspaceScope::Folder {
+            root: PathBuf::from(normalize_display_path(&fs::canonicalize(temp.path()).unwrap())),
+        };
+
+        let exact = read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/images/fig.png"))
+            .expect("exact case fast path");
+        assert_eq!(exact.bytes, b"\x89PNG-EXACT");
+
+        let fallback =
+            read_scoped_epub_asset(&scope, &format!("/{book_hex}/oebps/images/fig2.png"))
+                .expect("case-insensitive fallback");
+        assert_eq!(fallback.bytes, b"\x89PNG-UPPER");
+    }
+
+    #[test]
+    fn extracts_body_and_cover_svg_ignoring_comments_and_quoted_brackets() {
+        let xhtml = r#"<html><head><title>Ignored</title></head>
+<!-- <body>decoy comment</body> -->
+<body data-cond="x>y">
+  <!-- <svg><image xlink:href="fake.png"/></svg> -->
+  <svgicon data-x="1"></svgicon>
+  <svg viewBox="0 0 100 100"><image title="a>b" xlink:href="images/cover.jpg"/></svg >
+  <bodytext>Kept</bodytext>
+</body></html>"#;
+
+        let inner = extract_html_body_inner(xhtml);
+        assert!(inner.contains("<bodytext>Kept</bodytext>"));
+        assert!(!inner.contains("Ignored"));
+        assert!(!inner.contains("decoy comment"));
+
+        let converted = replace_cover_svg_images(inner);
+        assert!(converted.contains(r#"<figure class="epub-cover"><img src="images/cover.jpg" alt="Cover" /></figure>"#));
+        assert!(!converted.contains(r#"src="fake.png""#));
+        assert!(converted.contains("<svgicon data-x=\"1\"></svgicon>"));
+    }
+
+    #[test]
+    fn rejects_internal_dtd_entities_and_dtd_comment_quote_bypass() {
+        let dtd_quote_bypass = format!(
+            "<!DOCTYPE r [ <!-- ' --> ]>{}<r/>",
+            "<a>".repeat(300)
+        );
+        assert!(parse_xml_doc(&dtd_quote_bypass, "dtd-quote.xml").is_err());
+
+        let dtd_entity = r#"<!DOCTYPE r [ <!ENTITY a "payload"> ]><r>&a;</r>"#;
+        assert!(parse_xml_doc(dtd_entity, "dtd-entity.xml").is_err());
+
+        // Valid EPUB 2 external DOCTYPE without internal `[` subset remains accepted.
+        let external_doctype =
+            r#"<?xml version="1.0"?><!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "ncx.dtd"><ncx/>"#;
+        assert!(parse_xml_doc(external_doctype, "toc.ncx").is_ok());
+    }
+
+    #[test]
+    fn replace_cover_svg_images_handles_unclosed_nested_svg_and_decodes_xml_entities() {
+        let cover_with_amp =
+            r#"<svg><image xlink:href="images/Tom&amp;Jerry.jpg"/></svg>"#;
+        let out = replace_cover_svg_images(cover_with_amp);
+        assert_eq!(
+            out,
+            r#"<figure class="epub-cover"><img src="images/Tom&amp;Jerry.jpg" alt="Cover" /></figure>"#
+        );
+
+        let unclosed_flood = format!("<svg>{}", "<svg ".repeat(20_000));
+        let flooded_out = replace_cover_svg_images(&unclosed_flood);
+        assert_eq!(flooded_out.len(), unclosed_flood.len());
     }
 }

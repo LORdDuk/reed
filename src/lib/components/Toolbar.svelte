@@ -84,6 +84,12 @@
   });
 
   $effect(() => {
+    if (!showCompactOpen) {
+      openMenuOpen = false;
+    }
+  });
+
+  $effect(() => {
     if (!appearanceOpen && !openMenuOpen) return;
 
     const handleDocPointerDown = (event: MouseEvent) => {
@@ -97,17 +103,22 @@
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+        return;
+      }
       if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
         appearanceOpen = false;
         openMenuOpen = false;
       }
     };
 
     window.addEventListener('mousedown', handleDocPointerDown);
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', handleDocPointerDown);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   });
 

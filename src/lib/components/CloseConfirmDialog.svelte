@@ -103,6 +103,7 @@
     <div
       class="modal-card"
       bind:this={dialogEl}
+      data-modal-layer="close-confirm"
       role="dialog"
       tabindex="-1"
       aria-modal="true"
@@ -185,7 +186,7 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 120;
+    z-index: 150;
     background: rgba(16, 18, 22, 0.44);
     display: flex;
     align-items: center;
@@ -273,9 +274,9 @@
   .save-error-box {
     padding: 9px 11px;
     border-radius: 8px;
-    border: 1px solid color-mix(in srgb, #b83a2d 42%, var(--border-subtle));
-    background: color-mix(in srgb, #b83a2d 10%, var(--bg-paper));
-    color: var(--text-primary);
+    border: 1px solid var(--error-border);
+    background: var(--error-bg);
+    color: var(--error-text);
     font-size: 12px;
     line-height: 1.5;
   }

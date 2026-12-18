@@ -1,19 +1,31 @@
 use std::path::{Path, PathBuf};
 
 use reader_core::{
-    canonical_display_path, contains_file, inspect_relative_markdown, normalize_display_path,
-    open_target, read_document_in_scope_at_section, CloseBehavior, RawHtmlPolicy,
-    ReaderPreferences, ReadingPosition, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
-    ThemeMode, WorkspaceKind, WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
+    canonical_display_path, contains_file, inspect_relative_markdown, is_unc_path,
+    normalize_display_path, open_target, paths_equal, read_document_in_scope_at_section,
+    CloseBehavior, RawHtmlPolicy, ReaderPreferences, ReadingPosition, RecentEntry,
+    RelativeMarkdownResolution, RenderedDocument, ThemeMode, WorkspaceKind, WorkspaceScope,
+    WorkspaceSnapshot, WorkspaceTarget,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use crate::state::{
-    resolve_samples_dir, ActiveWorkspace, AppState, PendingRelativeLink, RequestStamp,
+    resolve_samples_dir, ActiveScopeSnapshot, ActiveWorkspace, AppState, PendingRelativeLink,
+    RequestStamp,
 };
 
 const STALE_REQUEST_ERR: &str = "Superseded by a newer navigation request.";
+
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("Background task failed: {err}"))?
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +41,10 @@ pub struct BootstrapPayload {
     pub active_document: Option<RenderedDocument>,
     pub active_position: Option<ReadingPosition>,
     pub samples_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_launch_token: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,19 +97,35 @@ pub struct ConfirmRelativeResponse {
 }
 
 #[tauri::command]
-pub fn bootstrap_session(
+pub async fn bootstrap_session(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BootstrapPayload, String> {
+    let stamp = state.begin_new_session();
+    state.mark_webview_ready();
     let samples_dir = resolve_samples_dir(&app);
-    bootstrap_session_with_samples(samples_dir, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        bootstrap_session_with_stamp(samples_dir, stamp, &state)
+    })
+    .await
 }
 
+#[cfg(test)]
 pub(crate) fn bootstrap_session_with_samples(
     samples_dir: Option<PathBuf>,
     state: &AppState,
 ) -> Result<BootstrapPayload, String> {
     let stamp = state.begin_new_session();
+    state.mark_webview_ready();
+    bootstrap_session_with_stamp(samples_dir, stamp, state)
+}
+
+pub(crate) fn bootstrap_session_with_stamp(
+    samples_dir: Option<PathBuf>,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<BootstrapPayload, String> {
     let samples_available = samples_dir.is_some();
 
     let (
@@ -119,197 +151,425 @@ pub(crate) fn bootstrap_session_with_samples(
     };
     let tray_available = state.is_tray_available();
 
-    let launch_target = state
-        .take_pending_launch_target()
-        .filter(|target| target.exists());
+    let pending_launch = state.take_pending_launch_target();
+    let consumed_launch_token = pending_launch.as_ref().and_then(|p| p.authorized_token);
+    let launch_target = pending_launch.map(|p| p.path);
 
     let restored_target = last_target
-        .filter(|target| Path::new(&target.path).exists())
-        .map(|target| Path::new(&target.path).to_path_buf());
+        .filter(|target| {
+            let p = Path::new(&target.path);
+            !is_unc_path(p) && p.exists()
+        })
+        .map(|target| PathBuf::from(&target.path));
 
-    let target_path = launch_target.or(restored_target).or(samples_dir);
+    let candidates: Vec<(PathBuf, Option<&str>)> = [
+        launch_target.map(|p| (p, last_active_file.as_deref())),
+        restored_target.map(|p| (p, last_active_file.as_deref())),
+        samples_dir.map(|p| (p, None)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
-    let Some(path) = target_path else {
-        state.clear_active_workspace_if_current(stamp);
-        return Ok(BootstrapPayload {
-            session_epoch: stamp.session_epoch,
-            theme,
-            preferences,
-            close_behavior,
-            raw_html_policy,
-            tray_available,
-            recent_files,
-            workspace: None,
-            active_document: None,
-            active_position: None,
-            samples_available,
-        });
-    };
-
-    match open_workspace_internal_with_stamp(&path, last_active_file.as_deref(), stamp, state) {
-        Ok(opened) => Ok(BootstrapPayload {
-            session_epoch: stamp.session_epoch,
-            theme,
-            preferences,
-            close_behavior,
-            raw_html_policy,
-            tray_available,
-            recent_files: opened.recent_files,
-            workspace: Some(opened.workspace),
-            active_document: opened.document,
-            active_position: opened.position,
-            samples_available,
-        }),
-        Err(err) if err == STALE_REQUEST_ERR => Err(err),
-        Err(_) => {
-            state.clear_active_workspace_if_current(stamp);
-            Ok(BootstrapPayload {
-                session_epoch: stamp.session_epoch,
-                theme,
-                preferences,
-                close_behavior,
-                raw_html_policy,
-                tray_available,
-                recent_files,
-                workspace: None,
-                active_document: None,
-                active_position: None,
-                samples_available,
-            })
+    let mut bootstrap_error: Option<String> = None;
+    for (path, preferred) in candidates {
+        match open_workspace_internal_with_stamp(&path, preferred, stamp, state) {
+            Ok(opened) => {
+                return Ok(BootstrapPayload {
+                    session_epoch: stamp.session_epoch,
+                    theme,
+                    preferences,
+                    close_behavior,
+                    raw_html_policy,
+                    tray_available,
+                    recent_files: opened.recent_files,
+                    workspace: Some(opened.workspace),
+                    active_document: opened.document,
+                    active_position: opened.position,
+                    samples_available,
+                    bootstrap_error,
+                    consumed_launch_token,
+                });
+            }
+            Err(err) if err == STALE_REQUEST_ERR => return Err(err),
+            Err(err) => {
+                if bootstrap_error.is_none() {
+                    bootstrap_error = Some(err);
+                }
+            }
         }
     }
+
+    state.clear_active_workspace_if_current(stamp);
+    Ok(BootstrapPayload {
+        session_epoch: stamp.session_epoch,
+        theme,
+        preferences,
+        close_behavior,
+        raw_html_policy,
+        tray_available,
+        recent_files,
+        workspace: None,
+        active_document: None,
+        active_position: None,
+        samples_available,
+        bootstrap_error,
+        consumed_launch_token,
+    })
 }
 
 #[tauri::command]
-pub fn open_workspace_target(
-    path: String,
+pub async fn pick_workspace_file(
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<u64>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let mut builder = app
+        .dialog()
+        .file()
+        .add_filter(
+            "支持的文档 (Markdown / TXT / EPUB / PDF)",
+            &["md", "markdown", "mdown", "mkd", "txt", "epub", "pdf"],
+        )
+        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
+        .add_filter("PDF 文档", &["pdf"])
+        .add_filter("EPUB 电子书", &["epub"])
+        .add_filter("纯文本 (TXT)", &["txt"]);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        builder = builder.set_parent(&window);
+    }
+
+    let picked = run_blocking(move || Ok(builder.blocking_pick_file())).await?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|err| err.to_string())?;
+    let state = app.state::<AppState>();
+    Ok(Some(state.authorize_target(path)))
+}
+
+#[tauri::command]
+pub async fn pick_workspace_folder(
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<u64>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let mut builder = app.dialog().file();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        builder = builder.set_parent(&window);
+    }
+
+    let picked = run_blocking(move || Ok(builder.blocking_pick_folder())).await?;
+    let Some(folder_path) = picked else {
+        return Ok(None);
+    };
+    let path = folder_path.into_path().map_err(|err| err.to_string())?;
+    let state = app.state::<AppState>();
+    Ok(Some(state.authorize_target(path)))
+}
+
+#[tauri::command]
+pub async fn open_authorized_target(
+    token: u64,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OpenTargetResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        open_authorized_target_with_stamp(token, stamp, &state)
+    })
+    .await
+}
+
+pub(crate) fn open_authorized_target_with_stamp(
+    token: u64,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<OpenTargetResponse, String> {
+    let target_path = state.take_authorized_target(token);
+    state.clear_pending_launch_target_if_token(token);
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    let Some(path) = target_path else {
+        return Err("Target authorization expired or is invalid.".to_string());
+    };
     let preferred_file = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         session.store.state().last_active_file.clone()
     };
 
-    open_workspace_internal_with_stamp(Path::new(&path), preferred_file.as_deref(), stamp, &state)
+    open_workspace_internal_with_stamp(&path, preferred_file.as_deref(), stamp, state)
 }
 
 #[tauri::command]
-pub fn open_sample_workspace(
-    app: AppHandle,
+pub async fn open_sample_workspace(
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OpenTargetResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
     let samples_dir = resolve_samples_dir(&app)
         .ok_or_else(|| "Sample workspace directory was not found.".to_string())?;
-    open_workspace_internal_with_stamp(&samples_dir, None, stamp, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        open_workspace_internal_with_stamp(&samples_dir, None, stamp, &state)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_markdown_file(
+pub async fn read_markdown_file(
     path: String,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ReadFileResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
-    read_markdown_file_with_stamp(&path, stamp, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        read_markdown_file_with_stamp(&path, stamp, &state)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_document_section(
+pub async fn read_document_section(
     path: String,
     section_index: usize,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ReadFileResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
-    read_document_section_with_stamp(&path, section_index, stamp, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        read_document_section_with_stamp(&path, section_index, stamp, &state)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn open_relative_markdown(
+pub async fn open_relative_markdown(
     base_path: String,
     relative_href: String,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RelativeOpenResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
-    open_relative_markdown_with_stamp(&base_path, &relative_href, stamp, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        open_relative_markdown_with_stamp(&base_path, &relative_href, stamp, &state)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn confirm_relative_markdown(
+pub async fn confirm_relative_markdown(
     token: u64,
     open_folder: bool,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<ConfirmRelativeResponse, String> {
+) -> Result<Option<ConfirmRelativeResponse>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
     let stamp = state.register_request(session_epoch, request_seq);
-    confirm_relative_markdown_with_stamp(token, open_folder, stamp, &state)
+    let (target_path, suggested_folder) = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        if state.is_request_stale(stamp) || stamp < session.last_committed {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        let Some(item) = session.pending_relative_link.as_ref().filter(|item| {
+            item.stamp.session_epoch == stamp.session_epoch && item.stamp.seq == token
+        }) else {
+            return Err("Pending relative link confirmation expired or does not match.".to_string());
+        };
+        (item.target_path.clone(), item.suggested_folder.clone())
+    };
+
+    let prompt_message = if open_folder {
+        format!(
+            "即将切换工作区文件夹并读取外部文档：\n文件夹：{}\n目标文件：{}\n\n确认授权打开吗？",
+            normalize_display_path(&suggested_folder),
+            normalize_display_path(&target_path)
+        )
+    } else {
+        format!(
+            "即将以单文件模式授权打开外部文档：\n{}\n\n确认授权打开吗？",
+            normalize_display_path(&target_path)
+        )
+    };
+
+    let mut dialog = app
+        .dialog()
+        .message(prompt_message)
+        .title("确认切换阅读范围")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "允许打开".to_string(),
+            "取消".to_string(),
+        ));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        dialog = dialog.parent(&window);
+    }
+
+    let approved = run_blocking(move || Ok(dialog.blocking_show())).await?;
+    if !approved {
+        let state = app.state::<AppState>();
+        if let Ok(mut session) = state.session.lock() {
+            let matches = session.pending_relative_link.as_ref().is_some_and(|item| {
+                item.stamp.session_epoch == stamp.session_epoch && item.stamp.seq == token
+            });
+            if matches {
+                session.pending_relative_link = None;
+            }
+        }
+        return Ok(None);
+    }
+
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        confirm_relative_markdown_with_stamp(token, open_folder, stamp, &state).map(Some)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn open_recent_file(
+pub async fn open_recent_file(
     path: String,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OpenTargetResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
-    open_recent_file_with_stamp(&path, stamp, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        open_recent_file_with_stamp(&path, stamp, &state)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_reading_position(
+pub async fn save_reading_position(
     path: String,
     position: ReadingPosition,
+    flush: Option<bool>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let save_seq = state.next_position_save_seq();
+    let sync_disk = flush.unwrap_or(false);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        save_reading_position_with_seq(&path, position, sync_disk, save_seq, &state)
+    })
+    .await
+}
+
+pub(crate) fn save_reading_position_with_seq(
+    path: &str,
+    position: ReadingPosition,
+    sync_disk: bool,
+    save_seq: u64,
+    state: &AppState,
+) -> Result<(), String> {
+    let key = position_seq_key(path);
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    session
-        .store
-        .update_and_save(|persisted| persisted.save_position(&path, position))
-        .map_err(|err| err.to_string())
+    if session
+        .last_position_save_seq
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        > save_seq
+    {
+        return Ok(());
+    }
+    if sync_disk {
+        session
+            .store
+            .update_and_save(|persisted| persisted.save_position(path, position))
+            .map_err(|err| err.to_string())?;
+    } else {
+        session
+            .store
+            .update_and_save_relaxed(|persisted| persisted.save_position(path, position))
+            .map_err(|err| err.to_string())?;
+    }
+    session.last_position_save_seq.insert(key, save_seq);
+    Ok(())
+}
+
+fn position_seq_key(path: &str) -> String {
+    let canonical = normalize_display_path(&canonical_display_path(Path::new(path))).replace('\\', "/");
+    #[cfg(windows)]
+    {
+        canonical.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        canonical
+    }
 }
 
 #[tauri::command]
-pub fn set_theme(theme: ThemeMode, state: State<'_, AppState>) -> Result<ThemeMode, String> {
-    let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    session
-        .store
-        .update_and_save(|persisted| persisted.set_theme(theme))
-        .map_err(|err| err.to_string())?;
-    Ok(theme)
+pub async fn set_theme(theme: ThemeMode, app: AppHandle) -> Result<ThemeMode, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        session
+            .store
+            .update_and_save(|persisted| persisted.set_theme(theme))
+            .map_err(|err| err.to_string())?;
+        Ok(theme)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_reader_preferences(
+pub async fn set_reader_preferences(
     preferences: ReaderPreferences,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<ReaderPreferences, String> {
-    let sanitized = preferences.sanitized();
-    let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    session
-        .store
-        .update_and_save(|persisted| persisted.set_preferences(sanitized))
-        .map_err(|err| err.to_string())?;
-    Ok(sanitized)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let sanitized = preferences.sanitized();
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        session
+            .store
+            .update_and_save(|persisted| persisted.set_preferences(sanitized))
+            .map_err(|err| err.to_string())?;
+        Ok(sanitized)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_close_behavior(
+pub async fn set_close_behavior(
     behavior: CloseBehavior,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<CloseBehavior, String> {
-    set_close_behavior_impl(behavior, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        set_close_behavior_impl(behavior, &state)
+    })
+    .await
 }
 
 pub(crate) fn set_close_behavior_impl(
@@ -325,11 +585,15 @@ pub(crate) fn set_close_behavior_impl(
 }
 
 #[tauri::command]
-pub fn set_raw_html_policy(
+pub async fn set_raw_html_policy(
     policy: RawHtmlPolicy,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<RawHtmlPolicy, String> {
-    set_raw_html_policy_impl(policy, &state)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        set_raw_html_policy_impl(policy, &state)
+    })
+    .await
 }
 
 pub(crate) fn set_raw_html_policy_impl(
@@ -349,85 +613,117 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return Err("External URL is empty or too long.".to_string());
     }
-    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-        return Err("External URL contains invalid whitespace or control characters.".to_string());
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '<' | '>'))
     {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if host.is_empty() {
-            return Err("External HTTP(S) URL is missing a host.".to_string());
-        }
-        return Ok(trimmed);
+        return Err("External URL contains invalid characters.".to_string());
     }
 
-    if let Some(rest) = lower.strip_prefix("mailto:") {
-        if rest.is_empty() {
-            return Err("External mailto URL is missing an address.".to_string());
-        }
-        return Ok(trimmed);
-    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| "Malformed external URL.".to_string())?;
 
-    Err("Only http://, https://, and mailto: URLs can be opened externally.".to_string())
+    match parsed.scheme() {
+        "http" | "https" => {
+            let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+                return Err("External HTTP(S) URL is missing a host.".to_string());
+            };
+            if host.eq_ignore_ascii_case("mdasset.localhost")
+                || host.eq_ignore_ascii_case("bookasset.localhost")
+                || host.eq_ignore_ascii_case("pdfdoc.localhost")
+            {
+                return Err("Internal protocol hosts cannot be opened externally.".to_string());
+            }
+            Ok(trimmed)
+        }
+        "mailto" => {
+            if parsed.path().trim().is_empty() {
+                return Err("External mailto URL is missing an address.".to_string());
+            }
+            Ok(trimmed)
+        }
+        _ => Err("Only http://, https://, and mailto: URLs can be opened externally.".to_string()),
+    }
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    let valid = validate_external_url(&url)?;
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let valid = validate_external_url(&url)?.to_string();
 
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    run_blocking(move || {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let open_op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = valid.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: Both `open_op` and `target` are null-terminated UTF-16 buffers,
-        // and null pointers are passed for unused window/parameter/directory args.
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                open_op.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (result as isize) <= 32 {
-            return Err(format!(
-                "Failed to open URL in system browser (ShellExecute code {}).",
-                result as isize
-            ));
+            // SAFETY: Initializes COM in STA mode on this Tokio blocking thread for
+            // `ShellExecuteW` and uninitializes it on return when initialization succeeded.
+            let hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let open_op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = valid.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: Both `open_op` and `target` are null-terminated UTF-16 buffers,
+            // and null pointers are passed for unused window/parameter/directory args.
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    open_op.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if hr >= 0 {
+                // SAFETY: Matches the successful `CoInitializeEx` call on this thread.
+                unsafe { CoUninitialize() };
+            }
+            if (result as isize) <= 32 {
+                return Err(format!(
+                    "Failed to open URL in system browser (ShellExecute code {}).",
+                    result as isize
+                ));
+            }
+            Ok(())
         }
-        Ok(())
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(valid)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("Failed to open URL: {err}"))
-    }
+        #[cfg(target_os = "macos")]
+        {
+            let mut child = std::process::Command::new("open")
+                .arg(&valid)
+                .spawn()
+                .map_err(|err| format!("Failed to open URL: {err}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(valid)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("Failed to open URL: {err}"))
-    }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut child = std::process::Command::new("xdg-open")
+                .arg(&valid)
+                .spawn()
+                .map_err(|err| format!("Failed to open URL: {err}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    })
+    .await
 }
 
 #[tauri::command]
 pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.ack_close_event();
     if !state.is_tray_available() {
         return Err("System tray is currently unavailable.".to_string());
     }
@@ -438,13 +734,27 @@ pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn finalize_exit(app: AppHandle, state: State<'_, AppState>) {
-    state.mark_allow_exit();
-    app.exit(0);
+pub fn ack_close_event(state: State<'_, AppState>) {
+    state.ack_close_event();
+}
+
+#[tauri::command]
+pub fn finalize_exit(
+    generation: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> bool {
+    if state.try_finalize_exit(generation) {
+        app.exit(0);
+        true
+    } else {
+        false
+    }
 }
 
 #[tauri::command]
 pub fn cancel_graceful_exit(app: AppHandle, state: State<'_, AppState>) {
+    state.ack_close_event();
     state.cancel_exit();
     crate::tray::show_and_focus_main_window(&app);
 }
@@ -565,8 +875,14 @@ pub(crate) fn read_document_section_with_stamp(
         })
         .map_err(|err| err.to_string())?;
 
+    session.active_format = Some(document.format);
     session.pending_relative_link = None;
     session.last_committed = stamp;
+    let active_scope_snapshot = session.active.as_ref().map(|cur| ActiveScopeSnapshot {
+        scope: cur.scope.clone(),
+        active_format: session.active_format,
+    });
+    state.sync_active_scope(active_scope_snapshot);
 
     let position = session.store.get_position(&doc_path);
     let recent_files = session.store.state().recent_files.clone();
@@ -722,6 +1038,12 @@ pub(crate) fn open_recent_file_with_stamp(
         recent_entry.ok_or_else(|| format!("File is not in recent reading history: {path}"))?;
 
     let target_file = Path::new(&recent_entry.path);
+    if is_unc_path(target_file) {
+        return Err(format!(
+            "Network (UNC) or device paths are not supported: {}",
+            recent_entry.path
+        ));
+    }
     if !target_file.exists() || !target_file.is_file() {
         return Err(format!("Recent file no longer exists: {}", recent_entry.path));
     }
@@ -754,25 +1076,31 @@ pub(crate) fn open_recent_file_with_stamp(
     if recent_entry.workspace_kind == Some(WorkspaceKind::Folder) {
         if let Some(root_str) = recent_entry.workspace_root.as_deref() {
             let root_path = Path::new(root_str);
-            if root_path.is_dir() {
-                match open_workspace_internal_with_stamp(
-                    root_path,
-                    Some(&recent_entry.path),
-                    stamp,
-                    state,
-                ) {
-                    Ok(opened) => {
-                        if opened
-                            .document
-                            .as_ref()
-                            .and_then(|d| d.path.as_deref())
-                            .is_some_and(|p| p.eq_ignore_ascii_case(&recent_entry.path))
-                        {
-                            return Ok(opened);
+            if !is_unc_path(root_path) && root_path.is_dir() {
+                if let Ok(candidate_ws) = open_target(root_path) {
+                    if contains_file(&candidate_ws, &recent_entry.path) {
+                        match open_workspace_internal_with_stamp(
+                            root_path,
+                            Some(&recent_entry.path),
+                            stamp,
+                            state,
+                        ) {
+                            Ok(opened) => {
+                                if opened
+                                    .document
+                                    .as_ref()
+                                    .and_then(|d| d.path.as_deref())
+                                    .is_some_and(|p| {
+                                        paths_equal(Path::new(p), Path::new(&recent_entry.path))
+                                    })
+                                {
+                                    return Ok(opened);
+                                }
+                            }
+                            Err(err) if err == STALE_REQUEST_ERR => return Err(err),
+                            Err(_) => {}
                         }
                     }
-                    Err(err) if err == STALE_REQUEST_ERR => return Err(err),
-                    Err(_) => {}
                 }
             }
         }
@@ -823,8 +1151,14 @@ fn record_document_open(
         })
         .map_err(|err| err.to_string())?;
 
+    session.active_format = Some(document.format);
     session.pending_relative_link = None;
     session.last_committed = stamp;
+    let active_scope_snapshot = session.active.as_ref().map(|cur| ActiveScopeSnapshot {
+        scope: cur.scope.clone(),
+        active_format: session.active_format,
+    });
+    state.sync_active_scope(active_scope_snapshot);
 
     let pos = document
         .path
@@ -894,11 +1228,16 @@ pub(crate) fn open_workspace_internal_with_stamp(
         .map_err(|err| err.to_string())?;
 
     session.active = Some(ActiveWorkspace {
-        scope,
+        scope: scope.clone(),
         snapshot: workspace.clone(),
     });
+    session.active_format = document.as_ref().map(|d| d.format);
     session.pending_relative_link = None;
     session.last_committed = stamp;
+    state.sync_active_scope(Some(ActiveScopeSnapshot {
+        scope,
+        active_format: session.active_format,
+    }));
 
     let pos = document
         .as_ref()
@@ -907,7 +1246,7 @@ pub(crate) fn open_workspace_internal_with_stamp(
     let recent_files = session.store.state().recent_files.clone();
     drop(session);
 
-    let _ = state.take_pending_launch_target();
+    state.clear_pending_launch_target_if_matches(Path::new(&workspace.root_path));
 
     Ok(OpenTargetResponse {
         workspace,
@@ -1572,6 +1911,11 @@ mod tests {
         assert!(validate_external_url("ms-msdt:/id").is_err());
         assert!(validate_external_url("https://").is_err());
         assert!(validate_external_url("https://example.com/a b").is_err());
+        assert!(validate_external_url("https://\"").is_err());
+        assert!(validate_external_url(r"https://\foo").is_err());
+        assert!(validate_external_url("http://@").is_err());
+        assert!(validate_external_url("mailto:a\" --arg").is_err());
+        assert!(validate_external_url("http://mdasset.localhost/pic.png").is_err());
     }
 
     #[test]
@@ -1637,5 +1981,188 @@ mod tests {
 
         let reboot = bootstrap_session_with_samples(None, &state).unwrap();
         assert_eq!(reboot.active_document.as_ref().unwrap().title, "File B");
+    }
+
+    #[test]
+    fn open_authorized_target_requires_valid_single_use_token() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("auth-open-state.json");
+        let doc_path = temp.path().join("doc.md");
+        fs::write(&doc_path, "# Authorized Doc").unwrap();
+
+        let state = AppState::new(state_file);
+        let token = state.authorize_target(doc_path);
+
+        let stamp1 = state.register_request(None, None);
+        let opened = open_authorized_target_with_stamp(token, stamp1, &state)
+            .expect("single-use authorized token opens target");
+        assert_eq!(opened.document.unwrap().title, "Authorized Doc");
+
+        // Replaying the same token or passing an unknown token must be rejected.
+        let stamp2 = state.register_request(None, None);
+        assert!(open_authorized_target_with_stamp(token, stamp2, &state).is_err());
+        let stamp3 = state.register_request(None, None);
+        assert!(open_authorized_target_with_stamp(token + 42, stamp3, &state).is_err());
+    }
+
+    #[test]
+    fn opening_unrelated_workspace_does_not_clobber_pending_launch_target() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("pending-match-state.json");
+        let file_a = temp.path().join("a.md");
+        let file_b = temp.path().join("b.md");
+        fs::write(&file_a, "# A").unwrap();
+        fs::write(&file_b, "# B").unwrap();
+
+        let state = AppState::new(state_file);
+        let token = state.set_pending_launch_target_and_authorize(file_b.clone());
+
+        // Opening unrelated file A must preserve pending launch target file B.
+        open_workspace_internal(&file_a, None, &state).unwrap();
+        let still_pending = state
+            .take_pending_launch_target()
+            .expect("unrelated open must keep pending launch target");
+        assert_eq!(still_pending.authorized_token, Some(token));
+        assert!(reader_core::paths_equal(
+            &canonical_display_path(&still_pending.path),
+            &canonical_display_path(&file_b)
+        ));
+    }
+
+    #[test]
+    fn bootstrap_surfaces_error_and_falls_back_when_launch_target_fails() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("bootstrap-fallback-state.json");
+        let samples_dir = temp.path().join("samples");
+        fs::create_dir_all(&samples_dir).unwrap();
+        fs::write(samples_dir.join("welcome.md"), "# Welcome").unwrap();
+
+        let missing_launch = temp.path().join("nonexistent-launch.md");
+        let state = AppState::new(state_file);
+        state.set_pending_launch_target(missing_launch);
+
+        let boot = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
+        assert!(boot.bootstrap_error.is_some());
+        assert_eq!(
+            boot.active_document.as_ref().unwrap().title,
+            "Welcome",
+            "should fall back to sample workspace instead of blank state"
+        );
+    }
+
+    #[test]
+    fn save_reading_position_ignores_out_of_order_older_sequence() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("pos-seq-state.json");
+        let doc = temp.path().join("note.md");
+        fs::write(&doc, "# Note").unwrap();
+        let doc_str = normalize_display_path(&doc);
+
+        let state = AppState::new(state_file.clone());
+        let seq1 = state.next_position_save_seq();
+        let seq2 = state.next_position_save_seq();
+
+        save_reading_position_with_seq(
+            &doc_str,
+            ReadingPosition {
+                scroll_top: 900.0,
+                scroll_ratio: 0.9,
+                active_heading_id: Some("newer".to_string()),
+                section_index: None,
+                page_offset_ratio: None,
+                updated_at: 200,
+            },
+            true,
+            seq2,
+            &state,
+        )
+        .unwrap();
+
+        // Delayed older seq1 must be ignored so it cannot overwrite seq2.
+        save_reading_position_with_seq(
+            &doc_str,
+            ReadingPosition {
+                scroll_top: 100.0,
+                scroll_ratio: 0.1,
+                active_heading_id: Some("older".to_string()),
+                section_index: None,
+                page_offset_ratio: None,
+                updated_at: 100,
+            },
+            false,
+            seq1,
+            &state,
+        )
+        .unwrap();
+
+        let reloaded = AppState::new(state_file);
+        let session = reloaded.session.lock().unwrap();
+        let saved = session.store.get_position(&doc_str).unwrap();
+        assert_eq!(saved.active_heading_id.as_deref(), Some("newer"));
+        assert!((saved.scroll_top - 900.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn failed_authorized_open_clears_matching_pending_launch_target() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("failed-launch-clear.json");
+        let missing = temp.path().join("missing-launch.md");
+
+        let state = AppState::new(state_file);
+        let token = state.set_pending_launch_target_and_authorize(missing);
+        let stamp = state.register_request(None, None);
+        assert!(open_authorized_target_with_stamp(token, stamp, &state).is_err());
+        assert!(
+            state.take_pending_launch_target().is_none(),
+            "failed authorized open must clear matching pending launch target"
+        );
+    }
+
+    #[test]
+    fn open_recent_file_does_not_commit_unrelated_folder_when_truncated() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("recent-truncated.json");
+        let docs = temp.path().join("docs");
+        let deep = docs.join((0..=13).map(|i| format!("d{i}")).collect::<PathBuf>());
+        fs::create_dir_all(&deep).unwrap();
+
+        let top = docs.join("00-top.md");
+        let deep_note = deep.join("deep.md");
+        fs::write(&top, "# Top").unwrap();
+        fs::write(&deep_note, "# Deep Note").unwrap();
+
+        let state = AppState::new(state_file);
+        {
+            let mut session = state.session.lock().unwrap();
+            let deep_str = normalize_display_path(&canonical_display_path(&deep_note));
+            let docs_str = normalize_display_path(&canonical_display_path(&docs));
+            session
+                .store
+                .update_and_save(|persisted| {
+                    persisted.record_open_file(
+                        deep_str,
+                        "Deep Note".to_string(),
+                        "deep.md".to_string(),
+                        Some(&WorkspaceTarget {
+                            kind: WorkspaceKind::Folder,
+                            path: docs_str,
+                        }),
+                    );
+                })
+                .unwrap();
+        }
+
+        let res = open_recent_file_impl(&deep_note.to_string_lossy(), &state).unwrap();
+        assert_eq!(res.workspace.kind, WorkspaceKind::SingleFile);
+        assert_eq!(res.document.as_ref().unwrap().title, "Deep Note");
+
+        // Ensure `00-top.md` was never polluted into recent files.
+        let session = state.session.lock().unwrap();
+        assert!(session
+            .store
+            .state()
+            .recent_files
+            .iter()
+            .all(|entry| entry.file_name != "00-top.md"));
     }
 }

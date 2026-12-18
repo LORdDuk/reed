@@ -8,9 +8,11 @@
   interface Props {
     document: RenderedDocument | null;
     initialPosition: ReadingPosition | null;
+    pendingJumpTarget?: { id: string; token: number } | null;
     theme: ThemeMode;
     focusMode?: boolean;
     busy?: boolean;
+    onPendingJumpHandled?: (token: number) => void;
     onPositionChange: (path: string, position: ReadingPosition) => void;
     onActiveHeadingChange: (headingId: string | null) => void;
     onProgressChange: (ratio: number) => void;
@@ -24,9 +26,11 @@
   let {
     document: doc,
     initialPosition,
+    pendingJumpTarget = null,
     theme,
     focusMode = false,
     busy = false,
+    onPendingJumpHandled,
     onPositionChange,
     onActiveHeadingChange,
     onProgressChange,
@@ -63,9 +67,13 @@
   }
 
   function resolveHeadingElement(id: string): HTMLElement | null {
-    if (!articleEl) return null;
-    const anchor = globalThis.document.getElementById(id);
-    if (!anchor || !articleEl.contains(anchor)) return null;
+    if (!articleEl || !id) return null;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(id)
+        : id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const anchor = articleEl.querySelector<HTMLElement>(`[id="${escaped}"]`);
+    if (!anchor) return null;
     return (anchor.closest('h1, h2, h3, h4, h5, h6') as HTMLElement | null) ?? anchor;
   }
 
@@ -114,17 +122,32 @@
     };
   }
 
-  export function jumpToHeading(id: string): void {
+  export function jumpToHeading(id: string, instant = false): void {
     const headingEl = resolveHeadingElement(id);
     if (!headingEl || !viewportEl) return;
 
-    headingEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    clearPendingTimers();
+    if (instant) {
+      suppressScrollUntil = Date.now() + 260;
+      headingEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+    } else {
+      headingEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
     onActiveHeadingChange(id);
 
     if (doc?.path) {
       const docPath = doc.path;
-      if (jumpSaveTimer) {
-        clearTimeout(jumpSaveTimer);
+      if (instant) {
+        const snapshot = captureCurrentPosition();
+        if (snapshot) {
+          onProgressChange(snapshot.scrollRatio);
+          onPositionChange(docPath, {
+            ...snapshot,
+            activeHeadingId: id,
+            sectionIndex: doc?.section?.index ?? null,
+          });
+        }
+        return;
       }
       jumpSaveTimer = setTimeout(() => {
         jumpSaveTimer = null;
@@ -145,6 +168,7 @@
   function restoreScrollPosition(pos: ReadingPosition | null) {
     if (!viewportEl || !doc) return;
 
+    clearPendingTimers();
     suppressScrollUntil = Date.now() + 180;
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
 
@@ -178,6 +202,7 @@
     const pos = initialPosition;
     const activeTheme = untrack(() => theme);
 
+    clearPendingTimers();
     externalPromptUrl = null;
     lightboxMedia = null;
     if (externalTimer) {
@@ -186,18 +211,20 @@
     }
 
     if (!currentDoc) {
+      suppressScrollUntil = 0;
       renderedForTheme = null;
       onProgressChange(0);
       onActiveHeadingChange(null);
       return;
     }
 
+    suppressScrollUntil = Number.POSITIVE_INFINITY;
     let cancelled = false;
     const cleanups: (() => void)[] = [];
+    renderedForTheme = activeTheme;
     (async () => {
       await tick();
       if (cancelled || !articleEl) return;
-      renderedForTheme = activeTheme;
       await runRenderPipeline(articleEl, currentDoc, {
         isCancelled: () => cancelled,
         theme: activeTheme,
@@ -208,17 +235,44 @@
           cleanups.push(fn);
         },
       });
-      if (cancelled) return;
+      if (cancelled || !articleEl) return;
+
+      const latestTheme = untrack(() => theme);
+      if (latestTheme !== activeTheme) {
+        renderedForTheme = latestTheme;
+        await rerenderMermaidForTheme(
+          articleEl,
+          latestTheme,
+          () => cancelled,
+          (media) => {
+            lightboxMedia = media;
+          },
+        );
+        if (cancelled) return;
+      }
+
       requestAnimationFrame(() => {
-        if (!cancelled) {
-          restoreScrollPosition(pos);
+        if (cancelled) return;
+        const jump = untrack(() => pendingJumpTarget);
+        if (jump) {
+          onPendingJumpHandled?.(jump.token);
+          if (resolveHeadingElement(jump.id)) {
+            if (viewportEl) {
+              viewportEl.scrollTop = 0;
+            }
+            jumpToHeading(jump.id, true);
+            return;
+          }
         }
+        restoreScrollPosition(pos);
       });
     })();
 
     return () => {
       cancelled = true;
+      themeRenderToken += 1;
       clearPendingTimers();
+      suppressScrollUntil = 0;
       for (const cleanup of cleanups) {
         cleanup();
       }
@@ -340,26 +394,11 @@
     }
   }
 
-  function handleArticleClick(event: MouseEvent) {
-    const target = event.target as HTMLElement | null;
-    const anchor = target?.closest('a') as HTMLAnchorElement | null;
-    if (!anchor) {
-      const img = target?.closest('img') as HTMLImageElement | null;
-      if (img && img.currentSrc) {
-        lightboxMedia = {
-          kind: 'image',
-          src: img.currentSrc,
-          alt: img.alt || '图片预览',
-        };
-      }
-      return;
-    }
-
-    const href = anchor.getAttribute('href');
+  function handleLinkNavigation(rawHref: string) {
+    const href = rawHref.trim();
     if (!href) return;
 
     if (href.startsWith('#reed-epub-sec:')) {
-      event.preventDefault();
       const rest = href.slice('#reed-epub-sec:'.length);
       const colonIdx = rest.indexOf(':');
       const secStr = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
@@ -388,7 +427,6 @@
     }
 
     if (href.startsWith('#')) {
-      event.preventDefault();
       const rawId = href.slice(1);
       let id = rawId;
       try {
@@ -400,7 +438,10 @@
       return;
     }
 
-    event.preventDefault();
+    if (href.startsWith('//')) {
+      showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
+      return;
+    }
 
     const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href);
     const pathPart = href.split('#')[0].split('?')[0];
@@ -409,12 +450,61 @@
       return;
     }
 
-    if (/^(https?:|mailto:)/i.test(href)) {
+    if (/^(https?:\/\/|mailto:)/i.test(href)) {
+      try {
+        const parsed = new URL(href);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          (host === 'mdasset.localhost' ||
+            host === 'bookasset.localhost' ||
+            host === 'pdfdoc.localhost')
+        ) {
+          showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
+          return;
+        }
+      } catch {
+        showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
+        return;
+      }
       showExternalPrompt(href);
       return;
     }
 
     showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
+  }
+
+  function handleArticleClick(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest('a') as HTMLAnchorElement | null;
+    if (!anchor) {
+      const img = target?.closest('img') as HTMLImageElement | null;
+      if (img && img.currentSrc) {
+        lightboxMedia = {
+          kind: 'image',
+          src: img.currentSrc,
+          alt: img.alt || '图片预览',
+        };
+      }
+      return;
+    }
+
+    const href = anchor.getAttribute('href');
+    if (href === null) return;
+    event.preventDefault();
+    handleLinkNavigation(href);
+  }
+
+  function handleArticleAuxClick(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest('a') as HTMLAnchorElement | null;
+    if (!anchor) return;
+    const href = anchor.getAttribute('href');
+    if (href === null) return;
+    event.preventDefault();
+    if (event.button === 1) {
+      handleLinkNavigation(href);
+    }
   }
 </script>
 
@@ -469,17 +559,20 @@
           </span>
         </div>
 
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <article
-          class="md-prose"
-          class:is-txt={doc.format === 'plain-text'}
-          class:is-epub={doc.format === 'epub'}
-          bind:this={articleEl}
-          onclick={handleArticleClick}
-        >
-          {@html doc.html}
-        </article>
+        {#key doc}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <article
+            class="md-prose"
+            class:is-txt={doc.format === 'plain-text'}
+            class:is-epub={doc.format === 'epub'}
+            bind:this={articleEl}
+            onclick={handleArticleClick}
+            onauxclick={handleArticleAuxClick}
+          >
+            {@html doc.html}
+          </article>
+        {/key}
 
         {#if doc.section}
           {@const sec = doc.section}
@@ -519,7 +612,11 @@
     </div>
   {/if}
 
-  <MediaLightbox media={lightboxMedia} onClose={() => (lightboxMedia = null)} />
+  <MediaLightbox
+    media={lightboxMedia}
+    onClose={() => (lightboxMedia = null)}
+    onLinkClick={(href) => handleLinkNavigation(href)}
+  />
 </main>
 
 <style>

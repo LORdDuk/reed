@@ -5,11 +5,13 @@
   interface Props {
     media: LightboxMedia | null;
     onClose: () => void;
+    onLinkClick?: (href: string) => void;
   }
 
-  let { media, onClose }: Props = $props();
+  let { media, onClose, onLinkClick }: Props = $props();
 
   let zoom = $state(1);
+  let dialogEl = $state<HTMLDivElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
 
@@ -29,10 +31,38 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[data-modal-layer="close-confirm"]') !== null) {
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab' && dialogEl) {
+        const focusables = Array.from(
+          dialogEl.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+
+        if (event.shiftKey) {
+          if (active === first || !dialogEl.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialogEl.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
         return;
       }
       if ((event.ctrlKey || event.metaKey) && (event.key === '=' || event.key === '+')) {
@@ -56,6 +86,20 @@
       previouslyFocused = null;
     };
   });
+
+  function handleSvgInteraction(event: MouseEvent) {
+    const anchor = (event.target as Element | null)?.closest('a');
+    if (!anchor) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.type === 'click' && event.button === 0) {
+      const href = anchor.getAttribute('href') ?? anchor.getAttribute('xlink:href');
+      if (href && href.trim() && onLinkClick) {
+        onClose();
+        onLinkClick(href.trim());
+      }
+    }
+  }
 </script>
 
 {#if media}
@@ -64,10 +108,11 @@
   <div class="lightbox-backdrop" onclick={onClose}>
     <div
       class="lightbox-shell"
+      bind:this={dialogEl}
       role="dialog"
       tabindex="-1"
       aria-modal="true"
-      aria-label={media.kind === 'image' ? media.alt : media.title}
+      aria-label={media.kind === 'image' ? (media.alt || '图片预览') : media.title}
       onclick={(event) => event.stopPropagation()}
     >
       <div class="lightbox-toolbar">
@@ -124,7 +169,13 @@
               style={`zoom: ${zoom};`}
             />
           {:else}
-            <div class="lightbox-svg" class:zoomed={zoom !== 1} style={`zoom: ${zoom};`}>
+            <div
+              class="lightbox-svg"
+              class:zoomed={zoom !== 1}
+              style={`zoom: ${zoom};`}
+              onclick={handleSvgInteraction}
+              onauxclick={handleSvgInteraction}
+            >
               {@html media.svgHtml}
             </div>
           {/if}

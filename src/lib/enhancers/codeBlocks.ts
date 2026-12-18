@@ -1,5 +1,5 @@
 import type { EnhanceContext, RenderEnhancer } from '../renderPipeline';
-import { loadHighlightJs } from './hljsLoader';
+import { loadHighlightJsForLanguages, resolveCanonicalLanguage } from './hljsLoader';
 
 function extractCodeLanguage(codeEl: HTMLElement): string | null {
   for (const cls of Array.from(codeEl.classList)) {
@@ -50,9 +50,24 @@ export const codeBlocksEnhancer: RenderEnhancer = {
 
     if (candidates.length === 0) return;
 
-    const needsHljs = candidates.some((el) => extractCodeLanguage(el) !== null);
-    const hljs = needsHljs ? await loadHighlightJs() : null;
+    const neededLangs = new Set<string>();
+    for (const el of candidates) {
+      const lang = extractCodeLanguage(el);
+      const canonical = lang ? resolveCanonicalLanguage(lang) : null;
+      if (canonical) {
+        neededLangs.add(canonical);
+      }
+    }
+    const hljs = neededLangs.size > 0 ? await loadHighlightJsForLanguages(neededLangs) : null;
     if (ctx.isCancelled()) return;
+
+    const resetTimers = new Set<ReturnType<typeof setTimeout>>();
+    ctx.onCleanup?.(() => {
+      for (const timer of resetTimers) {
+        clearTimeout(timer);
+      }
+      resetTimers.clear();
+    });
 
     const syncCallbacks = new Map<HTMLElement, () => void>();
     const ro =
@@ -105,12 +120,19 @@ export const codeBlocksEnhancer: RenderEnhancer = {
         void copyTextToClipboard(rawText).then((ok) => {
           copyBtn.textContent = ok ? '已复制' : '复制失败';
           copyBtn.classList.toggle('copied', ok);
-          if (resetTimer) clearTimeout(resetTimer);
+          if (resetTimer) {
+            clearTimeout(resetTimer);
+            resetTimers.delete(resetTimer);
+          }
           resetTimer = setTimeout(() => {
             copyBtn.textContent = '复制';
             copyBtn.classList.remove('copied');
+            if (resetTimer) {
+              resetTimers.delete(resetTimer);
+            }
             resetTimer = null;
           }, 1600);
+          resetTimers.add(resetTimer);
         });
       });
 

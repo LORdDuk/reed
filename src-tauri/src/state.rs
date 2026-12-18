@@ -1,12 +1,18 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use reader_core::{
-    canonical_display_path, is_supported_document_file, CloseBehavior, MarkdownDialect,
-    RawHtmlPolicy, StateStore, WorkspaceScope, WorkspaceSnapshot,
+    canonical_display_path, is_supported_document_file, is_unc_path, paths_equal, CloseBehavior,
+    DocumentFormat, MarkdownDialect, RawHtmlPolicy, StateStore, WorkspaceScope, WorkspaceSnapshot,
 };
 use tauri::{AppHandle, Manager};
+
+const MAX_AUTHORIZED_TARGETS: usize = 32;
+const UNRESPONSIVE_EXIT_RETRY_WINDOW: Duration = Duration::from_secs(10);
+const UNACKED_CLOSE_FORCE_AFTER: Duration = Duration::from_millis(1500);
 
 /// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
 /// while invalidating any stale in-flight requests from prior epochs.
@@ -30,6 +36,46 @@ pub struct ActiveWorkspace {
     pub snapshot: WorkspaceSnapshot,
 }
 
+/// Lightweight read-only scope snapshot decoupled from `SessionState` for custom protocol handlers.
+#[derive(Debug, Clone)]
+pub struct ActiveScopeSnapshot {
+    pub scope: WorkspaceScope,
+    pub active_format: Option<DocumentFormat>,
+}
+
+/// Rust-minted single-use authorization tokens for UI-triggered workspace openings.
+#[derive(Debug, Default)]
+struct AuthorizedTargets {
+    next_token: u64,
+    entries: VecDeque<(u64, PathBuf)>,
+}
+
+/// Launch target passed on startup or via single-instance activation.
+#[derive(Debug, Clone)]
+pub struct PendingLaunchTarget {
+    pub path: PathBuf,
+    pub authorized_token: Option<u64>,
+}
+
+/// Atomic state machine governing graceful exit, flush timeouts, and unresponsive WebView escapes.
+#[derive(Debug, Default)]
+struct ExitState {
+    webview_ready: bool,
+    allow_exit: bool,
+    in_progress: bool,
+    generation: u64,
+    last_timed_out_at: Option<Instant>,
+    pending_ui_close_at: Option<Instant>,
+}
+
+/// Outcome of requesting a graceful exit attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginExitOutcome {
+    Started(u64),
+    ForceExitNow,
+    AlreadyInProgress,
+}
+
 /// Pending out-of-scope relative Markdown navigation awaiting explicit user confirmation.
 #[derive(Debug, Clone)]
 pub struct PendingRelativeLink {
@@ -43,8 +89,10 @@ pub struct PendingRelativeLink {
 pub struct SessionState {
     pub store: StateStore,
     pub active: Option<ActiveWorkspace>,
+    pub active_format: Option<DocumentFormat>,
     pub last_committed: RequestStamp,
     pub pending_relative_link: Option<PendingRelativeLink>,
+    pub last_position_save_seq: HashMap<String, u64>,
 }
 
 /// Resolved backend action when the user requests to close the main window.
@@ -59,12 +107,13 @@ pub enum CloseIntent {
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub session: Mutex<SessionState>,
+    pub active_scope: RwLock<Option<ActiveScopeSnapshot>>,
     pub request_tracker: Mutex<RequestTracker>,
-    pub pending_launch_target: Mutex<Option<PathBuf>>,
+    authorized_targets: Mutex<AuthorizedTargets>,
+    pub pending_launch_target: Mutex<Option<PendingLaunchTarget>>,
     pub tray_available: AtomicBool,
-    pub allow_exit: AtomicBool,
-    pub exit_in_progress: AtomicBool,
-    pub exit_generation: AtomicU64,
+    exit_state: Mutex<ExitState>,
+    position_save_seq: AtomicU64,
 }
 
 impl AppState {
@@ -73,29 +122,128 @@ impl AppState {
             session: Mutex::new(SessionState {
                 store: StateStore::load(state_file),
                 active: None,
+                active_format: None,
                 last_committed: RequestStamp::default(),
                 pending_relative_link: None,
+                last_position_save_seq: HashMap::new(),
             }),
+            active_scope: RwLock::new(None),
             request_tracker: Mutex::new(RequestTracker::default()),
+            authorized_targets: Mutex::new(AuthorizedTargets::default()),
             pending_launch_target: Mutex::new(None),
             tray_available: AtomicBool::new(false),
-            allow_exit: AtomicBool::new(false),
-            exit_in_progress: AtomicBool::new(false),
-            exit_generation: AtomicU64::new(0),
+            exit_state: Mutex::new(ExitState::default()),
+            position_save_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn next_position_save_seq(&self) -> u64 {
+        self.position_save_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn authorize_target(&self, path: PathBuf) -> u64 {
+        let mut guard = self
+            .authorized_targets
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.next_token = guard.next_token.saturating_add(1).max(1);
+        let token = guard.next_token;
+        while guard.entries.len() >= MAX_AUTHORIZED_TARGETS {
+            guard.entries.pop_front();
+        }
+        guard.entries.push_back((token, path));
+        token
+    }
+
+    pub fn take_authorized_target(&self, token: u64) -> Option<PathBuf> {
+        let mut guard = self
+            .authorized_targets
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let pos = guard.entries.iter().position(|(tok, _)| *tok == token)?;
+        guard.entries.remove(pos).map(|(_, path)| path)
+    }
+
+    pub fn discard_authorized_target(&self, token: u64) {
+        let mut guard = self
+            .authorized_targets
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(pos) = guard.entries.iter().position(|(tok, _)| *tok == token) {
+            guard.entries.remove(pos);
         }
     }
 
     pub fn set_pending_launch_target(&self, path: PathBuf) {
-        if let Ok(mut slot) = self.pending_launch_target.lock() {
-            *slot = Some(path);
+        let mut slot = self
+            .pending_launch_target
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = Some(PendingLaunchTarget {
+            path,
+            authorized_token: None,
+        });
+    }
+
+    pub fn set_pending_launch_target_and_authorize(&self, path: PathBuf) -> u64 {
+        let token = self.authorize_target(path.clone());
+        let mut slot = self
+            .pending_launch_target
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = Some(PendingLaunchTarget {
+            path,
+            authorized_token: Some(token),
+        });
+        token
+    }
+
+    pub fn take_pending_launch_target(&self) -> Option<PendingLaunchTarget> {
+        let taken = {
+            let mut slot = self
+                .pending_launch_target
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            slot.take()
+        };
+        if let Some(token) = taken.as_ref().and_then(|pending| pending.authorized_token) {
+            self.discard_authorized_target(token);
+        }
+        taken
+    }
+
+    pub fn clear_pending_launch_target_if_matches(&self, opened_path: &Path) {
+        let opened_canonical = canonical_display_path(opened_path);
+        let taken = {
+            let mut slot = self
+                .pending_launch_target
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let matches = slot.as_ref().is_some_and(|pending| {
+                paths_equal(&canonical_display_path(&pending.path), &opened_canonical)
+            });
+            if matches {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(token) = taken.and_then(|pending| pending.authorized_token) {
+            self.discard_authorized_target(token);
         }
     }
 
-    pub fn take_pending_launch_target(&self) -> Option<PathBuf> {
-        self.pending_launch_target
+    pub fn clear_pending_launch_target_if_token(&self, token: u64) {
+        let mut slot = self
+            .pending_launch_target
             .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
+            .unwrap_or_else(|err| err.into_inner());
+        let matches = slot
+            .as_ref()
+            .is_some_and(|pending| pending.authorized_token == Some(token));
+        if matches {
+            *slot = None;
+        }
     }
 
     pub fn get_raw_html_policy(&self) -> RawHtmlPolicy {
@@ -120,31 +268,142 @@ impl AppState {
         self.tray_available.load(Ordering::SeqCst)
     }
 
+    pub fn mark_webview_ready(&self) {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.webview_ready = true;
+        s.last_timed_out_at = None;
+    }
+
+    #[cfg(test)]
+    pub fn is_webview_ready(&self) -> bool {
+        self.exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .webview_ready
+    }
+
     pub fn mark_allow_exit(&self) {
-        self.allow_exit.store(true, Ordering::SeqCst);
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.allow_exit = true;
+        s.in_progress = false;
+        s.last_timed_out_at = None;
+        s.pending_ui_close_at = None;
+    }
+
+    pub fn ack_close_event(&self) {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.pending_ui_close_at = None;
     }
 
     pub fn should_allow_exit(&self) -> bool {
-        self.allow_exit.load(Ordering::SeqCst)
+        self.exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .allow_exit
     }
 
+    #[cfg(test)]
     pub fn try_begin_exit(&self) -> Option<u64> {
-        if !self.exit_in_progress.swap(true, Ordering::SeqCst) {
-            Some(self.exit_generation.fetch_add(1, Ordering::SeqCst) + 1)
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !s.allow_exit && !s.in_progress {
+            s.in_progress = true;
+            s.generation = s.generation.saturating_add(1);
+            Some(s.generation)
         } else {
             None
         }
     }
 
-    pub fn cancel_exit(&self) {
-        self.exit_generation.fetch_add(1, Ordering::SeqCst);
-        self.exit_in_progress.store(false, Ordering::SeqCst);
+    pub fn begin_exit_attempt(&self) -> BeginExitOutcome {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if s.allow_exit {
+            return BeginExitOutcome::ForceExitNow;
+        }
+        if !s.webview_ready {
+            s.allow_exit = true;
+            s.in_progress = false;
+            return BeginExitOutcome::ForceExitNow;
+        }
+        if s.in_progress {
+            return BeginExitOutcome::AlreadyInProgress;
+        }
+        if s.last_timed_out_at
+            .is_some_and(|t| t.elapsed() <= UNRESPONSIVE_EXIT_RETRY_WINDOW)
+        {
+            s.allow_exit = true;
+            s.in_progress = false;
+            s.last_timed_out_at = None;
+            return BeginExitOutcome::ForceExitNow;
+        }
+        s.in_progress = true;
+        s.generation = s.generation.saturating_add(1);
+        BeginExitOutcome::Started(s.generation)
     }
 
+    pub fn cancel_exit(&self) {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.in_progress = false;
+        s.generation = s.generation.saturating_add(1);
+        s.last_timed_out_at = None;
+    }
+
+    pub fn cancel_exit_if_generation(&self, generation: u64) -> bool {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if s.in_progress && !s.allow_exit && s.generation == generation {
+            s.in_progress = false;
+            s.generation = s.generation.saturating_add(1);
+            s.last_timed_out_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn try_finalize_exit(&self, generation: Option<u64>) -> bool {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(expected) = generation {
+            if !s.in_progress || s.generation != expected {
+                return false;
+            }
+        }
+        s.allow_exit = true;
+        s.in_progress = false;
+        s.last_timed_out_at = None;
+        s.pending_ui_close_at = None;
+        true
+    }
+
+    #[cfg(test)]
     pub fn is_exit_generation_active(&self, generation: u64) -> bool {
-        self.exit_in_progress.load(Ordering::SeqCst)
-            && !self.should_allow_exit()
-            && self.exit_generation.load(Ordering::SeqCst) == generation
+        let s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.in_progress && !s.allow_exit && s.generation == generation
     }
 
     pub fn get_close_behavior(&self) -> CloseBehavior {
@@ -167,12 +426,45 @@ impl AppState {
         }
     }
 
+    pub fn resolve_window_close_intent(&self) -> CloseIntent {
+        {
+            let mut s = self
+                .exit_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if s.allow_exit
+                || !s.webview_ready
+                || s.last_timed_out_at
+                    .is_some_and(|t| t.elapsed() <= UNRESPONSIVE_EXIT_RETRY_WINDOW)
+                || s.pending_ui_close_at
+                    .is_some_and(|t| t.elapsed() >= UNACKED_CLOSE_FORCE_AFTER)
+            {
+                s.allow_exit = true;
+                s.in_progress = false;
+                s.last_timed_out_at = None;
+                s.pending_ui_close_at = None;
+                return CloseIntent::AllowExit;
+            }
+        }
+        let intent = self.resolve_close_intent();
+        if matches!(intent, CloseIntent::PromptUser | CloseIntent::HideToTray) {
+            let mut s = self
+                .exit_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if s.pending_ui_close_at.is_none() {
+                s.pending_ui_close_at = Some(Instant::now());
+            }
+        }
+        intent
+    }
+
     pub fn begin_new_session(&self) -> RequestStamp {
         let mut tracker = self
             .request_tracker
             .lock()
-            .expect("request_tracker mutex poisoned");
-        tracker.session_epoch += 1;
+            .unwrap_or_else(|err| err.into_inner());
+        tracker.session_epoch = tracker.session_epoch.saturating_add(1);
         tracker.latest_request_seq = 1;
         RequestStamp {
             session_epoch: tracker.session_epoch,
@@ -188,25 +480,16 @@ impl AppState {
         let mut tracker = self
             .request_tracker
             .lock()
-            .expect("request_tracker mutex poisoned");
+            .unwrap_or_else(|err| err.into_inner());
         if tracker.session_epoch == 0 {
             tracker.session_epoch = 1;
         }
 
         let epoch = session_epoch.unwrap_or(tracker.session_epoch);
-        if epoch < tracker.session_epoch {
+        if epoch != tracker.session_epoch {
             return RequestStamp {
                 session_epoch: epoch,
                 seq: client_seq.unwrap_or(0),
-            };
-        }
-
-        if epoch > tracker.session_epoch {
-            tracker.session_epoch = epoch;
-            tracker.latest_request_seq = client_seq.unwrap_or(1);
-            return RequestStamp {
-                session_epoch: epoch,
-                seq: tracker.latest_request_seq,
             };
         }
 
@@ -216,7 +499,7 @@ impl AppState {
                 seq
             }
             None => {
-                tracker.latest_request_seq += 1;
+                tracker.latest_request_seq = tracker.latest_request_seq.saturating_add(1);
                 tracker.latest_request_seq
             }
         };
@@ -231,19 +514,44 @@ impl AppState {
         let tracker = self
             .request_tracker
             .lock()
-            .expect("request_tracker mutex poisoned");
-        stamp
-            < RequestStamp {
-                session_epoch: tracker.session_epoch,
-                seq: tracker.latest_request_seq,
-            }
+            .unwrap_or_else(|err| err.into_inner());
+        stamp.session_epoch != tracker.session_epoch || stamp.seq < tracker.latest_request_seq
+    }
+
+    pub(crate) fn sync_active_scope(&self, snapshot: Option<ActiveScopeSnapshot>) {
+        let mut guard = self
+            .active_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = snapshot;
     }
 
     pub fn get_active_scope(&self) -> Option<WorkspaceScope> {
-        self.session
-            .lock()
-            .ok()
-            .and_then(|guard| guard.active.as_ref().map(|a| a.scope.clone()))
+        let guard = self
+            .active_scope
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.as_ref().map(|snapshot| snapshot.scope.clone())
+    }
+
+    pub fn get_active_mdasset_scope(&self) -> Option<WorkspaceScope> {
+        let guard = self
+            .active_scope
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let snapshot = guard.as_ref()?;
+        match &snapshot.scope {
+            WorkspaceScope::Folder { .. } => Some(snapshot.scope.clone()),
+            WorkspaceScope::SingleFile { asset_root, .. } => {
+                if snapshot.active_format == Some(DocumentFormat::Markdown)
+                    && asset_root.parent().is_some()
+                {
+                    Some(snapshot.scope.clone())
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn get_active_workspace(&self) -> Option<ActiveWorkspace> {
@@ -257,8 +565,10 @@ impl AppState {
         if let Ok(mut guard) = self.session.lock() {
             if !self.is_request_stale(stamp) && stamp >= guard.last_committed {
                 guard.active = None;
+                guard.active_format = None;
                 guard.pending_relative_link = None;
                 guard.last_committed = stamp;
+                self.sync_active_scope(None);
             }
         }
     }
@@ -318,6 +628,9 @@ pub fn extract_launch_target(args: &[String], cwd: Option<&Path>) -> Option<Path
             candidate_raw.to_path_buf()
         };
 
+        if is_unc_path(&candidate) {
+            continue;
+        }
         if candidate.exists() && (candidate.is_dir() || is_supported_document_file(&candidate)) {
             return Some(canonical_display_path(&candidate));
         }
@@ -373,5 +686,143 @@ mod tests {
             docs.join("missing.md").to_string_lossy().into_owned(),
         ];
         assert_eq!(extract_launch_target(&args_unsupported, None), None);
+    }
+
+    #[test]
+    fn request_tracker_rejects_forged_future_epochs_and_overflow_sequences() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("tracker.json"));
+
+        let initial = state.begin_new_session();
+        assert_eq!(initial.session_epoch, 1);
+
+        let forged = state.register_request(Some(u64::MAX), Some(1));
+        assert!(state.is_request_stale(forged));
+
+        let next = state.begin_new_session();
+        assert_eq!(next.session_epoch, 2);
+
+        let max_seq = state.register_request(Some(2), Some(u64::MAX));
+        assert!(!state.is_request_stale(max_seq));
+        let after_max = state.register_request(Some(2), None);
+        assert_eq!(after_max.seq, u64::MAX);
+    }
+
+    #[test]
+    fn mdasset_scope_rejects_non_markdown_single_file_workspaces() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("mdasset-scope.json"));
+        let pdf_path = temp.path().join("paper.pdf");
+        let md_path = temp.path().join("note.md");
+        fs::write(&pdf_path, b"%PDF-1.4\n%%EOF\n").unwrap();
+        fs::write(&md_path, "# Note").unwrap();
+
+        {
+            let mut guard = state.session.lock().unwrap();
+            let scope = WorkspaceScope::from_single_file(&pdf_path).unwrap();
+            let snapshot = reader_core::open_target(&pdf_path).unwrap();
+            guard.active = Some(ActiveWorkspace {
+                scope: scope.clone(),
+                snapshot,
+            });
+            guard.active_format = Some(DocumentFormat::Pdf);
+            state.sync_active_scope(Some(ActiveScopeSnapshot {
+                scope,
+                active_format: Some(DocumentFormat::Pdf),
+            }));
+        }
+        assert!(state.get_active_mdasset_scope().is_none());
+
+        {
+            let mut guard = state.session.lock().unwrap();
+            let scope = WorkspaceScope::from_single_file(&md_path).unwrap();
+            let snapshot = reader_core::open_target(&md_path).unwrap();
+            guard.active = Some(ActiveWorkspace {
+                scope: scope.clone(),
+                snapshot,
+            });
+            guard.active_format = Some(DocumentFormat::Markdown);
+            state.sync_active_scope(Some(ActiveScopeSnapshot {
+                scope,
+                active_format: Some(DocumentFormat::Markdown),
+            }));
+        }
+        assert!(state.get_active_mdasset_scope().is_some());
+    }
+
+    #[test]
+    fn authorized_target_tokens_are_single_use_and_bounded() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("auth-tokens.json"));
+
+        let first = state.authorize_target(temp.path().join("first.md"));
+        assert!(state.take_authorized_target(first + 999).is_none());
+        assert_eq!(
+            state.take_authorized_target(first),
+            Some(temp.path().join("first.md"))
+        );
+        assert!(state.take_authorized_target(first).is_none());
+
+        let mut tokens = Vec::new();
+        for idx in 0..(MAX_AUTHORIZED_TARGETS + 5) {
+            tokens.push(state.authorize_target(temp.path().join(format!("doc-{idx}.md"))));
+        }
+        for evicted in &tokens[..5] {
+            assert!(state.take_authorized_target(*evicted).is_none());
+        }
+        assert!(state.take_authorized_target(tokens[5]).is_some());
+    }
+
+    #[test]
+    fn exit_state_prevents_stale_finalize_and_unresponsive_webview_trap() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("exit-state.json"));
+
+        // Before webview is ready, close & quit exit immediately without waiting on WebView.
+        assert!(!state.is_webview_ready());
+        assert_eq!(state.resolve_window_close_intent(), CloseIntent::AllowExit);
+
+        let fresh = AppState::new(temp.path().join("exit-state-2.json"));
+        assert_eq!(fresh.begin_exit_attempt(), BeginExitOutcome::ForceExitNow);
+
+        let live = AppState::new(temp.path().join("exit-state-3.json"));
+        live.mark_webview_ready();
+        let gen1 = match live.begin_exit_attempt() {
+            BeginExitOutcome::Started(gen_id) => gen_id,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        assert_eq!(live.begin_exit_attempt(), BeginExitOutcome::AlreadyInProgress);
+        assert!(live.cancel_exit_if_generation(gen1));
+        assert!(
+            !live.try_finalize_exit(Some(gen1)),
+            "stale finalize after timeout must be ignored"
+        );
+        assert!(!live.should_allow_exit());
+
+        // Even though the stale flush arrived after timeout, it must not clear
+        // `last_timed_out_at`, so an immediate retry forces exit cleanly.
+        assert_eq!(live.begin_exit_attempt(), BeginExitOutcome::ForceExitNow);
+        assert!(live.should_allow_exit());
+
+        // Under Ask / MinimizeToTray, an unacked UI close transitions to AllowExit after timeout.
+        let frozen_ask = AppState::new(temp.path().join("exit-state-frozen-ask.json"));
+        frozen_ask.mark_webview_ready();
+        assert_eq!(
+            frozen_ask.resolve_window_close_intent(),
+            CloseIntent::PromptUser
+        );
+        {
+            let mut es = frozen_ask.exit_state.lock().unwrap();
+            es.pending_ui_close_at = Some(Instant::now() - UNACKED_CLOSE_FORCE_AFTER - Duration::from_millis(50));
+        }
+        assert_eq!(
+            frozen_ask.resolve_window_close_intent(),
+            CloseIntent::AllowExit
+        );
+
+        let explicit = AppState::new(temp.path().join("exit-state-4.json"));
+        explicit.mark_webview_ready();
+        assert!(explicit.try_finalize_exit(None));
+        assert!(explicit.should_allow_exit());
     }
 }

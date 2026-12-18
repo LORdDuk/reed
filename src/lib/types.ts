@@ -106,6 +106,8 @@ export interface BootstrapPayload {
   activeDocument: RenderedDocument | null;
   activePosition: ReadingPosition | null;
   samplesAvailable: boolean;
+  bootstrapError?: string | null;
+  consumedLaunchToken?: number | null;
 }
 
 export interface OpenTargetResponse {

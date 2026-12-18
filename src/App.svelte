@@ -1,18 +1,19 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    ackCloseEvent,
     bootstrapSession,
     cancelGracefulExit,
     confirmRelativeMarkdown,
     finalizeExit,
     hideToTray,
+    openAuthorizedTarget,
     openRecentFile,
     openRelativeMarkdown,
     openSampleWorkspace,
-    openWorkspaceTarget,
     openExternalUrl,
-    pickMarkdownFile,
-    pickMarkdownFolder,
+    pickWorkspaceFile,
+    pickWorkspaceFolder,
     readDocumentSection,
     readMarkdownFile,
     saveReadingPosition,
@@ -35,7 +36,7 @@
     subscribeDragDrop,
     subscribeExitFlush,
     subscribeHideToTray,
-    subscribeOpenExternalTarget,
+    subscribeOpenAuthorizedTarget,
     subscribeWindowResized,
     toggleMaximizeWindow,
   } from './lib/window';
@@ -113,14 +114,11 @@
   let closeBehaviorSaveChain: Promise<void> = Promise.resolve();
   let rawHtmlSeq = 0;
   let rawHtmlSaveChain: Promise<void> = Promise.resolve();
-  let fragmentJumpTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function clearFragmentJumpTimer() {
-    if (fragmentJumpTimer) {
-      clearTimeout(fragmentJumpTimer);
-      fragmentJumpTimer = null;
-    }
-  }
+  let lastCommittedRawHtmlPolicy: RawHtmlPolicy = 'omit';
+  let queuedNativeExit: { generation: number | null } | null = null;
+  let pendingJumpTarget = $state<{ id: string; token: number } | null>(null);
+  let pendingJumpSeq = 0;
+  let consumedLaunchToken: number | null = null;
 
   const filesOverlayMode = $derived(viewportWidth < FILES_BREAKPOINT);
   const tocOverlayMode = $derived(viewportWidth < TOC_BREAKPOINT);
@@ -157,6 +155,27 @@
       });
   });
 
+  async function flushPendingPreferenceSaves(timeoutMs = 1000): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.allSettled([
+          themeSaveChain,
+          prefsSaveChain,
+          closeBehaviorSaveChain,
+          rawHtmlSaveChain,
+        ]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async function flushCurrentPosition(): Promise<string | null> {
     const path = activeDocument?.path;
     const pos =
@@ -165,7 +184,7 @@
         : markdownView?.captureCurrentPosition();
     if (!path || !pos) return null;
     try {
-      await saveReadingPosition(path, pos);
+      await saveReadingPosition(path, pos, true);
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : String(err);
@@ -196,6 +215,11 @@
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const modalOpen =
+        closeDialogOpen ||
+        globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+      if (modalOpen) return;
+
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const lower = event.key.toLowerCase();
         if (lower === 'o') {
@@ -214,8 +238,7 @@
         }
       }
 
-      if (event.key !== 'Escape') return;
-      if (closeDialogOpen) return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (pendingRelativePrompt) {
         pendingRelativePrompt = null;
         return;
@@ -237,9 +260,10 @@
     let unlistenCloseRequested: (() => void) | null = null;
     let unlistenExitFlush: (() => void) | null = null;
     let unlistenHideToTray: (() => void) | null = null;
-    let unlistenOpenExternal: (() => void) | null = null;
+    let unlistenOpenAuthorized: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
-    let queuedExternalTarget: string | null = null;
+    let queuedAuthorizedToken: number | null = null;
+    consumedLaunchToken = null;
 
     const refreshMaximized = async () => {
       const next = await getWindowMaximized();
@@ -248,85 +272,6 @@
       }
     };
     void refreshMaximized();
-    void subscribeWindowResized(() => {
-      void refreshMaximized();
-    }).then((unlisten) => {
-      if (active) {
-        unlistenWindowResize = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    void subscribeCloseRequested(() => {
-      if (!active || closePending || closeDialogOpen) return;
-      closeSaveError = null;
-      closeDialogOpen = true;
-    }).then((unlisten) => {
-      if (active) {
-        unlistenCloseRequested = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    void subscribeExitFlush(() => {
-      if (!active) return;
-      void performExit(false, { cancelNativeExitOnFail: true });
-    }).then((unlisten) => {
-      if (active) {
-        unlistenExitFlush = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    void subscribeHideToTray(() => {
-      if (!active) return;
-      void performHideToTray(false);
-    }).then((unlisten) => {
-      if (active) {
-        unlistenHideToTray = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    void subscribeOpenExternalTarget((targetPath) => {
-      if (!active) return;
-      if (loading) {
-        queuedExternalTarget = targetPath;
-        return;
-      }
-      void loadWorkspacePath(targetPath);
-    }).then((unlisten) => {
-      if (active) {
-        unlistenOpenExternal = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    void subscribeDragDrop({
-      onDragActiveChange: (isActive) => {
-        if (active) {
-          dragActive = isActive;
-        }
-      },
-      onDropPaths: (paths) => {
-        if (!active || loading) return;
-        const firstPath = paths[0];
-        if (firstPath) {
-          void loadWorkspacePath(firstPath);
-        }
-      },
-    }).then((unlisten) => {
-      if (active) {
-        unlistenDragDrop = unlisten;
-      } else {
-        unlisten();
-      }
-    });
 
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
@@ -334,6 +279,71 @@
 
     (async () => {
       try {
+        const [
+          windowResizeUnlisten,
+          closeReqUnlisten,
+          exitFlushUnlisten,
+          hideToTrayUnlisten,
+          openAuthorizedUnlisten,
+          dragDropUnlisten,
+        ] = await Promise.all([
+          subscribeWindowResized(() => {
+            void refreshMaximized();
+          }),
+          subscribeCloseRequested(() => {
+            void ackCloseEvent().catch(() => {});
+            if (!active || closePending || closeDialogOpen) return;
+            closeSaveError = null;
+            closeDialogOpen = true;
+          }),
+          subscribeExitFlush((generation) => {
+            if (!active) return;
+            if (closePending) {
+              queuedNativeExit = { generation };
+              return;
+            }
+            void performExit(false, {
+              cancelNativeExitOnFail: true,
+              exitGeneration: generation,
+            });
+          }),
+          subscribeHideToTray(() => {
+            void ackCloseEvent().catch(() => {});
+            if (!active) return;
+            void performHideToTray(false);
+          }),
+          subscribeOpenAuthorizedTarget((token) => {
+            if (!active || token === consumedLaunchToken) return;
+            if (loading) {
+              queuedAuthorizedToken = token;
+              return;
+            }
+            void loadAuthorizedTarget(token);
+          }),
+          subscribeDragDrop((isActive) => {
+            if (active) {
+              dragActive = isActive;
+            }
+          }),
+        ]);
+
+        if (!active) {
+          windowResizeUnlisten();
+          closeReqUnlisten();
+          exitFlushUnlisten();
+          hideToTrayUnlisten();
+          openAuthorizedUnlisten();
+          dragDropUnlisten();
+          return;
+        }
+
+        unlistenWindowResize = windowResizeUnlisten;
+        unlistenCloseRequested = closeReqUnlisten;
+        unlistenExitFlush = exitFlushUnlisten;
+        unlistenHideToTray = hideToTrayUnlisten;
+        unlistenOpenAuthorized = openAuthorizedUnlisten;
+        unlistenDragDrop = dragDropUnlisten;
+
         const payload = await bootstrapSession();
         if (!active) return;
         sessionEpoch = payload.sessionEpoch;
@@ -342,25 +352,28 @@
         preferences = payload.preferences;
         closeBehavior = payload.closeBehavior;
         rawHtmlPolicy = payload.rawHtmlPolicy;
+        lastCommittedRawHtmlPolicy = payload.rawHtmlPolicy;
         trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
         activeDocument = payload.activeDocument;
         initialPosition = payload.activePosition;
         recentFiles = payload.recentFiles;
         samplesAvailable = payload.samplesAvailable;
+        consumedLaunchToken = payload.consumedLaunchToken ?? null;
+        if (payload.bootstrapError) {
+          errorMessage = payload.bootstrapError;
+        }
       } catch (err) {
         if (!active) return;
         errorMessage = err instanceof Error ? err.message : String(err);
       } finally {
         if (active) {
           loading = false;
-          if (queuedExternalTarget) {
-            const pendingTarget = queuedExternalTarget;
-            queuedExternalTarget = null;
-            const norm = (p: string | null | undefined) =>
-              (p ?? '').replace(/\\/g, '/').toLowerCase();
-            if (norm(pendingTarget) !== norm(activeDocument?.path)) {
-              void loadWorkspacePath(pendingTarget);
+          if (queuedAuthorizedToken !== null) {
+            const pendingToken = queuedAuthorizedToken;
+            queuedAuthorizedToken = null;
+            if (pendingToken !== consumedLaunchToken) {
+              void loadAuthorizedTarget(pendingToken);
             }
           }
         }
@@ -369,12 +382,12 @@
 
     return () => {
       active = false;
-      clearFragmentJumpTimer();
+      pendingJumpTarget = null;
       unlistenWindowResize?.();
       unlistenCloseRequested?.();
       unlistenExitFlush?.();
       unlistenHideToTray?.();
-      unlistenOpenExternal?.();
+      unlistenOpenAuthorized?.();
       unlistenDragDrop?.();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
@@ -429,9 +442,11 @@
     errorMessage = null;
     dialogPending = true;
     try {
-      const selected = await pickMarkdownFile();
-      if (!selected) return;
-      await loadWorkspacePath(selected);
+      const token = await pickWorkspaceFile();
+      if (token === null) return;
+      await loadAuthorizedTarget(token);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       dialogPending = false;
     }
@@ -442,22 +457,25 @@
     errorMessage = null;
     dialogPending = true;
     try {
-      const selected = await pickMarkdownFolder();
-      if (!selected) return;
-      await loadWorkspacePath(selected);
+      const token = await pickWorkspaceFolder();
+      if (token === null) return;
+      await loadAuthorizedTarget(token);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       dialogPending = false;
     }
   }
 
-  async function loadWorkspacePath(path: string) {
+  async function loadAuthorizedTarget(token: number) {
     pendingRelativePrompt = null;
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const seq = ++requestSeq;
     busyLabel = '正在打开工作区...';
-    void flushCurrentPosition();
     try {
-      const res = await openWorkspaceTarget(path, sessionEpoch, seq);
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
+      const res = await openAuthorizedTarget(token, sessionEpoch, seq);
       if (seq !== requestSeq) return;
       workspace = res.workspace;
       activeDocument = res.document;
@@ -476,11 +494,12 @@
     if (loading) return;
     errorMessage = null;
     pendingRelativePrompt = null;
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const seq = ++requestSeq;
     busyLabel = '正在加载示例...';
-    void flushCurrentPosition();
     try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
       const res = await openSampleWorkspace(sessionEpoch, seq);
       if (seq !== requestSeq) return;
       workspace = res.workspace;
@@ -504,11 +523,12 @@
       if (filesOverlayMode) showFiles = false;
       return;
     }
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const seq = ++requestSeq;
     busyLabel = '正在切换文档...';
-    void flushCurrentPosition();
     try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
       const res = await readMarkdownFile(path, sessionEpoch, seq);
       if (seq !== requestSeq) return;
       activeDocument = res.document;
@@ -531,11 +551,12 @@
       if (filesOverlayMode) showFiles = false;
       return;
     }
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const seq = ++requestSeq;
     busyLabel = '正在切换历史文档...';
-    void flushCurrentPosition();
     try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
       const res = await openRecentFile(path, sessionEpoch, seq);
       if (seq !== requestSeq) return;
       workspace = res.workspace;
@@ -614,37 +635,48 @@
 
   function handleChangeRawHtmlPolicy(nextPolicy: RawHtmlPolicy) {
     if (loading) return;
-    const prevPolicy = rawHtmlPolicy;
     rawHtmlPolicy = nextPolicy;
     const seq = ++rawHtmlSeq;
+    const navSeqAtStart = requestSeq;
     rawHtmlSaveChain = rawHtmlSaveChain.then(async () => {
       if (seq !== rawHtmlSeq) return;
       try {
         const saved = await setRawHtmlPolicy(nextPolicy);
+        lastCommittedRawHtmlPolicy = saved;
         if (seq !== rawHtmlSeq) return;
         rawHtmlPolicy = saved;
 
         const curPath = activeDocument?.path;
-        if (activeDocument?.format === 'markdown' && curPath) {
-          await flushCurrentPosition();
-          if (
-            seq !== rawHtmlSeq ||
-            activeDocument?.format !== 'markdown' ||
-            activeDocument.path !== curPath
-          ) {
-            return;
-          }
+        if (
+          requestSeq === navSeqAtStart &&
+          activeDocument?.format === 'markdown' &&
+          curPath
+        ) {
           const navSeq = ++requestSeq;
-          const res = await readMarkdownFile(curPath, sessionEpoch, navSeq);
-          if (navSeq === requestSeq) {
-            activeDocument = res.document;
-            initialPosition = res.position;
-            recentFiles = res.recentFiles;
+          busyLabel = '正在重新渲染文档...';
+          try {
+            await flushCurrentPosition();
+            if (
+              seq !== rawHtmlSeq ||
+              navSeq !== requestSeq ||
+              activeDocument?.format !== 'markdown' ||
+              activeDocument.path !== curPath
+            ) {
+              return;
+            }
+            const res = await readMarkdownFile(curPath, sessionEpoch, navSeq);
+            if (navSeq === requestSeq) {
+              activeDocument = res.document;
+              initialPosition = res.position;
+              recentFiles = res.recentFiles;
+            }
+          } finally {
+            if (navSeq === requestSeq) busyLabel = null;
           }
         }
       } catch (err) {
         if (seq === rawHtmlSeq) {
-          rawHtmlPolicy = prevPolicy;
+          rawHtmlPolicy = lastCommittedRawHtmlPolicy;
           errorMessage = err instanceof Error ? err.message : String(err);
         }
       }
@@ -675,6 +707,7 @@
     if (closePending) return;
     closePending = true;
     try {
+      await flushPendingPreferenceSaves();
       const flushErr = await flushCurrentPosition();
       if (flushErr) {
         await showMainWindow().catch(() => {});
@@ -688,6 +721,9 @@
         const saved = await setCloseBehavior('minimize-to-tray');
         closeBehavior = saved;
       }
+      if (queuedNativeExit !== null) {
+        return;
+      }
       await hideToTray();
       closeDialogOpen = false;
     } catch (err) {
@@ -695,17 +731,35 @@
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       closePending = false;
+      if (queuedNativeExit !== null) {
+        const nextExit = queuedNativeExit;
+        queuedNativeExit = null;
+        void performExit(false, {
+          cancelNativeExitOnFail: true,
+          exitGeneration: nextExit.generation,
+        });
+      }
     }
   }
 
   async function performExit(
     remember: boolean,
-    options?: { force?: boolean; cancelNativeExitOnFail?: boolean },
+    options?: {
+      force?: boolean;
+      cancelNativeExitOnFail?: boolean;
+      exitGeneration?: number | null;
+    },
   ) {
-    if (closePending) return;
+    if (closePending) {
+      if (options?.exitGeneration !== undefined) {
+        queuedNativeExit = { generation: options.exitGeneration };
+      }
+      return;
+    }
     closePending = true;
     try {
       if (!options?.force) {
+        await flushPendingPreferenceSaves();
         const flushErr = await flushCurrentPosition();
         if (flushErr) {
           if (options?.cancelNativeExitOnFail) {
@@ -726,12 +780,24 @@
       }
       closeDialogOpen = false;
       try {
-        await finalizeExit();
+        const exited = await finalizeExit(options?.exitGeneration ?? null);
+        if (!exited && options?.exitGeneration != null) {
+          errorMessage =
+            '保存阅读进度耗时较长，本次自动退出已超时取消（进度已保存），可再次点击退出。';
+        }
       } catch {
         await closeWindow();
       }
     } finally {
       closePending = false;
+      if (queuedNativeExit !== null) {
+        const nextExit = queuedNativeExit;
+        queuedNativeExit = null;
+        void performExit(false, {
+          cancelNativeExitOnFail: true,
+          exitGeneration: nextExit.generation,
+        });
+      }
     }
   }
 
@@ -743,15 +809,17 @@
 
   async function handleOpenRelativeFile(relativeHref: string) {
     if (loading || !activeDocument?.path) return;
+    const docPath = activeDocument.path;
     errorMessage = null;
     pendingRelativePrompt = null;
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const seq = ++requestSeq;
     busyLabel = '正在打开引用文档...';
-    void flushCurrentPosition();
     try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
       const res = await openRelativeMarkdown(
-        activeDocument.path,
+        docPath,
         relativeHref,
         sessionEpoch,
         seq,
@@ -761,18 +829,12 @@
         pendingRelativePrompt = res;
         return;
       }
+      pendingJumpTarget = res.fragment
+        ? { id: res.fragment, token: ++pendingJumpSeq }
+        : null;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (res.fragment) {
-        const fragment = res.fragment;
-        fragmentJumpTimer = setTimeout(() => {
-          fragmentJumpTimer = null;
-          if (seq === requestSeq) {
-            markdownView?.jumpToHeading(fragment);
-          }
-        }, 80);
-      }
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -786,26 +848,21 @@
     const prompt = pendingRelativePrompt;
     errorMessage = null;
     pendingRelativePrompt = null;
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const seq = ++requestSeq;
     busyLabel = openFolder ? '正在打开所在文件夹...' : '正在切换文档...';
-    void flushCurrentPosition();
     try {
-      const res = await confirmRelativeMarkdown(prompt.token, openFolder, sessionEpoch, seq);
+      await flushCurrentPosition();
       if (seq !== requestSeq) return;
+      const res = await confirmRelativeMarkdown(prompt.token, openFolder, sessionEpoch, seq);
+      if (seq !== requestSeq || !res) return;
+      pendingJumpTarget = res.fragment
+        ? { id: res.fragment, token: ++pendingJumpSeq }
+        : null;
       workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (res.fragment) {
-        const fragment = res.fragment;
-        fragmentJumpTimer = setTimeout(() => {
-          fragmentJumpTimer = null;
-          if (seq === requestSeq) {
-            markdownView?.jumpToHeading(fragment);
-          }
-        }, 80);
-      }
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -818,25 +875,19 @@
     if (loading || !activeDocument?.path) return;
     errorMessage = null;
     pendingRelativePrompt = null;
-    clearFragmentJumpTimer();
+    pendingJumpTarget = null;
     const docPath = activeDocument.path;
     const seq = ++requestSeq;
     busyLabel = '正在加载章节...';
-    void flushCurrentPosition();
     try {
       const res = await readDocumentSection(docPath, sectionIndex, sessionEpoch, seq);
       if (seq !== requestSeq) return;
+      pendingJumpTarget = targetHeadingId
+        ? { id: targetHeadingId, token: ++pendingJumpSeq }
+        : null;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (targetHeadingId) {
-        fragmentJumpTimer = setTimeout(() => {
-          fragmentJumpTimer = null;
-          if (seq === requestSeq) {
-            markdownView?.jumpToHeading(targetHeadingId);
-          }
-        }, 80);
-      }
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -1042,9 +1093,15 @@
               bind:this={markdownView}
               document={activeDocument}
               {initialPosition}
+              {pendingJumpTarget}
               {theme}
               {focusMode}
               busy={busyLabel !== null}
+              onPendingJumpHandled={(token) => {
+                if (pendingJumpTarget?.token === token) {
+                  pendingJumpTarget = null;
+                }
+              }}
               onPositionChange={handlePositionChange}
               onActiveHeadingChange={(id) => (activeHeadingId = id)}
               onProgressChange={(ratio) => (progress = ratio)}

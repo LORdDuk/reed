@@ -41,6 +41,7 @@ pub fn handle_bookasset_request(
 }
 
 /// Serve strictly scoped PDF byte slices with HTTP `Range`, `HEAD`, and CORS support (`pdfdoc://`).
+#[cfg(test)]
 pub fn handle_pdfdoc_request(
     scope: Option<WorkspaceScope>,
     method: &Method,
@@ -48,7 +49,30 @@ pub fn handle_pdfdoc_request(
     range_header: Option<&str>,
     origin_header: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let allow_origin = allowed_pdf_origin(origin_header);
+    handle_pdfdoc_request_checked(
+        scope,
+        method,
+        uri_path,
+        range_header.map(Ok),
+        origin_header.map(Ok),
+    )
+}
+
+/// Serve strictly scoped PDF byte slices, distinguishing missing vs non-ASCII `Range`/`Origin` headers.
+pub fn handle_pdfdoc_request_checked(
+    scope: Option<WorkspaceScope>,
+    method: &Method,
+    uri_path: &str,
+    range_header: Option<Result<&str, ()>>,
+    origin_header: Option<Result<&str, ()>>,
+) -> Response<Vec<u8>> {
+    let allow_origin = match origin_header {
+        None => None,
+        Some(Ok(origin)) if is_allowed_pdf_origin(origin) => Some(origin),
+        Some(Ok(_)) | Some(Err(())) => {
+            return pdf_error_response(StatusCode::FORBIDDEN, "Origin Not Allowed", None);
+        }
+    };
 
     if method == Method::OPTIONS {
         return with_pdf_cors(Response::builder().status(StatusCode::NO_CONTENT), allow_origin)
@@ -70,7 +94,14 @@ pub fn handle_pdfdoc_request(
 
     let range_req = if method == Method::HEAD {
         PdfRangeRequest::Head
-    } else if let Some(raw_range) = range_header {
+    } else if let Some(raw_range_res) = range_header {
+        let Ok(raw_range) = raw_range_res else {
+            return pdf_error_response(
+                StatusCode::BAD_REQUEST,
+                "Malformed Range header",
+                allow_origin,
+            );
+        };
         match parse_http_range_header(raw_range) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -97,9 +128,14 @@ pub fn handle_pdfdoc_request(
                     )
                     .header(header::CONTENT_LENGTH, slice.bytes.len().to_string())
             } else {
+                let content_len = if method == Method::HEAD {
+                    slice.total_size
+                } else {
+                    slice.bytes.len() as u64
+                };
                 Response::builder()
                     .status(StatusCode::OK)
-                    .header(header::CONTENT_LENGTH, slice.total_size.to_string())
+                    .header(header::CONTENT_LENGTH, content_len.to_string())
             };
 
             builder = with_pdf_cors(builder, allow_origin)
@@ -142,31 +178,28 @@ pub fn handle_pdfdoc_request(
     }
 }
 
-fn allowed_pdf_origin(origin_header: Option<&str>) -> &str {
-    match origin_header {
-        None => "*",
-        Some(origin)
-            if matches!(
-                origin,
-                "http://tauri.localhost"
-                    | "https://tauri.localhost"
-                    | "tauri://localhost"
-                    | "http://localhost:1420"
-                    | "http://127.0.0.1:1420"
-            ) =>
-        {
-            origin
-        }
-        Some(_) => "http://tauri.localhost",
+fn is_allowed_pdf_origin(origin: &str) -> bool {
+    if matches!(
+        origin,
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    ) {
+        return true;
     }
+    #[cfg(debug_assertions)]
+    if matches!(origin, "http://localhost:1420" | "http://127.0.0.1:1420") {
+        return true;
+    }
+    false
 }
 
 fn with_pdf_cors(
-    builder: tauri::http::response::Builder,
-    allow_origin: &str,
+    mut builder: tauri::http::response::Builder,
+    allow_origin: Option<&str>,
 ) -> tauri::http::response::Builder {
+    if let Some(origin) = allow_origin {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
     builder
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin)
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
         .header(
@@ -179,7 +212,7 @@ fn with_pdf_cors(
 fn pdf_error_response(
     status: StatusCode,
     message: &'static str,
-    allow_origin: &str,
+    allow_origin: Option<&str>,
 ) -> Response<Vec<u8>> {
     with_pdf_cors(
         Response::builder()
@@ -204,7 +237,7 @@ fn build_asset_response(result: Result<ScopedAsset, CoreError>) -> Response<Vec<
             if asset.mime_type == "image/svg+xml" {
                 builder = builder.header(
                     header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; style-src 'unsafe-inline'",
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
                 );
             }
 
@@ -273,9 +306,10 @@ mod tests {
             svg_res.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/svg+xml"
         );
-        assert!(svg_res
-            .headers()
-            .contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            svg_res.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
     }
 
     #[test]
@@ -357,9 +391,10 @@ mod tests {
             svg_res.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/svg+xml"
         );
-        assert!(svg_res
-            .headers()
-            .contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            svg_res.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
 
         assert_eq!(
             handle_bookasset_request(
@@ -474,18 +509,45 @@ mod tests {
         );
 
         let unknown_origin = handle_pdfdoc_request(
-            Some(scope),
+            Some(scope.clone()),
             &Method::HEAD,
             &format!("/{doc_hex}"),
             None,
             Some("https://evil.example"),
         );
-        assert_eq!(
-            unknown_origin
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .unwrap(),
-            "http://tauri.localhost"
+        assert_eq!(unknown_origin.status(), StatusCode::FORBIDDEN);
+        assert!(!unknown_origin
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        let no_origin = handle_pdfdoc_request(
+            Some(scope.clone()),
+            &Method::HEAD,
+            &format!("/{doc_hex}"),
+            None,
+            None,
         );
+        assert_eq!(no_origin.status(), StatusCode::OK);
+        assert!(!no_origin
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        let bad_range = handle_pdfdoc_request_checked(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{doc_hex}"),
+            Some(Err(())),
+            None,
+        );
+        assert_eq!(bad_range.status(), StatusCode::BAD_REQUEST);
+
+        let bad_origin = handle_pdfdoc_request_checked(
+            Some(scope),
+            &Method::GET,
+            &format!("/{doc_hex}"),
+            None,
+            Some(Err(())),
+        );
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
     }
 }

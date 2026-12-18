@@ -15,53 +15,73 @@ pub fn run() {
             if let Some(target) =
                 state::extract_launch_target(&args, Some(std::path::Path::new(&cwd)))
             {
-                if let Some(app_state) = app.try_state::<AppState>() {
-                    app_state.set_pending_launch_target(target.clone());
-                }
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.emit(
-                        "reed://open-external-target",
-                        reader_core::normalize_display_path(&target),
-                    );
+                let token = app
+                    .try_state::<AppState>()
+                    .map(|app_state| app_state.set_pending_launch_target_and_authorize(target));
+                if let (Some(token), Some(window)) = (token, app.get_webview_window("main")) {
+                    let _ = window.emit("reed://open-authorized-target", token);
                 }
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .register_uri_scheme_protocol(reader_core::ASSET_PROTOCOL_SCHEME, |ctx, request| {
-            let scope = ctx
-                .app_handle()
-                .try_state::<AppState>()
-                .and_then(|app_state| app_state.get_active_scope());
-            protocol::handle_mdasset_request(scope, request.method(), request.uri().path())
-        })
-        .register_uri_scheme_protocol(reader_core::BOOK_ASSET_PROTOCOL_SCHEME, |ctx, request| {
-            let scope = ctx
-                .app_handle()
-                .try_state::<AppState>()
-                .and_then(|app_state| app_state.get_active_scope());
-            protocol::handle_bookasset_request(scope, request.method(), request.uri().path())
-        })
-        .register_uri_scheme_protocol(reader_core::PDF_PROTOCOL_SCHEME, |ctx, request| {
-            let scope = ctx
-                .app_handle()
-                .try_state::<AppState>()
-                .and_then(|app_state| app_state.get_active_scope());
-            let range_hdr = request
-                .headers()
-                .get(tauri::http::header::RANGE)
-                .and_then(|v| v.to_str().ok());
-            let origin_hdr = request
-                .headers()
-                .get(tauri::http::header::ORIGIN)
-                .and_then(|v| v.to_str().ok());
-            protocol::handle_pdfdoc_request(
-                scope,
-                request.method(),
-                request.uri().path(),
-                range_hdr,
-                origin_hdr,
-            )
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            reader_core::ASSET_PROTOCOL_SCHEME,
+            |ctx, request, responder| {
+                let scope = ctx
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|app_state| app_state.get_active_mdasset_scope());
+                let method = request.method().clone();
+                let uri_path = request.uri().path().to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response = protocol::handle_mdasset_request(scope, &method, &uri_path);
+                    responder.respond(response);
+                });
+            },
+        )
+        .register_asynchronous_uri_scheme_protocol(
+            reader_core::BOOK_ASSET_PROTOCOL_SCHEME,
+            |ctx, request, responder| {
+                let scope = ctx
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|app_state| app_state.get_active_scope());
+                let method = request.method().clone();
+                let uri_path = request.uri().path().to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response = protocol::handle_bookasset_request(scope, &method, &uri_path);
+                    responder.respond(response);
+                });
+            },
+        )
+        .register_asynchronous_uri_scheme_protocol(
+            reader_core::PDF_PROTOCOL_SCHEME,
+            |ctx, request, responder| {
+                let scope = ctx
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|app_state| app_state.get_active_scope());
+                let method = request.method().clone();
+                let uri_path = request.uri().path().to_string();
+                let range_hdr = request
+                    .headers()
+                    .get(tauri::http::header::RANGE)
+                    .map(|v| v.to_str().map(str::to_string).map_err(|_| ()));
+                let origin_hdr = request
+                    .headers()
+                    .get(tauri::http::header::ORIGIN)
+                    .map(|v| v.to_str().map(str::to_string).map_err(|_| ()));
+                tauri::async_runtime::spawn_blocking(move || {
+                    let range_ref = range_hdr.as_ref().map(|res| res.as_deref().map_err(|_| ()));
+                    let origin_ref =
+                        origin_hdr.as_ref().map(|res| res.as_deref().map_err(|_| ()));
+                    let response = protocol::handle_pdfdoc_request_checked(
+                        scope, &method, &uri_path, range_ref, origin_ref,
+                    );
+                    responder.respond(response);
+                });
+            },
+        )
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -74,6 +94,20 @@ pub fn run() {
                 app_state.set_pending_launch_target(target);
             }
             app.manage(app_state);
+
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("留白 · Reed")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(840.0, 560.0)
+            .decorations(false)
+            .shadow(true)
+            .on_navigation(is_allowed_webview_navigation)
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+            .build()?;
 
             match tray::setup_tray(app) {
                 Ok(()) => app.state::<AppState>().set_tray_available(true),
@@ -89,9 +123,17 @@ pub fn run() {
             tauri::WindowEvent::ThemeChanged(_) => {
                 tray::refresh_tray_icon(window.app_handle());
             }
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                if window.label() == "main" {
+                    handle_authorized_drop(window.app_handle(), paths);
+                }
+            }
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() != "main" {
+                    return;
+                }
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    match state.resolve_close_intent() {
+                    match state.resolve_window_close_intent() {
                         CloseIntent::AllowExit => {}
                         CloseIntent::PromptUser => {
                             api.prevent_close();
@@ -113,9 +155,18 @@ pub fn run() {
             }
             _ => {}
         })
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if webview.label() == "main" {
+                    handle_authorized_drop(webview.app_handle(), paths);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap_session,
-            commands::open_workspace_target,
+            commands::pick_workspace_file,
+            commands::pick_workspace_folder,
+            commands::open_authorized_target,
             commands::open_sample_workspace,
             commands::read_markdown_file,
             commands::read_document_section,
@@ -129,10 +180,68 @@ pub fn run() {
             commands::set_raw_html_policy,
             commands::open_external_url,
             commands::hide_to_tray,
+            commands::ack_close_event,
             commands::finalize_exit,
             commands::cancel_graceful_exit,
             commands::show_main_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running reed");
+}
+
+fn handle_authorized_drop(app: &tauri::AppHandle, paths: &[std::path::PathBuf]) {
+    let Some(first_path) = paths.first() else {
+        return;
+    };
+    let token = app
+        .try_state::<AppState>()
+        .map(|state| state.authorize_target(first_path.clone()));
+    if let (Some(token), Some(window)) = (token, app.get_webview_window("main")) {
+        let _ = window.emit("reed://open-authorized-target", token);
+    }
+}
+
+fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+
+    match (url.scheme(), url.host_str(), url.port_or_known_default()) {
+        ("tauri", Some("localhost"), _) => true,
+        ("http", Some("tauri.localhost"), Some(80)) => true,
+        ("https", Some("tauri.localhost"), Some(443)) => true,
+        #[cfg(debug_assertions)]
+        ("http", Some("localhost" | "127.0.0.1"), Some(1420)) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webview_navigation_guard_allows_only_app_origins() {
+        assert!(is_allowed_webview_navigation(
+            &tauri::Url::parse("http://tauri.localhost/index.html").unwrap()
+        ));
+        assert!(is_allowed_webview_navigation(
+            &tauri::Url::parse("https://tauri.localhost/").unwrap()
+        ));
+        assert!(is_allowed_webview_navigation(
+            &tauri::Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        assert!(is_allowed_webview_navigation(
+            &tauri::Url::parse("about:blank").unwrap()
+        ));
+        assert!(!is_allowed_webview_navigation(
+            &tauri::Url::parse("https://evil.example/phish").unwrap()
+        ));
+        assert!(!is_allowed_webview_navigation(
+            &tauri::Url::parse("file:///C:/Windows/win.ini").unwrap()
+        ));
+        assert!(!is_allowed_webview_navigation(
+            &tauri::Url::parse("http://mdasset.localhost/pic.png").unwrap()
+        ));
+    }
 }

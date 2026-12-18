@@ -7,7 +7,12 @@ function loadKatex(): Promise<typeof import('katex')> {
     katexLoader = Promise.all([
       import('katex'),
       import('katex/dist/katex.min.css'),
-    ]).then(([mod]) => mod);
+    ])
+      .then(([mod]) => mod)
+      .catch((err) => {
+        katexLoader = null;
+        throw err;
+      });
   }
   return katexLoader;
 }
@@ -49,12 +54,18 @@ export const mathEnhancer: RenderEnhancer = {
         node.classList.add('reed-math-inline');
       }
 
-      katex.render(tex, target, {
-        displayMode,
-        throwOnError: false,
-        strict: 'ignore',
-        trust: false,
-      });
+      try {
+        katex.render(tex, target, {
+          displayMode,
+          throwOnError: false,
+          strict: 'ignore',
+          trust: false,
+          maxSize: 100,
+          maxExpand: 1000,
+        });
+      } catch {
+        target.textContent = tex;
+      }
       target.dataset.mathRendered = '1';
     }
   },

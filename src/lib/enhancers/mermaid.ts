@@ -9,7 +9,10 @@ let mermaidCounter = 0;
 
 function loadMermaid(): Promise<typeof import('mermaid')> {
   if (!mermaidLoader) {
-    mermaidLoader = import('mermaid');
+    mermaidLoader = import('mermaid').catch((err) => {
+      mermaidLoader = null;
+      throw err;
+    });
   }
   return mermaidLoader;
 }
@@ -159,7 +162,10 @@ function createRenderedDiagramBlock(
     e.stopPropagation();
     triggerInspect();
   });
-  canvas.addEventListener('click', triggerInspect);
+  canvas.addEventListener('click', (event) => {
+    if ((event.target as Element | null)?.closest('a')) return;
+    triggerInspect();
+  });
 
   wrapper.append(toolbar, canvas);
   return wrapper;

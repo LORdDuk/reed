@@ -98,7 +98,11 @@ pub fn parse_pdf_metadata(
 /// Parse an HTTP `Range: bytes=...` header value.
 pub fn parse_http_range_header(raw: &str) -> Result<PdfRangeRequest, CoreError> {
     let trimmed = raw.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    if !trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bytes="))
+    {
         return Err(CoreError::InvalidPath(format!(
             "Unsupported Range unit in `{trimmed}`"
         )));
@@ -160,6 +164,15 @@ pub fn read_scoped_pdf_slice(
     request_path: &str,
     range: PdfRangeRequest,
 ) -> Result<ScopedPdfSlice, CoreError> {
+    read_scoped_pdf_slice_with_full_limit(scope, request_path, range, MAX_PDF_FULL_GET_BYTES)
+}
+
+pub(crate) fn read_scoped_pdf_slice_with_full_limit(
+    scope: &WorkspaceScope,
+    request_path: &str,
+    range: PdfRangeRequest,
+    max_full_get_bytes: u64,
+) -> Result<ScopedPdfSlice, CoreError> {
     let hex_token = request_path.trim_matches('/');
     if hex_token.is_empty() || hex_token.contains('/') {
         return Err(CoreError::InvalidPath("Malformed PDF resource path".to_string()));
@@ -201,7 +214,8 @@ pub fn read_scoped_pdf_slice(
         return Err(CoreError::OutOfScope(normalize_display_path(&canonical_pdf)));
     }
 
-    let total_size = fs::metadata(&canonical_pdf)?.len();
+    let mut file = fs::File::open(&canonical_pdf)?;
+    let total_size = file.metadata()?.len();
     if total_size > MAX_PDF_BYTES {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(&canonical_pdf),
@@ -210,7 +224,6 @@ pub fn read_scoped_pdf_slice(
         });
     }
 
-    let mut file = fs::File::open(&canonical_pdf)?;
     ensure_pdf_magic(&mut file)?;
 
     match range {
@@ -220,40 +233,59 @@ pub fn read_scoped_pdf_slice(
             range: None,
         }),
         PdfRangeRequest::Full => {
-            if total_size > MAX_PDF_FULL_GET_BYTES {
+            if total_size > max_full_get_bytes {
                 return Err(CoreError::FileTooLarge {
                     path: normalize_display_path(&canonical_pdf),
                     size_bytes: total_size,
-                    limit_bytes: MAX_PDF_FULL_GET_BYTES,
+                    limit_bytes: max_full_get_bytes,
                 });
             }
             file.seek(SeekFrom::Start(0))?;
             let mut bytes = Vec::with_capacity(usize::try_from(total_size).unwrap_or(0));
-            file.take(MAX_PDF_FULL_GET_BYTES.saturating_add(1))
+            file.take(max_full_get_bytes.saturating_add(1))
                 .read_to_end(&mut bytes)?;
+            if (bytes.len() as u64) > max_full_get_bytes {
+                return Err(CoreError::FileTooLarge {
+                    path: normalize_display_path(&canonical_pdf),
+                    size_bytes: bytes.len() as u64,
+                    limit_bytes: max_full_get_bytes,
+                });
+            }
             Ok(ScopedPdfSlice {
+                total_size: bytes.len() as u64,
                 bytes,
-                total_size,
                 range: None,
             })
         }
         PdfRangeRequest::ByteRange { start, end } => {
+            if let Some(e) = end {
+                if e < start {
+                    return Err(CoreError::InvalidRange { total_size });
+                }
+            }
             if total_size == 0 || start >= total_size {
                 return Err(CoreError::InvalidRange { total_size });
             }
             let max_end = total_size - 1;
             let cap_end = start.saturating_add(MAX_PDF_RANGE_BYTES - 1);
             let actual_end = end.unwrap_or(max_end).min(max_end).min(cap_end);
-            let slice_len = usize::try_from(actual_end - start + 1)
-                .map_err(|_| CoreError::InvalidRange { total_size })?;
+            let slice_len = actual_end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .and_then(|len| usize::try_from(len).ok())
+                .ok_or(CoreError::InvalidRange { total_size })?;
 
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = Vec::with_capacity(slice_len);
             file.take(slice_len as u64).read_to_end(&mut bytes)?;
+            if bytes.is_empty() {
+                return Err(CoreError::InvalidRange { total_size });
+            }
+            let served_end = start + (bytes.len() as u64) - 1;
             Ok(ScopedPdfSlice {
                 bytes,
                 total_size,
-                range: Some((start, actual_end)),
+                range: Some((start, served_end)),
             })
         }
         PdfRangeRequest::SuffixRange(suffix) => {
@@ -263,16 +295,23 @@ pub fn read_scoped_pdf_slice(
             let start = total_size.saturating_sub(suffix);
             let max_end = total_size - 1;
             let actual_end = max_end.min(start.saturating_add(MAX_PDF_RANGE_BYTES - 1));
-            let slice_len = usize::try_from(actual_end - start + 1)
-                .map_err(|_| CoreError::InvalidRange { total_size })?;
+            let slice_len = actual_end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .and_then(|len| usize::try_from(len).ok())
+                .ok_or(CoreError::InvalidRange { total_size })?;
 
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = Vec::with_capacity(slice_len);
             file.take(slice_len as u64).read_to_end(&mut bytes)?;
+            if bytes.is_empty() {
+                return Err(CoreError::InvalidRange { total_size });
+            }
+            let served_end = start + (bytes.len() as u64) - 1;
             Ok(ScopedPdfSlice {
                 bytes,
                 total_size,
-                range: Some((start, actual_end)),
+                range: Some((start, served_end)),
             })
         }
     }
@@ -280,8 +319,16 @@ pub fn read_scoped_pdf_slice(
 
 fn ensure_pdf_magic(file: &mut fs::File) -> Result<(), CoreError> {
     let mut header = [0u8; 1024];
-    let n = file.read(&mut header)?;
-    let has_magic = header[..n].windows(5).any(|w| w == b"%PDF-");
+    let mut total_read = 0usize;
+    while total_read < header.len() {
+        match file.read(&mut header[total_read..]) {
+            Ok(0) => break,
+            Ok(n) => total_read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+    }
+    let has_magic = header[..total_read].windows(5).any(|w| w == b"%PDF-");
     if !has_magic {
         return Err(CoreError::Render(
             "Invalid PDF file (missing %PDF- signature)".to_string(),
@@ -433,6 +480,45 @@ mod tests {
         assert!(matches!(
             read_scoped_pdf_slice(&single_scope, &format!("/{other_hex}"), PdfRangeRequest::Head),
             Err(CoreError::OutOfScope(_))
+        ));
+    }
+
+    #[test]
+    fn range_header_rejects_multibyte_utf8_without_panicking_and_rejects_inverted_byte_range() {
+        assert!(parse_http_range_header("a中文=0-1").is_err());
+        assert!(parse_http_range_header("aééé").is_err());
+
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let pdf_path = docs.join("doc.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\n0123456789\n%%EOF\n").unwrap();
+
+        let scope = WorkspaceScope::Folder {
+            root: PathBuf::from(normalize_display_path(&fs::canonicalize(&docs).unwrap())),
+        };
+        let doc_hex = hex_encode(b"doc.pdf");
+
+        assert!(matches!(
+            read_scoped_pdf_slice(
+                &scope,
+                &format!("/{doc_hex}"),
+                PdfRangeRequest::ByteRange {
+                    start: 10,
+                    end: Some(5)
+                }
+            ),
+            Err(CoreError::InvalidRange { .. })
+        ));
+
+        assert!(matches!(
+            read_scoped_pdf_slice_with_full_limit(
+                &scope,
+                &format!("/{doc_hex}"),
+                PdfRangeRequest::Full,
+                8
+            ),
+            Err(CoreError::FileTooLarge { .. })
         ));
     }
 }

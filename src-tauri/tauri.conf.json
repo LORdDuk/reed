@@ -10,20 +10,9 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "留白 · Reed",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 840,
-        "minHeight": 560,
-        "decorations": false,
-        "shadow": true
-      }
-    ],
+    "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' pdfdoc: http://pdfdoc.localhost https://pdfdoc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' mdasset: http://mdasset.localhost https://mdasset.localhost bookasset: http://bookasset.localhost https://bookasset.localhost data: blob:; font-src 'self' data:"
+      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' pdfdoc: http://pdfdoc.localhost https://pdfdoc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' mdasset: http://mdasset.localhost https://mdasset.localhost bookasset: http://bookasset.localhost https://bookasset.localhost data: blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {

@@ -10,11 +10,12 @@ use tempfile::NamedTempFile;
 use crate::dialect::RawHtmlPolicy;
 use crate::error::CoreError;
 use crate::workspace::{
-    canonical_display_path, normalize_display_path, path_compare_key, WorkspaceKind,
+    canonical_display_path, is_unc_path, normalize_display_path, path_compare_key, WorkspaceKind,
 };
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_RECENT_FILES: usize = 15;
+const MAX_SAVED_POSITIONS: usize = 1_000;
 
 /// Reader color theme options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -200,18 +201,30 @@ impl PersistedState {
             .cloned()
     }
 
-    pub fn save_position(&mut self, path: &str, mut position: ReadingPosition) {
-        position.scroll_top = position.scroll_top.max(0.0);
-        position.scroll_ratio = position.scroll_ratio.clamp(0.0, 1.0);
-        position.page_offset_ratio = position
-            .page_offset_ratio
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 1.0));
+    pub fn save_position(&mut self, path: &str, position: ReadingPosition) {
+        let mut position = sanitize_reading_position(position);
         if position.updated_at == 0 {
             position.updated_at = unix_timestamp_secs();
         }
         let key = path_compare_key(path);
         self.positions.insert(key, position);
+        self.prune_positions();
+    }
+
+    fn prune_positions(&mut self) {
+        if self.positions.len() <= MAX_SAVED_POSITIONS {
+            return;
+        }
+        let mut keys_by_age: Vec<(u64, String)> = self
+            .positions
+            .iter()
+            .map(|(k, v)| (v.updated_at, k.clone()))
+            .collect();
+        keys_by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let excess = self.positions.len() - MAX_SAVED_POSITIONS;
+        for (_, key) in keys_by_age.into_iter().take(excess) {
+            self.positions.remove(&key);
+        }
     }
 
     pub fn get_position(&self, path: &str) -> Option<ReadingPosition> {
@@ -270,13 +283,8 @@ impl PersistedState {
 
         let mut merged_positions: HashMap<String, ReadingPosition> =
             HashMap::with_capacity(self.positions.len());
-        for (raw_key, mut pos) in self.positions.drain() {
-            pos.scroll_top = pos.scroll_top.max(0.0);
-            pos.scroll_ratio = pos.scroll_ratio.clamp(0.0, 1.0);
-            pos.page_offset_ratio = pos
-                .page_offset_ratio
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(0.0, 1.0));
+        for (raw_key, raw_pos) in self.positions.drain() {
+            let pos = sanitize_reading_position(raw_pos);
             let normalized_key = path_compare_key(&normalize_persisted_path(&raw_key));
             match merged_positions.get_mut(&normalized_key) {
                 Some(existing) if pos.updated_at > existing.updated_at => {
@@ -289,13 +297,32 @@ impl PersistedState {
             }
         }
         self.positions = merged_positions;
+        self.prune_positions();
     }
+}
+
+fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
+    position.scroll_top = if position.scroll_top.is_finite() {
+        position.scroll_top.max(0.0)
+    } else {
+        0.0
+    };
+    position.scroll_ratio = if position.scroll_ratio.is_finite() {
+        position.scroll_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    position.page_offset_ratio = position
+        .page_offset_ratio
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0));
+    position
 }
 
 fn normalize_persisted_path(raw: &str) -> String {
     let stripped = normalize_display_path(Path::new(raw));
     let candidate = Path::new(&stripped);
-    if candidate.exists() {
+    if !is_unc_path(candidate) && candidate.exists() {
         normalize_display_path(&canonical_display_path(candidate))
     } else {
         stripped
@@ -375,17 +402,33 @@ impl StateStore {
     {
         let mut candidate = self.state.clone();
         mutate(&mut candidate);
-        Self::write_state_file(&self.state_file, &candidate)?;
+        Self::write_state_file(&self.state_file, &candidate, true)?;
+        self.state = candidate;
+        Ok(())
+    }
+
+    /// Transactionally mutate a cloned state snapshot and replace the state file atomically without forcing `sync_all`.
+    pub fn update_and_save_relaxed<F>(&mut self, mutate: F) -> Result<(), CoreError>
+    where
+        F: FnOnce(&mut PersistedState),
+    {
+        let mut candidate = self.state.clone();
+        mutate(&mut candidate);
+        Self::write_state_file(&self.state_file, &candidate, false)?;
         self.state = candidate;
         Ok(())
     }
 
     /// Persist current in-memory state to disk using `NamedTempFile::persist`.
     pub fn save(&self) -> Result<(), CoreError> {
-        Self::write_state_file(&self.state_file, &self.state)
+        Self::write_state_file(&self.state_file, &self.state, true)
     }
 
-    fn write_state_file(state_file: &Path, state: &PersistedState) -> Result<(), CoreError> {
+    fn write_state_file(
+        state_file: &Path,
+        state: &PersistedState,
+        sync_disk: bool,
+    ) -> Result<(), CoreError> {
         let parent = state_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -396,7 +439,9 @@ impl StateStore {
         let payload = serde_json::to_string_pretty(state)?;
         let mut tmp = NamedTempFile::new_in(&parent)?;
         tmp.write_all(payload.as_bytes())?;
-        tmp.as_file().sync_all()?;
+        if sync_disk {
+            tmp.as_file().sync_all()?;
+        }
         tmp.persist(state_file)
             .map_err(|err| CoreError::Io(err.error))?;
         Ok(())
@@ -470,8 +515,12 @@ mod tests {
             Some(r"C:\Docs")
         );
 
+        #[cfg(windows)]
+        let lookup_key = "c:/docs/intro.md";
+        #[cfg(not(windows))]
+        let lookup_key = r"C:\Docs\Intro.md";
         let pos = reloaded
-            .get_position("c:/docs/intro.md")
+            .get_position(lookup_key)
             .expect("position exists");
         assert!((pos.scroll_top - 420.5).abs() < f64::EPSILON);
         assert!((pos.scroll_ratio - 1.0).abs() < f64::EPSILON);
@@ -549,6 +598,7 @@ mod tests {
         assert!(store.state().recent_files.is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn deduplicates_legacy_recent_files_and_positions_with_verbatim_and_mixed_slashes() {
         let temp = TempDir::new().expect("tempdir");
@@ -718,5 +768,99 @@ mod tests {
             .expect("save sanitized");
         let reloaded = StateStore::load(state_path);
         assert_eq!(reloaded.state().raw_html_policy, RawHtmlPolicy::Sanitized);
+    }
+
+    #[test]
+    fn sanitizes_non_finite_reading_position_floats_and_prunes_positions() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("nan-and-cap.json");
+
+        let mut store = StateStore::load(state_path.clone());
+        store
+            .update_and_save(|s| {
+                s.set_theme(ThemeMode::Sepia);
+                s.save_position(
+                    r"C:\Docs\nan.md",
+                    ReadingPosition {
+                        scroll_top: f64::INFINITY,
+                        scroll_ratio: f64::NAN,
+                        active_heading_id: Some("h1".to_string()),
+                        section_index: None,
+                        page_offset_ratio: Some(f64::NEG_INFINITY),
+                        updated_at: 2_000,
+                    },
+                );
+                for idx in 0..(MAX_SAVED_POSITIONS + 25) {
+                    s.save_position(
+                        &format!(r"C:\Docs\doc-{idx}.md"),
+                        ReadingPosition {
+                            scroll_top: idx as f64,
+                            scroll_ratio: 0.5,
+                            active_heading_id: None,
+                            section_index: None,
+                            page_offset_ratio: None,
+                            updated_at: 100 + idx as u64,
+                        },
+                    );
+                }
+            })
+            .expect("save non-finite and capped positions");
+
+        let reloaded = StateStore::load(state_path);
+        assert_eq!(reloaded.state().theme, ThemeMode::Sepia);
+        assert_eq!(reloaded.state().positions.len(), MAX_SAVED_POSITIONS);
+        let pos = reloaded
+            .get_position(r"C:\Docs\nan.md")
+            .expect("nan entry survived reload");
+        assert_eq!(pos.scroll_top, 0.0);
+        assert_eq!(pos.scroll_ratio, 0.0);
+        assert_eq!(pos.page_offset_ratio, None);
+    }
+
+    #[test]
+    fn update_and_save_relaxed_persists_atomically_and_rolls_back_on_error() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("relaxed-state.json");
+
+        let mut store = StateStore::load(state_path.clone());
+        store
+            .update_and_save_relaxed(|s| {
+                s.set_theme(ThemeMode::Dark);
+                s.save_position(
+                    r"C:\Docs\Story.md",
+                    ReadingPosition {
+                        scroll_top: 240.0,
+                        scroll_ratio: 0.4,
+                        active_heading_id: Some("ch-1".to_string()),
+                        section_index: None,
+                        page_offset_ratio: None,
+                        updated_at: 500,
+                    },
+                );
+            })
+            .expect("relaxed atomic save succeeds");
+
+        let reloaded = StateStore::load(state_path.clone());
+        assert_eq!(reloaded.state().theme, ThemeMode::Dark);
+        assert_eq!(
+            reloaded.get_position(r"C:\Docs\Story.md").unwrap().scroll_top,
+            240.0
+        );
+
+        let mut perms = fs::metadata(&state_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&state_path, perms).unwrap();
+
+        let err = store
+            .update_and_save_relaxed(|s| {
+                s.set_theme(ThemeMode::Light);
+            })
+            .expect_err("relaxed persist to read-only file must fail");
+        assert!(matches!(err, CoreError::Io(_)));
+        assert_eq!(store.state().theme, ThemeMode::Dark);
+
+        let mut restore_perms = fs::metadata(&state_path).unwrap().permissions();
+        restore_perms.set_readonly(false);
+        fs::set_permissions(&state_path, restore_perms).unwrap();
     }
 }

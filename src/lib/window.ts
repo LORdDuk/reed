@@ -74,23 +74,42 @@ export function subscribeCloseRequested(callback: () => void): Promise<() => voi
   return subscribeEvent('reed://close-requested', callback);
 }
 
-export function subscribeExitFlush(callback: () => void): Promise<() => void> {
-  return subscribeEvent('reed://request-exit-flush', callback);
+export async function subscribeExitFlush(
+  callback: (generation: number | null) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    return await listen<number | null>('reed://request-exit-flush', (event) => {
+      const generation =
+        typeof event.payload === 'number' && Number.isSafeInteger(event.payload)
+          ? event.payload
+          : null;
+      callback(generation);
+    });
+  } catch {
+    return () => {};
+  }
 }
 
 export function subscribeHideToTray(callback: () => void): Promise<() => void> {
   return subscribeEvent('reed://request-hide-to-tray', callback);
 }
 
-export async function subscribeOpenExternalTarget(
-  callback: (path: string) => void,
+export async function subscribeOpenAuthorizedTarget(
+  callback: (token: number) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
   try {
-    return await listen<string>('reed://open-external-target', (event) => {
-      if (typeof event.payload === 'string' && event.payload.trim()) {
+    return await listen<number>('reed://open-authorized-target', (event) => {
+      if (
+        typeof event.payload === 'number' &&
+        Number.isSafeInteger(event.payload) &&
+        event.payload > 0
+      ) {
         callback(event.payload);
       }
     });
@@ -99,24 +118,18 @@ export async function subscribeOpenExternalTarget(
   }
 }
 
-export async function subscribeDragDrop(handlers: {
-  onDragActiveChange: (active: boolean) => void;
-  onDropPaths: (paths: string[]) => void;
-}): Promise<() => void> {
+export async function subscribeDragDrop(
+  onDragActiveChange: (active: boolean) => void,
+): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
   try {
     return await getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type === 'enter' || payload.type === 'over') {
-        handlers.onDragActiveChange(true);
-      } else if (payload.type === 'leave') {
-        handlers.onDragActiveChange(false);
-      } else if (payload.type === 'drop') {
-        handlers.onDragActiveChange(false);
-        if (payload.paths.length > 0) {
-          handlers.onDropPaths(payload.paths);
-        }
+        onDragActiveChange(true);
+      } else if (payload.type === 'leave' || payload.type === 'drop') {
+        onDragActiveChange(false);
       }
     });
   } catch {

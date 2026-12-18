@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -47,12 +48,11 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, String) {
         } else {
             encoding.name()
         };
-        return (normalize_line_endings(&decoded), label.to_string());
+        return (normalize_line_endings(decoded), label.to_string());
     }
 
     if let Ok(utf8) = std::str::from_utf8(bytes) {
-        let clean = utf8.strip_prefix('\u{feff}').unwrap_or(utf8);
-        return (normalize_line_endings(clean), "UTF-8".to_string());
+        return (normalize_line_endings(Cow::Borrowed(utf8)), "UTF-8".to_string());
     }
 
     if let Some(utf16_enc) = detect_bomless_utf16(bytes) {
@@ -62,7 +62,7 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, String) {
         } else {
             "UTF-16BE"
         };
-        return (normalize_line_endings(&decoded), label.to_string());
+        return (normalize_line_endings(decoded), label.to_string());
     }
 
     let sample_len = bytes.len().min(64 * 1024);
@@ -81,40 +81,90 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, String) {
     };
 
     let (decoded, _) = actual.decode_without_bom_handling(bytes);
-    (normalize_line_endings(&decoded), label)
+    (normalize_line_endings(decoded), label)
+}
+
+fn is_ascii_utf16_text_byte(b: u8) -> bool {
+    b == b'\t' || b == b'\n' || b == b'\r' || (0x20..=0x7E).contains(&b)
 }
 
 fn detect_bomless_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
-    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let sample = &bytes[..bytes.len().min(4096)];
-    let pairs = sample.len() / 2;
+    let sample_len = bytes.len().min(4096) & !1;
+    let sample = &bytes[..sample_len];
+    let pairs = sample_len / 2;
     let mut even_nul = 0usize;
     let mut odd_nul = 0usize;
-    for chunk in sample.chunks_exact(2) {
+    let mut both_nul = 0usize;
+    let mut le_ascii_pairs = 0usize;
+    let mut be_ascii_pairs = 0usize;
+
+    for chunk in sample.as_chunks::<2>().0 {
+        if chunk[0] == 0 && chunk[1] == 0 {
+            both_nul += 1;
+            continue;
+        }
         if chunk[0] == 0 {
             even_nul += 1;
-        }
-        if chunk[1] == 0 {
+            if is_ascii_utf16_text_byte(chunk[1]) {
+                be_ascii_pairs += 1;
+            }
+        } else if chunk[1] == 0 {
             odd_nul += 1;
+            if is_ascii_utf16_text_byte(chunk[0]) {
+                le_ascii_pairs += 1;
+            }
         }
     }
-    if odd_nul * 4 >= pairs && even_nul * 10 <= pairs {
+
+    if both_nul > 0 {
+        return None;
+    }
+
+    if le_ascii_pairs >= 2
+        && odd_nul * 4 >= pairs
+        && even_nul * 10 <= pairs
+        && le_ascii_pairs * 2 >= odd_nul
+    {
         Some(UTF_16LE)
-    } else if even_nul * 4 >= pairs && odd_nul * 10 <= pairs {
+    } else if be_ascii_pairs >= 2
+        && even_nul * 4 >= pairs
+        && odd_nul * 10 <= pairs
+        && be_ascii_pairs * 2 >= even_nul
+    {
         Some(UTF_16BE)
     } else {
         None
     }
 }
 
-fn normalize_line_endings(input: &str) -> String {
-    let clean = input.strip_prefix('\u{feff}').unwrap_or(input);
-    if !clean.contains('\r') {
-        return clean.to_string();
+fn normalize_line_endings(input: Cow<'_, str>) -> String {
+    if !input.starts_with('\u{feff}') && !input.contains('\r') {
+        return input.into_owned();
     }
-    clean.replace("\r\n", "\n").replace('\r', "\n")
+    let clean = input.strip_prefix('\u{feff}').unwrap_or(&input);
+    let mut out = String::with_capacity(clean.len());
+    let bytes = clean.as_bytes();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&clean[last..i]);
+            out.push('\n');
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&clean[last..]);
+    out
 }
 
 /// Parse plain-text bytes using default section threshold (`256 KiB`).
@@ -158,15 +208,17 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
             if first_visible.is_none() {
                 first_visible = Some((scan_offset, idx + 1));
             }
-            if let Some((level, heading_title)) = detect_txt_heading(trimmed) {
-                total_headings += 1;
-                if headings.len() < MAX_TXT_HEADINGS {
-                    headings.push(DetectedHeading {
-                        byte_offset: scan_offset,
-                        line_num: idx + 1,
-                        level,
-                        title: heading_title,
-                    });
+            if raw_line.len() <= 1024 {
+                if let Some((level, heading_title)) = detect_txt_heading(trimmed) {
+                    total_headings += 1;
+                    if headings.len() < MAX_TXT_HEADINGS {
+                        headings.push(DetectedHeading {
+                            byte_offset: scan_offset,
+                            line_num: idx + 1,
+                            level,
+                            title: heading_title,
+                        });
+                    }
                 }
             }
         }
@@ -433,6 +485,38 @@ fn build_sections_by_bytes(
         .collect()
 }
 
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    if idx == 0 {
+        s.chars().next().map_or(0, char::len_utf8)
+    } else {
+        idx
+    }
+}
+
+fn pick_long_line_split(slice: &str, target_bytes: usize) -> usize {
+    let cap = floor_utf8_boundary(slice, target_bytes);
+    if cap == 0 || cap >= slice.len() {
+        return cap;
+    }
+    let window_start = floor_utf8_boundary(slice, cap.saturating_sub(128));
+    if let Some((rel_idx, ch)) = slice[window_start..cap].char_indices().rev().find(|&(_, ch)| {
+        matches!(ch, '。' | '！' | '？' | '；' | '，' | '、' | ' ' | '\t')
+    }) {
+        let split_at = window_start + rel_idx + ch.len_utf8();
+        if split_at > 0 {
+            return split_at;
+        }
+    }
+    cap
+}
+
 fn split_byte_range_on_newlines(
     decoded: &str,
     range_start: usize,
@@ -452,13 +536,33 @@ fn split_byte_range_on_newlines(
     let mut line_num = start_line_num;
 
     for raw_line in decoded[range_start..clamped_end].split('\n') {
+        let line_end = pos.saturating_add(raw_line.len()).min(clamped_end);
         let next_pos = pos.saturating_add(raw_line.len() + 1).min(clamped_end);
         let next_line = line_num + 1;
-        if next_pos.saturating_sub(chunk_start) >= target_bytes && next_pos > chunk_start {
+
+        if raw_line.len() > target_bytes {
+            if pos > chunk_start {
+                chunks.push((chunk_start, pos, chunk_line));
+            }
+            let mut sub_start = pos;
+            while sub_start < line_end {
+                if line_end - sub_start <= target_bytes {
+                    chunks.push((sub_start, next_pos, line_num));
+                    break;
+                }
+                let step = pick_long_line_split(&decoded[sub_start..line_end], target_bytes);
+                let sub_end = sub_start + step.max(1);
+                chunks.push((sub_start, sub_end, line_num));
+                sub_start = sub_end;
+            }
+            chunk_start = next_pos;
+            chunk_line = next_line;
+        } else if next_pos.saturating_sub(chunk_start) >= target_bytes && next_pos > chunk_start {
             chunks.push((chunk_start, next_pos, chunk_line));
             chunk_start = next_pos;
             chunk_line = next_line;
         }
+
         pos = next_pos;
         line_num = next_line;
         if pos >= clamped_end {
@@ -761,5 +865,63 @@ mod tests {
         assert!(doc.toc[0].title.starts_with("第一章 开始"));
         assert_eq!(doc.toc.last().unwrap().title, "第二章 结尾");
         assert!(doc.section.is_some());
+    }
+
+    #[test]
+    fn paginates_huge_single_line_txt_along_utf8_boundaries() {
+        let single_line = "清晨的风穿过窗格，纸页在桌角轻轻翻动。".repeat(300);
+        let sec0 = parse_plain_text_bytes_with_threshold(
+            single_line.as_bytes(),
+            Some(Path::new("C:/book/single-line.txt")),
+            Some(0),
+            2048,
+            1024,
+        );
+        let info = sec0.section.as_ref().expect("single huge line must paginate");
+        assert!(info.total >= 4);
+        assert!(!sec0.html.is_empty());
+
+        let sec_last = parse_plain_text_bytes_with_threshold(
+            single_line.as_bytes(),
+            Some(Path::new("C:/book/single-line.txt")),
+            Some(info.total - 1),
+            2048,
+            1024,
+        );
+        assert!(sec_last.html.contains("清晨的风穿过窗格"));
+    }
+
+    #[test]
+    fn does_not_misdetect_binary_nul_bytes_as_utf16() {
+        let binary_with_nul = [0x00u8, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x04];
+        assert_eq!(detect_bomless_utf16(&binary_with_nul), None);
+
+        let mut utf16le_no_bom = Vec::new();
+        for ch in "Hello World".encode_utf16() {
+            utf16le_no_bom.extend_from_slice(&ch.to_le_bytes());
+        }
+        assert_eq!(detect_bomless_utf16(&utf16le_no_bom), Some(UTF_16LE));
+
+        let mut utf16be_no_bom = Vec::new();
+        for ch in "Hello World".encode_utf16() {
+            utf16be_no_bom.extend_from_slice(&ch.to_be_bytes());
+        }
+        assert_eq!(detect_bomless_utf16(&utf16be_no_bom), Some(UTF_16BE));
+    }
+
+    #[test]
+    fn ignores_oversized_whitespace_padded_heading_line() {
+        let padded_heading = format!("{}第一章 开始\n正文内容。\n", " ".repeat(2048));
+        let doc = parse_plain_text_bytes_with_threshold(
+            padded_heading.as_bytes(),
+            Some(Path::new("C:/book/padded.txt")),
+            Some(0),
+            1024,
+            512,
+        );
+        assert!(
+            doc.toc.iter().all(|item| item.title != "第一章 开始"),
+            "oversized whitespace-padded heading must not create mismatched TOC anchor"
+        );
     }
 }

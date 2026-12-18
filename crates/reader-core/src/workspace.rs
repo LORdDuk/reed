@@ -147,13 +147,47 @@ pub struct ScopedAsset {
     pub mime_type: &'static str,
 }
 
+fn is_verbatim_disk_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 7
+        && raw.starts_with(r"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && matches!(bytes[6], b'\\' | b'/')
+}
+
+/// Return true when `path` is a Windows UNC/network share or device namespace path.
+pub fn is_unc_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+            ) {
+                return true;
+            }
+        }
+    }
+
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with(r"\\?\unc\")
+        || lower.starts_with(r"\\.\")
+        || ((raw.starts_with(r"\\") || raw.starts_with("//")) && !is_verbatim_disk_prefix(&raw))
+}
+
 /// Normalize a filesystem path for display and cross-session matching (strips Windows `\\?\` prefix).
 pub fn normalize_display_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     {
-        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{stripped}");
+        if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+            return format!(r"\\{}", &raw[8..]);
         }
         if let Some(stripped) = raw.strip_prefix(r"\\?\") {
             return stripped.to_string();
@@ -208,11 +242,23 @@ pub fn open_target_with_limits(
     path: &Path,
     limits: ScanLimits,
 ) -> Result<WorkspaceSnapshot, CoreError> {
+    if is_unc_path(path) {
+        return Err(CoreError::OutOfScope(format!(
+            "Network (UNC) or device paths are not supported: {}",
+            normalize_display_path(path)
+        )));
+    }
     if !path.exists() {
         return Err(CoreError::NotFound(normalize_display_path(path)));
     }
 
     let resolved = canonical_display_path(path);
+    if is_unc_path(&resolved) {
+        return Err(CoreError::OutOfScope(format!(
+            "Network (UNC) or device paths are not supported: {}",
+            normalize_display_path(&resolved)
+        )));
+    }
     let root_path = normalize_display_path(&resolved);
     let display_name = resolved
         .file_name()
@@ -309,6 +355,9 @@ fn read_document_in_scope_internal(
     dialect: &MarkdownDialect,
     explicit_max_bytes: Option<u64>,
 ) -> Result<RenderedDocument, CoreError> {
+    if is_unc_path(path) {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
     if !path.exists() {
         return Err(CoreError::NotFound(normalize_display_path(path)));
     }
@@ -316,6 +365,9 @@ fn read_document_in_scope_internal(
     let resolved = fs::canonicalize(path)
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(CoreError::Io)?;
+    if is_unc_path(&resolved) {
+        return Err(CoreError::OutOfScope(normalize_display_path(&resolved)));
+    }
 
     if !resolved.is_file() {
         return Err(CoreError::InvalidPath(normalize_display_path(&resolved)));
@@ -443,13 +495,21 @@ pub fn inspect_relative_markdown(
     }
 
     let decoded_rel = percent_decode_str(raw_path)?;
-    if decoded_rel.starts_with('/') || decoded_rel.starts_with('\\') {
+    if decoded_rel.starts_with('/')
+        || decoded_rel.starts_with('\\')
+        || is_windows_drive_path(&decoded_rel)
+    {
         return Err(CoreError::OutOfScope(decoded_rel));
     }
 
     let rel_path = Path::new(&decoded_rel);
     if rel_path.is_absolute() {
         return Err(CoreError::OutOfScope(decoded_rel));
+    }
+    if !is_supported_document_file(rel_path) {
+        return Err(CoreError::InvalidPath(format!(
+            "Target is not a supported document file: {decoded_rel}"
+        )));
     }
 
     let canonical_base = fs::canonicalize(base_file)
@@ -467,22 +527,22 @@ pub fn inspect_relative_markdown(
         .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(&canonical_base)))?;
 
     let candidate = base_dir.join(rel_path);
+    if is_unc_path(&candidate) {
+        return Err(CoreError::OutOfScope(decoded_rel));
+    }
     if !candidate.exists() {
-        return Err(CoreError::NotFound(normalize_display_path(&candidate)));
+        return Err(CoreError::NotFound(decoded_rel));
     }
 
     let resolved = fs::canonicalize(&candidate)
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(CoreError::Io)?;
-
-    if !resolved.is_file() {
-        return Err(CoreError::InvalidPath(normalize_display_path(&resolved)));
+    if is_unc_path(&resolved) {
+        return Err(CoreError::OutOfScope(decoded_rel));
     }
-    if !is_supported_document_file(&resolved) {
-        return Err(CoreError::InvalidPath(format!(
-            "Target is not a supported document file: {}",
-            normalize_display_path(&resolved)
-        )));
+
+    if !resolved.is_file() || !is_supported_document_file(&resolved) {
+        return Err(CoreError::InvalidPath(decoded_rel));
     }
     if scope.allows_markdown(&resolved) {
         return Ok(RelativeMarkdownResolution::InScope {
@@ -512,13 +572,26 @@ pub fn inspect_relative_markdown(
 
 /// Inspect a Markdown image URL and rewrite valid in-scope relative images to `mdasset`.
 pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path) -> ImageRewrite {
+    if contains_control_or_url_ws(raw_url) {
+        return ImageRewrite::Blocked;
+    }
     let trimmed = raw_url.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('#')
-        || trimmed.starts_with("//")
-        || has_url_scheme(trimmed)
+        || is_protocol_relative_or_backslash_url(trimmed)
+        || is_windows_drive_path(trimmed)
     {
-        return ImageRewrite::Keep;
+        return ImageRewrite::Blocked;
+    }
+
+    if has_url_scheme(trimmed) {
+        if let Ok(parsed) = ammonia::Url::parse(trimmed) {
+            let allowed_scheme = matches!(parsed.scheme(), "http" | "https" | "mdasset");
+            if allowed_scheme && !is_disallowed_markdown_image_protocol(trimmed) {
+                return ImageRewrite::Keep;
+            }
+        }
+        return ImageRewrite::Blocked;
     }
 
     let path_without_hash = trimmed.split('#').next().unwrap_or(trimmed);
@@ -531,7 +604,11 @@ pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path)
         return ImageRewrite::Blocked;
     };
 
-    if decoded.is_empty() || decoded.starts_with('/') || decoded.starts_with('\\') {
+    if decoded.is_empty()
+        || decoded.starts_with('/')
+        || decoded.starts_with('\\')
+        || is_windows_drive_path(&decoded)
+    {
         return ImageRewrite::Blocked;
     }
 
@@ -776,7 +853,87 @@ pub(crate) fn hex_decode_utf8(hex: &str) -> Result<String, CoreError> {
     String::from_utf8(out).map_err(|_| CoreError::InvalidPath("Invalid UTF-8 path".to_string()))
 }
 
+pub(crate) fn is_windows_drive_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+pub(crate) fn contains_control_or_url_ws(value: &str) -> bool {
+    value.bytes().any(|b| b <= 0x1F || b == 0x7F)
+}
+
+pub(crate) fn is_protocol_relative_or_backslash_url(value: &str) -> bool {
+    value.starts_with("//")
+        || value.starts_with(r"\\")
+        || value.starts_with(r"/\")
+        || value.starts_with(r"\/")
+}
+
+fn preprocess_whatwg_url(value: &str) -> String {
+    let trimmed = value.trim_matches(|ch: char| ch as u32 <= 0x20);
+    if !trimmed.contains(['\t', '\r', '\n']) {
+        return trimmed.to_string();
+    }
+    trimmed
+        .chars()
+        .filter(|&ch| !matches!(ch, '\t' | '\r' | '\n'))
+        .collect()
+}
+
+fn is_internal_protocol_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("mdasset.localhost")
+        || host.eq_ignore_ascii_case("bookasset.localhost")
+        || host.eq_ignore_ascii_case("pdfdoc.localhost")
+}
+
+fn has_localhost_host_prefix(lower: &str, host: &str) -> bool {
+    if !is_protocol_relative_or_backslash_url(lower) {
+        return false;
+    }
+    let Some(rest) = lower[2..].strip_prefix(host) else {
+        return false;
+    };
+    rest.is_empty()
+        || matches!(
+            rest.as_bytes().first(),
+            Some(b'/' | b'\\' | b'?' | b'#' | b':')
+        )
+}
+
+pub(crate) fn is_internal_protocol_url(value: &str) -> bool {
+    let cleaned = preprocess_whatwg_url(value);
+    if let Ok(parsed) = ammonia::Url::parse(&cleaned) {
+        return matches!(parsed.scheme(), "mdasset" | "bookasset" | "pdfdoc")
+            || parsed.host_str().is_some_and(is_internal_protocol_host);
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    lower.starts_with("mdasset:")
+        || lower.starts_with("bookasset:")
+        || lower.starts_with("pdfdoc:")
+        || has_localhost_host_prefix(&lower, "mdasset.localhost")
+        || has_localhost_host_prefix(&lower, "bookasset.localhost")
+        || has_localhost_host_prefix(&lower, "pdfdoc.localhost")
+}
+
+pub(crate) fn is_disallowed_markdown_image_protocol(raw: &str) -> bool {
+    if contains_control_or_url_ws(raw) {
+        return true;
+    }
+    let cleaned = raw.trim();
+    if let Ok(parsed) = ammonia::Url::parse(cleaned) {
+        return matches!(parsed.scheme(), "bookasset" | "pdfdoc")
+            || parsed.host_str().is_some_and(|host| {
+                host.eq_ignore_ascii_case("bookasset.localhost")
+                    || host.eq_ignore_ascii_case("pdfdoc.localhost")
+            });
+    }
+    has_url_scheme(cleaned)
+}
+
 pub(crate) fn has_url_scheme(value: &str) -> bool {
+    if is_windows_drive_path(value) {
+        return false;
+    }
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -860,8 +1017,8 @@ pub(crate) fn path_compare_key(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     #[cfg(windows)]
     {
-        if let Some(stripped) = normalized.strip_prefix("//?/UNC/") {
-            normalized = format!("//{stripped}");
+        if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//?/unc/") {
+            normalized = format!("//{}", &normalized[8..]);
         } else if let Some(stripped) = normalized.strip_prefix("//?/") {
             normalized = stripped.to_string();
         }
@@ -911,8 +1068,14 @@ fn scan_directory_with_limits(
         is_dir: bool,
     }
 
+    let read_dir = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) if depth == 0 => return Err(CoreError::Io(err)),
+        Err(_) => return Ok((Vec::new(), 0)),
+    };
+
     let mut candidates = Vec::new();
-    for entry_res in fs::read_dir(dir)? {
+    for entry_res in read_dir {
         if *remaining_entries == 0 {
             *truncated = true;
             break;
@@ -960,12 +1123,11 @@ fn scan_directory_with_limits(
     let mut total_files = 0usize;
 
     for candidate in candidates {
-        if *remaining_files == 0 || *remaining_entries == 0 {
-            *truncated = true;
-            break;
-        }
-
         if candidate.is_dir {
+            if *remaining_files == 0 || *remaining_entries == 0 {
+                *truncated = true;
+                continue;
+            }
             let (children, child_files) = scan_directory_with_limits(
                 &candidate.path,
                 depth + 1,
@@ -985,6 +1147,10 @@ fn scan_directory_with_limits(
                 });
             }
         } else {
+            if *remaining_files == 0 {
+                *truncated = true;
+                break;
+            }
             *remaining_files -= 1;
             total_files += 1;
             nodes.push(WorkspaceNode {
@@ -1006,7 +1172,10 @@ fn has_unscanned_content(
     remaining_entries: &mut usize,
     truncated: &mut bool,
 ) -> Result<bool, CoreError> {
-    for entry_res in fs::read_dir(dir)? {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Ok(false);
+    };
+    for entry_res in read_dir {
         if *remaining_entries == 0 {
             *truncated = true;
             return Ok(true);
@@ -1244,7 +1413,9 @@ mod tests {
         let doc =
             read_document_in_scope(&doc_path, &scope, &MarkdownDialect::default()).expect("parse");
 
-        assert!(doc.html.contains("mdasset.localhost/assets/diagram%201.png"));
+        assert!(doc
+            .html
+            .contains(&asset_url_for_relative_posix("assets/diagram 1.png")));
         assert!(!doc.html.contains("leak.png"));
         assert!(!doc.html.contains("data.txt"));
         assert!(doc.html.contains("https://example.com/a.png"));
@@ -1260,6 +1431,23 @@ mod tests {
         let non_image_err =
             read_scoped_asset(&root, "assets/data.txt").expect_err("non-image rejected");
         assert!(matches!(non_image_err, CoreError::OutOfScope(_)));
+
+        assert_eq!(
+            rewrite_relative_image(&doc_path, r"C:\secret\leak.png", &root),
+            ImageRewrite::Blocked
+        );
+        assert_eq!(
+            rewrite_relative_image(&doc_path, "//evil.example/pixel.png", &root),
+            ImageRewrite::Blocked
+        );
+        assert_eq!(
+            rewrite_relative_image(&doc_path, "ftp://example.com/a.png", &root),
+            ImageRewrite::Blocked
+        );
+        assert_eq!(
+            rewrite_relative_image(&doc_path, "bookasset://localhost/deadbeef/a.png", &root),
+            ImageRewrite::Blocked
+        );
     }
 
     #[test]
@@ -1339,5 +1527,96 @@ mod tests {
         assert_eq!(doc.encoding.as_deref(), Some("GB18030"));
         assert!(doc.html.contains("清晨读一本旧书。"));
         assert_eq!(doc.toc.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unc_and_device_paths_before_touching_filesystem() {
+        assert!(is_unc_path(Path::new(r"\\server\share\doc.md")));
+        assert!(is_unc_path(Path::new("//server/share/doc.md")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\server\share\doc.md")));
+        assert!(is_unc_path(Path::new(r"\\?\unc\server\share\doc.md")));
+        assert!(is_unc_path(Path::new(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\share\doc.md")));
+        assert!(is_unc_path(Path::new(r"\\?\pipe\test")));
+        assert!(is_unc_path(Path::new(r"\\.\pipe\test")));
+        assert!(!is_unc_path(Path::new(r"C:\docs\a.md")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\docs\a.md")));
+
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_display_path(Path::new(r"\\?\unc\server\share\doc.md")),
+            r"\\server\share\doc.md"
+        );
+
+        let err = open_target(Path::new(r"\\127.0.0.1\share\doc.md"))
+            .expect_err("UNC target must be rejected before probing");
+        assert!(matches!(err, CoreError::OutOfScope(_)));
+        let globalroot_err = open_target(Path::new(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\share\doc.md"))
+            .expect_err("verbatim GLOBALROOT target must be rejected before probing");
+        assert!(matches!(globalroot_err, CoreError::OutOfScope(_)));
+    }
+
+    #[test]
+    fn inspect_relative_markdown_blocks_non_document_existence_oracle() {
+        let temp = TempDir::new().expect("tempdir");
+        let docs = temp.path().join("docs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let guide = docs.join("guide.md");
+        let secret_bin = outside.join("secret.bin");
+        fs::write(&guide, "# Guide").unwrap();
+        fs::write(&secret_bin, b"secret").unwrap();
+
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&docs),
+        };
+
+        let existing_err = inspect_relative_markdown(&guide, "../outside/secret.bin", &scope)
+            .expect_err("existing non-document outside scope must be rejected");
+        let missing_err = inspect_relative_markdown(&guide, "../outside/missing.bin", &scope)
+            .expect_err("missing non-document outside scope must be rejected");
+
+        assert!(matches!(existing_err, CoreError::InvalidPath(_)));
+        assert!(matches!(missing_err, CoreError::InvalidPath(_)));
+        assert!(!existing_err.to_string().contains("outside/secret.bin") || existing_err.to_string().contains("../outside/secret.bin"));
+        assert!(!existing_err
+            .to_string()
+            .contains(&normalize_display_path(&secret_bin)));
+    }
+
+    #[test]
+    fn does_not_drop_files_or_falsely_truncate_when_exact_entry_limit_is_reached() {
+        let temp = TempDir::new().expect("tempdir");
+        let exact_dir = temp.path().join("exact");
+        fs::create_dir_all(&exact_dir).unwrap();
+        for i in 1..=4 {
+            fs::write(exact_dir.join(format!("doc-{i}.md")), format!("# Doc {i}")).unwrap();
+        }
+
+        let exact = open_target_with_limits(
+            &exact_dir,
+            ScanLimits {
+                max_depth: 12,
+                max_files: 5000,
+                max_entries: 4,
+            },
+        )
+        .expect("exact entry boundary scan");
+        assert_eq!(exact.file_count, 4);
+        assert!(!exact.truncated);
+
+        fs::write(exact_dir.join("doc-5.md"), "# Doc 5").unwrap();
+        let over = open_target_with_limits(
+            &exact_dir,
+            ScanLimits {
+                max_depth: 12,
+                max_files: 5000,
+                max_entries: 4,
+            },
+        )
+        .expect("over entry limit scan");
+        assert_eq!(over.file_count, 4);
+        assert!(over.truncated);
     }
 }

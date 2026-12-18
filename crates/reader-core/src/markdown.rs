@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ammonia::{Builder, UrlRelative};
@@ -9,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy};
 use crate::error::CoreError;
 use crate::format::DocumentFormat;
-use crate::workspace::{normalize_display_path, rewrite_relative_image, ImageRewrite};
+use crate::workspace::{
+    contains_control_or_url_ws, has_url_scheme, is_disallowed_markdown_image_protocol,
+    is_internal_protocol_url, is_protocol_relative_or_backslash_url, normalize_display_path,
+    rewrite_relative_image, ImageRewrite,
+};
 
 /// Single heading item extracted directly from the `comrak` AST or chapter detector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,10 +244,47 @@ fn sanitize_markdown_html(
         .add_tag_attributes("input", ["checked"])
         .set_tag_attribute_value("input", "type", "checkbox")
         .set_tag_attribute_value("input", "disabled", "")
-        .add_url_schemes(["http", "https", "mailto", "mdasset"])
+        .url_schemes(HashSet::from(["http", "https", "mailto", "mdasset"]))
         .url_relative(UrlRelative::PassThrough)
         .link_rel(None)
         .attribute_filter(move |element, attribute, value| -> Option<Cow<'_, str>> {
+            if attribute == "id" {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || matches!(
+                        trimmed,
+                        "app" | "close-dialog-title" | "close-dialog-desc"
+                    )
+                    || trimmed.starts_with("reed-mmd-")
+                    || trimmed.starts_with("dreed-mmd-")
+                {
+                    return None;
+                }
+                return Some(Cow::Borrowed(trimmed));
+            }
+
+            if element == "a" && attribute == "href" {
+                if contains_control_or_url_ws(value) {
+                    return None;
+                }
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || is_protocol_relative_or_backslash_url(trimmed)
+                    || is_internal_protocol_url(trimmed)
+                {
+                    return None;
+                }
+                if has_url_scheme(trimmed) {
+                    let Ok(parsed) = ammonia::Url::parse(trimmed) else {
+                        return None;
+                    };
+                    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
+                        return None;
+                    }
+                }
+                return Some(Cow::Borrowed(trimmed));
+            }
+
             if element == "code" && attribute == "class" {
                 let filtered: Vec<&str> = value
                     .split_whitespace()
@@ -263,8 +305,11 @@ fn sanitize_markdown_html(
             }
 
             if element == "img" && attribute == "src" {
+                if contains_control_or_url_ws(value) {
+                    return None;
+                }
                 let trimmed = value.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || is_protocol_relative_or_backslash_url(trimmed) {
                     return None;
                 }
                 if let (Some(doc_p), Some(root_p)) =
@@ -276,13 +321,12 @@ fn sanitize_markdown_html(
                         ImageRewrite::Blocked => None,
                     };
                 }
-                let lower = trimmed.to_ascii_lowercase();
-                if lower.starts_with("http://")
-                    || lower.starts_with("https://")
-                    || lower.starts_with("mdasset://")
-                    || lower.starts_with("http://mdasset.localhost/")
-                {
-                    return Some(Cow::Borrowed(trimmed));
+                if let Ok(parsed) = ammonia::Url::parse(trimmed) {
+                    if matches!(parsed.scheme(), "http" | "https" | "mdasset")
+                        && !is_disallowed_markdown_image_protocol(trimmed)
+                    {
+                        return Some(Cow::Borrowed(trimmed));
+                    }
                 }
                 return None;
             }
@@ -496,5 +540,80 @@ mod tests {
         assert!(!doc.html.contains("javascript:"));
         assert!(!doc.html.contains("type=\"password\""));
         assert!(doc.html.contains("disabled=\"\""));
+    }
+
+    #[test]
+    fn sanitized_raw_html_blocks_disallowed_schemes_drive_paths_and_reserved_ids() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("docs");
+        fs::create_dir_all(&workspace).unwrap();
+        let doc_path = workspace.join("note.md");
+
+        let md = "<div id=\"app\">x</div>\n\
+                  <span id=\"reed-mmd-1\">y</span>\n\
+                  <a href=\"ftp://files.example/a\">ftp</a>\n\
+                  <a href=\"ssh://host\">ssh</a>\n\
+                  <a href=\"tel:+123456\">tel</a>\n\
+                  <a href=\"magnet:?xt=urn:btih:123\">magnet</a>\n\
+                  <a href=\"http://mdasset.localhost/pic.png\">internal</a>\n\
+                  <img src=\"//evil.example/pixel.png\" />\n\
+                  <img src=\"C:\\secret\\pic.png\" />\n\
+                  <a href=\"https://example.com\">safe</a>\n";
+
+        let dialect = MarkdownDialect {
+            raw_html: RawHtmlPolicy::Sanitized,
+            ..MarkdownDialect::default()
+        };
+        let doc = parse_markdown_with_scope(md, Some(&doc_path), Some(&workspace), &dialect)
+            .expect("parse sanitized html");
+
+        assert!(!doc.html.contains("id=\"app\""));
+        assert!(!doc.html.contains("id=\"reed-mmd-1\""));
+        assert!(!doc.html.contains("ftp://"));
+        assert!(!doc.html.contains("ssh://"));
+        assert!(!doc.html.contains("tel:"));
+        assert!(!doc.html.contains("magnet:"));
+        assert!(!doc.html.contains("mdasset.localhost"));
+        assert!(!doc.html.contains("evil.example"));
+        assert!(!doc.html.contains("secret"));
+        assert!(doc.html.contains("href=\"https://example.com\""));
+    }
+
+    #[test]
+    fn blocks_whatwg_url_differential_bypasses_in_links_and_images() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("docs");
+        fs::create_dir_all(&workspace).unwrap();
+        let doc_path = workspace.join("note.md");
+
+        let md = "![](http://x@bookasset.localhost/abc/cover.png)\n\
+                  ![](http:///pdfdoc.localhost/abc)\n\
+                  ![](http://bookasset.localhost\\abc/cover.png)\n\
+                  <img src=\"http://book&#9;asset.localhost/abc/cover.png\" />\n\
+                  <a href=\"&#1;mdasset://localhost/pic.png\">ctrl</a>\n\
+                  <a href=\"md&#9;asset://localhost/pic.png\">tab</a>\n\
+                  <a href=\"http://x@mdasset.localhost/pic.png\">userinfo</a>\n\
+                  <a href=\"http:///pdfdoc.localhost/a\">slash</a>\n\
+                  <a href=\"/\\evil.example\">backslash1</a>\n\
+                  <a href=\"\\\\evil.example\">backslash2</a>\n\
+                  <a href=\"&#1;//evil.example\">ctrl-rel</a>\n";
+
+        let dialect = MarkdownDialect {
+            raw_html: RawHtmlPolicy::Sanitized,
+            ..MarkdownDialect::default()
+        };
+        let doc = parse_markdown_with_scope(md, Some(&doc_path), Some(&workspace), &dialect)
+            .expect("parse bypass payloads");
+
+        assert!(!doc.html.contains("bookasset"));
+        assert!(!doc.html.contains("pdfdoc"));
+        assert!(!doc.html.contains("mdasset"));
+        assert!(!doc.html.contains("evil.example"));
     }
 }

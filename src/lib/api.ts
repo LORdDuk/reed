@@ -1,5 +1,4 @@
 import { invoke } from '@tauri-apps/api/core';
-import { open } from '@tauri-apps/plugin-dialog';
 
 import type {
   BootstrapPayload,
@@ -14,55 +13,25 @@ import type {
   ThemeMode,
 } from './types';
 
-export async function pickMarkdownFile(): Promise<string | null> {
-  const selected = await open({
-    multiple: false,
-    directory: false,
-    filters: [
-      {
-        name: '支持的文档 (Markdown / TXT / EPUB / PDF)',
-        extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt', 'epub', 'pdf'],
-      },
-      {
-        name: 'Markdown',
-        extensions: ['md', 'markdown', 'mdown', 'mkd'],
-      },
-      {
-        name: 'PDF 文档',
-        extensions: ['pdf'],
-      },
-      {
-        name: 'EPUB 电子书',
-        extensions: ['epub'],
-      },
-      {
-        name: '纯文本 (TXT)',
-        extensions: ['txt'],
-      },
-    ],
-  });
-  return typeof selected === 'string' ? selected : null;
+export function pickWorkspaceFile(): Promise<number | null> {
+  return invoke<number | null>('pick_workspace_file');
 }
 
-export async function pickMarkdownFolder(): Promise<string | null> {
-  const selected = await open({
-    multiple: false,
-    directory: true,
-  });
-  return typeof selected === 'string' ? selected : null;
+export function pickWorkspaceFolder(): Promise<number | null> {
+  return invoke<number | null>('pick_workspace_folder');
 }
 
 export function bootstrapSession(): Promise<BootstrapPayload> {
   return invoke<BootstrapPayload>('bootstrap_session');
 }
 
-export function openWorkspaceTarget(
-  path: string,
+export function openAuthorizedTarget(
+  token: number,
   sessionEpoch?: number,
   requestSeq?: number,
 ): Promise<OpenTargetResponse> {
-  return invoke<OpenTargetResponse>('open_workspace_target', {
-    path,
+  return invoke<OpenTargetResponse>('open_authorized_target', {
+    token,
     sessionEpoch,
     requestSeq,
   });
@@ -123,8 +92,8 @@ export function confirmRelativeMarkdown(
   openFolder: boolean,
   sessionEpoch?: number,
   requestSeq?: number,
-): Promise<ConfirmRelativeResponse> {
-  return invoke<ConfirmRelativeResponse>('confirm_relative_markdown', {
+): Promise<ConfirmRelativeResponse | null> {
+  return invoke<ConfirmRelativeResponse | null>('confirm_relative_markdown', {
     token,
     openFolder,
     sessionEpoch,
@@ -144,8 +113,12 @@ export function openRecentFile(
   });
 }
 
-export function saveReadingPosition(path: string, position: ReadingPosition): Promise<void> {
-  return invoke<void>('save_reading_position', { path, position });
+export function saveReadingPosition(
+  path: string,
+  position: ReadingPosition,
+  flush = false,
+): Promise<void> {
+  return invoke<void>('save_reading_position', { path, position, flush });
 }
 
 export function setTheme(theme: ThemeMode): Promise<ThemeMode> {
@@ -164,8 +137,12 @@ export function hideToTray(): Promise<void> {
   return invoke<void>('hide_to_tray');
 }
 
-export function finalizeExit(): Promise<void> {
-  return invoke<void>('finalize_exit');
+export function ackCloseEvent(): Promise<void> {
+  return invoke<void>('ack_close_event');
+}
+
+export function finalizeExit(generation?: number | null): Promise<boolean> {
+  return invoke<boolean>('finalize_exit', { generation: generation ?? null });
 }
 
 export function cancelGracefulExit(): Promise<void> {

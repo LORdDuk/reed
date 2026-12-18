@@ -38,9 +38,9 @@ pub use state::{
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, contains_file, image_mime_for_path,
-    inspect_relative_markdown, normalize_display_path, open_target, open_target_with_limit,
-    open_target_with_limits, path_is_within, paths_equal, percent_decode_str,
-    percent_encode_path_segments, read_document, read_document_in_scope,
+    inspect_relative_markdown, is_unc_path, normalize_display_path, open_target,
+    open_target_with_limit, open_target_with_limits, path_is_within, paths_equal,
+    percent_decode_str, percent_encode_path_segments, read_document, read_document_in_scope,
     read_document_in_scope_at_section, read_document_in_scope_with_limit, read_scoped_asset,
     read_scoped_asset_with_limit, resolve_relative_markdown, rewrite_relative_image, ImageRewrite,
     RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode,

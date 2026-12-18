@@ -34,6 +34,10 @@ export async function runRenderPipeline(
 ): Promise<void> {
   for (const enhancer of enhancers) {
     if (ctx.isCancelled()) return;
-    await enhancer.enhance(container, doc, ctx);
+    try {
+      await enhancer.enhance(container, doc, ctx);
+    } catch (err) {
+      console.error(`[reed] render enhancer "${enhancer.id}" failed:`, err);
+    }
   }
 }

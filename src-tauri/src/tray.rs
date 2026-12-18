@@ -6,7 +6,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow};
 
-use crate::state::AppState;
+use crate::state::{AppState, BeginExitOutcome};
 
 pub const TRAY_ID: &str = "main-tray";
 
@@ -111,11 +111,7 @@ pub fn refresh_tray_icon(app: &AppHandle) {
 }
 
 fn cancel_timed_out_exit(state: &AppState, generation: u64) -> bool {
-    if !state.is_exit_generation_active(generation) {
-        return false;
-    }
-    state.cancel_exit();
-    true
+    state.cancel_exit_if_generation(generation)
 }
 
 pub fn begin_graceful_exit(app: &AppHandle) {
@@ -124,12 +120,17 @@ pub fn begin_graceful_exit(app: &AppHandle) {
         return;
     };
 
-    let Some(exit_gen) = state.try_begin_exit() else {
-        return;
+    let exit_gen = match state.begin_exit_attempt() {
+        BeginExitOutcome::Started(exit_gen) => exit_gen,
+        BeginExitOutcome::ForceExitNow => {
+            app.exit(0);
+            return;
+        }
+        BeginExitOutcome::AlreadyInProgress => return,
     };
 
     if let Some(window) = app.get_webview_window("main") {
-        if window.emit("reed://request-exit-flush", ()).is_err() {
+        if window.emit("reed://request-exit-flush", exit_gen).is_err() {
             state.mark_allow_exit();
             app.exit(0);
             return;
@@ -137,8 +138,10 @@ pub fn begin_graceful_exit(app: &AppHandle) {
 
         let app_handle = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            let state = app_handle.state::<AppState>();
+            std::thread::sleep(Duration::from_millis(2500));
+            let Some(state) = app_handle.try_state::<AppState>() else {
+                return;
+            };
             if cancel_timed_out_exit(&state, exit_gen) {
                 // Prefer leaving the reader available over dropping a slow or
                 // unacknowledged position flush.

@@ -86,6 +86,7 @@ export interface ReadingPosition {
   scrollRatio: number;
   activeHeadingId: string | null;
   sectionIndex?: number | null;
+  pageOffsetRatio?: number | null;
   updatedAt: number;
 }
 

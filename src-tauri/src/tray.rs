@@ -116,9 +116,9 @@ pub fn begin_graceful_exit(app: &AppHandle) {
         return;
     };
 
-    if !state.try_begin_exit() {
+    let Some(exit_gen) = state.try_begin_exit() else {
         return;
-    }
+    };
 
     if let Some(window) = app.get_webview_window("main") {
         if window.emit("reed://request-exit-flush", ()).is_err() {
@@ -131,7 +131,7 @@ pub fn begin_graceful_exit(app: &AppHandle) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             let state = app_handle.state::<AppState>();
-            if !state.should_allow_exit() {
+            if state.is_exit_generation_active(exit_gen) {
                 state.mark_allow_exit();
                 app_handle.exit(0);
             }

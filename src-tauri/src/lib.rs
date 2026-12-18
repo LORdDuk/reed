@@ -84,8 +84,7 @@ pub fn run() {
                         }
                         CloseIntent::HideToTray => {
                             api.prevent_close();
-                            let _ = window.emit("reed://flush-position", ());
-                            let _ = window.hide();
+                            let _ = window.emit("reed://request-hide-to-tray", ());
                         }
                         CloseIntent::RequestFlushAndExit => {
                             api.prevent_close();
@@ -111,6 +110,7 @@ pub fn run() {
             commands::set_close_behavior,
             commands::hide_to_tray,
             commands::finalize_exit,
+            commands::cancel_graceful_exit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running reed");

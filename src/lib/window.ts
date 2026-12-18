@@ -80,3 +80,7 @@ export function subscribeFlushPosition(callback: () => void): Promise<() => void
 export function subscribeExitFlush(callback: () => void): Promise<() => void> {
   return subscribeEvent('reed://request-exit-flush', callback);
 }
+
+export function subscribeHideToTray(callback: () => void): Promise<() => void> {
+  return subscribeEvent('reed://request-hide-to-tray', callback);
+}

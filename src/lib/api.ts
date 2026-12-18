@@ -166,3 +166,7 @@ export function hideToTray(): Promise<void> {
 export function finalizeExit(): Promise<void> {
   return invoke<void>('finalize_exit');
 }
+
+export function cancelGracefulExit(): Promise<void> {
+  return invoke<void>('cancel_graceful_exit');
+}

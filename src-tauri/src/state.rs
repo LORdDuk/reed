@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use reader_core::{CloseBehavior, MarkdownDialect, StateStore, WorkspaceScope, WorkspaceSnapshot};
@@ -61,6 +61,7 @@ pub struct AppState {
     pub tray_available: AtomicBool,
     pub allow_exit: AtomicBool,
     pub exit_in_progress: AtomicBool,
+    pub exit_generation: AtomicU64,
 }
 
 impl AppState {
@@ -77,6 +78,7 @@ impl AppState {
             tray_available: AtomicBool::new(false),
             allow_exit: AtomicBool::new(false),
             exit_in_progress: AtomicBool::new(false),
+            exit_generation: AtomicU64::new(0),
         }
     }
 
@@ -96,8 +98,23 @@ impl AppState {
         self.allow_exit.load(Ordering::SeqCst)
     }
 
-    pub fn try_begin_exit(&self) -> bool {
-        !self.exit_in_progress.swap(true, Ordering::SeqCst)
+    pub fn try_begin_exit(&self) -> Option<u64> {
+        if !self.exit_in_progress.swap(true, Ordering::SeqCst) {
+            Some(self.exit_generation.fetch_add(1, Ordering::SeqCst) + 1)
+        } else {
+            None
+        }
+    }
+
+    pub fn cancel_exit(&self) {
+        self.exit_generation.fetch_add(1, Ordering::SeqCst);
+        self.exit_in_progress.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_exit_generation_active(&self, generation: u64) -> bool {
+        self.exit_in_progress.load(Ordering::SeqCst)
+            && !self.should_allow_exit()
+            && self.exit_generation.load(Ordering::SeqCst) == generation
     }
 
     pub fn get_close_behavior(&self) -> CloseBehavior {

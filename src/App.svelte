@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     bootstrapSession,
+    cancelGracefulExit,
     confirmRelativeMarkdown,
     finalizeExit,
     hideToTray,
@@ -30,6 +31,7 @@
     subscribeCloseRequested,
     subscribeExitFlush,
     subscribeFlushPosition,
+    subscribeHideToTray,
     subscribeWindowResized,
     toggleMaximizeWindow,
   } from './lib/window';
@@ -226,6 +228,7 @@
     let unlistenCloseRequested: (() => void) | null = null;
     let unlistenFlushPosition: (() => void) | null = null;
     let unlistenExitFlush: (() => void) | null = null;
+    let unlistenHideToTray: (() => void) | null = null;
 
     const refreshMaximized = async () => {
       const next = await getWindowMaximized();
@@ -273,10 +276,21 @@
 
     void subscribeExitFlush(() => {
       if (!active) return;
-      void performExit(false, { fromTray: true });
+      void performExit(false, { cancelNativeExitOnFail: true });
     }).then((unlisten) => {
       if (active) {
         unlistenExitFlush = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    void subscribeHideToTray(() => {
+      if (!active) return;
+      void performHideToTray(false);
+    }).then((unlisten) => {
+      if (active) {
+        unlistenHideToTray = unlisten;
       } else {
         unlisten();
       }
@@ -316,6 +330,7 @@
       unlistenCloseRequested?.();
       unlistenFlushPosition?.();
       unlistenExitFlush?.();
+      unlistenHideToTray?.();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
@@ -571,6 +586,7 @@
       const flushErr = await flushCurrentPosition();
       if (flushErr) {
         closeSaveError = flushErr;
+        closeDialogOpen = true;
         errorMessage = `保存阅读进度失败，已取消隐藏至托盘：${flushErr}`;
         return;
       }
@@ -591,7 +607,7 @@
 
   async function performExit(
     remember: boolean,
-    options?: { force?: boolean; fromTray?: boolean },
+    options?: { force?: boolean; cancelNativeExitOnFail?: boolean },
   ) {
     if (closePending) return;
     closePending = true;
@@ -599,13 +615,12 @@
       if (!options?.force) {
         const flushErr = await flushCurrentPosition();
         if (flushErr) {
-          if (options?.fromTray) {
-            console.error('Failed to flush reading position during tray exit:', flushErr);
-          } else {
-            closeSaveError = flushErr;
-            closeDialogOpen = true;
-            return;
+          if (options?.cancelNativeExitOnFail) {
+            await cancelGracefulExit().catch(() => {});
           }
+          closeSaveError = flushErr;
+          closeDialogOpen = true;
+          return;
         }
       }
       closeSaveError = null;

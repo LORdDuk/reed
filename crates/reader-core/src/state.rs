@@ -103,6 +103,8 @@ pub struct ReadingPosition {
     pub active_heading_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_offset_ratio: Option<f64>,
     pub updated_at: u64,
 }
 
@@ -193,6 +195,10 @@ impl PersistedState {
     pub fn save_position(&mut self, path: &str, mut position: ReadingPosition) {
         position.scroll_top = position.scroll_top.max(0.0);
         position.scroll_ratio = position.scroll_ratio.clamp(0.0, 1.0);
+        position.page_offset_ratio = position
+            .page_offset_ratio
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
         if position.updated_at == 0 {
             position.updated_at = unix_timestamp_secs();
         }
@@ -259,6 +265,10 @@ impl PersistedState {
         for (raw_key, mut pos) in self.positions.drain() {
             pos.scroll_top = pos.scroll_top.max(0.0);
             pos.scroll_ratio = pos.scroll_ratio.clamp(0.0, 1.0);
+            pos.page_offset_ratio = pos
+                .page_offset_ratio
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0));
             let normalized_key = path_compare_key(&normalize_persisted_path(&raw_key));
             match merged_positions.get_mut(&normalized_key) {
                 Some(existing) if pos.updated_at > existing.updated_at => {
@@ -426,6 +436,7 @@ mod tests {
                         scroll_ratio: 1.4,
                         active_heading_id: Some("intro".to_string()),
                         section_index: Some(2),
+                        page_offset_ratio: None,
                         updated_at: 100,
                     },
                 );
@@ -566,6 +577,7 @@ mod tests {
                         scroll_ratio: 0.25,
                         active_heading_id: Some("old".to_string()),
                         section_index: None,
+                        page_offset_ratio: None,
                         updated_at: 100,
                     },
                 ),
@@ -576,6 +588,7 @@ mod tests {
                         scroll_ratio: 0.8,
                         active_heading_id: Some("latest".to_string()),
                         section_index: None,
+                        page_offset_ratio: None,
                         updated_at: 300,
                     },
                 ),

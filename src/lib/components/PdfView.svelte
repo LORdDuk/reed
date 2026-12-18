@@ -35,12 +35,13 @@
     widthPt: number;
     heightPt: number;
     rotation: number;
+    measured: boolean;
   }
 
   interface PdfOutlineTarget {
     id: string;
     pageNum: number;
-    topFraction: number | null;
+    topPt: number | null;
   }
 
   let {
@@ -129,7 +130,12 @@
   let observer: IntersectionObserver | null = null;
 
   function pageDisplaySize(pageNum: number): { width: number; height: number; scale: number } {
-    const meta = pageMetas[pageNum - 1] ?? { widthPt: 595, heightPt: 842, rotation: 0 };
+    const meta = pageMetas[pageNum - 1] ?? {
+      widthPt: 595,
+      heightPt: 842,
+      rotation: 0,
+      measured: false,
+    };
     const effectiveRot = (meta.rotation + userRotation) % 360;
     const baseW = effectiveRot === 90 || effectiveRot === 270 ? meta.heightPt : meta.widthPt;
     const baseH = effectiveRot === 90 || effectiveRot === 270 ? meta.widthPt : meta.heightPt;
@@ -143,6 +149,72 @@
       height: Math.round(baseH * scale),
       scale,
     };
+  }
+
+  function slotTopInScroll(slot: HTMLDivElement): number {
+    if (!viewportEl) return slot.offsetTop;
+    return (
+      slot.getBoundingClientRect().top -
+      viewportEl.getBoundingClientRect().top +
+      viewportEl.scrollTop
+    );
+  }
+
+  async function applyMeasuredPageMeta(
+    pageNum: number,
+    widthPt: number,
+    heightPt: number,
+    rotation: number,
+  ): Promise<void> {
+    const idx = pageNum - 1;
+    const prevMeta = pageMetas[idx];
+    if (!prevMeta) return;
+
+    const dimsChanged =
+      Math.abs(prevMeta.widthPt - widthPt) > 1 ||
+      Math.abs(prevMeta.heightPt - heightPt) > 1 ||
+      prevMeta.rotation !== rotation;
+
+    if (!dimsChanged && prevMeta.measured) {
+      return;
+    }
+
+    const oldHeight = pageDisplaySize(pageNum).height;
+    const slot = slotEls.get(pageNum);
+    const aboveViewport =
+      Boolean(viewportEl && slot) &&
+      slotTopInScroll(slot!) + oldHeight <= viewportEl!.scrollTop + 2;
+
+    pageMetas[idx] = {
+      widthPt,
+      heightPt,
+      rotation,
+      measured: true,
+    };
+
+    if (dimsChanged && aboveViewport && viewportEl) {
+      const newHeight = pageDisplaySize(pageNum).height;
+      const deltaPx = newHeight - oldHeight;
+      if (deltaPx !== 0) {
+        await tick();
+        if (viewportEl) {
+          suppressScrollUntil = Date.now() + 120;
+          viewportEl.scrollTop = Math.max(0, viewportEl.scrollTop + deltaPx);
+        }
+      }
+    }
+  }
+
+  async function ensurePageMeta(pageNum: number): Promise<void> {
+    if (!pdfDoc || pageNum < 1 || pageNum > totalPages) return;
+    if (pageMetas[pageNum - 1]?.measured) return;
+    try {
+      const page = await pdfDoc.getPage(pageNum);
+      const rawVp = page.getViewport({ scale: 1, rotation: 0 });
+      await applyMeasuredPageMeta(pageNum, rawVp.width, rawVp.height, page.rotate);
+    } catch {
+      // Ignore measurement errors on aborted loads
+    }
   }
 
   const displayZoomPercent = $derived.by(() => {
@@ -333,19 +405,8 @@
       if (epoch !== renderEpoch || !pdfDoc) return;
 
       const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
-      const prevMeta = pageMetas[pageNum - 1];
-      if (
-        prevMeta &&
-        (Math.abs(prevMeta.widthPt - rawViewport.width) > 1 ||
-          Math.abs(prevMeta.heightPt - rawViewport.height) > 1 ||
-          prevMeta.rotation !== page.rotate)
-      ) {
-        pageMetas[pageNum - 1] = {
-          widthPt: rawViewport.width,
-          heightPt: rawViewport.height,
-          rotation: page.rotate,
-        };
-      }
+      await applyMeasuredPageMeta(pageNum, rawViewport.width, rawViewport.height, page.rotate);
+      if (epoch !== renderEpoch || !pdfDoc) return;
 
       const finalScale = pageDisplaySize(pageNum).scale;
       const effectiveRot = (page.rotate + userRotation) % 360;
@@ -399,11 +460,26 @@
     }
   }
 
+  function outlineTopFraction(target: PdfOutlineTarget): number {
+    if (target.topPt === null || !Number.isFinite(target.topPt)) return 0;
+    const meta = pageMetas[target.pageNum - 1];
+    if (!meta) return 0;
+    const effectiveRot = (meta.rotation + userRotation) % 360;
+    const h = Math.max(1, meta.heightPt);
+    if (effectiveRot === 0) {
+      return Math.min(0.98, Math.max(0, (h - target.topPt) / h));
+    }
+    if (effectiveRot === 180) {
+      return Math.min(0.98, Math.max(0, target.topPt / h));
+    }
+    return 0;
+  }
+
   function resolveOutlineTopPx(target: PdfOutlineTarget): number | null {
     const slot = slotEls.get(target.pageNum);
     if (!slot) return null;
-    const frac = target.topFraction ?? 0;
-    return slot.offsetTop + Math.round(frac * slot.offsetHeight);
+    const frac = outlineTopFraction(target);
+    return slotTopInScroll(slot) + Math.round(frac * slot.offsetHeight);
   }
 
   function resolveActiveOutlineId(scrollTop: number, fallbackPage: number): string {
@@ -420,6 +496,13 @@
       }
     }
     return bestId;
+  }
+
+  function computePageOffsetRatio(pageNum: number, scrollTop: number): number {
+    const slot = slotEls.get(pageNum);
+    if (!slot || slot.offsetHeight <= 0) return 0;
+    const rel = scrollTop - slotTopInScroll(slot);
+    return Math.min(0.99, Math.max(0, rel / slot.offsetHeight));
   }
 
   async function extractOutlineItems(documentProxy: PDFDocumentProxy): Promise<TocItem[]> {
@@ -462,13 +545,11 @@
         if (pageIndex !== null && pageIndex >= 0) {
           const pageNum = pageIndex + 1;
           const id = `pdf-outline-${outlineCounter++}`;
-          const pageHeightPt = pageMetas[pageIndex]?.heightPt ?? 842;
-          const topFraction =
-            topPt !== null && Number.isFinite(topPt)
-              ? Math.min(0.98, Math.max(0, (pageHeightPt - topPt) / Math.max(1, pageHeightPt)))
-              : null;
-
-          const target: PdfOutlineTarget = { id, pageNum, topFraction };
+          const target: PdfOutlineTarget = {
+            id,
+            pageNum,
+            topPt: topPt !== null && Number.isFinite(topPt) ? topPt : null,
+          };
           outlineTargets.set(id, target);
           outlineOrder.push(target);
 
@@ -535,6 +616,7 @@
     clearSaveTimer();
     const savedPage = bestPage;
     const savedTop = viewportEl.scrollTop;
+    const savedPageOffset = computePageOffsetRatio(bestPage, savedTop);
     const savedId = activeId;
     saveTimer = setTimeout(() => {
       saveTimer = null;
@@ -544,6 +626,7 @@
         scrollRatio: ratio,
         activeHeadingId: savedId,
         sectionIndex: savedPage - 1,
+        pageOffsetRatio: savedPageOffset,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }, 300);
@@ -559,18 +642,25 @@
       scrollRatio,
       activeHeadingId: resolveActiveOutlineId(scrollTop, currentPage),
       sectionIndex: currentPage - 1,
+      pageOffsetRatio: computePageOffsetRatio(currentPage, scrollTop),
       updatedAt: Math.floor(Date.now() / 1000),
     };
   }
 
-  export function jumpToPage(pageNumber: number): void {
+  async function jumpToPageAsync(pageNumber: number): Promise<void> {
     if (totalPages === 0 || !viewportEl) return;
     const clamped = Math.min(totalPages, Math.max(1, Math.round(pageNumber)));
+    const epochAtStart = loadEpoch;
+    await ensurePageMeta(clamped);
+    await tick();
+    if (epochAtStart !== loadEpoch || !viewportEl) return;
+
     const slot = slotEls.get(clamped);
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
-    const targetTop = Math.min(maxScroll, Math.max(0, slot?.offsetTop ?? 0));
+    const targetTop = slot ? Math.min(maxScroll, Math.max(0, slotTopInScroll(slot))) : 0;
     const activeId = resolveActiveOutlineId(targetTop, clamped);
 
+    suppressScrollUntil = Date.now() + 260;
     currentPage = clamped;
     pageInput = String(clamped);
     onActiveHeadingChange(activeId);
@@ -590,13 +680,18 @@
         scrollRatio: ratio,
         activeHeadingId: activeId,
         sectionIndex: clamped - 1,
+        pageOffsetRatio: 0,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }
     scheduleVisibleRenders();
   }
 
-  export function jumpToOutline(item: TocItem): void {
+  export function jumpToPage(pageNumber: number): void {
+    void jumpToPageAsync(pageNumber);
+  }
+
+  async function jumpToOutlineAsync(item: TocItem): Promise<void> {
     if (totalPages === 0 || !viewportEl) {
       const fallbackPage = (item.sectionIndex ?? Math.max(0, item.line - 1)) + 1;
       jumpToPage(fallbackPage);
@@ -608,13 +703,19 @@
       totalPages,
       Math.max(1, target?.pageNum ?? (item.sectionIndex ?? Math.max(0, item.line - 1)) + 1),
     );
+    const epochAtStart = loadEpoch;
+    await ensurePageMeta(pageNum);
+    await tick();
+    if (epochAtStart !== loadEpoch || !viewportEl) return;
+
     const slot = slotEls.get(pageNum);
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
     const rawTop =
       target && slot
-        ? (resolveOutlineTopPx(target) ?? slot.offsetTop)
-        : (slot?.offsetTop ?? 0);
+        ? (resolveOutlineTopPx(target) ?? slotTopInScroll(slot))
+        : (slot ? slotTopInScroll(slot) : 0);
     const targetTop = Math.min(maxScroll, Math.max(0, rawTop));
+    const pageOffset = slot ? computePageOffsetRatio(pageNum, targetTop) : 0;
 
     suppressScrollUntil = Date.now() + 260;
     currentPage = pageNum;
@@ -636,10 +737,15 @@
         scrollRatio: ratio,
         activeHeadingId: item.id,
         sectionIndex: pageNum - 1,
+        pageOffsetRatio: pageOffset,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }
     scheduleVisibleRenders();
+  }
+
+  export function jumpToOutline(item: TocItem): void {
+    void jumpToOutlineAsync(item);
   }
 
   function applyZoomScale(nextScale: number) {
@@ -811,9 +917,22 @@
           widthPt: vp1.width,
           heightPt: vp1.height,
           rotation: page1.rotate,
+          measured: false,
         };
-        pageMetas = Array.from({ length: loadedDoc.numPages }, () => ({ ...initialMeta }));
+        pageMetas = Array.from({ length: loadedDoc.numPages }, (_, idx) => ({
+          ...initialMeta,
+          measured: idx === 0,
+        }));
         totalPages = loadedDoc.numPages;
+
+        const targetPage =
+          pos?.sectionIndex != null
+            ? Math.min(loadedDoc.numPages, Math.max(1, pos.sectionIndex + 1))
+            : 1;
+        if (targetPage > 1) {
+          await ensurePageMeta(targetPage);
+          if (myEpoch !== loadEpoch) return;
+        }
 
         const outline = await extractOutlineItems(loadedDoc);
         if (myEpoch !== loadEpoch) return;
@@ -832,7 +951,7 @@
             const target: PdfOutlineTarget = {
               id: item.id,
               pageNum: item.line,
-              topFraction: 0,
+              topPt: null,
             };
             outlineTargets.set(item.id, target);
             return target;
@@ -876,22 +995,22 @@
           observer.observe(el);
         }
 
-        const targetPage =
-          pos?.sectionIndex != null
-            ? Math.min(loadedDoc.numPages, Math.max(1, pos.sectionIndex + 1))
-            : 1;
         suppressScrollUntil = Date.now() + 260;
         currentPage = targetPage;
         pageInput = String(targetPage);
 
         const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
         const targetSlot = slotEls.get(targetPage);
-        if (pos && pos.scrollRatio > 0 && maxScroll > 0) {
+        if (pos && pos.pageOffsetRatio != null && targetSlot) {
+          const targetTop =
+            slotTopInScroll(targetSlot) + Math.round(pos.pageOffsetRatio * targetSlot.offsetHeight);
+          viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, targetTop));
+        } else if (targetPage > 1 && targetSlot) {
+          viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, slotTopInScroll(targetSlot)));
+        } else if (pos && pos.scrollRatio > 0 && maxScroll > 0) {
           viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, pos.scrollRatio * maxScroll));
         } else if (pos && pos.scrollTop > 0 && maxScroll > 0) {
           viewportEl.scrollTop = Math.min(maxScroll, pos.scrollTop);
-        } else if (targetPage > 1 && targetSlot) {
-          targetSlot.scrollIntoView({ behavior: 'auto', block: 'start' });
         } else {
           viewportEl.scrollTop = 0;
         }
@@ -1139,6 +1258,7 @@
   }
 
   .pdf-scroll {
+    position: relative;
     flex: 1;
     overflow: auto;
     padding: 20px 24px 56px;

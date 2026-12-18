@@ -324,6 +324,12 @@ pub fn finalize_exit(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+#[tauri::command]
+pub fn cancel_graceful_exit(app: AppHandle, state: State<'_, AppState>) {
+    state.cancel_exit();
+    crate::tray::show_and_focus_main_window(&app);
+}
+
 fn saved_section_for_path(state: &AppState, path: &Path) -> Option<usize> {
     let canonical = canonical_display_path(path);
     let key = normalize_display_path(&canonical);
@@ -422,6 +428,7 @@ pub(crate) fn read_document_section_with_stamp(
         scroll_ratio: 0.0,
         active_heading_id: initial_heading,
         section_index: document.section.as_ref().map(|s| s.index),
+        page_offset_ratio: None,
         updated_at: 0,
     };
 
@@ -1366,6 +1373,7 @@ mod tests {
                             scroll_ratio: 0.45,
                             active_heading_id: Some("pdf-page-5".to_string()),
                             section_index: Some(4),
+                            page_offset_ratio: Some(0.35),
                             updated_at: 1700000555,
                         },
                     );
@@ -1377,9 +1385,38 @@ mod tests {
         let restored = open_workspace_internal(&pdf_path, None, &reloaded).expect("reopen pdf");
         let restored_pos = restored.position.expect("saved pdf position");
         assert_eq!(restored_pos.section_index, Some(4));
+        assert_eq!(restored_pos.page_offset_ratio, Some(0.35));
         assert_eq!(
             restored_pos.active_heading_id.as_deref(),
             Some("pdf-page-5")
         );
+    }
+
+    #[test]
+    fn exit_generation_cancels_cleanly_on_save_failure_and_allows_retry() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("exit-gen.json"));
+
+        let gen1 = state.try_begin_exit().expect("first graceful exit begins");
+        assert!(state.is_exit_generation_active(gen1));
+        assert!(
+            state.try_begin_exit().is_none(),
+            "duplicate begin while in progress must be ignored"
+        );
+
+        state.cancel_exit();
+        assert!(
+            !state.is_exit_generation_active(gen1),
+            "cancelled generation must prevent 1500ms failsafe exit"
+        );
+
+        let gen2 = state
+            .try_begin_exit()
+            .expect("retry after cancel starts new generation");
+        assert!(gen2 > gen1);
+        assert!(state.is_exit_generation_active(gen2));
+
+        state.mark_allow_exit();
+        assert!(!state.is_exit_generation_active(gen2));
     }
 }

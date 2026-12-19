@@ -31,7 +31,11 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
-      if (document.querySelector('[data-modal-layer="close-confirm"]') !== null) {
+      if (
+        document.querySelector(
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"]',
+        ) !== null
+      ) {
         return;
       }
       if (event.key === 'Escape') {

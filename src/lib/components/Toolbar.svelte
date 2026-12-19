@@ -11,6 +11,10 @@
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
+    autoCheckUpdates: boolean;
+    appVersion: string;
+    updateAvailableVersion: string | null;
+    checkingUpdate: boolean;
     trayAvailable: boolean;
     showFiles: boolean;
     showToc: boolean;
@@ -31,6 +35,8 @@
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeAutoCheckUpdates: (enabled: boolean) => void;
+    onCheckUpdates: () => void;
     onMinimize: () => void;
     onToggleMaximize: () => void;
     onCloseWindow: () => void;
@@ -44,6 +50,10 @@
     preferences,
     closeBehavior,
     rawHtmlPolicy,
+    autoCheckUpdates,
+    appVersion,
+    updateAvailableVersion,
+    checkingUpdate,
     trayAvailable,
     showFiles,
     showToc,
@@ -64,6 +74,8 @@
     onChangePreferences,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
+    onChangeAutoCheckUpdates,
+    onCheckUpdates,
     onMinimize,
     onToggleMaximize,
     onCloseWindow,
@@ -214,7 +226,7 @@
       <div class="popover-wrap" bind:this={appearanceWrap}>
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn icon-btn-badged"
           class:active={appearanceOpen}
           {disabled}
           onclick={() => {
@@ -222,7 +234,9 @@
             appearanceOpen = !appearanceOpen;
           }}
           aria-expanded={appearanceOpen}
-          title="外观与排版设置"
+          title={updateAvailableVersion
+            ? `外观与排版设置（发现新版本 v${updateAvailableVersion}）`
+            : '外观与排版设置'}
           aria-label="外观与排版设置"
         >
           <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -231,6 +245,9 @@
             <path d="M10.4 7.5a2.1 2.1 0 0 1 3.1 1.4v2.9" />
             <path d="M13.5 9.6c-1.7 0-3.1.5-3.1 1.5s1 1.1 1.8 1.1c.8 0 1.3-.4 1.3-1.1" />
           </svg>
+          {#if updateAvailableVersion}
+            <span class="update-dot" aria-hidden="true"></span>
+          {/if}
         </button>
 
         {#if appearanceOpen}
@@ -239,6 +256,10 @@
             {preferences}
             {closeBehavior}
             {rawHtmlPolicy}
+            {autoCheckUpdates}
+            {appVersion}
+            {updateAvailableVersion}
+            {checkingUpdate}
             {trayAvailable}
             placement="bottom-end"
             {disabled}
@@ -246,6 +267,11 @@
             {onChangePreferences}
             {onChangeCloseBehavior}
             {onChangeRawHtmlPolicy}
+            {onChangeAutoCheckUpdates}
+            onCheckUpdates={() => {
+              appearanceOpen = false;
+              onCheckUpdates();
+            }}
           />
         {/if}
       </div>
@@ -455,6 +481,21 @@
   .icon-btn.active {
     background: var(--bg-active);
     color: var(--text-accent);
+  }
+
+  .icon-btn-badged {
+    position: relative;
+  }
+
+  .update-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-accent);
+    pointer-events: none;
   }
 
   .compact-open-btn {

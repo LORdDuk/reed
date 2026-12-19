@@ -3,6 +3,32 @@ export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
 export type DocumentFormat = 'markdown' | 'plain-text' | 'epub' | 'pdf';
 export type RawHtmlPolicy = 'omit' | 'sanitized';
+export type InstallKind = 'nsis' | 'portable' | 'dev';
+
+export interface UpdateAvailableInfo {
+  token: number;
+  currentVersion: string;
+  latestVersion: string;
+  pubDate: string | null;
+  notes: string | null;
+  releaseUrl: string;
+  installKind: InstallKind;
+  canAutoInstall: boolean;
+}
+
+export type UpdateCheckResponse =
+  | ({ status: 'available' } & UpdateAvailableInfo)
+  | {
+      status: 'up-to-date';
+      currentVersion: string;
+      installKind: InstallKind;
+    };
+
+export interface UpdateProgressEvent {
+  phase: 'downloading' | 'installing';
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
 
 export type LightboxMedia =
   | { kind: 'image'; src: string; alt: string }
@@ -100,6 +126,9 @@ export interface BootstrapPayload {
   preferences: ReaderPreferences;
   closeBehavior: CloseBehavior;
   rawHtmlPolicy: RawHtmlPolicy;
+  autoCheckUpdates: boolean;
+  appVersion: string;
+  installKind: InstallKind;
   trayAvailable: boolean;
   recentFiles: RecentEntry[];
   workspace: WorkspaceSnapshot | null;

@@ -4,9 +4,11 @@
     ackCloseEvent,
     bootstrapSession,
     cancelGracefulExit,
+    checkForUpdates,
     confirmRelativeMarkdown,
     finalizeExit,
     hideToTray,
+    installAvailableUpdate,
     openAuthorizedTarget,
     openRecentFile,
     openRelativeMarkdown,
@@ -17,6 +19,7 @@
     readDocumentSection,
     readMarkdownFile,
     saveReadingPosition,
+    setAutoCheckUpdates,
     setCloseBehavior,
     setRawHtmlPolicy,
     setReaderPreferences,
@@ -28,6 +31,7 @@
   import MarkdownView from './lib/components/MarkdownView.svelte';
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
+  import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
   import {
     closeWindow,
     getWindowMaximized,
@@ -37,11 +41,13 @@
     subscribeExitFlush,
     subscribeHideToTray,
     subscribeOpenAuthorizedTarget,
+    subscribeUpdateProgress,
     subscribeWindowResized,
     toggleMaximizeWindow,
   } from './lib/window';
   import type {
     CloseBehavior,
+    InstallKind,
     PendingRelativePrompt,
     RawHtmlPolicy,
     ReaderPreferences,
@@ -50,6 +56,8 @@
     RenderedDocument,
     ThemeMode,
     TocItem,
+    UpdateAvailableInfo,
+    UpdateProgressEvent,
     WorkspaceSnapshot,
   } from './lib/types';
 
@@ -70,6 +78,16 @@
   });
   let closeBehavior = $state<CloseBehavior>('ask');
   let rawHtmlPolicy = $state<RawHtmlPolicy>('omit');
+  let autoCheckUpdates = $state(true);
+  let appVersion = $state('0.0.0');
+  let installKind = $state<InstallKind>('dev');
+  let updateDialogOpen = $state(false);
+  let updateDialogPhase = $state<UpdateDialogPhase>('idle');
+  let availableUpdate = $state<UpdateAvailableInfo | null>(null);
+  let updateProgress = $state<UpdateProgressEvent | null>(null);
+  let updateErrorMessage = $state<string | null>(null);
+  let updateBannerDismissed = $state(false);
+  let checkingUpdate = $state(false);
   let trayAvailable = $state(true);
   let dragActive = $state(false);
   let closeDialogOpen = $state(false);
@@ -114,6 +132,8 @@
   let closeBehaviorSaveChain: Promise<void> = Promise.resolve();
   let rawHtmlSeq = 0;
   let rawHtmlSaveChain: Promise<void> = Promise.resolve();
+  let autoCheckSeq = 0;
+  let autoCheckSaveChain: Promise<void> = Promise.resolve();
   let lastCommittedRawHtmlPolicy: RawHtmlPolicy = 'omit';
   let queuedNativeExit: { generation: number | null } | null = null;
   let pendingJumpTarget = $state<{ id: string; token: number } | null>(null);
@@ -164,6 +184,7 @@
           prefsSaveChain,
           closeBehaviorSaveChain,
           rawHtmlSaveChain,
+          autoCheckSaveChain,
         ]),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, timeoutMs);
@@ -262,6 +283,8 @@
     let unlistenHideToTray: (() => void) | null = null;
     let unlistenOpenAuthorized: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
+    let unlistenUpdateProgress: (() => void) | null = null;
+    let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     let queuedAuthorizedToken: number | null = null;
     consumedLaunchToken = null;
 
@@ -286,6 +309,7 @@
           hideToTrayUnlisten,
           openAuthorizedUnlisten,
           dragDropUnlisten,
+          updateProgressUnlisten,
         ] = await Promise.all([
           subscribeWindowResized(() => {
             void refreshMaximized();
@@ -325,6 +349,11 @@
               dragActive = isActive;
             }
           }),
+          subscribeUpdateProgress((ev) => {
+            if (!active) return;
+            updateProgress = ev;
+            updateDialogPhase = ev.phase;
+          }),
         ]);
 
         if (!active) {
@@ -334,6 +363,7 @@
           hideToTrayUnlisten();
           openAuthorizedUnlisten();
           dragDropUnlisten();
+          updateProgressUnlisten();
           return;
         }
 
@@ -343,6 +373,7 @@
         unlistenHideToTray = hideToTrayUnlisten;
         unlistenOpenAuthorized = openAuthorizedUnlisten;
         unlistenDragDrop = dragDropUnlisten;
+        unlistenUpdateProgress = updateProgressUnlisten;
 
         const payload = await bootstrapSession();
         if (!active) return;
@@ -352,6 +383,9 @@
         preferences = payload.preferences;
         closeBehavior = payload.closeBehavior;
         rawHtmlPolicy = payload.rawHtmlPolicy;
+        autoCheckUpdates = payload.autoCheckUpdates;
+        appVersion = payload.appVersion;
+        installKind = payload.installKind;
         lastCommittedRawHtmlPolicy = payload.rawHtmlPolicy;
         trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
@@ -362,6 +396,13 @@
         consumedLaunchToken = payload.consumedLaunchToken ?? null;
         if (payload.bootstrapError) {
           errorMessage = payload.bootstrapError;
+        }
+        if (payload.autoCheckUpdates) {
+          autoUpdateTimer = setTimeout(() => {
+            if (active && autoCheckUpdates && !checkingUpdate) {
+              void runUpdateCheck(true);
+            }
+          }, 4000);
         }
       } catch (err) {
         if (!active) return;
@@ -389,6 +430,11 @@
       unlistenHideToTray?.();
       unlistenOpenAuthorized?.();
       unlistenDragDrop?.();
+      unlistenUpdateProgress?.();
+      if (autoUpdateTimer) {
+        clearTimeout(autoUpdateTimer);
+        autoUpdateTimer = null;
+      }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
@@ -683,6 +729,95 @@
     });
   }
 
+  function handleChangeAutoCheckUpdates(nextEnabled: boolean) {
+    if (loading) return;
+    autoCheckUpdates = nextEnabled;
+    const seq = ++autoCheckSeq;
+    autoCheckSaveChain = autoCheckSaveChain.then(async () => {
+      if (seq !== autoCheckSeq) return;
+      try {
+        const saved = await setAutoCheckUpdates(nextEnabled);
+        if (seq === autoCheckSeq) {
+          autoCheckUpdates = saved;
+        }
+      } catch (err) {
+        if (seq === autoCheckSeq) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  async function runUpdateCheck(silent: boolean) {
+    if (updateDialogPhase === 'downloading' || updateDialogPhase === 'installing') {
+      return;
+    }
+    if (checkingUpdate) return;
+    checkingUpdate = true;
+    if (!silent) {
+      updateErrorMessage = null;
+      updateProgress = null;
+      updateDialogPhase = 'checking';
+      updateDialogOpen = true;
+    }
+    try {
+      const res = await checkForUpdates();
+      if (res.status === 'available') {
+        const { status: _status, ...info } = res;
+        availableUpdate = info;
+        updateBannerDismissed = false;
+        if (!silent || updateDialogOpen) {
+          updateDialogPhase = 'available';
+        }
+      } else {
+        availableUpdate = null;
+        if (!silent || updateDialogOpen) {
+          updateDialogPhase = 'up-to-date';
+        }
+      }
+    } catch (err) {
+      if (!silent || updateDialogOpen) {
+        updateErrorMessage = err instanceof Error ? err.message : String(err);
+        updateDialogPhase = 'error';
+      }
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  function handleOpenUpdateDialog(forceCheck = true) {
+    if (updateDialogPhase === 'downloading' || updateDialogPhase === 'installing') {
+      updateDialogOpen = true;
+      return;
+    }
+    if (!forceCheck && availableUpdate) {
+      updateErrorMessage = null;
+      updateProgress = null;
+      updateDialogPhase = 'available';
+      updateDialogOpen = true;
+      return;
+    }
+    void runUpdateCheck(false);
+  }
+
+  async function handleInstallUpdate() {
+    if (!availableUpdate || !availableUpdate.canAutoInstall) return;
+    if (updateDialogPhase === 'downloading' || updateDialogPhase === 'installing') return;
+    const token = availableUpdate.token;
+    updateErrorMessage = null;
+    updateProgress = { phase: 'downloading', downloadedBytes: 0, totalBytes: null };
+    updateDialogPhase = 'downloading';
+    try {
+      await flushPendingPreferenceSaves();
+      await flushCurrentPosition();
+      await installAvailableUpdate(token);
+    } catch (err) {
+      updateErrorMessage = err instanceof Error ? err.message : String(err);
+      updateDialogPhase = 'error';
+      updateProgress = null;
+    }
+  }
+
   async function handleOpenExternalUrl(url: string) {
     try {
       await openExternalUrl(url);
@@ -927,6 +1062,10 @@
     {preferences}
     {closeBehavior}
     {rawHtmlPolicy}
+    {autoCheckUpdates}
+    {appVersion}
+    updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+    {checkingUpdate}
     {trayAvailable}
     {showFiles}
     {showToc}
@@ -947,6 +1086,8 @@
     onChangePreferences={handleChangePreferences}
     onChangeCloseBehavior={handleChangeCloseBehavior}
     onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+    onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
+    onCheckUpdates={() => handleOpenUpdateDialog(true)}
     onMinimize={() => void minimizeWindow()}
     onToggleMaximize={() => void handleToggleMaximize()}
     onCloseWindow={handleRequestClose}
@@ -972,6 +1113,10 @@
         {preferences}
         {closeBehavior}
         {rawHtmlPolicy}
+        {autoCheckUpdates}
+        {appVersion}
+        updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+        {checkingUpdate}
         {trayAvailable}
         {dialogPending}
         disabled={loading}
@@ -986,6 +1131,8 @@
         onChangePreferences={handleChangePreferences}
         onChangeCloseBehavior={handleChangeCloseBehavior}
         onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+        onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
+        onCheckUpdates={() => handleOpenUpdateDialog(true)}
       />
     {/if}
 
@@ -999,6 +1146,30 @@
           <div class="drop-card">
             <span class="drop-title">松开以打开文档或文件夹</span>
             <span class="drop-sub">支持 Markdown · TXT · EPUB · PDF</span>
+          </div>
+        </div>
+      {/if}
+
+      {#if availableUpdate && !updateBannerDismissed && !updateDialogOpen}
+        <div class="scope-prompt update-banner" role="status" aria-label="发现新版本">
+          <div class="scope-prompt-text">
+            发现新版本 <strong>v{availableUpdate.latestVersion}</strong>（当前 v{availableUpdate.currentVersion}）
+          </div>
+          <div class="scope-prompt-actions">
+            <button
+              type="button"
+              class="scope-primary"
+              onclick={() => handleOpenUpdateDialog(false)}
+            >
+              查看更新
+            </button>
+            <button
+              type="button"
+              class="scope-cancel"
+              onclick={() => (updateBannerDismissed = true)}
+            >
+              稍后
+            </button>
           </div>
         </div>
       {/if}
@@ -1141,6 +1312,23 @@
       if (!closePending) {
         closeDialogOpen = false;
         closeSaveError = null;
+      }
+    }}
+  />
+
+  <UpdateDialog
+    open={updateDialogOpen}
+    phase={updateDialogPhase}
+    currentVersion={appVersion}
+    {availableUpdate}
+    progress={updateProgress}
+    errorMessage={updateErrorMessage}
+    onRecheck={() => void runUpdateCheck(false)}
+    onInstall={() => void handleInstallUpdate()}
+    onOpenRelease={(url) => void handleOpenExternalUrl(url)}
+    onClose={() => {
+      if (updateDialogPhase !== 'downloading' && updateDialogPhase !== 'installing') {
+        updateDialogOpen = false;
       }
     }}
   />

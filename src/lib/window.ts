@@ -1,6 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import type { UpdateProgressEvent } from './types';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -131,6 +132,37 @@ export async function subscribeDragDrop(
       } else if (payload.type === 'leave' || payload.type === 'drop') {
         onDragActiveChange(false);
       }
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeUpdateProgress(
+  callback: (event: UpdateProgressEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    return await listen<unknown>('reed://update-progress', (event) => {
+      const payload = event.payload;
+      if (!payload || typeof payload !== 'object') return;
+      const rec = payload as Record<string, unknown>;
+      const phase = rec.phase;
+      const downloadedBytes = rec.downloadedBytes;
+      const totalBytes = rec.totalBytes;
+      if (phase !== 'downloading' && phase !== 'installing') return;
+      if (typeof downloadedBytes !== 'number' || !Number.isFinite(downloadedBytes)) return;
+      const validTotal =
+        typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0
+          ? totalBytes
+          : null;
+      callback({
+        phase,
+        downloadedBytes: Math.max(0, downloadedBytes),
+        totalBytes: validTotal,
+      });
     });
   } catch {
     return () => {};

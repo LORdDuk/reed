@@ -1,0 +1,357 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+use crate::state::AppState;
+
+const RELEASES_LATEST_URL: &str = "https://github.com/LORdDuk/reed/releases/latest";
+const RELEASES_TAG_PREFIX: &str = "https://github.com/LORdDuk/reed/releases/tag/";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const PROGRESS_THROTTLE_BYTES: u64 = 64 * 1024;
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
+const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
+
+/// Distribution type of the currently running executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallKind {
+    Nsis,
+    Portable,
+    Dev,
+}
+
+pub fn detect_install_kind() -> InstallKind {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    match exe_dir {
+        Some(dir) => detect_install_kind_in_dir(&dir, cfg!(debug_assertions)),
+        None if cfg!(debug_assertions) => InstallKind::Dev,
+        None => InstallKind::Portable,
+    }
+}
+
+fn detect_install_kind_in_dir(exe_dir: &Path, is_debug: bool) -> InstallKind {
+    if is_debug {
+        return InstallKind::Dev;
+    }
+    if exe_dir.join("uninstall.exe").is_file() {
+        InstallKind::Nsis
+    } else {
+        InstallKind::Portable
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum UpdateCheckResponse {
+    #[serde(rename_all = "camelCase")]
+    Available {
+        token: u64,
+        current_version: String,
+        latest_version: String,
+        pub_date: Option<String>,
+        notes: Option<String>,
+        release_url: String,
+        install_kind: InstallKind,
+        can_auto_install: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    UpToDate {
+        current_version: String,
+        install_kind: InstallKind,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgressEvent {
+    phase: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+struct PendingUpdate {
+    token: u64,
+    update: Update,
+}
+
+#[derive(Default)]
+pub struct UpdaterState {
+    next_token: AtomicU64,
+    pending: Mutex<Option<PendingUpdate>>,
+    installing: Arc<AtomicBool>,
+}
+
+struct InstallingGuard(Arc<AtomicBool>);
+
+impl InstallingGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for InstallingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn build_release_url(version: &str) -> String {
+    let trimmed = version.trim();
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if bare.is_empty()
+        || bare.len() > 64
+        || !bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return RELEASES_LATEST_URL.to_string();
+    }
+    format!("{RELEASES_TAG_PREFIX}v{bare}")
+}
+
+fn emit_progress(
+    app: &AppHandle,
+    phase: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit(
+            UPDATE_PROGRESS_EVENT,
+            UpdateProgressEvent {
+                phase,
+                downloaded_bytes,
+                total_bytes,
+            },
+        );
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, String> {
+    let install_kind = detect_install_kind();
+    let current_version = app.package_info().version.to_string();
+
+    let updater = app
+        .updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        .build()
+        .map_err(|err| format!("Failed to initialize updater: {err}"))?;
+
+    let maybe_update = updater
+        .check()
+        .await
+        .map_err(|err| format!("Failed to check for updates: {err}"))?;
+
+    let updater_state = app.state::<UpdaterState>();
+
+    let Some(update) = maybe_update else {
+        if let Ok(mut slot) = updater_state.pending.lock() {
+            *slot = None;
+        }
+        return Ok(UpdateCheckResponse::UpToDate {
+            current_version,
+            install_kind,
+        });
+    };
+
+    let latest_version = update.version.clone();
+    let pub_date = update.date.map(|d| {
+        format!(
+            "{:04}-{:02}-{:02}",
+            d.year(),
+            d.month() as u8,
+            d.day()
+        )
+    });
+    let notes = update
+        .body
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let release_url = build_release_url(&latest_version);
+    let can_auto_install = install_kind == InstallKind::Nsis;
+
+    let token = updater_state
+        .next_token
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+
+    {
+        let mut slot = updater_state
+            .pending
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_string())?;
+        *slot = Some(PendingUpdate { token, update });
+    }
+
+    Ok(UpdateCheckResponse::Available {
+        token,
+        current_version,
+        latest_version,
+        pub_date,
+        notes,
+        release_url,
+        install_kind,
+        can_auto_install,
+    })
+}
+
+#[tauri::command]
+pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), String> {
+    if detect_install_kind() != InstallKind::Nsis {
+        return Err(
+            "当前为便携版或开发构建，请前往 GitHub Releases 下载最新安装包或便携包。".to_string(),
+        );
+    }
+
+    let updater_state = app.state::<UpdaterState>();
+    let Some(_guard) = InstallingGuard::try_acquire(&updater_state.installing) else {
+        return Err("正在下载或安装更新，请稍候。".to_string());
+    };
+
+    let pending = {
+        let mut slot = updater_state
+            .pending
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_string())?;
+        match slot.as_ref() {
+            Some(entry) if entry.token == token => slot.take().expect("checked above"),
+            _ => {
+                return Err("更新信息已过期，请重新检查更新。".to_string());
+            }
+        }
+    };
+
+    let progress_app = app.clone();
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let last_emitted_bytes = Mutex::new(0u64);
+    let last_emitted_at = Mutex::new(None::<Instant>);
+    let total_seen = Arc::new(Mutex::new(None::<u64>));
+
+    let dl_bytes = Arc::clone(&downloaded);
+    let dl_total = Arc::clone(&total_seen);
+    let finish_app = app.clone();
+    let finish_bytes = Arc::clone(&downloaded);
+    let finish_total = Arc::clone(&total_seen);
+
+    let bytes = pending
+        .update
+        .download(
+            move |chunk_len, content_length| {
+                let current = dl_bytes
+                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                    .saturating_add(chunk_len as u64);
+                if let Ok(mut slot) = dl_total.lock() {
+                    if content_length.is_some() {
+                        *slot = content_length;
+                    }
+                }
+                let should_emit = match (last_emitted_bytes.lock(), last_emitted_at.lock()) {
+                    (Ok(mut last_b), Ok(mut last_t)) => {
+                        let first = last_t.is_none();
+                        let time_elapsed = last_t
+                            .is_some_and(|t| t.elapsed() >= PROGRESS_THROTTLE_INTERVAL);
+                        let bytes_elapsed =
+                            current.saturating_sub(*last_b) >= PROGRESS_THROTTLE_BYTES;
+                        let complete = content_length.is_some_and(|tot| current >= tot);
+                        if first || time_elapsed || bytes_elapsed || complete {
+                            *last_b = current;
+                            *last_t = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if should_emit {
+                    emit_progress(&progress_app, "downloading", current, content_length);
+                }
+            },
+            move || {
+                let final_bytes = finish_bytes.load(Ordering::Relaxed);
+                let final_total = finish_total.lock().ok().and_then(|g| *g);
+                emit_progress(&finish_app, "downloading", final_bytes, final_total);
+            },
+        )
+        .await
+        .map_err(|err| format!("下载或校验更新包失败：{err}"))?;
+
+    let total_len = total_seen
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or(bytes.len() as u64);
+    emit_progress(&app, "installing", bytes.len() as u64, Some(total_len));
+
+    let app_state = app.state::<AppState>();
+    app_state.allow_immediate_exit();
+
+    if let Err(err) = pending.update.install(bytes) {
+        app_state.reset_allow_exit();
+        return Err(format!("启动更新安装器失败：{err}"));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn detect_install_kind_distinguishes_dev_nsis_and_portable() {
+        let temp = TempDir::new().unwrap();
+        assert_eq!(
+            detect_install_kind_in_dir(temp.path(), true),
+            InstallKind::Dev
+        );
+        assert_eq!(
+            detect_install_kind_in_dir(temp.path(), false),
+            InstallKind::Portable
+        );
+
+        fs::write(temp.path().join("uninstall.exe"), b"stub").unwrap();
+        assert_eq!(
+            detect_install_kind_in_dir(temp.path(), false),
+            InstallKind::Nsis
+        );
+        assert_eq!(
+            detect_install_kind_in_dir(temp.path(), true),
+            InstallKind::Dev
+        );
+    }
+
+    #[test]
+    fn build_release_url_sanitizes_versions() {
+        assert_eq!(
+            build_release_url("0.6.3"),
+            "https://github.com/LORdDuk/reed/releases/tag/v0.6.3"
+        );
+        assert_eq!(
+            build_release_url("v0.7.0-beta.1"),
+            "https://github.com/LORdDuk/reed/releases/tag/v0.7.0-beta.1"
+        );
+        assert_eq!(
+            build_release_url("0.6.3/../../evil"),
+            "https://github.com/LORdDuk/reed/releases/latest"
+        );
+        assert_eq!(build_release_url(""), "https://github.com/LORdDuk/reed/releases/latest");
+        assert_eq!(
+            build_release_url("0.6.3?foo=bar"),
+            "https://github.com/LORdDuk/reed/releases/latest"
+        );
+    }
+}

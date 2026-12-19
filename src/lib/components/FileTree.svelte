@@ -29,6 +29,10 @@
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
+    autoCheckUpdates: boolean;
+    appVersion: string;
+    updateAvailableVersion: string | null;
+    checkingUpdate: boolean;
     trayAvailable: boolean;
     dialogPending?: boolean;
     disabled?: boolean;
@@ -43,6 +47,8 @@
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeAutoCheckUpdates: (enabled: boolean) => void;
+    onCheckUpdates: () => void;
   }
 
   let {
@@ -54,6 +60,10 @@
     preferences,
     closeBehavior,
     rawHtmlPolicy,
+    autoCheckUpdates,
+    appVersion,
+    updateAvailableVersion,
+    checkingUpdate,
     trayAvailable,
     dialogPending = false,
     disabled = false,
@@ -68,6 +78,8 @@
     onChangePreferences,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
+    onChangeAutoCheckUpdates,
+    onCheckUpdates,
   }: Props = $props();
 
   function loadInitialCollapsed(): Record<string, boolean> {
@@ -414,6 +426,9 @@
           <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
         </svg>
         <span>外观与设置</span>
+        {#if updateAvailableVersion}
+          <span class="update-dot" title={`发现新版本 v${updateAvailableVersion}`} aria-hidden="true"></span>
+        {/if}
       </span>
       <span class="theme-chip">{themeLabels[theme]}</span>
     </button>
@@ -424,6 +439,10 @@
         {preferences}
         {closeBehavior}
         {rawHtmlPolicy}
+        {autoCheckUpdates}
+        {appVersion}
+        {updateAvailableVersion}
+        {checkingUpdate}
         {trayAvailable}
         placement="top-start"
         {disabled}
@@ -431,6 +450,11 @@
         {onChangePreferences}
         {onChangeCloseBehavior}
         {onChangeRawHtmlPolicy}
+        {onChangeAutoCheckUpdates}
+        onCheckUpdates={() => {
+          appearanceOpen = false;
+          onCheckUpdates();
+        }}
       />
     {/if}
   </div>
@@ -857,6 +881,14 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .update-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-accent);
+    flex-shrink: 0;
   }
 
   .footer-icon {

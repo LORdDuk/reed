@@ -103,11 +103,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows NSIS installer and release binary
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw 'Missing repository secret TAURI_SIGNING_PRIVATE_KEY. Configure it before running the release workflow.'
+          }
           npx tauri build --bundles nsis -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package portable zip and generate release notes
+      - name: Package portable zip, latest.json, and release notes
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -115,9 +121,19 @@ jobs:
 
           $tag = $env:RELEASE_TAG
           $version = $env:RELEASE_VERSION
+          $repo = $env:GITHUB_REPOSITORY
 
           $exePath = Resolve-Path 'target/release/reed.exe'
           $installerPath = Resolve-Path "target/release/bundle/nsis/Reed_${version}_x64-setup.exe"
+          $sigPath = "target/release/bundle/nsis/Reed_${version}_x64-setup.exe.sig"
+          if (-not (Test-Path $sigPath)) {
+            throw "Expected updater signature file not found: $sigPath"
+          }
+          $resolvedSigPath = (Resolve-Path $sigPath).Path
+          $signature = (Get-Content -Raw -Path $resolvedSigPath).Trim()
+          if ([string]::IsNullOrWhiteSpace($signature)) {
+            throw "Updater signature file is empty: $resolvedSigPath"
+          }
 
           $webviewLoader = Get-Item -Path 'target/release/WebView2Loader.dll' -ErrorAction SilentlyContinue
           if (-not $webviewLoader) {
@@ -201,11 +217,35 @@ jobs:
           $notesPath = Join-Path $releaseDir 'notes.md'
           [System.IO.File]::WriteAllText($notesPath, ($notesLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding $false))
 
+          $pubDate = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', $culture)
+          $updaterNotes = if ($commits) {
+            ($commits | ForEach-Object { $_ -replace '\s*\(`[^`]+`\)\s*$', '' }) -join "`n"
+          } else {
+            "Release $tag"
+          }
+          $downloadUrl = "https://github.com/$repo/releases/download/$tag/$($installerFile.Name)"
+          $latestManifest = [ordered]@{
+            version   = $version
+            notes     = $updaterNotes
+            pub_date  = $pubDate
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                signature = $signature
+                url       = $downloadUrl
+              }
+            }
+          }
+          $latestJsonPath = Join-Path $releaseDir 'latest.json'
+          $latestJson = ($latestManifest | ConvertTo-Json -Depth 6) + "`n"
+          [System.IO.File]::WriteAllText($latestJsonPath, $latestJson, (New-Object System.Text.UTF8Encoding $false))
+
           "INSTALLER_PATH=$($installerFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIGNATURE_PATH=$resolvedSigPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "PORTABLE_PATH=$($portableFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LATEST_JSON_PATH=$latestJsonPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "NOTES_PATH=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          Write-Host "Prepared $($installerFile.Name) ($installerSha) and $($portableFile.Name) ($portableSha)"
+          Write-Host "Prepared $($installerFile.Name) ($installerSha), signature, latest.json, and $($portableFile.Name) ($portableSha)"
 
       - name: Publish GitHub Release
         env:
@@ -216,14 +256,16 @@ jobs:
           $repo = $env:GITHUB_REPOSITORY
           $title = "留白 (Reed) $tag"
           $installer = $env:INSTALLER_PATH
+          $signature = $env:SIGNATURE_PATH
           $portable = $env:PORTABLE_PATH
+          $latestJson = $env:LATEST_JSON_PATH
           $notes = $env:NOTES_PATH
 
           gh release view $tag --repo $repo *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
 
           if ($releaseExists) {
-            gh release upload $tag $installer $portable --repo $repo --clobber
+            gh release upload $tag $installer $signature $portable $latestJson --repo $repo --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             $editArgs = @(
@@ -248,7 +290,7 @@ jobs:
           } else {
             $createArgs = @(
               'release', 'create', $tag,
-              $installer, $portable,
+              $installer, $signature, $portable, $latestJson,
               '--repo', $repo,
               '--title', $title,
               '--notes-file', $notes

@@ -2,6 +2,7 @@ mod commands;
 mod protocol;
 mod state;
 mod tray;
+mod updater;
 
 use tauri::{Emitter, Manager};
 
@@ -24,6 +25,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol(
             reader_core::ASSET_PROTOCOL_SCHEME,
             |ctx, request, responder| {
@@ -94,6 +96,7 @@ pub fn run() {
                 app_state.set_pending_launch_target(target);
             }
             app.manage(app_state);
+            app.manage(updater::UpdaterState::default());
 
             tauri::WebviewWindowBuilder::new(
                 app,
@@ -178,7 +181,10 @@ pub fn run() {
             commands::set_reader_preferences,
             commands::set_close_behavior,
             commands::set_raw_html_policy,
+            commands::set_auto_check_updates,
             commands::open_external_url,
+            updater::check_for_updates,
+            updater::install_available_update,
             commands::hide_to_tray,
             commands::ack_close_event,
             commands::finalize_exit,

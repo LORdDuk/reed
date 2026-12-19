@@ -11,6 +11,7 @@ import type {
   ReadingPosition,
   RelativeOpenResponse,
   ThemeMode,
+  UpdateCheckResponse,
 } from './types';
 
 export function pickWorkspaceFile(): Promise<number | null> {
@@ -155,6 +156,18 @@ export function showMainWindow(): Promise<void> {
 
 export function setRawHtmlPolicy(policy: RawHtmlPolicy): Promise<RawHtmlPolicy> {
   return invoke<RawHtmlPolicy>('set_raw_html_policy', { policy });
+}
+
+export function setAutoCheckUpdates(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>('set_auto_check_updates', { enabled });
+}
+
+export function checkForUpdates(): Promise<UpdateCheckResponse> {
+  return invoke<UpdateCheckResponse>('check_for_updates');
+}
+
+export function installAvailableUpdate(token: number): Promise<void> {
+  return invoke<void>('install_available_update', { token });
 }
 
 export function openExternalUrl(url: string): Promise<void> {

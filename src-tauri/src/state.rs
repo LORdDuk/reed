@@ -397,6 +397,25 @@ impl AppState {
         true
     }
 
+    pub fn allow_immediate_exit(&self) {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.allow_exit = true;
+        s.in_progress = false;
+        s.last_timed_out_at = None;
+        s.pending_ui_close_at = None;
+    }
+
+    pub fn reset_allow_exit(&self) {
+        let mut s = self
+            .exit_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        s.allow_exit = false;
+    }
+
     #[cfg(test)]
     pub fn is_exit_generation_active(&self, generation: u64) -> bool {
         let s = self

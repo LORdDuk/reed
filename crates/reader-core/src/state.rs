@@ -110,6 +110,10 @@ pub struct ReadingPosition {
     pub updated_at: u64,
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// Full JSON-persisted reader state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +126,8 @@ pub struct PersistedState {
     pub close_behavior: CloseBehavior,
     #[serde(default)]
     pub raw_html_policy: RawHtmlPolicy,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     pub last_target: Option<WorkspaceTarget>,
     pub last_active_file: Option<String>,
     pub recent_files: Vec<RecentEntry>,
@@ -136,6 +142,7 @@ impl Default for PersistedState {
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
+            auto_check_updates: true,
             last_target: None,
             last_active_file: None,
             recent_files: Vec::new(),
@@ -159,6 +166,10 @@ impl PersistedState {
 
     pub fn set_raw_html_policy(&mut self, policy: RawHtmlPolicy) {
         self.raw_html_policy = policy;
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.auto_check_updates = enabled;
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -641,6 +652,7 @@ mod tests {
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
+            auto_check_updates: true,
             last_target: Some(WorkspaceTarget {
                 kind: WorkspaceKind::Folder,
                 path: r"\\?\C:\Docs\".to_string(),
@@ -730,6 +742,7 @@ mod tests {
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
+            auto_check_updates: true,
             last_target: None,
             last_active_file: None,
             recent_files: vec![
@@ -938,5 +951,33 @@ mod tests {
             .expect("get_position by canonical");
         assert_eq!(pos_by_canonical.scroll_top, 120.0);
         assert!(store.get_position(&alias_note).is_some());
+    }
+
+    #[test]
+    fn persists_and_reloads_auto_check_updates() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("legacy-auto-update.json");
+        let legacy_json = r#"{
+            "version": 1,
+            "theme": "light",
+            "lastTarget": null,
+            "lastActiveFile": null,
+            "recentFiles": [],
+            "positions": {}
+        }"#;
+        fs::write(&state_path, legacy_json).expect("write legacy state");
+
+        let mut store = StateStore::load(state_path.clone());
+        assert!(
+            store.state().auto_check_updates,
+            "legacy state without autoCheckUpdates must default to true"
+        );
+
+        store
+            .update_and_save(|s| s.set_auto_check_updates(false))
+            .expect("save auto_check_updates=false");
+
+        let reloaded = StateStore::load(state_path);
+        assert!(!reloaded.state().auto_check_updates);
     }
 }

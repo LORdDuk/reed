@@ -35,6 +35,9 @@ pub struct BootstrapPayload {
     pub preferences: ReaderPreferences,
     pub close_behavior: CloseBehavior,
     pub raw_html_policy: RawHtmlPolicy,
+    pub auto_check_updates: bool,
+    pub app_version: String,
+    pub install_kind: crate::updater::InstallKind,
     pub tray_available: bool,
     pub recent_files: Vec<RecentEntry>,
     pub workspace: Option<WorkspaceSnapshot>,
@@ -127,12 +130,15 @@ pub(crate) fn bootstrap_session_with_stamp(
     state: &AppState,
 ) -> Result<BootstrapPayload, String> {
     let samples_available = samples_dir.is_some();
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+    let install_kind = crate::updater::detect_install_kind();
 
     let (
         theme,
         preferences,
         close_behavior,
         raw_html_policy,
+        auto_check_updates,
         last_target,
         last_active_file,
         recent_files,
@@ -144,6 +150,7 @@ pub(crate) fn bootstrap_session_with_stamp(
             s.preferences,
             s.close_behavior,
             s.raw_html_policy,
+            s.auto_check_updates,
             s.last_target.clone(),
             s.last_active_file.clone(),
             s.recent_files.clone(),
@@ -181,6 +188,9 @@ pub(crate) fn bootstrap_session_with_stamp(
                     preferences,
                     close_behavior,
                     raw_html_policy,
+                    auto_check_updates,
+                    app_version,
+                    install_kind,
                     tray_available,
                     recent_files: opened.recent_files,
                     workspace: Some(opened.workspace),
@@ -207,6 +217,9 @@ pub(crate) fn bootstrap_session_with_stamp(
         preferences,
         close_behavior,
         raw_html_policy,
+        auto_check_updates,
+        app_version,
+        install_kind,
         tray_available,
         recent_files,
         workspace: None,
@@ -606,6 +619,27 @@ pub(crate) fn set_raw_html_policy_impl(
         .update_and_save(|persisted| persisted.set_raw_html_policy(policy))
         .map_err(|err| err.to_string())?;
     Ok(policy)
+}
+
+#[tauri::command]
+pub async fn set_auto_check_updates(enabled: bool, app: AppHandle) -> Result<bool, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        set_auto_check_updates_impl(enabled, &state)
+    })
+    .await
+}
+
+pub(crate) fn set_auto_check_updates_impl(
+    enabled: bool,
+    state: &AppState,
+) -> Result<bool, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_auto_check_updates(enabled))
+        .map_err(|err| err.to_string())?;
+    Ok(enabled)
 }
 
 pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
@@ -2163,5 +2197,21 @@ mod tests {
             .recent_files
             .iter()
             .all(|entry| entry.file_name != "00-top.md"));
+    }
+
+    #[test]
+    fn bootstrap_exposes_version_install_kind_and_auto_check_updates() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("updater-bootstrap.json");
+        let state = AppState::new(state_file);
+
+        let boot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert_eq!(boot.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(boot.auto_check_updates);
+        assert_eq!(boot.install_kind, crate::updater::InstallKind::Dev);
+
+        assert!(!set_auto_check_updates_impl(false, &state).unwrap());
+        let reboot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert!(!reboot.auto_check_updates);
     }
 }

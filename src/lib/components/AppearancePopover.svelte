@@ -6,6 +6,10 @@
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
+    autoCheckUpdates: boolean;
+    appVersion: string;
+    updateAvailableVersion: string | null;
+    checkingUpdate: boolean;
     trayAvailable: boolean;
     placement?: 'bottom-end' | 'top-start';
     disabled?: boolean;
@@ -13,6 +17,8 @@
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeAutoCheckUpdates: (enabled: boolean) => void;
+    onCheckUpdates: () => void;
   }
 
   let {
@@ -20,6 +26,10 @@
     preferences,
     closeBehavior,
     rawHtmlPolicy,
+    autoCheckUpdates,
+    appVersion,
+    updateAvailableVersion,
+    checkingUpdate,
     trayAvailable,
     placement = 'bottom-end',
     disabled = false,
@@ -27,6 +37,8 @@
     onChangePreferences,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
+    onChangeAutoCheckUpdates,
+    onCheckUpdates,
   }: Props = $props();
 
   const themeOptions: { value: ThemeMode; label: string; swatchClass: string }[] = [
@@ -222,6 +234,51 @@
         安全渲染
       </button>
     </div>
+  </div>
+
+  <div class="pop-divider" aria-hidden="true"></div>
+
+  <div class="pop-row">
+    <span class="pop-label" title="启动后延迟静默检查 GitHub Releases 是否有新版本">
+      启动检查
+    </span>
+    <div class="pop-html-segments">
+      <button
+        type="button"
+        class:selected={autoCheckUpdates}
+        {disabled}
+        onclick={() => onChangeAutoCheckUpdates(true)}
+      >
+        开启
+      </button>
+      <button
+        type="button"
+        class:selected={!autoCheckUpdates}
+        {disabled}
+        onclick={() => onChangeAutoCheckUpdates(false)}
+      >
+        关闭
+      </button>
+    </div>
+  </div>
+
+  <div class="pop-row pop-update-row">
+    <span class="pop-version-text">版本 v{appVersion}</span>
+    <button
+      type="button"
+      class="check-update-btn"
+      class:has-update={updateAvailableVersion !== null}
+      disabled={disabled || checkingUpdate}
+      onclick={onCheckUpdates}
+    >
+      {#if checkingUpdate}
+        检查中...
+      {:else if updateAvailableVersion}
+        发现 v{updateAvailableVersion}
+      {:else}
+        检查更新
+      {/if}
+    </button>
   </div>
 </div>
 
@@ -465,6 +522,40 @@
   .reset-btn:not(:disabled):hover {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .pop-update-row {
+    padding-top: 2px;
+  }
+
+  .pop-version-text {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .check-update-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    cursor: pointer;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .check-update-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .check-update-btn.has-update {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
+    font-weight: 500;
   }
 
   button:disabled {

@@ -8,7 +8,7 @@
 
 *A quiet, paper-like local reader for Markdown, TXT, EPUB, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.6.2-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.7.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -48,14 +48,14 @@
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.6.2（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.7.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.6.2_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
-| `reed-v0.6.2-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.7.0_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
+| `reed-v0.7.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 快速上手
 1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
@@ -151,7 +151,7 @@ npm install
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（83 项测试）
+# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（88 项测试）
 npm run check
 npm run build
 cargo test --workspace --locked
@@ -160,7 +160,9 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.6.2_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.7.0_x64-setup.exe`。
+
+> 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
 ---
 
@@ -172,6 +174,7 @@ npx tauri build --bundles nsis -- --locked
 - [x] **v0.4.0**：接入 EPUB 电子书阅读（纯 Rust ZIP/OPF/nav.xhtml/toc.ncx 目录抽取、ammonia HTML5 消毒、`bookasset://` 内嵌插图安全协议与跨章节引用跳转）
 - [x] **v0.5.0 – v0.5.3**：接入 PDF 固定版式阅读（Rust `pdfdoc://` Range 分片流协议、CORS/CSP 防护、懒加载 `pdf.js` 虚拟化高 DPI 渲染与书签大纲联动），并完成 TXT/EPUB/PDF 稳定性、混合页面尺寸坐标对齐及托盘/关闭进度保护打磨
 - [x] **v0.6.0 – v0.6.2**：接入 LaTeX 数学公式（KaTeX 懒加载）、Mermaid 图表（主题联动与灯箱缩放）、代码块语法高亮/复制/横向滚动提示、图片与图表灯箱预览、外链在默认浏览器打开、受控安全内嵌 HTML 开关（`ammonia` 白名单）、窗口拖拽及 CLI/单实例直接打开文档，并完成主题重绘、Mermaid SVG ID 隔离、灯箱缩放滚动与热启动状态清理打磨，并完成全面安全、并发与前端渲染审计加固
+- [x] **v0.7.0**：接入 Tauri 官方签名应用内自动更新（Ed25519 验签、NSIS 安装版一键下载安装重启、便携版降级引导、启动延迟静默检查开关）与 GitHub Actions 签名发版流水线（自动生成 `latest.json` 与 `.sig`）
 - [ ] **检索、批注与跨平台**：`Ctrl+F` 文内查找、工作区全文检索、文件变更监听（`notify`）、非侵入式划词批注、原生导出 PDF 与 Android 适配
 
 ---

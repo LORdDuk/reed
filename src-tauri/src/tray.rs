@@ -32,7 +32,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<Image<'static>, String> {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for chunk in raw.chunks_exact(3) {
+            for chunk in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out

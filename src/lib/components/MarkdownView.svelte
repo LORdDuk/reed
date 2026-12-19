@@ -1,8 +1,17 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import MediaLightbox from './MediaLightbox.svelte';
+  import { copyTextToClipboard } from '../clipboard';
   import { rerenderMermaidForTheme } from '../enhancers/mermaid';
+  import {
+    clearDocumentFind,
+    collectTextRanges,
+    scrollRangeIntoCenter,
+    setHighlightRanges,
+    wrapMatchIndex,
+  } from '../findInDocument';
   import { runRenderPipeline } from '../renderPipeline';
+  import { validateSafeExternalUrl } from '../urlSafety';
   import type { LightboxMedia, ReadingPosition, RenderedDocument, ThemeMode } from '../types';
 
   interface Props {
@@ -21,6 +30,15 @@
     onOpenRelativeFile?: (relativeHref: string) => void;
     onOpenExternalUrl: (url: string) => Promise<void>;
     onSelectSection?: (sectionIndex: number, targetHeadingId?: string | null) => void;
+    onRenderReady?: () => void;
+    onReaderContextMenu?: (
+      event: MouseEvent,
+      info: {
+        selectionText: string;
+        linkUrl: string | null;
+        imageMedia: LightboxMedia | null;
+      },
+    ) => void;
   }
 
   let {
@@ -39,6 +57,8 @@
     onOpenRelativeFile,
     onOpenExternalUrl,
     onSelectSection,
+    onRenderReady,
+    onReaderContextMenu,
   }: Props = $props();
 
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -54,6 +74,56 @@
   let suppressScrollUntil = 0;
   let renderedForTheme: ThemeMode | null = null;
   let themeRenderToken = 0;
+  let findRanges: Range[] = [];
+  let activeFindIndex = -1;
+
+  export function clearFind(): void {
+    findRanges = [];
+    activeFindIndex = -1;
+    clearDocumentFind();
+  }
+
+  export function openImageLightbox(media: LightboxMedia): void {
+    lightboxMedia = media;
+  }
+
+  export function runFind(
+    query: string,
+    caseSensitive: boolean,
+    shouldScroll = true,
+  ): { total: number; current: number } {
+    if (!articleEl || !viewportEl || !query) {
+      clearFind();
+      return { total: 0, current: -1 };
+    }
+    findRanges = collectTextRanges(articleEl, query, caseSensitive);
+    if (findRanges.length === 0) {
+      activeFindIndex = -1;
+      clearDocumentFind();
+      return { total: 0, current: -1 };
+    }
+    activeFindIndex = 0;
+    setHighlightRanges(findRanges, findRanges[0]);
+    if (shouldScroll) {
+      scrollRangeIntoCenter(viewportEl, findRanges[0]);
+    }
+    return { total: findRanges.length, current: 0 };
+  }
+
+  export function restoreScrollToCheckpoint(pos: ReadingPosition): void {
+    restoreScrollPosition(pos);
+  }
+
+  export function stepFind(delta: 1 | -1): { total: number; current: number } {
+    if (!viewportEl || findRanges.length === 0) {
+      return { total: 0, current: -1 };
+    }
+    activeFindIndex = wrapMatchIndex(activeFindIndex, delta, findRanges.length);
+    const activeRange = findRanges[activeFindIndex];
+    setHighlightRanges(findRanges, activeRange);
+    scrollRangeIntoCenter(viewportEl, activeRange);
+    return { total: findRanges.length, current: activeFindIndex };
+  }
 
   function clearPendingTimers() {
     if (saveTimer) {
@@ -261,10 +331,12 @@
               viewportEl.scrollTop = 0;
             }
             jumpToHeading(jump.id, true);
+            onRenderReady?.();
             return;
           }
         }
         restoreScrollPosition(pos);
+        onRenderReady?.();
       });
     })();
 
@@ -272,6 +344,7 @@
       cancelled = true;
       themeRenderToken += 1;
       clearPendingTimers();
+      clearFind();
       suppressScrollUntil = 0;
       for (const cleanup of cleanups) {
         cleanup();
@@ -386,12 +459,8 @@
   }
 
   async function copyExternalUrl(url: string) {
-    try {
-      await navigator.clipboard.writeText(url);
-      showNotice('已复制链接到剪贴板');
-    } catch {
-      showNotice('复制链接失败，请手动复制');
-    }
+    const ok = await copyTextToClipboard(url);
+    showNotice(ok ? '已复制链接到剪贴板' : '复制链接失败，请手动复制');
   }
 
   function handleLinkNavigation(rawHref: string) {
@@ -450,24 +519,9 @@
       return;
     }
 
-    if (/^(https?:\/\/|mailto:)/i.test(href)) {
-      try {
-        const parsed = new URL(href);
-        const host = parsed.hostname.toLowerCase();
-        if (
-          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-          (host === 'mdasset.localhost' ||
-            host === 'bookasset.localhost' ||
-            host === 'pdfdoc.localhost')
-        ) {
-          showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
-          return;
-        }
-      } catch {
-        showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
-        return;
-      }
-      showExternalPrompt(href);
+    const safeExternal = validateSafeExternalUrl(href);
+    if (safeExternal) {
+      showExternalPrompt(safeExternal);
       return;
     }
 
@@ -505,6 +559,46 @@
     if (event.button === 1) {
       handleLinkNavigation(href);
     }
+  }
+
+  function handlePaneContextMenu(event: MouseEvent) {
+    if (!onReaderContextMenu || !doc) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const selectionText = window.getSelection()?.toString().trim() ?? '';
+    const anchor = target?.closest('a') as Element | null;
+    const rawHref =
+      anchor?.getAttribute('href')?.trim() ||
+      anchor?.getAttribute('xlink:href')?.trim() ||
+      '';
+    const linkUrl = rawHref ? validateSafeExternalUrl(rawHref) : null;
+    const img = target?.closest('img') as HTMLImageElement | null;
+    let imageMedia: LightboxMedia | null =
+      img && img.currentSrc
+        ? {
+            kind: 'image',
+            src: img.currentSrc,
+            alt: img.alt || '图片预览',
+          }
+        : null;
+    if (!imageMedia) {
+      const mermaidBlock = target?.closest('.reed-mermaid-block') as HTMLElement | null;
+      const svgEl = mermaidBlock?.querySelector('svg');
+      if (svgEl) {
+        imageMedia = {
+          kind: 'svg',
+          svgHtml: svgEl.outerHTML,
+          title: 'Mermaid 图表预览',
+        };
+      }
+    }
+    onReaderContextMenu(event, { selectionText, linkUrl, imageMedia });
   }
 </script>
 
@@ -546,7 +640,14 @@
   {/if}
 
   {#if doc}
-    <div class="reader-scroll" class:is-busy={busy} bind:this={viewportEl} onscroll={handleScroll}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="reader-scroll"
+      class:is-busy={busy}
+      bind:this={viewportEl}
+      onscroll={handleScroll}
+      oncontextmenu={handlePaneContextMenu}
+    >
       <div class="reader-container">
         <div class="doc-meta">
           <span class="meta-name" title={doc.path ?? ''}>{doc.fileName ?? doc.title}</span>

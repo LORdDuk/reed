@@ -186,7 +186,7 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 150;
+    z-index: 250;
     background: rgba(16, 18, 22, 0.44);
     display: flex;
     align-items: center;

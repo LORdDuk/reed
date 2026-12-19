@@ -19,6 +19,22 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown", "mdown", "mkd"],
+        "name": "Reed.Markdown",
+        "description": "Markdown 文档",
+        "mimeType": "text/markdown",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["epub"],
+        "name": "Reed.EPUB",
+        "description": "EPUB 电子书",
+        "mimeType": "application/epub+zip",
+        "role": "Viewer"
+      }
+    ],
     "resources": {
       "../samples": "samples"
     },
@@ -28,7 +44,15 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp"
+      }
+    }
   },
   "plugins": {
     "updater": {

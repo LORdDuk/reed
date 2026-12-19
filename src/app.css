@@ -819,3 +819,40 @@ a:focus-visible {
     background: rgba(240, 138, 126, 0.15);
   }
 }
+
+/* In-document find highlights (CSS Custom Highlight API) */
+:root {
+  --find-all-bg: rgba(217, 168, 56, 0.32);
+  --find-active-bg: rgba(214, 117, 44, 0.62);
+  --find-active-color: #1f1a16;
+}
+
+:root[data-theme='dark'] {
+  --find-all-bg: rgba(226, 180, 74, 0.28);
+  --find-active-bg: rgba(232, 138, 58, 0.68);
+  --find-active-color: #141210;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='system'] {
+    --find-all-bg: rgba(226, 180, 74, 0.28);
+    --find-active-bg: rgba(232, 138, 58, 0.68);
+    --find-active-color: #141210;
+  }
+}
+
+::highlight(reed-find-all) {
+  background-color: var(--find-all-bg);
+  color: inherit;
+}
+
+::highlight(reed-find-active) {
+  background-color: var(--find-active-bg);
+  color: var(--find-active-color);
+}
+
+.textLayer::highlight(reed-find-active),
+.textLayer ::highlight(reed-find-active) {
+  background-color: var(--find-active-bg);
+  color: transparent;
+}

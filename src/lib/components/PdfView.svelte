@@ -9,6 +9,14 @@
     RenderTask,
   } from 'pdfjs-dist';
 
+  import {
+    clearDocumentFind,
+    collectTextRanges,
+    MAX_FIND_MATCHES,
+    scrollRangeIntoCenter,
+    setHighlightRanges,
+    wrapMatchIndex,
+  } from '../findInDocument';
   import type { ReadingPosition, RenderedDocument, TocItem } from '../types';
 
   if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -30,6 +38,15 @@
     onActiveHeadingChange: (headingId: string | null) => void;
     onProgressChange: (ratio: number) => void;
     onOutlineLoaded: (items: TocItem[]) => void;
+    onDocumentReady?: () => void;
+    onReaderContextMenu?: (
+      event: MouseEvent,
+      info: {
+        selectionText: string;
+        linkUrl: string | null;
+        imageMedia: null;
+      },
+    ) => void;
   }
 
   interface PageLayoutMeta {
@@ -56,6 +73,8 @@
     onActiveHeadingChange,
     onProgressChange,
     onOutlineLoaded,
+    onDocumentReady,
+    onReaderContextMenu,
   }: Props = $props();
 
   class ScopedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
@@ -128,10 +147,197 @@
 
   let loadEpoch = 0;
   let renderEpoch = 0;
+  let pdfSearchEpoch = 0;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollRafId: number | null = null;
   let suppressScrollUntil = 0;
   let skipNextBlurCommit = false;
+
+  interface PdfFindMatch {
+    pageNum: number;
+    indexInPage: number;
+  }
+
+  let pdfStepEpoch = 0;
+  let pendingScrollToActiveMatch = false;
+  let activeFindQuery = '';
+  let activeFindCaseSensitive = false;
+  let pdfFindMatches: PdfFindMatch[] = [];
+  let activePdfFindIndex = -1;
+  const pageTextCache = new Map<number, string>();
+
+  function applyPdfFindHighlights(): void {
+    if (!activeFindQuery || pdfFindMatches.length === 0) {
+      clearDocumentFind();
+      return;
+    }
+    const allRanges: Range[] = [];
+    let activeRange: Range | null = null;
+    const activeMatch = activePdfFindIndex >= 0 ? pdfFindMatches[activePdfFindIndex] : null;
+
+    for (const [pageNum, textEl] of textEls.entries()) {
+      const pageRanges = collectTextRanges(textEl, activeFindQuery, activeFindCaseSensitive);
+      for (let i = 0; i < pageRanges.length; i += 1) {
+        const range = pageRanges[i];
+        allRanges.push(range);
+        if (activeMatch && activeMatch.pageNum === pageNum && i === activeMatch.indexInPage) {
+          activeRange = range;
+        }
+      }
+    }
+    setHighlightRanges(allRanges, activeRange);
+  }
+
+  async function focusActivePdfMatch(shouldScroll = true): Promise<void> {
+    if (activePdfFindIndex < 0 || !pdfFindMatches[activePdfFindIndex]) return;
+    const match = pdfFindMatches[activePdfFindIndex];
+    const mySearch = pdfSearchEpoch;
+    const myStep = ++pdfStepEpoch;
+    pendingScrollToActiveMatch = shouldScroll;
+
+    if (currentPage !== match.pageNum) {
+      await jumpToPageAsync(match.pageNum);
+      if (mySearch !== pdfSearchEpoch || myStep !== pdfStepEpoch) return;
+      await tick();
+      if (mySearch !== pdfSearchEpoch || myStep !== pdfStepEpoch) return;
+    }
+    applyPdfFindHighlights();
+    const textEl = textEls.get(match.pageNum);
+    if (textEl && viewportEl && shouldScroll) {
+      const pageRanges = collectTextRanges(textEl, activeFindQuery, activeFindCaseSensitive);
+      const targetRange = pageRanges[match.indexInPage];
+      if (targetRange) {
+        pendingScrollToActiveMatch = false;
+        scrollRangeIntoCenter(viewportEl, targetRange);
+      }
+    }
+  }
+
+  export function clearFind(): void {
+    pdfSearchEpoch += 1;
+    pdfStepEpoch += 1;
+    pendingScrollToActiveMatch = false;
+    activeFindQuery = '';
+    activeFindCaseSensitive = false;
+    pdfFindMatches = [];
+    activePdfFindIndex = -1;
+    clearDocumentFind();
+  }
+
+  export async function runFind(
+    query: string,
+    caseSensitive: boolean,
+    shouldScroll = true,
+  ): Promise<{ total: number; current: number }> {
+    const mySearch = ++pdfSearchEpoch;
+    pdfStepEpoch += 1;
+    pendingScrollToActiveMatch = false;
+    activeFindQuery = query;
+    activeFindCaseSensitive = caseSensitive;
+    pdfFindMatches = [];
+    activePdfFindIndex = -1;
+    clearDocumentFind();
+    if (!pdfDoc || !query || totalPages === 0) {
+      return { total: 0, current: -1 };
+    }
+    const needle = caseSensitive ? query : query.toLowerCase();
+    const docProxy = pdfDoc;
+    const found: PdfFindMatch[] = [];
+
+    for (let pageNum = 1; pageNum <= totalPages && found.length < MAX_FIND_MATCHES; pageNum += 1) {
+      let text = pageTextCache.get(pageNum);
+      if (text === undefined) {
+        let fetchedPage: PDFPageProxy | null = null;
+        try {
+          const page = await docProxy.getPage(pageNum);
+          fetchedPage = page;
+          if (mySearch !== pdfSearchEpoch || pdfDoc !== docProxy) {
+            return { total: 0, current: -1 };
+          }
+          const content = await page.getTextContent();
+          if (mySearch !== pdfSearchEpoch || pdfDoc !== docProxy) {
+            return { total: 0, current: -1 };
+          }
+          text = content.items
+            .map((item) => ('str' in item ? item.str : ''))
+            .join('');
+          pageTextCache.set(pageNum, text);
+        } catch {
+          // Do not permanently cache empty string on transient errors.
+          text = '';
+        } finally {
+          if (fetchedPage && !pageProxies.has(pageNum)) {
+            try {
+              fetchedPage.cleanup();
+            } catch {
+              // Ignore cleanup errors
+            }
+          }
+        }
+      }
+      const haystack = caseSensitive ? text : text.toLowerCase();
+      let from = 0;
+      let idxInPage = 0;
+      while (found.length < MAX_FIND_MATCHES) {
+        const pos = haystack.indexOf(needle, from);
+        if (pos === -1) break;
+        found.push({ pageNum, indexInPage: idxInPage });
+        idxInPage += 1;
+        from = pos + Math.max(1, needle.length);
+      }
+    }
+
+    if (mySearch !== pdfSearchEpoch) {
+      return { total: 0, current: -1 };
+    }
+    pdfFindMatches = found;
+    if (found.length === 0) {
+      return { total: 0, current: -1 };
+    }
+    activePdfFindIndex = 0;
+    await focusActivePdfMatch(shouldScroll);
+    if (mySearch !== pdfSearchEpoch) {
+      return { total: 0, current: -1 };
+    }
+    return { total: found.length, current: 0 };
+  }
+
+  export async function stepFind(delta: 1 | -1): Promise<{ total: number; current: number }> {
+    if (pdfFindMatches.length === 0) {
+      return { total: 0, current: -1 };
+    }
+    const mySearch = pdfSearchEpoch;
+    activePdfFindIndex = wrapMatchIndex(activePdfFindIndex, delta, pdfFindMatches.length);
+    const chosen = activePdfFindIndex;
+    await focusActivePdfMatch(true);
+    if (mySearch !== pdfSearchEpoch) {
+      return { total: pdfFindMatches.length, current: activePdfFindIndex };
+    }
+    return { total: pdfFindMatches.length, current: chosen };
+  }
+
+  export function jumpToCheckpoint(pageNumber: number, pageOffsetRatio: number | null): void {
+    const clamped = Math.min(Math.max(1, pageNumber), totalPages || 1);
+    void ensurePageMeta(clamped).then(() => {
+      if (!viewportEl) return;
+      const slot = slotEls.get(clamped);
+      if (!slot) {
+        jumpToPage(clamped);
+        return;
+      }
+      const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+      const offsetPx =
+        pageOffsetRatio !== null && Number.isFinite(pageOffsetRatio)
+          ? Math.round(Math.min(1, Math.max(0, pageOffsetRatio)) * slot.offsetHeight)
+          : 0;
+      suppressScrollUntil = Date.now() + 260;
+      viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, slotTopInScroll(slot) + offsetPx));
+      currentPage = clamped;
+      pageInput = String(clamped);
+      syncScrollState(true);
+      scheduleVisibleRenders();
+    });
+  }
 
   const slotEls = new Map<number, HTMLDivElement>();
   const canvasEls = new Map<number, HTMLCanvasElement>();
@@ -543,6 +749,18 @@
 
       if (epoch === renderEpoch) {
         renderedKeys.set(pageNum, finalRenderKey);
+        if (activeFindQuery && pdfFindMatches.length > 0) {
+          applyPdfFindHighlights();
+          const activeMatch = activePdfFindIndex >= 0 ? pdfFindMatches[activePdfFindIndex] : null;
+          if (pendingScrollToActiveMatch && activeMatch?.pageNum === pageNum && viewportEl) {
+            const pageRanges = collectTextRanges(textEl, activeFindQuery, activeFindCaseSensitive);
+            const targetRange = pageRanges[activeMatch.indexInPage];
+            if (targetRange) {
+              pendingScrollToActiveMatch = false;
+              scrollRangeIntoCenter(viewportEl, targetRange);
+            }
+          }
+        }
       }
     } catch (err) {
       if (
@@ -1014,6 +1232,8 @@
 
     (async () => {
       await cleanupDocument();
+      pageTextCache.clear();
+      clearFind();
       if (myEpoch !== loadEpoch) return;
 
       try {
@@ -1199,6 +1419,7 @@
 
         syncScrollState(false);
         scheduleVisibleRenders();
+        onDocumentReady?.();
       } catch (err) {
         if (myEpoch !== loadEpoch) return;
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -1235,6 +1456,7 @@
           disabled={pdfLoading || totalPages === 0}
           aria-label="当前页码"
           onkeydown={(e) => {
+            if (e.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter') {
               skipNextBlurCommit = true;
               commitPageInput();
@@ -1326,7 +1548,25 @@
     </div>
   </div>
 
-  <div class="pdf-scroll" bind:this={viewportEl} onscroll={handleScroll}>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="pdf-scroll"
+    bind:this={viewportEl}
+    onscroll={handleScroll}
+    oncontextmenu={(event) => {
+      if (!onReaderContextMenu) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      const selectionText = window.getSelection()?.toString().trim() ?? '';
+      onReaderContextMenu(event, { selectionText, linkUrl: null, imageMedia: null });
+    }}
+  >
     {#if pdfError}
       <div class="pdf-status-box is-error" role="alert">
         <p>无法加载 PDF：{pdfError}</p>

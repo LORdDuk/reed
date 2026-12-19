@@ -608,7 +608,8 @@ fn detect_txt_heading(trimmed: &str) -> Option<(u8, String)> {
 fn match_chinese_numbered_heading(s: &str) -> Option<u8> {
     let rest = if let Some(after_di) = s.strip_prefix('第') {
         after_di
-    } else if let Some(after_juan) = s.strip_prefix('卷') {
+    } else {
+        let after_juan = s.strip_prefix('卷')?;
         let mut chars = after_juan.chars().peekable();
         let mut count = 0usize;
         while let Some(&c) = chars.peek() {
@@ -627,8 +628,6 @@ fn match_chinese_numbered_heading(s: &str) -> Option<u8> {
             Some(sep) if is_heading_separator(sep) => Some(1),
             _ => None,
         };
-    } else {
-        return None;
     };
 
     let mut chars = rest.chars().peekable();
@@ -661,15 +660,11 @@ fn match_chinese_numbered_heading(s: &str) -> Option<u8> {
 
 fn match_english_numbered_heading(s: &str) -> Option<u8> {
     let lower = s.to_ascii_lowercase();
-    let (level, prefix_len) = if lower.starts_with("part ") {
-        (1, 5)
-    } else if lower.starts_with("book ") {
+    let (level, prefix_len) = if lower.starts_with("part ") || lower.starts_with("book ") {
         (1, 5)
     } else if lower.starts_with("volume ") {
         (1, 7)
-    } else if lower.starts_with("chapter ") {
-        (2, 8)
-    } else if lower.starts_with("section ") {
+    } else if lower.starts_with("chapter ") || lower.starts_with("section ") {
         (2, 8)
     } else {
         return None;

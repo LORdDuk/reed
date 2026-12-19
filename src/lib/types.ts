@@ -30,6 +30,11 @@ export interface UpdateProgressEvent {
   totalBytes: number | null;
 }
 
+export interface WorkspaceChangedEvent {
+  activeDocumentChanged: boolean;
+  treeChanged: boolean;
+}
+
 export type LightboxMedia =
   | { kind: 'image'; src: string; alt: string }
   | { kind: 'svg'; svgHtml: string; title: string };
@@ -132,6 +137,7 @@ export interface BootstrapPayload {
   trayAvailable: boolean;
   recentFiles: RecentEntry[];
   workspace: WorkspaceSnapshot | null;
+  workspaces: WorkspaceSnapshot[];
   activeDocument: RenderedDocument | null;
   activePosition: ReadingPosition | null;
   samplesAvailable: boolean;
@@ -141,15 +147,31 @@ export interface BootstrapPayload {
 
 export interface OpenTargetResponse {
   workspace: WorkspaceSnapshot;
+  workspaces: WorkspaceSnapshot[];
   document: RenderedDocument | null;
   position: ReadingPosition | null;
   recentFiles: RecentEntry[];
 }
 
 export interface ReadFileResponse {
+  workspace: WorkspaceSnapshot;
   document: RenderedDocument;
   position: ReadingPosition | null;
   recentFiles: RecentEntry[];
+}
+
+export interface RefreshWorkspacesResponse {
+  workspace: WorkspaceSnapshot | null;
+  workspaces: WorkspaceSnapshot[];
+}
+
+export interface FileMutationResponse {
+  workspace: WorkspaceSnapshot | null;
+  workspaces: WorkspaceSnapshot[];
+  recentFiles: RecentEntry[];
+  activeChanged: boolean;
+  document: RenderedDocument | null;
+  position: ReadingPosition | null;
 }
 
 export interface PendingRelativePrompt {
@@ -166,6 +188,7 @@ export interface PendingRelativePrompt {
 export type RelativeOpenResponse =
   | {
       status: 'opened';
+      workspace: WorkspaceSnapshot;
       document: RenderedDocument;
       position: ReadingPosition | null;
       recentFiles: RecentEntry[];
@@ -175,6 +198,7 @@ export type RelativeOpenResponse =
 
 export interface ConfirmRelativeResponse {
   workspace: WorkspaceSnapshot;
+  workspaces: WorkspaceSnapshot[];
   document: RenderedDocument | null;
   position: ReadingPosition | null;
   recentFiles: RecentEntry[];

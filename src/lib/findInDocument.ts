@@ -1,0 +1,253 @@
+const HIGHLIGHT_ALL = 'reed-find-all';
+const HIGHLIGHT_ACTIVE = 'reed-find-active';
+export const MAX_FIND_MATCHES = 2000;
+
+interface HighlightLike {
+  clear(): void;
+  add(range: Range): void;
+}
+
+interface HighlightRegistryLike {
+  set(name: string, highlight: HighlightLike): void;
+  delete(name: string): void;
+}
+
+type HighlightConstructor = new (...ranges: Range[]) => HighlightLike;
+
+function getHighlightApi(): {
+  registry: HighlightRegistryLike;
+  HighlightCtor: HighlightConstructor;
+} | null {
+  if (typeof globalThis === 'undefined') return null;
+  const cssObj = (globalThis as { CSS?: { highlights?: HighlightRegistryLike } }).CSS;
+  const ctor = (globalThis as { Highlight?: HighlightConstructor }).Highlight;
+  if (!cssObj?.highlights || typeof ctor !== 'function') {
+    return null;
+  }
+  return { registry: cssObj.highlights, HighlightCtor: ctor };
+}
+
+export function hasCssHighlights(): boolean {
+  return getHighlightApi() !== null;
+}
+
+export function clearDocumentFind(): void {
+  const api = getHighlightApi();
+  if (api) {
+    api.registry.delete(HIGHLIGHT_ALL);
+    api.registry.delete(HIGHLIGHT_ACTIVE);
+  }
+}
+
+export function setHighlightRanges(allRanges: Range[], activeRange: Range | null): void {
+  const api = getHighlightApi();
+  if (api) {
+    if (allRanges.length > 0) {
+      api.registry.set(HIGHLIGHT_ALL, new api.HighlightCtor(...allRanges));
+    } else {
+      api.registry.delete(HIGHLIGHT_ALL);
+    }
+    if (activeRange) {
+      api.registry.set(HIGHLIGHT_ACTIVE, new api.HighlightCtor(activeRange));
+    } else {
+      api.registry.delete(HIGHLIGHT_ACTIVE);
+    }
+    return;
+  }
+  // Fallback when CSS Custom Highlight API is unavailable.
+  if (typeof window !== 'undefined' && activeRange) {
+    const sel = window.getSelection();
+    if (sel) {
+      sel.removeAllRanges();
+      sel.addRange(activeRange);
+    }
+  }
+}
+
+const SKIP_SELECTOR =
+  '.reed-code-header, .reed-copy-btn, .reed-mermaid-toolbar, .reed-mermaid-zoom-btn, .reed-mermaid-error-banner, .katex-mathml, script, style, noscript, [aria-hidden="true"]';
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+  'ADDRESS',
+  'ARTICLE',
+  'ASIDE',
+  'BLOCKQUOTE',
+  'DD',
+  'DETAILS',
+  'DIV',
+  'DL',
+  'DT',
+  'FIGCAPTION',
+  'FIGURE',
+  'FOOTER',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'HEADER',
+  'HR',
+  'LI',
+  'MAIN',
+  'NAV',
+  'OL',
+  'P',
+  'PRE',
+  'SECTION',
+  'SUMMARY',
+  'TABLE',
+  'TBODY',
+  'TD',
+  'TH',
+  'THEAD',
+  'TR',
+  'UL',
+]);
+
+function isSkippedTextNode(node: Text): boolean {
+  const parent = node.parentElement;
+  if (!parent) return true;
+  return parent.closest(SKIP_SELECTOR) !== null;
+}
+
+function nearestBlockAncestor(node: Node, container: HTMLElement): HTMLElement {
+  let el = node instanceof HTMLElement ? node : node.parentElement;
+  while (el && el !== container) {
+    if (BLOCK_BOUNDARY_TAGS.has(el.tagName)) {
+      return el;
+    }
+    el = el.parentElement;
+  }
+  return container;
+}
+
+interface TextSegment {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+function findSegmentIndex(segments: TextSegment[], offset: number): number {
+  let lo = 0;
+  let hi = segments.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const seg = segments[mid];
+    if (offset < seg.start) {
+      hi = mid - 1;
+    } else if (offset >= seg.end) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+export function collectTextRanges(
+  container: HTMLElement,
+  query: string,
+  caseSensitive: boolean,
+  maxMatches = MAX_FIND_MATCHES,
+): Range[] {
+  if (!query) return [];
+  const needle = caseSensitive ? query : query.toLowerCase();
+  if (!needle) return [];
+
+  const isPdfTextLayer = container.classList.contains('textLayer');
+  const segments: TextSegment[] = [];
+  let fullText = '';
+  let prevBlock: HTMLElement | null = null;
+
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const text = node as Text;
+      if (!text.nodeValue || text.nodeValue.length === 0) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (isSkippedTextNode(text)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+
+  let currentNode = walker.nextNode();
+  while (currentNode) {
+    const textNode = currentNode as Text;
+    const raw = textNode.nodeValue ?? '';
+    if (!isPdfTextLayer) {
+      const block = nearestBlockAncestor(textNode, container);
+      if (prevBlock !== null && block !== prevBlock) {
+        fullText += '\u0000';
+      }
+      prevBlock = block;
+    }
+    const start = fullText.length;
+    fullText += raw;
+    segments.push({ node: textNode, start, end: start + raw.length });
+    currentNode = walker.nextNode();
+  }
+
+  if (segments.length === 0) return [];
+
+  const haystack = caseSensitive ? fullText : fullText.toLowerCase();
+  const ranges: Range[] = [];
+  let fromIndex = 0;
+
+  while (ranges.length < maxMatches) {
+    const found = haystack.indexOf(needle, fromIndex);
+    if (found === -1) break;
+    const matchEnd = found + needle.length;
+    const startSegIdx = findSegmentIndex(segments, found);
+    const endSegIdx = findSegmentIndex(segments, matchEnd - 1);
+    if (startSegIdx !== -1 && endSegIdx !== -1) {
+      const startSeg = segments[startSegIdx];
+      const endSeg = segments[endSegIdx];
+      const range = document.createRange();
+      range.setStart(startSeg.node, found - startSeg.start);
+      range.setEnd(endSeg.node, matchEnd - endSeg.start);
+      ranges.push(range);
+    }
+    fromIndex = found + Math.max(1, needle.length);
+  }
+
+  return ranges;
+}
+
+function openAncestorDetails(node: Node): void {
+  let el: HTMLElement | null = node instanceof HTMLElement ? node : node.parentElement;
+  while (el) {
+    if (el.tagName === 'DETAILS' && !(el as HTMLDetailsElement).open) {
+      (el as HTMLDetailsElement).open = true;
+    }
+    el = el.parentElement;
+  }
+}
+
+export function scrollRangeIntoCenter(viewport: HTMLElement, range: Range): void {
+  openAncestorDetails(range.startContainer);
+  const vpRect = viewport.getBoundingClientRect();
+  const rect = range.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    const el =
+      range.startContainer instanceof HTMLElement
+        ? range.startContainer
+        : range.startContainer.parentElement;
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  const topOffset = rect.top - vpRect.top;
+  const targetScrollTop = viewport.scrollTop + topOffset - viewport.clientHeight * 0.35;
+  viewport.scrollTo({
+    top: Math.max(0, targetScrollTop),
+    behavior: 'smooth',
+  });
+}
+
+export function wrapMatchIndex(current: number, delta: number, total: number): number {
+  if (total <= 0) return -1;
+  if (current < 0) return delta >= 0 ? 0 : total - 1;
+  return (current + delta + total) % total;
+}

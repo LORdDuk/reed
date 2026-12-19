@@ -68,7 +68,11 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
-      if (document.querySelector('[data-modal-layer="close-confirm"]') !== null) {
+      if (
+        document.querySelector(
+          '[data-modal-layer="close-confirm"]',
+        ) !== null
+      ) {
         return;
       }
       if (event.key === 'Escape') {
@@ -294,7 +298,7 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 210;
+    z-index: 220;
     background: rgba(15, 23, 42, 0.44);
     backdrop-filter: blur(4px);
     display: flex;
@@ -463,14 +467,10 @@
     border-radius: 8px;
     font-size: 12px;
     line-height: 1.5;
-    color: #9f2d2d;
-    background: color-mix(in srgb, #9f2d2d 9%, var(--bg-paper));
-    border: 1px solid color-mix(in srgb, #9f2d2d 30%, var(--border-subtle));
+    color: var(--error-text);
+    background: var(--error-bg);
+    border: 1px solid var(--error-border);
     word-break: break-word;
-  }
-
-  :global([data-theme='dark']) .error-box {
-    color: #f4a3a3;
   }
 
   .modal-actions {

@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import {
     ackCloseEvent,
     bootstrapSession,
     cancelGracefulExit,
     checkForUpdates,
+    closeWorkspaceRoot,
     confirmRelativeMarkdown,
     finalizeExit,
     hideToTray,
@@ -18,6 +19,11 @@
     pickWorkspaceFolder,
     readDocumentSection,
     readMarkdownFile,
+    refreshActiveDocument,
+    refreshActiveWorkspace,
+    removeRecentFile,
+    renameScopedFile,
+    revealInExplorer,
     saveReadingPosition,
     setAutoCheckUpdates,
     setCloseBehavior,
@@ -25,13 +31,26 @@
     setReaderPreferences,
     setTheme,
     showMainWindow,
+    trashScopedFile,
   } from './lib/api';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
-  import FileTree from './lib/components/FileTree.svelte';
+  import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
+  import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
+  import FindBar from './lib/components/FindBar.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
+  import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
+  import RenameDialog from './lib/components/RenameDialog.svelte';
+  import ShortcutsDialog from './lib/components/ShortcutsDialog.svelte';
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
+  import { copyTextToClipboard } from './lib/clipboard';
+  import { extractExternalUrlLabel } from './lib/urlSafety';
+  import {
+    checkpointToReadingPosition,
+    NavigationHistory,
+    type HistoryCheckpoint,
+  } from './lib/navigationHistory';
   import {
     closeWindow,
     getWindowMaximized,
@@ -43,11 +62,14 @@
     subscribeOpenAuthorizedTarget,
     subscribeUpdateProgress,
     subscribeWindowResized,
+    subscribeWorkspaceChanged,
     toggleMaximizeWindow,
   } from './lib/window';
   import type {
     CloseBehavior,
+    FileMutationResponse,
     InstallKind,
+    LightboxMedia,
     PendingRelativePrompt,
     RawHtmlPolicy,
     ReaderPreferences,
@@ -58,6 +80,7 @@
     TocItem,
     UpdateAvailableInfo,
     UpdateProgressEvent,
+    WorkspaceChangedEvent,
     WorkspaceSnapshot,
   } from './lib/types';
 
@@ -88,12 +111,39 @@
   let updateErrorMessage = $state<string | null>(null);
   let updateBannerDismissed = $state(false);
   let checkingUpdate = $state(false);
+  let quickSwitcherOpen = $state(false);
+  let shortcutsOpen = $state(false);
+  let pdfExternallyChanged = $state(false);
+  let findBarRef = $state<FindBar | null>(null);
+  let findOpen = $state(false);
+  let findQuery = $state('');
+  let findCaseSensitive = $state(false);
+  let findMatchCount = $state(0);
+  let findActiveIndex = $state(-1);
+  let findSearching = $state(false);
+  let findRunToken = 0;
+  let findDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingFindScroll = true;
+  let syncPillTimer: ReturnType<typeof setTimeout> | null = null;
+  let treeRefreshSeq = 0;
+  let docRefreshSeq = 0;
+  const navHistory = new NavigationHistory();
+  let canGoBack = $state(false);
+  let canGoForward = $state(false);
   let trayAvailable = $state(true);
   let dragActive = $state(false);
   let closeDialogOpen = $state(false);
   let closePending = $state(false);
   let closeSaveError = $state<string | null>(null);
+  let fileTreeRef = $state<FileTree | null>(null);
+  let contextMenu = $state<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  let renameTarget = $state<{ path: string; name: string } | null>(null);
+  let renameBusy = $state(false);
+  let renameError = $state<string | null>(null);
+  let toastNotice = $state<string | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let workspace = $state<WorkspaceSnapshot | null>(null);
+  let workspaces = $state<WorkspaceSnapshot[]>([]);
   let activeDocument = $state<RenderedDocument | null>(null);
   let initialPosition = $state<ReadingPosition | null>(null);
   let recentFiles = $state<RecentEntry[]>([]);
@@ -114,7 +164,15 @@
   type PdfViewHandle = {
     captureCurrentPosition: () => ReadingPosition | null;
     jumpToPage: (pageNumber: number) => void;
+    jumpToCheckpoint: (pageNumber: number, pageOffsetRatio: number | null) => void;
     jumpToOutline: (item: TocItem) => void;
+    runFind: (
+      query: string,
+      caseSensitive: boolean,
+      shouldScroll?: boolean,
+    ) => Promise<{ total: number; current: number }>;
+    stepFind: (delta: 1 | -1) => Promise<{ total: number; current: number }>;
+    clearFind: () => void;
   };
 
   let markdownView = $state<MarkdownView | null>(null);
@@ -238,8 +296,14 @@
     const onKeyDown = (event: KeyboardEvent) => {
       const modalOpen =
         closeDialogOpen ||
+        contextMenu !== null ||
         globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
       if (modalOpen) return;
+
+      const target = event.target as HTMLElement | null;
+      const isEditingInput =
+        target !== null &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const lower = event.key.toLowerCase();
@@ -257,9 +321,49 @@
           handleToggleFiles();
           return;
         }
+        if (lower === 'f' && !event.shiftKey) {
+          event.preventDefault();
+          handleOpenFindBar();
+          return;
+        }
+        if (lower === 'p' && !event.shiftKey) {
+          event.preventDefault();
+          contextMenu = null;
+          quickSwitcherOpen = true;
+          return;
+        }
+        if ((event.key === '/' || event.key === '?') && !event.shiftKey) {
+          event.preventDefault();
+          contextMenu = null;
+          shortcutsOpen = true;
+          return;
+        }
+      }
+
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !isEditingInput) {
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          void navigateHistory('back');
+          return;
+        }
+        if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          void navigateHistory('forward');
+          return;
+        }
+      }
+
+      if (event.key === 'F3' && findOpen && findQuery) {
+        event.preventDefault();
+        void handleStepFind(event.shiftKey ? -1 : 1);
+        return;
       }
 
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (findOpen) {
+        handleCloseFindBar();
+        return;
+      }
       if (pendingRelativePrompt) {
         pendingRelativePrompt = null;
         return;
@@ -270,6 +374,21 @@
       }
       if (focusMode) {
         toggleFocusMode();
+      }
+    };
+
+    const onMouseUp = (event: MouseEvent) => {
+      const modalOpen =
+        closeDialogOpen ||
+        contextMenu !== null ||
+        globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+      if (modalOpen) return;
+      if (event.button === 3) {
+        event.preventDefault();
+        void navigateHistory('back');
+      } else if (event.button === 4) {
+        event.preventDefault();
+        void navigateHistory('forward');
       }
     };
 
@@ -284,6 +403,7 @@
     let unlistenOpenAuthorized: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
     let unlistenUpdateProgress: (() => void) | null = null;
+    let unlistenWorkspaceChanged: (() => void) | null = null;
     let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     let queuedAuthorizedToken: number | null = null;
     consumedLaunchToken = null;
@@ -298,6 +418,7 @@
 
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mouseup', onMouseUp);
     window.addEventListener('beforeunload', onBeforeUnload);
 
     (async () => {
@@ -310,6 +431,7 @@
           openAuthorizedUnlisten,
           dragDropUnlisten,
           updateProgressUnlisten,
+          workspaceChangedUnlisten,
         ] = await Promise.all([
           subscribeWindowResized(() => {
             void refreshMaximized();
@@ -354,6 +476,10 @@
             updateProgress = ev;
             updateDialogPhase = ev.phase;
           }),
+          subscribeWorkspaceChanged((ev) => {
+            if (!active) return;
+            void handleWorkspaceChanged(ev);
+          }),
         ]);
 
         if (!active) {
@@ -364,6 +490,7 @@
           openAuthorizedUnlisten();
           dragDropUnlisten();
           updateProgressUnlisten();
+          workspaceChangedUnlisten();
           return;
         }
 
@@ -374,6 +501,7 @@
         unlistenOpenAuthorized = openAuthorizedUnlisten;
         unlistenDragDrop = dragDropUnlisten;
         unlistenUpdateProgress = updateProgressUnlisten;
+        unlistenWorkspaceChanged = workspaceChangedUnlisten;
 
         const payload = await bootstrapSession();
         if (!active) return;
@@ -389,6 +517,7 @@
         lastCommittedRawHtmlPolicy = payload.rawHtmlPolicy;
         trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
+        workspaces = payload.workspaces;
         activeDocument = payload.activeDocument;
         initialPosition = payload.activePosition;
         recentFiles = payload.recentFiles;
@@ -431,15 +560,330 @@
       unlistenOpenAuthorized?.();
       unlistenDragDrop?.();
       unlistenUpdateProgress?.();
+      unlistenWorkspaceChanged?.();
       if (autoUpdateTimer) {
         clearTimeout(autoUpdateTimer);
         autoUpdateTimer = null;
       }
+      if (findDebounceTimer) {
+        clearTimeout(findDebounceTimer);
+        findDebounceTimer = null;
+      }
+      if (syncPillTimer) {
+        clearTimeout(syncPillTimer);
+        syncPillTimer = null;
+      }
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
   });
+
+  function syncHistoryFlags() {
+    canGoBack = navHistory.canGoBack();
+    canGoForward = navHistory.canGoForward();
+  }
+
+  function captureHistoryCheckpoint(): HistoryCheckpoint | null {
+    if (!activeDocument?.path) return null;
+    const pos =
+      activeDocument.format === 'pdf'
+        ? pdfView?.captureCurrentPosition()
+        : markdownView?.captureCurrentPosition();
+    return {
+      path: activeDocument.path,
+      sectionIndex: pos?.sectionIndex ?? activeDocument.section?.index ?? null,
+      headingId: pos?.activeHeadingId ?? activeHeadingId,
+      scrollTop: pos?.scrollTop ?? 0,
+      scrollRatio: pos?.scrollRatio ?? progress,
+      pageOffsetRatio: pos?.pageOffsetRatio ?? null,
+    };
+  }
+
+  function recordCurrentCheckpoint() {
+    const cp = captureHistoryCheckpoint();
+    if (!cp) return;
+    navHistory.push(cp);
+    syncHistoryFlags();
+  }
+
+  function clearFindStateOnly() {
+    findRunToken += 1;
+    if (findDebounceTimer) {
+      clearTimeout(findDebounceTimer);
+      findDebounceTimer = null;
+    }
+    findMatchCount = 0;
+    findActiveIndex = -1;
+    findSearching = false;
+    markdownView?.clearFind();
+    pdfView?.clearFind();
+  }
+
+  function handleOpenFindBar() {
+    if (!activeDocument) return;
+    if (findOpen) {
+      findBarRef?.focusInput();
+      return;
+    }
+    findOpen = true;
+    if (findQuery) {
+      void executeFind(findQuery, findCaseSensitive);
+    }
+  }
+
+  function handleCloseFindBar() {
+    findOpen = false;
+    clearFindStateOnly();
+  }
+
+  async function executeFind(query: string, caseSensitive: boolean, shouldScroll = true) {
+    const token = ++findRunToken;
+    pendingFindScroll = shouldScroll;
+    if (!activeDocument || !query) {
+      findMatchCount = 0;
+      findActiveIndex = -1;
+      findSearching = false;
+      markdownView?.clearFind();
+      pdfView?.clearFind();
+      return;
+    }
+    if (activeDocument.format === 'pdf') {
+      if (!pdfView) return;
+      findSearching = true;
+      const res = await pdfView.runFind(query, caseSensitive, shouldScroll);
+      if (token !== findRunToken) return;
+      findSearching = false;
+      findMatchCount = res.total;
+      findActiveIndex = res.current;
+    } else if (markdownView) {
+      findSearching = false;
+      const res = markdownView.runFind(query, caseSensitive, shouldScroll);
+      if (token !== findRunToken) return;
+      findMatchCount = res.total;
+      findActiveIndex = res.current;
+    }
+  }
+
+  function handleFindQueryChange(value: string) {
+    findQuery = value;
+    if (findDebounceTimer) {
+      clearTimeout(findDebounceTimer);
+      findDebounceTimer = null;
+    }
+    if (!value) {
+      void executeFind('', findCaseSensitive);
+      return;
+    }
+    findDebounceTimer = setTimeout(() => {
+      findDebounceTimer = null;
+      void executeFind(findQuery, findCaseSensitive, true);
+    }, 120);
+  }
+
+  function handleToggleFindCase() {
+    findCaseSensitive = !findCaseSensitive;
+    if (findDebounceTimer) {
+      clearTimeout(findDebounceTimer);
+      findDebounceTimer = null;
+    }
+    if (findQuery) {
+      void executeFind(findQuery, findCaseSensitive, true);
+    }
+  }
+
+  async function handleStepFind(delta: 1 | -1) {
+    if (!activeDocument || !findQuery) return;
+    if (findDebounceTimer) {
+      clearTimeout(findDebounceTimer);
+      findDebounceTimer = null;
+      await executeFind(findQuery, findCaseSensitive, true);
+      return;
+    }
+    const token = findRunToken;
+    if (activeDocument.format === 'pdf') {
+      if (!pdfView) return;
+      const res = await pdfView.stepFind(delta);
+      if (token !== findRunToken) return;
+      findMatchCount = res.total;
+      findActiveIndex = res.current;
+    } else if (markdownView) {
+      const res = markdownView.stepFind(delta);
+      if (token !== findRunToken) return;
+      findMatchCount = res.total;
+      findActiveIndex = res.current;
+    }
+  }
+
+  function showSyncedPill() {
+    showToast('已同步外部更改');
+  }
+
+  async function handleWorkspaceChanged(ev: WorkspaceChangedEvent) {
+    if (loading) return;
+    const epochAtStart = sessionEpoch;
+    const navSeqAtStart = requestSeq;
+    if (ev.treeChanged && workspaces.length > 0) {
+      const myTreeSeq = ++treeRefreshSeq;
+      try {
+        const refreshed = await refreshActiveWorkspace(sessionEpoch, navSeqAtStart);
+        if (
+          epochAtStart === sessionEpoch &&
+          myTreeSeq === treeRefreshSeq &&
+          navSeqAtStart === requestSeq
+        ) {
+          workspaces = refreshed.workspaces;
+          workspace = refreshed.workspace;
+        }
+      } catch {
+        // Ignore transient watcher refresh errors
+      }
+    }
+    if (!ev.activeDocumentChanged || !activeDocument?.path) return;
+    if (busyLabel) return;
+
+    if (activeDocument.format === 'pdf') {
+      pdfExternallyChanged = true;
+      return;
+    }
+
+    const curPath = activeDocument.path;
+    const curSection = activeDocument.section?.index ?? null;
+    const savedPos = markdownView?.captureCurrentPosition() ?? null;
+    const myDocSeq = ++docRefreshSeq;
+    try {
+      const refreshedDoc = await refreshActiveDocument(curPath, curSection, sessionEpoch, navSeqAtStart);
+      if (
+        epochAtStart !== sessionEpoch ||
+        navSeqAtStart !== requestSeq ||
+        myDocSeq !== docRefreshSeq ||
+        activeDocument?.path !== curPath
+      ) {
+        return;
+      }
+      pdfExternallyChanged = false;
+      pendingFindScroll = false;
+      activeDocument = refreshedDoc;
+      initialPosition = savedPos;
+      showSyncedPill();
+    } catch (err) {
+      if (
+        epochAtStart === sessionEpoch &&
+        navSeqAtStart === requestSeq &&
+        myDocSeq === docRefreshSeq &&
+        activeDocument?.path === curPath
+      ) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found|no active workspace/i.test(msg)) {
+          showToast('当前文档已在外部移动或删除');
+        }
+      }
+    }
+  }
+
+  async function handleReloadPdf() {
+    if (loading || !activeDocument?.path || activeDocument.format !== 'pdf') return;
+    errorMessage = null;
+    const curPath = activeDocument.path;
+    const savedPos = pdfView?.captureCurrentPosition() ?? null;
+    const seq = ++requestSeq;
+    busyLabel = '正在重新加载 PDF...';
+    try {
+      const refreshedDoc = await refreshActiveDocument(curPath, null, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      pdfExternallyChanged = false;
+      activeDocument = refreshedDoc;
+      initialPosition = savedPos;
+      pendingFindScroll = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function navigateHistory(direction: 'back' | 'forward') {
+    if (loading) return;
+    const prevHistory = navHistory.snapshot();
+    const current = captureHistoryCheckpoint();
+    const target =
+      direction === 'back' ? navHistory.goBack(current) : navHistory.goForward(current);
+    syncHistoryFlags();
+    if (!target) return;
+
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    clearFindStateOnly();
+    pdfExternallyChanged = false;
+
+    const targetPos = checkpointToReadingPosition(target);
+    if (activeDocument?.path && samePathCI(activeDocument.path, target.path)) {
+      if (activeDocument.format === 'pdf') {
+        if (target.sectionIndex != null) {
+          pdfView?.jumpToCheckpoint(target.sectionIndex + 1, target.pageOffsetRatio ?? null);
+        }
+        return;
+      }
+      const sameSection =
+        !activeDocument.section ||
+        target.sectionIndex == null ||
+        target.sectionIndex === activeDocument.section.index;
+      if (sameSection) {
+        markdownView?.restoreScrollToCheckpoint(targetPos);
+        return;
+      }
+      if (target.sectionIndex != null) {
+        await handleSelectSection(target.sectionIndex, target.headingId, false);
+        initialPosition = targetPos;
+      }
+      return;
+    }
+
+    const seq = ++requestSeq;
+    busyLabel = '正在返回历史位置...';
+    try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
+      const res = await openRecentFile(target.path, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      workspace = res.workspace;
+      workspaces = res.workspaces;
+      if (
+        res.document?.section &&
+        target.sectionIndex != null &&
+        res.document.section.index !== target.sectionIndex
+      ) {
+        const secRes = await readDocumentSection(
+          res.document.path ?? target.path,
+          target.sectionIndex,
+          sessionEpoch,
+          seq,
+        );
+        if (seq !== requestSeq) return;
+        workspace = secRes.workspace;
+        activeDocument = secRes.document;
+        initialPosition = targetPos;
+        recentFiles = secRes.recentFiles;
+      } else {
+        activeDocument = res.document;
+        initialPosition = targetPos;
+        recentFiles = res.recentFiles;
+      }
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      navHistory.restore(prevHistory);
+      syncHistoryFlags();
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
 
   function closeAllDrawers() {
     if (filesOverlayMode) showFiles = false;
@@ -514,8 +958,11 @@
   }
 
   async function loadAuthorizedTarget(token: number) {
+    recordCurrentCheckpoint();
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
     const seq = ++requestSeq;
     busyLabel = '正在打开工作区...';
     try {
@@ -524,6 +971,7 @@
       const res = await openAuthorizedTarget(token, sessionEpoch, seq);
       if (seq !== requestSeq) return;
       workspace = res.workspace;
+      workspaces = res.workspaces;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
@@ -538,9 +986,12 @@
 
   async function handleOpenSamples() {
     if (loading) return;
+    recordCurrentCheckpoint();
     errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
     const seq = ++requestSeq;
     busyLabel = '正在加载示例...';
     try {
@@ -549,6 +1000,7 @@
       const res = await openSampleWorkspace(sessionEpoch, seq);
       if (seq !== requestSeq) return;
       workspace = res.workspace;
+      workspaces = res.workspaces;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
@@ -569,7 +1021,10 @@
       if (filesOverlayMode) showFiles = false;
       return;
     }
+    recordCurrentCheckpoint();
     pendingJumpTarget = null;
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
     const seq = ++requestSeq;
     busyLabel = '正在切换文档...';
     try {
@@ -577,6 +1032,7 @@
       if (seq !== requestSeq) return;
       const res = await readMarkdownFile(path, sessionEpoch, seq);
       if (seq !== requestSeq) return;
+      workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
@@ -597,7 +1053,10 @@
       if (filesOverlayMode) showFiles = false;
       return;
     }
+    recordCurrentCheckpoint();
     pendingJumpTarget = null;
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
     const seq = ++requestSeq;
     busyLabel = '正在切换历史文档...';
     try {
@@ -606,6 +1065,7 @@
       const res = await openRecentFile(path, sessionEpoch, seq);
       if (seq !== requestSeq) return;
       workspace = res.workspace;
+      workspaces = res.workspaces;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
@@ -616,6 +1076,562 @@
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
+  }
+
+  function showToast(message: string) {
+    toastNotice = message;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+    }
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      toastNotice = null;
+    }, 2200);
+  }
+
+  function applyFileMutation(res: FileMutationResponse, allowActiveSwap = true) {
+    workspaces = res.workspaces;
+    recentFiles = res.recentFiles;
+    if (allowActiveSwap) {
+      workspace = res.workspace;
+      if (res.activeChanged) {
+        clearFindStateOnly();
+        pdfExternallyChanged = false;
+        pendingRelativePrompt = null;
+        pendingJumpTarget = null;
+        activeDocument = res.document;
+        initialPosition = res.position;
+        if (!res.document) {
+          handleCloseFindBar();
+        }
+      }
+    }
+  }
+
+  async function handleCopyText(text: string, label = '已复制到剪贴板') {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      showToast(label);
+    } else {
+      errorMessage = '复制失败，请检查剪贴板权限。';
+    }
+  }
+
+  async function handleRevealInExplorer(path: string, openDir = false) {
+    try {
+      await revealInExplorer(path, openDir);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleCloseWorkspaceRoot(rootPath: string) {
+    if (loading) return;
+    errorMessage = null;
+    const seq = ++requestSeq;
+    try {
+      await flushCurrentPosition();
+      const res = await closeWorkspaceRoot(
+        rootPath,
+        activeDocument?.path ?? null,
+        sessionEpoch,
+        seq,
+      );
+      navHistory.removeUnderRoot(rootPath);
+      syncHistoryFlags();
+      applyFileMutation(res, seq === requestSeq);
+      showToast('已从侧栏移除（原文件未删除）');
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleRemoveRecent(path: string) {
+    try {
+      recentFiles = await removeRecentFile(path);
+      showToast('已从最近阅读记录移除');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function handleOpenRename(path: string, currentName: string) {
+    contextMenu = null;
+    renameError = null;
+    renameTarget = { path, name: currentName };
+  }
+
+  async function handleConfirmRename(newName: string) {
+    if (!renameTarget || renameBusy) return;
+    const target = renameTarget;
+    renameBusy = true;
+    renameError = null;
+    const seq = ++requestSeq;
+    try {
+      if (samePathCI(target.path, activeDocument?.path)) {
+        await flushCurrentPosition();
+      }
+      const res = await renameScopedFile(
+        target.path,
+        newName,
+        activeDocument?.path ?? null,
+        sessionEpoch,
+        seq,
+      );
+      if (res.document?.path) {
+        navHistory.renamePath(target.path, res.document.path);
+        syncHistoryFlags();
+      }
+      // Always apply completed disk mutations & close the rename dialog!
+      applyFileMutation(res, seq === requestSeq);
+      renameTarget = null;
+      showToast(`已重命名为 ${newName}`);
+    } catch (err) {
+      renameError = err instanceof Error ? err.message : String(err);
+    } finally {
+      renameBusy = false;
+    }
+  }
+
+  async function handleTrashFile(path: string) {
+    if (loading || dialogPending) return;
+    errorMessage = null;
+    dialogPending = true;
+    const seq = ++requestSeq;
+    try {
+      const res = await trashScopedFile(
+        path,
+        activeDocument?.path ?? null,
+        sessionEpoch,
+        seq,
+      );
+      if (!res) return;
+      navHistory.removePath(path);
+      syncHistoryFlags();
+      applyFileMutation(res, seq === requestSeq);
+      showToast('已移入系统回收站');
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      dialogPending = false;
+    }
+  }
+
+  async function handleRefreshAllWorkspaces() {
+    if (loading || workspaces.length === 0) return;
+    const epochAtStart = sessionEpoch;
+    const navSeqAtStart = requestSeq;
+    const myTreeSeq = ++treeRefreshSeq;
+    try {
+      const refreshed = await refreshActiveWorkspace(sessionEpoch, navSeqAtStart);
+      if (
+        epochAtStart === sessionEpoch &&
+        myTreeSeq === treeRefreshSeq &&
+        navSeqAtStart === requestSeq
+      ) {
+        workspaces = refreshed.workspaces;
+        workspace = refreshed.workspace;
+        showToast('已刷新工作区');
+      }
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleReloadActiveDocument() {
+    if (loading || !activeDocument?.path) return;
+    errorMessage = null;
+    const curPath = activeDocument.path;
+    const curSection = activeDocument.section?.index ?? null;
+    const savedPos =
+      activeDocument.format === 'pdf'
+        ? pdfView?.captureCurrentPosition() ?? null
+        : markdownView?.captureCurrentPosition() ?? null;
+    const seq = ++requestSeq;
+    busyLabel = '正在重新加载文档...';
+    try {
+      const refreshed = await refreshActiveDocument(curPath, curSection, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      pdfExternallyChanged = false;
+      pendingFindScroll = false;
+      activeDocument = refreshed;
+      initialPosition = savedPos;
+      if (refreshed.format !== 'pdf') {
+        showToast('已重新加载文档');
+      }
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  function fileBaseName(path: string): string {
+    const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+    return parts[parts.length - 1] ?? path;
+  }
+
+  function samePathCI(a: string | null | undefined, b: string | null | undefined): boolean {
+    if (!a || !b) return false;
+    return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+  }
+
+  function handleSidebarContextMenu(event: MouseEvent, target: SidebarContextTarget) {
+    const items: ContextMenuItem[] = [];
+
+    if (target.kind === 'folder-file') {
+      const { node } = target;
+      const isCurrent = samePathCI(node.path, activeDocument?.path);
+      if (!isCurrent) {
+        items.push({
+          type: 'action',
+          id: 'open',
+          label: '打开阅读',
+          onSelect: () => void handleSelectFile(node.path),
+        });
+      }
+      items.push(
+        {
+          type: 'action',
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          onSelect: () => void handleRevealInExplorer(node.path, false),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件路径',
+          onSelect: () => void handleCopyText(node.path, '已复制文件路径'),
+        },
+        {
+          type: 'action',
+          id: 'copy-name',
+          label: '复制文件名',
+          onSelect: () => void handleCopyText(node.name, '已复制文件名'),
+        },
+        { type: 'separator', id: 'sep-edit' },
+        {
+          type: 'action',
+          id: 'rename',
+          label: '重命名…',
+          onSelect: () => handleOpenRename(node.path, node.name),
+        },
+        { type: 'separator', id: 'sep-danger' },
+        {
+          type: 'action',
+          id: 'trash',
+          label: '移入回收站…',
+          danger: true,
+          onSelect: () => void handleTrashFile(node.path),
+        },
+      );
+    } else if (target.kind === 'workspace-file') {
+      const { workspace: ws, name } = target;
+      const isCurrent = samePathCI(ws.rootPath, activeDocument?.path);
+      if (!isCurrent) {
+        items.push({
+          type: 'action',
+          id: 'open',
+          label: '打开阅读',
+          onSelect: () => void handleSelectFile(ws.rootPath),
+        });
+      }
+      items.push(
+        {
+          type: 'action',
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          onSelect: () => void handleRevealInExplorer(ws.rootPath, false),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件路径',
+          onSelect: () => void handleCopyText(ws.rootPath, '已复制文件路径'),
+        },
+        {
+          type: 'action',
+          id: 'copy-name',
+          label: '复制文件名',
+          onSelect: () => void handleCopyText(name, '已复制文件名'),
+        },
+        { type: 'separator', id: 'sep-edit' },
+        {
+          type: 'action',
+          id: 'rename',
+          label: '重命名…',
+          onSelect: () => handleOpenRename(ws.rootPath, name),
+        },
+        {
+          type: 'action',
+          id: 'remove-shelf',
+          label: '从侧栏移除',
+          onSelect: () => void handleCloseWorkspaceRoot(ws.rootPath),
+        },
+        { type: 'separator', id: 'sep-danger' },
+        {
+          type: 'action',
+          id: 'trash',
+          label: '移入回收站…',
+          danger: true,
+          onSelect: () => void handleTrashFile(ws.rootPath),
+        },
+      );
+    } else if (target.kind === 'workspace-folder') {
+      const { workspace: ws, collapsed } = target;
+      items.push(
+        {
+          type: 'action',
+          id: 'toggle',
+          label: collapsed ? '展开文件夹' : '折叠文件夹',
+          onSelect: () => fileTreeRef?.toggleDir(ws.rootPath),
+        },
+        {
+          type: 'action',
+          id: 'refresh',
+          label: '刷新目录',
+          onSelect: () => void handleRefreshAllWorkspaces(),
+        },
+        {
+          type: 'action',
+          id: 'reveal-dir',
+          label: '在资源管理器中打开',
+          onSelect: () => void handleRevealInExplorer(ws.rootPath, true),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件夹路径',
+          onSelect: () => void handleCopyText(ws.rootPath, '已复制文件夹路径'),
+        },
+        { type: 'separator', id: 'sep-rm' },
+        {
+          type: 'action',
+          id: 'remove-shelf',
+          label: '从侧栏移除',
+          onSelect: () => void handleCloseWorkspaceRoot(ws.rootPath),
+        },
+      );
+    } else if (target.kind === 'sub-dir') {
+      const { node, collapsed } = target;
+      items.push(
+        {
+          type: 'action',
+          id: 'toggle',
+          label: collapsed ? '展开文件夹' : '折叠文件夹',
+          onSelect: () => fileTreeRef?.toggleDir(node.path),
+        },
+        {
+          type: 'action',
+          id: 'reveal-dir',
+          label: '在资源管理器中打开',
+          onSelect: () => void handleRevealInExplorer(node.path, true),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件夹路径',
+          onSelect: () => void handleCopyText(node.path, '已复制文件夹路径'),
+        },
+      );
+    } else if (target.kind === 'recent') {
+      const { entry } = target;
+      items.push(
+        {
+          type: 'action',
+          id: 'open',
+          label: '打开阅读',
+          onSelect: () => void handleSelectRecent(entry.path),
+        },
+        {
+          type: 'action',
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          onSelect: () => void handleRevealInExplorer(entry.path, false),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件路径',
+          onSelect: () => void handleCopyText(entry.path, '已复制文件路径'),
+        },
+        { type: 'separator', id: 'sep-rm' },
+        {
+          type: 'action',
+          id: 'remove-recent',
+          label: '从最近记录移除',
+          onSelect: () => void handleRemoveRecent(entry.path),
+        },
+        {
+          type: 'action',
+          id: 'trash',
+          label: '移入回收站…',
+          danger: true,
+          onSelect: () => void handleTrashFile(entry.path),
+        },
+      );
+    } else {
+      items.push(
+        {
+          type: 'action',
+          id: 'open-file',
+          label: '打开文件…',
+          shortcut: 'Ctrl+O',
+          onSelect: () => void handleOpenFile(),
+        },
+        {
+          type: 'action',
+          id: 'open-folder',
+          label: '打开文件夹…',
+          shortcut: 'Ctrl+Shift+O',
+          onSelect: () => void handleOpenFolder(),
+        },
+      );
+      if (workspaces.length > 0) {
+        items.push(
+          { type: 'separator', id: 'sep-ref' },
+          {
+            type: 'action',
+            id: 'refresh-all',
+            label: '刷新全部工作区',
+            onSelect: () => void handleRefreshAllWorkspaces(),
+          },
+        );
+      }
+    }
+
+    contextMenu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function handleReaderContextMenu(
+    event: MouseEvent,
+    info: { selectionText: string; linkUrl: string | null; imageMedia: LightboxMedia | null },
+  ) {
+    const docPath = activeDocument?.path ?? null;
+    const items: ContextMenuItem[] = [];
+
+    if (info.selectionText) {
+      items.push(
+        {
+          type: 'action',
+          id: 'copy-selection',
+          label: '复制选中文本',
+          shortcut: 'Ctrl+C',
+          onSelect: () => void handleCopyText(info.selectionText, '已复制选中文本'),
+        },
+        {
+          type: 'action',
+          id: 'find-selection',
+          label: '在文内查找选中内容',
+          onSelect: () => {
+            if (findDebounceTimer) {
+              clearTimeout(findDebounceTimer);
+              findDebounceTimer = null;
+            }
+            const cleanQuery = info.selectionText.replace(/\s+/g, ' ').trim().slice(0, 80);
+            if (!cleanQuery) return;
+            findOpen = true;
+            findQuery = cleanQuery;
+            void tick().then(() => void executeFind(findQuery, findCaseSensitive, true));
+          },
+        },
+        { type: 'separator', id: 'sep-sel' },
+      );
+    }
+
+    if (info.linkUrl) {
+      const link = info.linkUrl;
+      const hostLabel = extractExternalUrlLabel(link);
+      items.push(
+        {
+          type: 'action',
+          id: 'open-link',
+          label: `在浏览器中打开 (${hostLabel})`,
+          onSelect: () => void handleOpenExternalUrl(link),
+        },
+        {
+          type: 'action',
+          id: 'copy-link',
+          label: '复制链接地址',
+          onSelect: () => void handleCopyText(link, '已复制链接地址'),
+        },
+        { type: 'separator', id: 'sep-link' },
+      );
+    }
+
+    if (info.imageMedia) {
+      const media = info.imageMedia;
+      items.push(
+        {
+          type: 'action',
+          id: 'view-image',
+          label: '查看大图',
+          onSelect: () => markdownView?.openImageLightbox(media),
+        },
+        { type: 'separator', id: 'sep-img' },
+      );
+    }
+
+    items.push(
+      {
+        type: 'action',
+        id: 'find',
+        label: '文内查找…',
+        shortcut: 'Ctrl+F',
+        onSelect: () => handleOpenFindBar(),
+      },
+      {
+        type: 'action',
+        id: 'reload-doc',
+        label: '重新加载文档',
+        disabled: !docPath,
+        onSelect: () => void handleReloadActiveDocument(),
+      },
+      {
+        type: 'action',
+        id: 'focus-mode',
+        label: focusMode ? '退出专注模式' : '进入专注模式',
+        onSelect: () => toggleFocusMode(),
+      },
+    );
+
+    if (docPath) {
+      const name = activeDocument?.fileName ?? fileBaseName(docPath);
+      items.push(
+        { type: 'separator', id: 'sep-file' },
+        {
+          type: 'action',
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          onSelect: () => void handleRevealInExplorer(docPath, false),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件路径',
+          onSelect: () => void handleCopyText(docPath, '已复制文件路径'),
+        },
+        {
+          type: 'action',
+          id: 'rename',
+          label: '重命名当前文件…',
+          onSelect: () => handleOpenRename(docPath, name),
+        },
+        { type: 'separator', id: 'sep-danger' },
+        {
+          type: 'action',
+          id: 'trash',
+          label: '移入回收站…',
+          danger: true,
+          onSelect: () => void handleTrashFile(docPath),
+        },
+      );
+    }
+
+    contextMenu = { x: event.clientX, y: event.clientY, items };
   }
 
   function handleChangeTheme(nextTheme: ThemeMode) {
@@ -683,7 +1699,6 @@
     if (loading) return;
     rawHtmlPolicy = nextPolicy;
     const seq = ++rawHtmlSeq;
-    const navSeqAtStart = requestSeq;
     rawHtmlSaveChain = rawHtmlSaveChain.then(async () => {
       if (seq !== rawHtmlSeq) return;
       try {
@@ -694,30 +1709,30 @@
 
         const curPath = activeDocument?.path;
         if (
-          requestSeq === navSeqAtStart &&
           activeDocument?.format === 'markdown' &&
-          curPath
+          curPath &&
+          activeDocument.dialect.rawHtmlPolicy !== saved
         ) {
-          const navSeq = ++requestSeq;
+          const savedPos = markdownView?.captureCurrentPosition() ?? null;
+          const navSeq = requestSeq;
+          const myDocSeq = ++docRefreshSeq;
           busyLabel = '正在重新渲染文档...';
           try {
-            await flushCurrentPosition();
+            const refreshed = await refreshActiveDocument(curPath, null, sessionEpoch, navSeq);
             if (
               seq !== rawHtmlSeq ||
               navSeq !== requestSeq ||
+              myDocSeq !== docRefreshSeq ||
               activeDocument?.format !== 'markdown' ||
               activeDocument.path !== curPath
             ) {
               return;
             }
-            const res = await readMarkdownFile(curPath, sessionEpoch, navSeq);
-            if (navSeq === requestSeq) {
-              activeDocument = res.document;
-              initialPosition = res.position;
-              recentFiles = res.recentFiles;
-            }
+            pendingFindScroll = false;
+            activeDocument = refreshed;
+            initialPosition = savedPos;
           } finally {
-            if (navSeq === requestSeq) busyLabel = null;
+            if (navSeq === requestSeq && myDocSeq === docRefreshSeq) busyLabel = null;
           }
         }
       } catch (err) {
@@ -945,9 +1960,12 @@
   async function handleOpenRelativeFile(relativeHref: string) {
     if (loading || !activeDocument?.path) return;
     const docPath = activeDocument.path;
+    recordCurrentCheckpoint();
     errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
     const seq = ++requestSeq;
     busyLabel = '正在打开引用文档...';
     try {
@@ -967,6 +1985,7 @@
       pendingJumpTarget = res.fragment
         ? { id: res.fragment, token: ++pendingJumpSeq }
         : null;
+      workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
@@ -979,11 +1998,12 @@
   }
 
   async function handleConfirmRelativeLink(openFolder: boolean) {
-    if (loading || !pendingRelativePrompt) return;
+    if (loading || dialogPending || !pendingRelativePrompt) return;
     const prompt = pendingRelativePrompt;
     errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    dialogPending = true;
     const seq = ++requestSeq;
     busyLabel = openFolder ? '正在打开所在文件夹...' : '正在切换文档...';
     try {
@@ -993,6 +2013,42 @@
       if (seq !== requestSeq || !res) return;
       pendingJumpTarget = res.fragment
         ? { id: res.fragment, token: ++pendingJumpSeq }
+        : null;
+      workspace = res.workspace;
+      workspaces = res.workspaces;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      dialogPending = false;
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function handleSelectSection(
+    sectionIndex: number,
+    targetHeadingId?: string | null,
+    recordHistory = true,
+  ) {
+    if (loading || !activeDocument?.path) return;
+    if (recordHistory) {
+      recordCurrentCheckpoint();
+    }
+    clearFindStateOnly();
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    pendingJumpTarget = null;
+    const docPath = activeDocument.path;
+    const seq = ++requestSeq;
+    busyLabel = '正在加载章节...';
+    try {
+      const res = await readDocumentSection(docPath, sectionIndex, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      pendingJumpTarget = targetHeadingId
+        ? { id: targetHeadingId, token: ++pendingJumpSeq }
         : null;
       workspace = res.workspace;
       activeDocument = res.document;
@@ -1006,32 +2062,8 @@
     }
   }
 
-  async function handleSelectSection(sectionIndex: number, targetHeadingId?: string | null) {
-    if (loading || !activeDocument?.path) return;
-    errorMessage = null;
-    pendingRelativePrompt = null;
-    pendingJumpTarget = null;
-    const docPath = activeDocument.path;
-    const seq = ++requestSeq;
-    busyLabel = '正在加载章节...';
-    try {
-      const res = await readDocumentSection(docPath, sectionIndex, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
-      pendingJumpTarget = targetHeadingId
-        ? { id: targetHeadingId, token: ++pendingJumpSeq }
-        : null;
-      activeDocument = res.document;
-      initialPosition = res.position;
-      recentFiles = res.recentFiles;
-    } catch (err) {
-      if (seq !== requestSeq) return;
-      errorMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      if (seq === requestSeq) busyLabel = null;
-    }
-  }
-
   function handleJumpHeading(item: TocItem) {
+    recordCurrentCheckpoint();
     if (activeDocument?.format === 'pdf') {
       pdfView?.jumpToOutline(item);
     } else if (
@@ -1070,6 +2102,8 @@
     {showFiles}
     {showToc}
     showCompactOpen={!showFiles || filesOverlayMode}
+    {canGoBack}
+    {canGoForward}
     {focusMode}
     {samplesAvailable}
     {busyLabel}
@@ -1082,6 +2116,10 @@
     onToggleFiles={handleToggleFiles}
     onToggleToc={handleToggleToc}
     onToggleFocusMode={toggleFocusMode}
+    onGoBack={() => void navigateHistory('back')}
+    onGoForward={() => void navigateHistory('forward')}
+    onOpenFind={handleOpenFindBar}
+    onOpenShortcuts={() => (shortcutsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
     onChangeCloseBehavior={handleChangeCloseBehavior}
@@ -1105,7 +2143,9 @@
 
     {#if showFiles}
       <FileTree
-        {workspace}
+        bind:this={fileTreeRef}
+        {workspaces}
+        activeWorkspaceRoot={workspace?.rootPath ?? null}
         activeFilePath={activeDocument?.path ?? null}
         {recentFiles}
         {samplesAvailable}
@@ -1124,6 +2164,8 @@
         onClose={() => (showFiles = false)}
         onSelectFile={handleSelectFile}
         onSelectRecent={handleSelectRecent}
+        onCloseWorkspaceRoot={(rootPath) => void handleCloseWorkspaceRoot(rootPath)}
+        onNodeContextMenu={handleSidebarContextMenu}
         onOpenFile={handleOpenFile}
         onOpenFolder={handleOpenFolder}
         onOpenSamples={handleOpenSamples}
@@ -1133,6 +2175,7 @@
         onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
         onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
         onCheckUpdates={() => handleOpenUpdateDialog(true)}
+        onOpenShortcuts={() => (shortcutsOpen = true)}
       />
     {/if}
 
@@ -1173,6 +2216,39 @@
           </div>
         </div>
       {/if}
+
+      {#if pdfExternallyChanged && activeDocument?.format === 'pdf'}
+        <div class="scope-prompt" role="status" aria-label="PDF 文件已在外部更新">
+          <div class="scope-prompt-text">当前 PDF 文件已在外部更新</div>
+          <div class="scope-prompt-actions">
+            <button type="button" class="scope-primary" onclick={() => void handleReloadPdf()}>
+              重新加载
+            </button>
+            <button
+              type="button"
+              class="scope-cancel"
+              onclick={() => (pdfExternallyChanged = false)}
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      <FindBar
+        bind:this={findBarRef}
+        open={findOpen}
+        query={findQuery}
+        caseSensitive={findCaseSensitive}
+        matchCount={findMatchCount}
+        activeMatchIndex={findActiveIndex}
+        searching={findSearching}
+        onQueryChange={handleFindQueryChange}
+        onToggleCase={handleToggleFindCase}
+        onNext={() => void handleStepFind(1)}
+        onPrev={() => void handleStepFind(-1)}
+        onClose={handleCloseFindBar}
+      />
 
       {#if pendingRelativePrompt}
         <div class="scope-prompt" role="region" aria-label="确认切换阅读范围">
@@ -1241,6 +2317,12 @@
                 onActiveHeadingChange={(id) => (activeHeadingId = id)}
                 onProgressChange={(ratio) => (progress = ratio)}
                 onOutlineLoaded={(items) => (pdfToc = items)}
+                onDocumentReady={() => {
+                  if (findOpen && findQuery) {
+                    void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
+                  }
+                }}
+                onReaderContextMenu={handleReaderContextMenu}
               />
             {:else if pdfLoadFailed}
               <div class="loading-pane pdf-engine-error" role="alert">
@@ -1281,6 +2363,12 @@
               onOpenRelativeFile={handleOpenRelativeFile}
               onOpenExternalUrl={handleOpenExternalUrl}
               onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
+              onRenderReady={() => {
+                if (findOpen && findQuery) {
+                  void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
+                }
+              }}
+              onReaderContextMenu={handleReaderContextMenu}
             />
           {/if}
 
@@ -1332,6 +2420,45 @@
       }
     }}
   />
+
+  <QuickSwitcher
+    open={quickSwitcherOpen}
+    {workspaces}
+    {recentFiles}
+    activeFilePath={activeDocument?.path ?? null}
+    onSelectWorkspaceFile={(path) => void handleSelectFile(path)}
+    onSelectRecent={(path) => void handleSelectRecent(path)}
+    onClose={() => (quickSwitcherOpen = false)}
+  />
+
+  <ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />
+
+  <RenameDialog
+    open={renameTarget !== null}
+    filePath={renameTarget?.path ?? null}
+    currentName={renameTarget?.name ?? ''}
+    busy={renameBusy}
+    errorMessage={renameError}
+    onConfirm={(newName) => void handleConfirmRename(newName)}
+    onCancel={() => {
+      if (!renameBusy) {
+        renameTarget = null;
+        renameError = null;
+      }
+    }}
+  />
+
+  <ContextMenu
+    open={contextMenu !== null}
+    x={contextMenu?.x ?? 0}
+    y={contextMenu?.y ?? 0}
+    items={contextMenu?.items ?? []}
+    onClose={() => (contextMenu = null)}
+  />
+
+  {#if toastNotice}
+    <div class="toast-notice" role="status" aria-live="polite">{toastNotice}</div>
+  {/if}
 </div>
 
 <style>
@@ -1559,5 +2686,21 @@
   .drop-sub {
     font-size: 12px;
     color: var(--text-muted);
+  }
+
+  .toast-notice {
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    z-index: 250;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover, 0 10px 28px rgba(0, 0, 0, 0.16));
+    font-size: 12.5px;
+    pointer-events: none;
   }
 </style>

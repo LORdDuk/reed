@@ -1729,9 +1729,7 @@ fn zip_parent_dir(zip_path: &str) -> &str {
 
 fn resolve_zip_relative_path(base_dir: &str, rel: &str) -> String {
     let trimmed = rel.trim().replace('\\', "/");
-    if trimmed.starts_with('/') {
-        normalize_zip_path(&trimmed)
-    } else if base_dir.is_empty() {
+    if trimmed.starts_with('/') || base_dir.is_empty() {
         normalize_zip_path(&trimmed)
     } else {
         normalize_zip_path(&format!("{base_dir}/{trimmed}"))

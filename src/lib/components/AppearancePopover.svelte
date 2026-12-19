@@ -19,6 +19,7 @@
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
     onChangeAutoCheckUpdates: (enabled: boolean) => void;
     onCheckUpdates: () => void;
+    onOpenShortcuts: () => void;
   }
 
   let {
@@ -39,6 +40,7 @@
     onChangeRawHtmlPolicy,
     onChangeAutoCheckUpdates,
     onCheckUpdates,
+    onOpenShortcuts,
   }: Props = $props();
 
   const themeOptions: { value: ThemeMode; label: string; swatchClass: string }[] = [
@@ -280,6 +282,10 @@
       {/if}
     </button>
   </div>
+
+  <button type="button" class="shortcuts-entry-btn" {disabled} onclick={onOpenShortcuts}>
+    快捷键速查 (Ctrl+/)
+  </button>
 </div>
 
 <style>
@@ -556,6 +562,22 @@
     color: var(--text-accent);
     border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
     font-weight: 500;
+  }
+
+  .shortcuts-entry-btn {
+    width: 100%;
+    height: 26px;
+    border: 1px dashed var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .shortcuts-entry-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   button:disabled {

@@ -5,8 +5,9 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use reader_core::{
-    canonical_display_path, is_supported_document_file, is_unc_path, paths_equal, CloseBehavior,
-    DocumentFormat, MarkdownDialect, RawHtmlPolicy, StateStore, WorkspaceScope, WorkspaceSnapshot,
+    canonical_display_path, is_supported_document_file, is_unc_path,
+    path_has_ignored_dir_relative_to, path_is_within, paths_equal, CloseBehavior, DocumentFormat,
+    MarkdownDialect, RawHtmlPolicy, StateStore, WorkspaceKind, WorkspaceScope, WorkspaceSnapshot,
 };
 use tauri::{AppHandle, Manager};
 
@@ -47,7 +48,7 @@ pub struct ActiveScopeSnapshot {
 #[derive(Debug, Default)]
 struct AuthorizedTargets {
     next_token: u64,
-    entries: VecDeque<(u64, PathBuf)>,
+    entries: VecDeque<(u64, Vec<PathBuf>)>,
 }
 
 /// Launch target passed on startup or via single-instance activation.
@@ -89,7 +90,9 @@ pub struct PendingRelativeLink {
 pub struct SessionState {
     pub store: StateStore,
     pub active: Option<ActiveWorkspace>,
+    pub workspaces: Vec<ActiveWorkspace>,
     pub active_format: Option<DocumentFormat>,
+    pub active_document_path: Option<PathBuf>,
     pub last_committed: RequestStamp,
     pub pending_relative_link: Option<PendingRelativeLink>,
     pub last_position_save_seq: HashMap<String, u64>,
@@ -122,7 +125,9 @@ impl AppState {
             session: Mutex::new(SessionState {
                 store: StateStore::load(state_file),
                 active: None,
+                workspaces: Vec::new(),
                 active_format: None,
+                active_document_path: None,
                 last_committed: RequestStamp::default(),
                 pending_relative_link: None,
                 last_position_save_seq: HashMap::new(),
@@ -142,6 +147,10 @@ impl AppState {
     }
 
     pub fn authorize_target(&self, path: PathBuf) -> u64 {
+        self.authorize_targets(vec![path])
+    }
+
+    pub fn authorize_targets(&self, paths: Vec<PathBuf>) -> u64 {
         let mut guard = self
             .authorized_targets
             .lock()
@@ -151,17 +160,23 @@ impl AppState {
         while guard.entries.len() >= MAX_AUTHORIZED_TARGETS {
             guard.entries.pop_front();
         }
-        guard.entries.push_back((token, path));
+        guard.entries.push_back((token, paths));
         token
     }
 
-    pub fn take_authorized_target(&self, token: u64) -> Option<PathBuf> {
+    pub fn take_authorized_targets(&self, token: u64) -> Option<Vec<PathBuf>> {
         let mut guard = self
             .authorized_targets
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let pos = guard.entries.iter().position(|(tok, _)| *tok == token)?;
-        guard.entries.remove(pos).map(|(_, path)| path)
+        guard.entries.remove(pos).map(|(_, paths)| paths)
+    }
+
+    #[cfg(test)]
+    pub fn take_authorized_target(&self, token: u64) -> Option<PathBuf> {
+        self.take_authorized_targets(token)
+            .and_then(|mut paths| paths.drain(..).next())
     }
 
     pub fn discard_authorized_target(&self, token: u64) {
@@ -213,6 +228,9 @@ impl AppState {
     }
 
     pub fn clear_pending_launch_target_if_matches(&self, opened_path: &Path) {
+        if is_unc_path(opened_path) {
+            return;
+        }
         let opened_canonical = canonical_display_path(opened_path);
         let taken = {
             let mut slot = self
@@ -220,7 +238,8 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             let matches = slot.as_ref().is_some_and(|pending| {
-                paths_equal(&canonical_display_path(&pending.path), &opened_canonical)
+                !is_unc_path(&pending.path)
+                    && paths_equal(&canonical_display_path(&pending.path), &opened_canonical)
             });
             if matches {
                 slot.take()
@@ -580,11 +599,71 @@ impl AppState {
             .and_then(|guard| guard.active.clone())
     }
 
+    pub fn get_workspaces(&self) -> Vec<ActiveWorkspace> {
+        self.session
+            .lock()
+            .ok()
+            .map(|guard| guard.workspaces.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn find_workspace_for_document(&self, canonical_path: &Path) -> Option<ActiveWorkspace> {
+        let guard = self.session.lock().ok()?;
+        if let Some(active) = guard.active.as_ref() {
+            if active.snapshot.kind == WorkspaceKind::Folder
+                && active.scope.allows_document(canonical_path)
+            {
+                return Some(active.clone());
+            }
+        }
+        if let Some(folder_ws) = guard.workspaces.iter().find(|ws| {
+            ws.snapshot.kind == WorkspaceKind::Folder && ws.scope.allows_document(canonical_path)
+        }) {
+            return Some(folder_ws.clone());
+        }
+        if let Some(active) = guard.active.as_ref() {
+            if active.scope.allows_document(canonical_path) {
+                return Some(active.clone());
+            }
+        }
+        guard
+            .workspaces
+            .iter()
+            .find(|ws| ws.scope.allows_document(canonical_path))
+            .cloned()
+    }
+
+    pub fn get_active_document_path(&self) -> Option<PathBuf> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_document_path.clone())
+    }
+
+    pub fn is_path_in_any_workspace_or_dir(&self, canonical_path: &Path) -> bool {
+        let Ok(guard) = self.session.lock() else {
+            return false;
+        };
+        guard.workspaces.iter().any(|ws| {
+            let root = Path::new(&ws.snapshot.root_path);
+            if paths_equal(canonical_path, root) {
+                return true;
+            }
+            if ws.snapshot.kind == WorkspaceKind::Folder {
+                return path_is_within(canonical_path, root)
+                    && !path_has_ignored_dir_relative_to(canonical_path, root);
+            }
+            ws.scope.allows_document(canonical_path)
+        })
+    }
+
     pub fn clear_active_workspace_if_current(&self, stamp: RequestStamp) {
         if let Ok(mut guard) = self.session.lock() {
             if !self.is_request_stale(stamp) && stamp >= guard.last_committed {
                 guard.active = None;
+                guard.workspaces.clear();
                 guard.active_format = None;
+                guard.active_document_path = None;
                 guard.pending_relative_link = None;
                 guard.last_committed = stamp;
                 self.sync_active_scope(None);

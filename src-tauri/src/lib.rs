@@ -3,6 +3,7 @@ mod protocol;
 mod state;
 mod tray;
 mod updater;
+mod watcher;
 
 use tauri::{Emitter, Manager};
 
@@ -97,6 +98,7 @@ pub fn run() {
             }
             app.manage(app_state);
             app.manage(updater::UpdaterState::default());
+            app.manage(watcher::WorkspaceWatcherState::default());
 
             tauri::WebviewWindowBuilder::new(
                 app,
@@ -173,6 +175,13 @@ pub fn run() {
             commands::open_sample_workspace,
             commands::read_markdown_file,
             commands::read_document_section,
+            commands::refresh_active_document,
+            commands::refresh_active_workspace,
+            commands::close_workspace_root,
+            commands::remove_recent_file,
+            commands::reveal_in_explorer,
+            commands::rename_scoped_file,
+            commands::trash_scoped_file,
             commands::open_relative_markdown,
             commands::confirm_relative_markdown,
             commands::open_recent_file,
@@ -196,12 +205,12 @@ pub fn run() {
 }
 
 fn handle_authorized_drop(app: &tauri::AppHandle, paths: &[std::path::PathBuf]) {
-    let Some(first_path) = paths.first() else {
+    if paths.is_empty() {
         return;
-    };
+    }
     let token = app
         .try_state::<AppState>()
-        .map(|state| state.authorize_target(first_path.clone()));
+        .map(|state| state.authorize_targets(paths.to_vec()));
     if let (Some(token), Some(window)) = (token, app.get_webview_window("main")) {
         let _ = window.emit("reed://open-authorized-target", token);
     }

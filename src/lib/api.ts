@@ -4,12 +4,16 @@ import type {
   BootstrapPayload,
   CloseBehavior,
   ConfirmRelativeResponse,
+  FileMutationResponse,
   OpenTargetResponse,
   RawHtmlPolicy,
   ReadFileResponse,
   ReaderPreferences,
   ReadingPosition,
+  RecentEntry,
+  RefreshWorkspacesResponse,
   RelativeOpenResponse,
+  RenderedDocument,
   ThemeMode,
   UpdateCheckResponse,
 } from './types';
@@ -69,6 +73,82 @@ export function readDocumentSection(
   return invoke<ReadFileResponse>('read_document_section', {
     path,
     sectionIndex,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function refreshActiveDocument(
+  path: string,
+  sectionIndex: number | null,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<RenderedDocument> {
+  return invoke<RenderedDocument>('refresh_active_document', {
+    path,
+    sectionIndex,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function refreshActiveWorkspace(
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<RefreshWorkspacesResponse> {
+  return invoke<RefreshWorkspacesResponse>('refresh_active_workspace', {
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function closeWorkspaceRoot(
+  rootPath: string,
+  activePath: string | null,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse> {
+  return invoke<FileMutationResponse>('close_workspace_root', {
+    rootPath,
+    activePath,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function removeRecentFile(path: string): Promise<RecentEntry[]> {
+  return invoke<RecentEntry[]>('remove_recent_file', { path });
+}
+
+export function revealInExplorer(path: string, openDir = false): Promise<void> {
+  return invoke<void>('reveal_in_explorer', { path, openDir });
+}
+
+export function renameScopedFile(
+  path: string,
+  newName: string,
+  activePath: string | null,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse> {
+  return invoke<FileMutationResponse>('rename_scoped_file', {
+    path,
+    newName,
+    activePath,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function trashScopedFile(
+  path: string,
+  activePath: string | null,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse | null> {
+  return invoke<FileMutationResponse | null>('trash_scoped_file', {
+    path,
+    activePath,
     sessionEpoch,
     requestSeq,
   });

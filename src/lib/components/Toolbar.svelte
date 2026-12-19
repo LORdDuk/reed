@@ -19,6 +19,8 @@
     showFiles: boolean;
     showToc: boolean;
     showCompactOpen?: boolean;
+    canGoBack?: boolean;
+    canGoForward?: boolean;
     focusMode: boolean;
     samplesAvailable: boolean;
     busyLabel: string | null;
@@ -31,6 +33,10 @@
     onToggleFiles: () => void;
     onToggleToc: () => void;
     onToggleFocusMode: () => void;
+    onGoBack: () => void;
+    onGoForward: () => void;
+    onOpenFind: () => void;
+    onOpenShortcuts: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
@@ -58,6 +64,8 @@
     showFiles,
     showToc,
     showCompactOpen = false,
+    canGoBack = false,
+    canGoForward = false,
     focusMode,
     samplesAvailable,
     busyLabel,
@@ -70,6 +78,10 @@
     onToggleFiles,
     onToggleToc,
     onToggleFocusMode,
+    onGoBack,
+    onGoForward,
+    onOpenFind,
+    onOpenShortcuts,
     onChangeTheme,
     onChangePreferences,
     onChangeCloseBehavior,
@@ -176,6 +188,32 @@
       </svg>
     </button>
 
+    <button
+      type="button"
+      class="icon-btn"
+      disabled={disabled || !canGoBack}
+      onclick={onGoBack}
+      title="后退 (Alt+←)"
+      aria-label="阅读历史后退"
+    >
+      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M9.8 3.8L5.6 8l4.2 4.2" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      class="icon-btn"
+      disabled={disabled || !canGoForward}
+      onclick={onGoForward}
+      title="前进 (Alt+→)"
+      aria-label="阅读历史前进"
+    >
+      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M6.2 3.8L10.4 8l-4.2 4.2" />
+      </svg>
+    </button>
+
     {#if showCompactOpen}
       <div class="popover-wrap" bind:this={openMenuWrap}>
         <button
@@ -272,9 +310,27 @@
               appearanceOpen = false;
               onCheckUpdates();
             }}
+            onOpenShortcuts={() => {
+              appearanceOpen = false;
+              onOpenShortcuts();
+            }}
           />
         {/if}
       </div>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={disabled || !hasDocument}
+        onclick={onOpenFind}
+        title="文内查找 (Ctrl+F)"
+        aria-label="文内查找"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.3" />
+          <path d="M10.4 10.4L13.5 13.5" />
+        </svg>
+      </button>
 
       <button
         type="button"

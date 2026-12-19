@@ -3,6 +3,7 @@
   import OpenMenu from './OpenMenu.svelte';
   import type {
     CloseBehavior,
+    DocumentFormat,
     RawHtmlPolicy,
     ReaderPreferences,
     RecentEntry,
@@ -10,6 +11,14 @@
     WorkspaceNode,
     WorkspaceSnapshot,
   } from '../types';
+
+  export type SidebarContextTarget =
+    | { kind: 'workspace-folder'; workspace: WorkspaceSnapshot; collapsed: boolean }
+    | { kind: 'workspace-file'; workspace: WorkspaceSnapshot; name: string; format?: DocumentFormat }
+    | { kind: 'sub-dir'; node: WorkspaceNode; collapsed: boolean }
+    | { kind: 'folder-file'; node: WorkspaceNode; workspace: WorkspaceSnapshot }
+    | { kind: 'recent'; entry: RecentEntry }
+    | { kind: 'empty' };
 
   const COLLAPSED_STORAGE_KEY = 'reed:collapsed-dirs';
 
@@ -21,7 +30,8 @@
   };
 
   interface Props {
-    workspace: WorkspaceSnapshot | null;
+    workspaces: WorkspaceSnapshot[];
+    activeWorkspaceRoot: string | null;
     activeFilePath: string | null;
     recentFiles: RecentEntry[];
     samplesAvailable: boolean;
@@ -40,6 +50,8 @@
     onClose?: () => void;
     onSelectFile: (path: string) => void;
     onSelectRecent: (path: string) => void;
+    onCloseWorkspaceRoot: (rootPath: string) => void;
+    onNodeContextMenu: (event: MouseEvent, target: SidebarContextTarget) => void;
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenSamples: () => void;
@@ -49,10 +61,12 @@
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
     onChangeAutoCheckUpdates: (enabled: boolean) => void;
     onCheckUpdates: () => void;
+    onOpenShortcuts: () => void;
   }
 
   let {
-    workspace,
+    workspaces,
+    activeWorkspaceRoot,
     activeFilePath,
     recentFiles,
     samplesAvailable,
@@ -71,6 +85,8 @@
     onClose,
     onSelectFile,
     onSelectRecent,
+    onCloseWorkspaceRoot,
+    onNodeContextMenu,
     onOpenFile,
     onOpenFolder,
     onOpenSamples,
@@ -80,6 +96,7 @@
     onChangeRawHtmlPolicy,
     onChangeAutoCheckUpdates,
     onCheckUpdates,
+    onOpenShortcuts,
   }: Props = $props();
 
   function loadInitialCollapsed(): Record<string, boolean> {
@@ -96,26 +113,44 @@
   let collapsedDirs = $state<Record<string, boolean>>(loadInitialCollapsed());
   let recentExpanded = $state(true);
   let filterQuery = $state('');
-  let lastWorkspaceRoot: string | null = null;
   let openMenuOpen = $state(false);
   let appearanceOpen = $state(false);
   let openWrap = $state<HTMLDivElement | null>(null);
   let appearanceWrap = $state<HTMLDivElement | null>(null);
 
+  const trimmedQuery = $derived(filterQuery.trim().toLowerCase());
+
   $effect(() => {
-    const nextRoot = workspace?.rootPath ?? null;
-    if (nextRoot !== lastWorkspaceRoot) {
-      lastWorkspaceRoot = nextRoot;
+    if (workspaces.length === 0 && filterQuery) {
       filterQuery = '';
     }
   });
 
-  const trimmedQuery = $derived(filterQuery.trim().toLowerCase());
+  const totalFileCount = $derived(
+    workspaces.reduce((sum, ws) => sum + (ws.kind === 'single-file' ? 1 : ws.fileCount), 0),
+  );
 
-  const filteredTree = $derived.by(() => {
-    if (!workspace) return [];
-    if (!trimmedQuery) return workspace.tree;
-    return filterNodes(workspace.tree, trimmedQuery);
+  const filteredWorkspaces = $derived.by(() => {
+    if (!trimmedQuery) {
+      return workspaces.map((ws) => ({ workspace: ws, nodes: ws.tree }));
+    }
+    const out: { workspace: WorkspaceSnapshot; nodes: WorkspaceNode[] }[] = [];
+    for (const ws of workspaces) {
+      if (ws.kind === 'single-file') {
+        const match =
+          ws.displayName.toLowerCase().includes(trimmedQuery) ||
+          ws.rootPath.toLowerCase().includes(trimmedQuery);
+        if (match) {
+          out.push({ workspace: ws, nodes: ws.tree });
+        }
+      } else {
+        const nodes = filterNodes(ws.tree, trimmedQuery);
+        if (nodes.length > 0) {
+          out.push({ workspace: ws, nodes });
+        }
+      }
+    }
+    return out;
   });
 
   const duplicateFileNames = $derived.by(() => {
@@ -190,6 +225,10 @@
     return normalizeKey(path) === normalizeKey(activeFilePath);
   }
 
+  function isActiveRoot(path: string): boolean {
+    return activeWorkspaceRoot !== null && normalizeKey(path) === normalizeKey(activeWorkspaceRoot);
+  }
+
   function formatRecentSubtitle(item: RecentEntry): string {
     const count = duplicateFileNames.get(item.fileName.toLowerCase()) ?? 0;
     if (count <= 1) return item.fileName;
@@ -200,11 +239,14 @@
     return item.fileName;
   }
 
-  function toggleDir(path: string) {
-    const next = {
-      ...collapsedDirs,
-      [path]: !collapsedDirs[path],
-    };
+  export function toggleDir(path: string) {
+    if (trimmedQuery) return;
+    const next: Record<string, boolean> = { ...collapsedDirs };
+    if (next[path]) {
+      delete next[path];
+    } else {
+      next[path] = true;
+    }
     collapsedDirs = next;
     try {
       window.localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(next));
@@ -212,9 +254,18 @@
       // Ignore storage quota / privacy mode errors
     }
   }
+
+  function handleEmptyContextMenu(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.tree-row, .ws-root-wrap, .recent-row')) {
+      return;
+    }
+    event.preventDefault();
+    onNodeContextMenu(event, { kind: 'empty' });
+  }
 </script>
 
-{#snippet renderNodes(nodes: WorkspaceNode[], depth: number)}
+{#snippet renderNodes(nodes: WorkspaceNode[], depth: number, ws: WorkspaceSnapshot)}
   <ul class="tree-list" style={`--depth:${depth}`}>
     {#each nodes as node (node.path)}
       {#if node.isDir}
@@ -226,6 +277,11 @@
             aria-expanded={!collapsed}
             style={`padding-left: ${10 + depth * 13}px`}
             onclick={() => toggleDir(node.path)}
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onNodeContextMenu(event, { kind: 'sub-dir', node, collapsed });
+            }}
           >
             <svg class="row-icon chevron" class:rotated={!collapsed} viewBox="0 0 12 12" aria-hidden="true">
               <path d="M4.5 2.5L8 6l-3.5 3.5" />
@@ -233,7 +289,7 @@
             <span class="node-name">{node.name}</span>
           </button>
           {#if !collapsed}
-            {@render renderNodes(node.children, depth + 1)}
+            {@render renderNodes(node.children, depth + 1, ws)}
           {/if}
         </li>
       {:else}
@@ -244,6 +300,11 @@
             class:active={isActive(node.path)}
             style={`padding-left: ${22 + depth * 13}px`}
             onclick={() => onSelectFile(node.path)}
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onNodeContextMenu(event, { kind: 'folder-file', node, workspace: ws });
+            }}
             title={node.path}
           >
             <svg class="row-icon file-icon" viewBox="0 0 14 14" aria-hidden="true">
@@ -314,15 +375,15 @@
 
   <div class="sidebar-section tree-section">
     <div class="section-header">
-      <span class="section-title" title={workspace?.rootPath ?? ''}>
-        {workspace ? workspace.displayName : '未打开工作区'}
+      <span class="section-title">
+        {workspaces.length > 0 ? '已打开' : '未打开工作区'}
       </span>
-      {#if workspace}
-        <span class="count">{workspace.fileCount}</span>
+      {#if totalFileCount > 0}
+        <span class="count">{totalFileCount}</span>
       {/if}
     </div>
 
-    {#if workspace && workspace.fileCount > 1}
+    {#if totalFileCount > 1 || workspaces.length > 1 || filterQuery.length > 0}
       <div class="filter-bar">
         <input
           type="text"
@@ -346,20 +407,113 @@
       </div>
     {/if}
 
-    <div class="scroll-area">
-      {#if workspace?.truncated}
-        <p class="truncated-hint">
-          目录层级或条目数已达上限，当前仅展示前 {workspace.fileCount} 篇文档。
-        </p>
-      {/if}
-      {#if workspace && filteredTree.length > 0}
-        {@render renderNodes(filteredTree, 0)}
-      {:else if workspace && trimmedQuery}
-        <p class="empty-hint">未找到匹配 “{filterQuery.trim()}” 的文档。</p>
-      {:else if workspace}
-        <p class="empty-hint">该文件夹下未找到 Markdown、TXT、EPUB 或 PDF 文件。</p>
-      {:else}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="scroll-area" oncontextmenu={handleEmptyContextMenu}>
+      {#if workspaces.length === 0}
         <p class="empty-hint">点击上方“打开文档或文件夹”开始阅读。</p>
+      {:else if filteredWorkspaces.length === 0 && trimmedQuery}
+        <p class="empty-hint">未找到匹配 “{filterQuery.trim()}” 的文档。</p>
+      {:else}
+        {#each filteredWorkspaces as item (item.workspace.rootPath)}
+          {@const ws = item.workspace}
+          {#if ws.kind === 'folder'}
+            {@const collapsed = trimmedQuery ? false : !!collapsedDirs[ws.rootPath]}
+            <div class="ws-group">
+              <div class="ws-root-wrap" class:is-active-root={isActiveRoot(ws.rootPath)}>
+                <button
+                  type="button"
+                  class="tree-row ws-root-row"
+                  aria-expanded={!collapsed}
+                  title={ws.rootPath}
+                  onclick={() => toggleDir(ws.rootPath)}
+                  oncontextmenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onNodeContextMenu(event, { kind: 'workspace-folder', workspace: ws, collapsed });
+                  }}
+                >
+                  <svg class="row-icon chevron" class:rotated={!collapsed} viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M4.5 2.5L8 6l-3.5 3.5" />
+                  </svg>
+                  <svg class="row-icon folder-icon" viewBox="0 0 14 14" aria-hidden="true">
+                    <path d="M2 4a1 1 0 0 1 1-1h2.4l1.1 1.4H11a1 1 0 0 1 1 1V10.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+                  </svg>
+                  <span class="node-name root-name">{ws.displayName}</span>
+                  <span class="root-count">{ws.fileCount}</span>
+                </button>
+                <button
+                  type="button"
+                  class="root-remove-btn"
+                  title="从侧栏移除（不删除文件）"
+                  aria-label={`从侧栏移除 ${ws.displayName}`}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    onCloseWorkspaceRoot(ws.rootPath);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+              {#if !collapsed}
+                {#if ws.truncated}
+                  <p class="truncated-hint">
+                    目录层级或条目数已达上限，当前仅展示前 {ws.fileCount} 篇文档。
+                  </p>
+                {/if}
+                {#if item.nodes.length > 0}
+                  {@render renderNodes(item.nodes, 1, ws)}
+                {:else}
+                  <p class="empty-hint small">该文件夹下未找到支持的文档。</p>
+                {/if}
+              {/if}
+            </div>
+          {:else}
+            {@const node = ws.tree[0]}
+            <div class="ws-root-wrap">
+              <button
+                type="button"
+                class="tree-row file-row ws-standalone-row"
+                class:active={isActive(ws.rootPath)}
+                title={ws.rootPath}
+                onclick={() => onSelectFile(ws.rootPath)}
+                oncontextmenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onNodeContextMenu(event, {
+                    kind: 'workspace-file',
+                    workspace: ws,
+                    name: node?.name ?? ws.displayName,
+                    format: node?.format,
+                  });
+                }}
+              >
+                <svg class="row-icon file-icon" viewBox="0 0 14 14" aria-hidden="true">
+                  <path d="M3.5 2h4.4L10.5 4.6V12h-7z" />
+                </svg>
+                <span class="node-name">{node?.name ?? ws.displayName}</span>
+                {#if node?.format === 'plain-text'}
+                  <span class="format-badge">TXT</span>
+                {:else if node?.format === 'epub'}
+                  <span class="format-badge is-epub">EPUB</span>
+                {:else if node?.format === 'pdf'}
+                  <span class="format-badge is-pdf">PDF</span>
+                {/if}
+              </button>
+              <button
+                type="button"
+                class="root-remove-btn"
+                title="从侧栏移除（不删除文件）"
+                aria-label={`从侧栏移除 ${ws.displayName}`}
+                onclick={(event) => {
+                  event.stopPropagation();
+                  onCloseWorkspaceRoot(ws.rootPath);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          {/if}
+        {/each}
       {/if}
     </div>
   </div>
@@ -395,6 +549,11 @@
                 class="recent-row"
                 class:active={isActive(item.path)}
                 onclick={() => onSelectRecent(item.path)}
+                oncontextmenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onNodeContextMenu(event, { kind: 'recent', entry: item });
+                }}
                 title={item.path}
               >
                 <span class="recent-title">{item.title || item.fileName}</span>
@@ -454,6 +613,10 @@
         onCheckUpdates={() => {
           appearanceOpen = false;
           onCheckUpdates();
+        }}
+        onOpenShortcuts={() => {
+          appearanceOpen = false;
+          onOpenShortcuts();
         }}
       />
     {/if}
@@ -565,13 +728,13 @@
 
   .recent-section {
     border-top: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
-    max-height: 34%;
+    max-height: 32%;
     margin-top: 4px;
     padding-top: 2px;
   }
 
   .section-header {
-    height: 32px;
+    height: 30px;
     padding: 0 12px;
     display: flex;
     align-items: center;
@@ -702,6 +865,80 @@
     padding: 2px 0 6px;
   }
 
+  .ws-group {
+    margin-bottom: 3px;
+  }
+
+  .ws-root-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .ws-root-row,
+  .ws-standalone-row {
+    padding-right: 26px;
+  }
+
+  .ws-root-row {
+    padding-left: 9px;
+    color: var(--text-primary);
+    font-weight: 600;
+    font-size: 12.2px;
+  }
+
+  .ws-standalone-row {
+    padding-left: 11px;
+  }
+
+  .ws-root-wrap.is-active-root .folder-icon {
+    color: var(--text-accent);
+    opacity: 0.95;
+  }
+
+  .root-name {
+    font-weight: 600;
+  }
+
+  .root-count {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .root-remove-btn {
+    position: absolute;
+    right: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .ws-root-wrap:hover .root-remove-btn,
+  .ws-root-wrap:focus-within .root-remove-btn {
+    opacity: 1;
+  }
+
+  .root-remove-btn:hover {
+    background: color-mix(in srgb, var(--bg-paper) 70%, var(--bg-hover));
+    color: var(--text-primary);
+  }
+
   .tree-list,
   .recent-list {
     list-style: none;
@@ -830,11 +1067,16 @@
     color: var(--text-muted);
   }
 
-  .truncated-hint {
-    margin: 4px 10px 8px;
-    padding: 6px 8px;
-    border-radius: var(--radius-sm);
+  .empty-hint.small {
+    margin: 4px 12px 8px 26px;
     font-size: 11.5px;
+  }
+
+  .truncated-hint {
+    margin: 4px 10px 6px 22px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
     line-height: 1.4;
     background: var(--bg-paper);
     color: var(--text-secondary);

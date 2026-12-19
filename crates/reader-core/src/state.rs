@@ -10,12 +10,14 @@ use tempfile::NamedTempFile;
 use crate::dialect::RawHtmlPolicy;
 use crate::error::CoreError;
 use crate::workspace::{
-    canonical_display_path, is_unc_path, normalize_display_path, path_compare_key, WorkspaceKind,
+    canonical_display_path, is_unc_path, normalize_display_path, path_compare_key, path_is_within,
+    WorkspaceKind,
 };
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_RECENT_FILES: usize = 15;
 const MAX_SAVED_POSITIONS: usize = 1_000;
+pub const MAX_OPENED_WORKSPACES: usize = 20;
 
 /// Reader color theme options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -128,6 +130,8 @@ pub struct PersistedState {
     pub raw_html_policy: RawHtmlPolicy,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub opened_targets: Vec<WorkspaceTarget>,
     pub last_target: Option<WorkspaceTarget>,
     pub last_active_file: Option<String>,
     pub recent_files: Vec<RecentEntry>,
@@ -143,6 +147,7 @@ impl Default for PersistedState {
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
             auto_check_updates: true,
+            opened_targets: Vec::new(),
             last_target: None,
             last_active_file: None,
             recent_files: Vec::new(),
@@ -173,7 +178,261 @@ impl PersistedState {
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
-        self.last_target = Some(target);
+        self.add_opened_target(target);
+    }
+
+    pub fn add_opened_target(&mut self, mut target: WorkspaceTarget) {
+        target.path = normalize_persisted_path(&target.path);
+        let target_key = path_compare_key(&target.path);
+
+        match target.kind {
+            WorkspaceKind::SingleFile => {
+                let target_path = Path::new(&target.path);
+                let covering_folder = self.opened_targets.iter().find_map(|existing| {
+                    if existing.kind == WorkspaceKind::Folder {
+                        let norm_root = normalize_persisted_path(&existing.path);
+                        if path_is_within(target_path, Path::new(&norm_root)) {
+                            return Some(WorkspaceTarget {
+                                kind: WorkspaceKind::Folder,
+                                path: norm_root,
+                            });
+                        }
+                    }
+                    None
+                });
+                if let Some(folder) = covering_folder {
+                    self.last_target = Some(folder);
+                    return;
+                }
+                self.last_target = Some(target.clone());
+                if !self.opened_targets.iter().any(|existing| {
+                    existing.kind == WorkspaceKind::SingleFile
+                        && persisted_path_compare_key(&existing.path) == target_key
+                }) {
+                    self.opened_targets.push(target);
+                }
+            }
+            WorkspaceKind::Folder => {
+                self.last_target = Some(target.clone());
+                let folder_path = Path::new(&target.path);
+                self.opened_targets.retain(|existing| {
+                    if existing.kind == WorkspaceKind::SingleFile {
+                        let norm_file = normalize_persisted_path(&existing.path);
+                        !path_is_within(Path::new(&norm_file), folder_path)
+                    } else {
+                        true
+                    }
+                });
+                if !self.opened_targets.iter().any(|existing| {
+                    existing.kind == WorkspaceKind::Folder
+                        && persisted_path_compare_key(&existing.path) == target_key
+                }) {
+                    self.opened_targets.push(target);
+                }
+            }
+        }
+
+        while self.opened_targets.len() > MAX_OPENED_WORKSPACES {
+            // Prefer evicting non-existent/stale targets first, and never evict the newly added target.
+            let dead_idx = self.opened_targets.iter().position(|t| {
+                let key = path_compare_key(&t.path);
+                key != target_key && !Path::new(&t.path).exists()
+            });
+            let evict_idx = dead_idx.or_else(|| {
+                self.opened_targets
+                    .iter()
+                    .position(|t| path_compare_key(&t.path) != target_key)
+            });
+            if let Some(idx) = evict_idx {
+                self.opened_targets.remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn remove_opened_target(&mut self, root_path: &str) -> bool {
+        let canonical_key = persisted_path_compare_key(root_path);
+        let raw_key = path_compare_key(root_path);
+        let matches = |candidate: &str| {
+            let ck = persisted_path_compare_key(candidate);
+            let rk = path_compare_key(candidate);
+            ck == canonical_key || rk == raw_key || ck == raw_key || rk == canonical_key
+        };
+
+        let mut removed_folder_roots: Vec<PathBuf> = Vec::new();
+        let before = self.opened_targets.len();
+        self.opened_targets.retain(|t| {
+            if matches(&t.path) {
+                if t.kind == WorkspaceKind::Folder {
+                    removed_folder_roots.push(PathBuf::from(normalize_persisted_path(&t.path)));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let removed = self.opened_targets.len() != before;
+        let last_invalid = self.opened_targets.is_empty()
+            || self.last_target.as_ref().is_some_and(|t| {
+                matches(&t.path)
+                    || removed_folder_roots.iter().any(|fr| {
+                        t.kind == WorkspaceKind::SingleFile
+                            && path_is_within(Path::new(&normalize_persisted_path(&t.path)), fr)
+                    })
+            });
+        if last_invalid {
+            self.last_target = self.opened_targets.first().cloned();
+        }
+        removed
+    }
+
+    pub fn remove_recent_file(&mut self, path: &str) -> bool {
+        let canonical_key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        let before = self.recent_files.len();
+        self.recent_files.retain(|entry| {
+            let ek = path_compare_key(&entry.path);
+            let eck = persisted_path_compare_key(&entry.path);
+            ek != canonical_key && ek != raw_key && eck != canonical_key && eck != raw_key
+        });
+        self.recent_files.len() != before
+    }
+
+    pub fn remove_file_history(&mut self, path: &str) {
+        let canonical_key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        let matches = |candidate: &str| {
+            let ck = persisted_path_compare_key(candidate);
+            let rk = path_compare_key(candidate);
+            ck == canonical_key || rk == raw_key || ck == raw_key || rk == canonical_key
+        };
+        let matches_lexical = |candidate: &str| {
+            let rk = path_compare_key(candidate);
+            rk == canonical_key || rk == raw_key
+        };
+
+        self.recent_files.retain(|entry| !matches(&entry.path));
+        self.positions.retain(|k, _| !matches_lexical(k));
+        self.opened_targets
+            .retain(|t| !(t.kind == WorkspaceKind::SingleFile && matches(&t.path)));
+        if self
+            .last_active_file
+            .as_deref()
+            .is_some_and(matches)
+        {
+            self.last_active_file = None;
+        }
+        if self
+            .last_target
+            .as_ref()
+            .is_some_and(|t| t.kind == WorkspaceKind::SingleFile && matches(&t.path))
+        {
+            self.last_target = self.opened_targets.first().cloned();
+        }
+    }
+
+    pub fn rename_file_history(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        new_file_name: &str,
+        new_title: Option<&str>,
+    ) {
+        let normalized_new = normalize_persisted_path(new_path);
+        let new_canonical_key = persisted_path_compare_key(&normalized_new);
+        let old_canonical_key = persisted_path_compare_key(old_path);
+        let old_raw_key = path_compare_key(old_path);
+        let matches_old = |candidate: &str| {
+            let ck = persisted_path_compare_key(candidate);
+            let rk = path_compare_key(candidate);
+            ck == old_canonical_key || rk == old_raw_key || ck == old_raw_key || rk == old_canonical_key
+        };
+        let matches_old_lexical = |candidate: &str| {
+            let rk = path_compare_key(candidate);
+            rk == old_canonical_key || rk == old_raw_key
+        };
+
+        let mut updated_recent: Vec<RecentEntry> = Vec::with_capacity(self.recent_files.len());
+        let mut seen_keys: HashMap<String, usize> = HashMap::new();
+        for mut entry in self.recent_files.drain(..) {
+            if matches_old(&entry.path) {
+                entry.path = normalized_new.clone();
+                entry.file_name = new_file_name.to_string();
+                if let Some(title) = new_title {
+                    entry.title = title.to_string();
+                }
+                if entry.workspace_kind == Some(WorkspaceKind::SingleFile) {
+                    entry.workspace_root = Some(normalized_new.clone());
+                }
+            }
+            let key = persisted_path_compare_key(&entry.path);
+            if let Some(&idx) = seen_keys.get(&key) {
+                if entry.last_opened_at > updated_recent[idx].last_opened_at {
+                    updated_recent[idx] = entry;
+                }
+            } else {
+                seen_keys.insert(key, updated_recent.len());
+                updated_recent.push(entry);
+            }
+        }
+        updated_recent.sort_by_key(|a| std::cmp::Reverse(a.last_opened_at));
+        updated_recent.truncate(MAX_RECENT_FILES);
+        self.recent_files = updated_recent;
+
+        let matching_pos_keys: Vec<String> = self
+            .positions
+            .keys()
+            .filter(|k| matches_old_lexical(k))
+            .cloned()
+            .collect();
+        let mut best_pos: Option<ReadingPosition> = None;
+        for key in matching_pos_keys {
+            if let Some(pos) = self.positions.remove(&key) {
+                match &best_pos {
+                    Some(existing) if existing.updated_at >= pos.updated_at => {}
+                    _ => best_pos = Some(pos),
+                }
+            }
+        }
+        // Always clear any orphaned position at the destination key before inserting `best_pos`.
+        if new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key {
+            self.positions.remove(&new_canonical_key);
+        }
+        if let Some(pos) = best_pos {
+            self.positions.insert(new_canonical_key, pos);
+        }
+
+        if self
+            .last_active_file
+            .as_deref()
+            .is_some_and(matches_old)
+        {
+            self.last_active_file = Some(normalized_new.clone());
+        }
+
+        for target in &mut self.opened_targets {
+            if target.kind == WorkspaceKind::SingleFile && matches_old(&target.path) {
+                target.path = normalized_new.clone();
+            }
+        }
+        let mut deduped: Vec<WorkspaceTarget> = Vec::with_capacity(self.opened_targets.len());
+        for target in self.opened_targets.drain(..) {
+            let key = path_compare_key(&target.path);
+            if !deduped
+                .iter()
+                .any(|existing| existing.kind == target.kind && path_compare_key(&existing.path) == key)
+            {
+                deduped.push(target);
+            }
+        }
+        self.opened_targets = deduped;
+
+        if let Some(last) = self.last_target.as_mut() {
+            if last.kind == WorkspaceKind::SingleFile && matches_old(&last.path) {
+                last.path = normalized_new;
+            }
+        }
     }
 
     pub fn record_open_file(
@@ -280,6 +539,43 @@ impl PersistedState {
             *active = normalize_persisted_path(active);
         }
 
+        for target in &mut self.opened_targets {
+            target.path = normalize_persisted_path(&target.path);
+        }
+        if self.opened_targets.is_empty() {
+            if let Some(last) = self.last_target.clone() {
+                self.opened_targets.push(last);
+            }
+        }
+        let mut deduped_targets: Vec<WorkspaceTarget> = Vec::with_capacity(self.opened_targets.len());
+        for target in self.opened_targets.drain(..) {
+            let key = path_compare_key(&target.path);
+            if !deduped_targets
+                .iter()
+                .any(|existing| existing.kind == target.kind && path_compare_key(&existing.path) == key)
+            {
+                deduped_targets.push(target);
+            }
+        }
+        let folder_roots: Vec<PathBuf> = deduped_targets
+            .iter()
+            .filter(|t| t.kind == WorkspaceKind::Folder)
+            .map(|t| PathBuf::from(&t.path))
+            .collect();
+        deduped_targets.retain(|t| {
+            if t.kind == WorkspaceKind::SingleFile {
+                let fp = Path::new(&t.path);
+                !folder_roots.iter().any(|fr| path_is_within(fp, fr))
+            } else {
+                true
+            }
+        });
+        if deduped_targets.len() > MAX_OPENED_WORKSPACES {
+            let start = deduped_targets.len() - MAX_OPENED_WORKSPACES;
+            deduped_targets.drain(0..start);
+        }
+        self.opened_targets = deduped_targets;
+
         let mut merged_recent: Vec<RecentEntry> = Vec::with_capacity(self.recent_files.len());
         let mut recent_index: HashMap<String, usize> = HashMap::new();
 
@@ -315,7 +611,7 @@ impl PersistedState {
             }
         }
 
-        merged_recent.sort_by(|a, b| b.last_opened_at.cmp(&a.last_opened_at));
+        merged_recent.sort_by_key(|a| std::cmp::Reverse(a.last_opened_at));
         merged_recent.truncate(MAX_RECENT_FILES);
         self.recent_files = merged_recent;
 
@@ -412,6 +708,14 @@ impl StateStore {
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
         self.state.record_open_target(target);
+    }
+
+    pub fn remove_opened_target(&mut self, root_path: &str) -> bool {
+        self.state.remove_opened_target(root_path)
+    }
+
+    pub fn remove_recent_file(&mut self, path: &str) -> bool {
+        self.state.remove_recent_file(path)
     }
 
     pub fn record_open_file(
@@ -588,6 +892,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
     fn rolls_back_in_memory_and_preserves_disk_when_atomic_replace_fails() {
         let temp = TempDir::new().expect("tempdir");
         let state_path = temp.path().join("reader-state.json");
@@ -653,6 +958,7 @@ mod tests {
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
             auto_check_updates: true,
+            opened_targets: Vec::new(),
             last_target: Some(WorkspaceTarget {
                 kind: WorkspaceKind::Folder,
                 path: r"\\?\C:\Docs\".to_string(),
@@ -743,6 +1049,7 @@ mod tests {
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
             auto_check_updates: true,
+            opened_targets: Vec::new(),
             last_target: None,
             last_active_file: None,
             recent_files: vec![
@@ -862,6 +1169,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
     fn update_and_save_relaxed_persists_atomically_and_rolls_back_on_error() {
         let temp = TempDir::new().expect("tempdir");
         let state_path = temp.path().join("relaxed-state.json");
@@ -979,5 +1287,181 @@ mod tests {
 
         let reloaded = StateStore::load(state_path);
         assert!(!reloaded.state().auto_check_updates);
+    }
+
+    #[test]
+    fn migrates_legacy_last_target_and_manages_multi_root_opened_targets() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("multi-root-state.json");
+        let docs = temp.path().join("docs");
+        let notes = temp.path().join("notes");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&notes).unwrap();
+        let standalone = temp.path().join("loose.md");
+        let inside_docs = docs.join("guide.md");
+        let renamed_inside = docs.join("handbook.md");
+        fs::write(&standalone, "# Loose").unwrap();
+        fs::write(&inside_docs, "# Guide").unwrap();
+
+        let docs_str = normalize_display_path(&canonical_display_path(&docs));
+        let notes_str = normalize_display_path(&canonical_display_path(&notes));
+        let standalone_str = normalize_display_path(&canonical_display_path(&standalone));
+        let inside_str = normalize_display_path(&canonical_display_path(&inside_docs));
+
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "theme": "light",
+            "lastTarget": { "kind": "folder", "path": docs_str },
+            "lastActiveFile": inside_str,
+            "recentFiles": [],
+            "positions": {}
+        });
+        fs::write(&state_path, legacy_json.to_string()).unwrap();
+
+        let mut store = StateStore::load(state_path.clone());
+        assert_eq!(store.state().opened_targets.len(), 1);
+        assert_eq!(store.state().opened_targets[0].path, docs_str);
+
+        store
+            .update_and_save(|s| {
+                // Single file inside opened folder must not be duplicated
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::SingleFile,
+                    path: inside_str.clone(),
+                });
+                // Standalone single file and second folder coexist
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::SingleFile,
+                    path: standalone_str.clone(),
+                });
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::Folder,
+                    path: notes_str.clone(),
+                });
+                s.record_open_file(
+                    inside_str.clone(),
+                    "Guide".to_string(),
+                    "guide.md".to_string(),
+                    Some(&WorkspaceTarget {
+                        kind: WorkspaceKind::Folder,
+                        path: docs_str.clone(),
+                    }),
+                );
+                s.save_position(
+                    &inside_str,
+                    ReadingPosition {
+                        scroll_top: 200.0,
+                        scroll_ratio: 0.5,
+                        active_heading_id: Some("sec-1".to_string()),
+                        section_index: None,
+                        page_offset_ratio: None,
+                        updated_at: 100,
+                    },
+                );
+                s.rename_file_history(
+                    &inside_str,
+                    &normalize_display_path(&renamed_inside),
+                    "handbook.md",
+                    Some("Handbook"),
+                );
+            })
+            .unwrap();
+
+        assert_eq!(store.state().opened_targets.len(), 3);
+        let renamed_str = normalize_display_path(&renamed_inside);
+        assert_eq!(store.state().last_active_file.as_deref(), Some(renamed_str.as_str()));
+        assert_eq!(store.state().recent_files[0].file_name, "handbook.md");
+        assert!(store.get_position(&renamed_str).is_some());
+        assert!(store.get_position(&inside_str).is_none());
+
+        store
+            .update_and_save(|s| {
+                assert!(s.remove_opened_target(&notes_str));
+                s.remove_file_history(&renamed_str);
+            })
+            .unwrap();
+        assert_eq!(store.state().opened_targets.len(), 2);
+        assert!(store.state().recent_files.is_empty());
+        assert!(store.get_position(&renamed_str).is_none());
+        assert!(store.state().last_active_file.is_none());
+
+        // Verify opening a folder absorbs an existing standalone single file inside it
+        let standalone_in_notes = notes.join("memo.md");
+        fs::write(&standalone_in_notes, "# Memo").unwrap();
+        let memo_str = normalize_display_path(&canonical_display_path(&standalone_in_notes));
+        store
+            .update_and_save(|s| {
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::SingleFile,
+                    path: memo_str.clone(),
+                });
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::Folder,
+                    path: notes_str.clone(),
+                });
+            })
+            .unwrap();
+        assert!(!store
+            .state()
+            .opened_targets
+            .iter()
+            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == memo_str));
+    }
+
+    #[test]
+    fn closing_covering_folder_does_not_resurrect_covered_single_file_and_rename_clears_orphan() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("resurrect-state.json");
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("note.md");
+        let renamed = docs.join("dest.md");
+        fs::write(&note, "# Note").unwrap();
+        let docs_str = normalize_display_path(&canonical_display_path(&docs));
+        let note_str = normalize_display_path(&canonical_display_path(&note));
+        let renamed_str = normalize_display_path(&renamed);
+
+        let mut store = StateStore::load(state_path.clone());
+        store
+            .update_and_save(|s| {
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::Folder,
+                    path: docs_str.clone(),
+                });
+                // Opening a single file inside the folder should record last_target as the folder.
+                s.add_opened_target(WorkspaceTarget {
+                    kind: WorkspaceKind::SingleFile,
+                    path: note_str.clone(),
+                });
+                // Seed an orphaned position at destination before renaming a file without saved pos.
+                s.save_position(
+                    &renamed_str,
+                    ReadingPosition {
+                        scroll_top: 777.0,
+                        scroll_ratio: 0.9,
+                        active_heading_id: Some("stale".to_string()),
+                        section_index: None,
+                        page_offset_ratio: None,
+                        updated_at: 50,
+                    },
+                );
+                s.rename_file_history(&note_str, &renamed_str, "dest.md", Some("Dest"));
+            })
+            .unwrap();
+
+        assert!(store.get_position(&renamed_str).is_none());
+        assert_eq!(
+            store.state().last_target.as_ref().map(|t| (t.kind, t.path.as_str())),
+            Some((WorkspaceKind::Folder, docs_str.as_str()))
+        );
+
+        store
+            .update_and_save(|s| {
+                s.remove_opened_target(&docs_str);
+            })
+            .unwrap();
+        let reloaded = StateStore::load(state_path);
+        assert!(reloaded.state().opened_targets.is_empty());
+        assert!(reloaded.state().last_target.is_none());
     }
 }

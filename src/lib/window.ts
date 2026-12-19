@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { UpdateProgressEvent } from './types';
+import type { UpdateProgressEvent, WorkspaceChangedEvent } from './types';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -162,6 +162,27 @@ export async function subscribeUpdateProgress(
         phase,
         downloadedBytes: Math.max(0, downloadedBytes),
         totalBytes: validTotal,
+      });
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeWorkspaceChanged(
+  callback: (event: WorkspaceChangedEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    return await listen<unknown>('reed://workspace-changed', (event) => {
+      const payload = event.payload;
+      if (!payload || typeof payload !== 'object') return;
+      const rec = payload as Record<string, unknown>;
+      callback({
+        activeDocumentChanged: rec.activeDocumentChanged === true,
+        treeChanged: rec.treeChanged === true,
       });
     });
   } catch {

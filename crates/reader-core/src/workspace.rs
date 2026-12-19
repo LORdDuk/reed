@@ -197,9 +197,29 @@ pub fn normalize_display_path(path: &Path) -> String {
 }
 
 /// Canonicalize a path when possible and strip verbatim prefixes.
+/// Do NOT use this as the sole security check — prefer `canonicalize_local_path`.
 pub fn canonical_display_path(path: &Path) -> PathBuf {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     PathBuf::from(normalize_display_path(&canonical))
+}
+
+/// Fail-closed canonicalization for local paths: rejects UNC/device paths both before and after
+/// resolving symlinks, and propagates filesystem errors instead of falling back to the raw input.
+pub fn canonicalize_local_path(path: &Path) -> Result<PathBuf, CoreError> {
+    if is_unc_path(path) {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
+    let resolved = match fs::canonicalize(path) {
+        Ok(p) => PathBuf::from(normalize_display_path(&p)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(normalize_display_path(path)));
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if is_unc_path(&resolved) {
+        return Err(CoreError::OutOfScope(normalize_display_path(&resolved)));
+    }
+    Ok(resolved)
 }
 
 /// Return the strict MIME type for supported local image extensions.
@@ -840,12 +860,12 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn hex_decode_utf8(hex: &str) -> Result<String, CoreError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(CoreError::InvalidPath("Invalid hex path token".to_string()));
     }
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_val(pair[0])?;
         let lo = hex_val(pair[1])?;
         out.push((hi << 4) | lo);
@@ -970,7 +990,7 @@ pub fn path_is_within(child: &Path, root: &Path) -> bool {
     strip_prefix_components(child, root).is_some()
 }
 
-pub(crate) fn strip_prefix_components(path: &Path, root: &Path) -> Option<PathBuf> {
+pub fn strip_prefix_components(path: &Path, root: &Path) -> Option<PathBuf> {
     let mut path_components = path.components();
     for root_comp in root.components() {
         let next = path_components.next()?;
@@ -978,7 +998,37 @@ pub(crate) fn strip_prefix_components(path: &Path, root: &Path) -> Option<PathBu
             return None;
         }
     }
-    Some(path_components.collect())
+    let mut remainder = PathBuf::new();
+    for comp in path_components {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return None;
+        }
+        remainder.push(comp);
+    }
+    Some(remainder)
+}
+
+/// Return true if any directory component of `path` relative to `root` is hidden or ignored.
+pub fn path_has_ignored_dir_relative_to(path: &Path, root: &Path) -> bool {
+    let check_path = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let Some(rel) = strip_prefix_components(check_path, root) else {
+        return false;
+    };
+    for comp in rel.components() {
+        if let Component::Normal(name) = comp {
+            if should_ignore_dir(&name.to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
@@ -1205,7 +1255,7 @@ fn has_unscanned_content(
     Ok(false)
 }
 
-fn should_ignore_dir(name: &str) -> bool {
+pub fn should_ignore_dir(name: &str) -> bool {
     name.starts_with('.')
         || IGNORED_DIRS
             .iter()
@@ -1618,5 +1668,31 @@ mod tests {
         .expect("over entry limit scan");
         assert_eq!(over.file_count, 4);
         assert!(over.truncated);
+    }
+
+    #[test]
+    fn strip_prefix_rejects_parent_dir_and_ignored_dir_check_and_canonicalize_local_blocks_unc() {
+        let root = Path::new(r"C:\Workspace");
+        assert!(!path_is_within(Path::new(r"C:\Workspace\..\secret.md"), root));
+        assert!(strip_prefix_components(Path::new(r"C:\Workspace\sub\..\secret.md"), root).is_none());
+        assert!(path_is_within(Path::new(r"C:\Workspace\sub\note.md"), root));
+
+        assert!(path_has_ignored_dir_relative_to(
+            Path::new(r"C:\Workspace\.git\config.md"),
+            root
+        ));
+        assert!(path_has_ignored_dir_relative_to(
+            Path::new(r"C:\Workspace\NODE_MODULES\pkg\README.md"),
+            root
+        ));
+        assert!(!path_has_ignored_dir_relative_to(
+            Path::new(r"C:\Workspace\docs\note.md"),
+            root
+        ));
+
+        assert!(matches!(
+            canonicalize_local_path(Path::new(r"\\attacker\share\doc.md")),
+            Err(CoreError::OutOfScope(_))
+        ));
     }
 }

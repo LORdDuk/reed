@@ -1,27 +1,55 @@
 <script lang="ts">
-  import type { TocItem } from '../types';
+  import AnnotationsPanel from './AnnotationsPanel.svelte';
+  import type { Annotation, DocumentFormat, HighlightColor, TocItem } from '../types';
 
   interface Props {
     toc: TocItem[];
     activeHeadingId: string | null;
     activeSectionIndex?: number | null;
+    activeTab?: 'toc' | 'annotations';
+    documentPath?: string | null;
+    documentFormat?: DocumentFormat;
+    annotations?: Annotation[];
+    activeAnnotationId?: string | null;
+    orphanedAnnotationIds?: Set<string>;
+    exportBusy?: boolean;
     overlay?: boolean;
     onClose?: () => void;
+    onChangeTab?: (tab: 'toc' | 'annotations') => void;
     onJump: (item: TocItem) => void;
+    onJumpAnnotation?: (ann: Annotation) => void;
+    onUpdateAnnotation?: (id: string, color: HighlightColor | null, note: string | null) => void;
+    onDeleteAnnotation?: (id: string) => void;
+    onCopyAnnotationsMarkdown?: () => void;
+    onSaveAnnotationsMarkdown?: () => void;
   }
 
   let {
     toc,
     activeHeadingId,
     activeSectionIndex = null,
+    activeTab = 'toc',
+    documentPath = null,
+    documentFormat = 'markdown',
+    annotations = [],
+    activeAnnotationId = null,
+    orphanedAnnotationIds = new Set<string>(),
+    exportBusy = false,
     overlay = false,
     onClose,
+    onChangeTab,
     onJump,
+    onJumpAnnotation,
+    onUpdateAnnotation,
+    onDeleteAnnotation,
+    onCopyAnnotationsMarkdown,
+    onSaveAnnotationsMarkdown,
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
+    if (activeTab !== 'toc') return;
     const id = activeHeadingId;
     if (!id || !scrollEl) return;
     const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
@@ -32,13 +60,33 @@
   });
 </script>
 
-<aside class="toc-sidebar" class:overlay aria-label="文档目录">
+<aside class="toc-sidebar" class:overlay aria-label="文档目录与批注">
   <div class="toc-header">
-    <span>目录大纲</span>
+    <div class="tab-group" role="tablist" aria-label="右侧栏视图">
+      <button
+        type="button"
+        role="tab"
+        class="tab-btn"
+        class:active={activeTab === 'toc'}
+        aria-selected={activeTab === 'toc'}
+        onclick={() => onChangeTab?.('toc')}
+      >
+        目录 <span class="count">{toc.length}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="tab-btn"
+        class:active={activeTab === 'annotations'}
+        aria-selected={activeTab === 'annotations'}
+        onclick={() => onChangeTab?.('annotations')}
+      >
+        批注 <span class="count">{annotations.length}</span>
+      </button>
+    </div>
     <div class="header-actions">
-      <span class="count">{toc.length}</span>
       {#if overlay && onClose}
-        <button type="button" class="close-btn" onclick={onClose} aria-label="关闭目录栏">
+        <button type="button" class="close-btn" onclick={onClose} aria-label="关闭右侧栏">
           <svg class="close-icon" viewBox="0 0 14 14" aria-hidden="true">
             <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" />
           </svg>
@@ -47,34 +95,50 @@
     </div>
   </div>
 
-  <div class="toc-scroll" bind:this={scrollEl}>
-    {#if toc.length > 0}
-      <ul class="toc-list">
-        {#each toc as item, idx (`${item.sectionIndex ?? 'doc'}-${item.id}-${idx}`)}
-          <li>
-            <button
-              type="button"
-              class="toc-item"
-              class:active={activeHeadingId === item.id ||
-                (activeHeadingId === null &&
-                  activeSectionIndex !== null &&
-                  item.sectionIndex === activeSectionIndex)}
-              data-toc-id={item.id}
-              style={`padding-left: ${10 + Math.max(0, item.level - 1) * 11}px`}
-              onclick={() => onJump(item)}
-              title={item.sectionIndex != null
-                ? `${item.title} (第 ${item.sectionIndex + 1} 章/节)`
-                : `${item.title} (line ${item.line})`}
-            >
-              <span class="toc-text">{item.title}</span>
-            </button>
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <p class="toc-empty">当前文档没有标题。</p>
-    {/if}
-  </div>
+  {#if activeTab === 'annotations'}
+    <AnnotationsPanel
+      {documentPath}
+      {documentFormat}
+      {annotations}
+      {activeAnnotationId}
+      orphanedIds={orphanedAnnotationIds}
+      {exportBusy}
+      onJump={(ann) => onJumpAnnotation?.(ann)}
+      onUpdate={(id, color, note) => onUpdateAnnotation?.(id, color, note)}
+      onDelete={(id) => onDeleteAnnotation?.(id)}
+      onCopyMarkdown={() => onCopyAnnotationsMarkdown?.()}
+      onSaveMarkdown={() => onSaveAnnotationsMarkdown?.()}
+    />
+  {:else}
+    <div class="toc-scroll" bind:this={scrollEl}>
+      {#if toc.length > 0}
+        <ul class="toc-list">
+          {#each toc as item, idx (`${item.sectionIndex ?? 'doc'}-${item.id}-${idx}`)}
+            <li>
+              <button
+                type="button"
+                class="toc-item"
+                class:active={activeHeadingId === item.id ||
+                  (activeHeadingId === null &&
+                    activeSectionIndex !== null &&
+                    item.sectionIndex === activeSectionIndex)}
+                data-toc-id={item.id}
+                style={`padding-left: ${10 + Math.max(0, item.level - 1) * 11}px`}
+                onclick={() => onJump(item)}
+                title={item.sectionIndex != null
+                  ? `${item.title} (第 ${item.sectionIndex + 1} 章/节)`
+                  : `${item.title} (line ${item.line})`}
+              >
+                <span class="toc-text">{item.title}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="toc-empty">当前文档没有标题。</p>
+      {/if}
+    </div>
+  {/if}
 </aside>
 
 <style>
@@ -100,8 +164,8 @@
   }
 
   .toc-header {
-    height: 34px;
-    padding: 0 12px;
+    height: 36px;
+    padding: 0 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -109,7 +173,40 @@
     font-weight: 600;
     letter-spacing: 0.01em;
     color: var(--text-muted);
+    border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
     flex-shrink: 0;
+  }
+
+  .tab-group {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .tab-btn {
+    height: 25px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .tab-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .tab-btn.active {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    font-weight: 600;
   }
 
   .header-actions {

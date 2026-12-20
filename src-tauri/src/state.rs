@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use reader_core::{
     canonical_display_path, is_supported_document_file, is_unc_path,
     path_has_ignored_dir_relative_to, path_is_within, paths_equal, CloseBehavior, DocumentFormat,
-    MarkdownDialect, RawHtmlPolicy, StateStore, WorkspaceKind, WorkspaceScope, WorkspaceSnapshot,
+    FileAnnotationStore, MarkdownDialect, RawHtmlPolicy, StateStore, WorkspaceKind, WorkspaceScope,
+    WorkspaceSearchEngine, WorkspaceSnapshot,
 };
 use tauri::{AppHandle, Manager};
 
@@ -117,10 +118,18 @@ pub struct AppState {
     pub tray_available: AtomicBool,
     exit_state: Mutex<ExitState>,
     position_save_seq: AtomicU64,
+    pub annotations: FileAnnotationStore,
+    pub search_engine: WorkspaceSearchEngine,
+    search_seq: AtomicU64,
 }
 
 impl AppState {
     pub fn new(state_file: PathBuf) -> Self {
+        let annotations_dir = state_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("annotations");
         Self {
             session: Mutex::new(SessionState {
                 store: StateStore::load(state_file),
@@ -139,7 +148,18 @@ impl AppState {
             tray_available: AtomicBool::new(false),
             exit_state: Mutex::new(ExitState::default()),
             position_save_seq: AtomicU64::new(0),
+            annotations: FileAnnotationStore::new(annotations_dir),
+            search_engine: WorkspaceSearchEngine::new(),
+            search_seq: AtomicU64::new(0),
         }
+    }
+
+    pub fn next_search_seq(&self) -> u64 {
+        self.search_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_search_seq(&self) -> u64 {
+        self.search_seq.load(Ordering::SeqCst)
     }
 
     pub fn next_position_save_seq(&self) -> u64 {

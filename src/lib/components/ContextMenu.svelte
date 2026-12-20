@@ -220,6 +220,7 @@
           onfocus={() => {
             if (!item.disabled) focusedIndex = idx;
           }}
+          onmousedown={(event) => event.preventDefault()}
           onclick={() => trigger(item)}
         >
           <span class="menu-label">{item.label}</span>

@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod dialect;
 pub mod epub;
 pub mod error;
@@ -6,15 +7,21 @@ pub mod format;
 pub mod markdown;
 pub mod pdf;
 pub mod plaintext;
+pub mod search;
 pub mod state;
 pub mod workspace;
 
+pub use annotations::{
+    export_annotations_markdown, Annotation, DocumentAnnotations, FileAnnotationStore,
+    HighlightColor, ANNOTATION_SCHEMA_VERSION, MAX_ANNOTATIONS_PER_DOC,
+};
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use epub::{
     book_asset_url, parse_epub_file, read_scoped_epub_asset, read_scoped_epub_asset_with_limit,
     BOOK_ASSET_PROTOCOL_SCHEME, MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
 };
 pub use error::CoreError;
+pub use extensions::{AnnotationAnchor, AnnotationStore, SearchEngine, SearchHit};
 pub use format::{
     is_epub_file, is_markdown_file, is_pdf_file, is_supported_document_file, is_txt_file,
     DocumentFormat, EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, PDF_EXTENSIONS, TXT_EXTENSIONS,
@@ -32,6 +39,7 @@ pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,
     TXT_SECTION_THRESHOLD_BYTES,
 };
+pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, WorkspaceSearchResponse};
 pub use state::{
     CloseBehavior, PersistedState, ReaderPreferences, ReadingPosition, RecentEntry, StateStore,
     ThemeMode, WorkspaceTarget, MAX_OPENED_WORKSPACES,

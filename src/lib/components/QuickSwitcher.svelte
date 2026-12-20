@@ -148,7 +148,7 @@
       if (event.isComposing || event.keyCode === 229) return;
       if (
         document.querySelector(
-          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"]',
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="workspace-search"], [data-modal-layer="shortcuts-dialog"]',
         ) !== null
       ) {
         return;
@@ -287,6 +287,7 @@
                   item.path.toLowerCase() === activeFilePath.toLowerCase()}
                 data-idx={idx}
                 onmouseenter={() => (selectedIndex = idx)}
+                onfocus={() => (selectedIndex = idx)}
                 onclick={() => chooseItem(item)}
               >
                 <div class="row-main">

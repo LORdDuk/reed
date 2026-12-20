@@ -6,6 +6,9 @@
   interface Props {
     title: string;
     hasDocument: boolean;
+    hasWorkspaces?: boolean;
+    annotationCount?: number;
+    rightTab?: 'toc' | 'annotations';
     progress: number;
     theme: ThemeMode;
     preferences: ReaderPreferences;
@@ -36,6 +39,8 @@
     onGoBack: () => void;
     onGoForward: () => void;
     onOpenFind: () => void;
+    onOpenWorkspaceSearch?: () => void;
+    onToggleAnnotations?: () => void;
     onOpenShortcuts: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
@@ -51,6 +56,9 @@
   let {
     title,
     hasDocument,
+    hasWorkspaces = false,
+    annotationCount = 0,
+    rightTab = 'toc',
     progress,
     theme,
     preferences,
@@ -81,6 +89,8 @@
     onGoBack,
     onGoForward,
     onOpenFind,
+    onOpenWorkspaceSearch,
+    onToggleAnnotations,
     onOpenShortcuts,
     onChangeTheme,
     onChangePreferences,
@@ -335,6 +345,41 @@
       <button
         type="button"
         class="icon-btn"
+        disabled={disabled || !hasWorkspaces}
+        onclick={() => onOpenWorkspaceSearch?.()}
+        title="工作区全文搜索 (Ctrl+Shift+F)"
+        aria-label="工作区全文搜索"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.2 3.5h6M2.2 6.8h4.5M2.2 10.1h3.5" />
+          <circle cx="10.4" cy="9.6" r="2.8" />
+          <path d="M12.5 11.7l1.8 1.8" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn icon-btn-badged"
+        class:active={showToc && rightTab === 'annotations'}
+        disabled={disabled || !hasDocument}
+        onclick={() => onToggleAnnotations?.()}
+        title={annotationCount > 0
+          ? `批注笔记（${annotationCount} 条 · Ctrl+Shift+A）`
+          : '批注笔记 (Ctrl+Shift+A)'}
+        aria-label="打开批注笔记"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3 11.2l7.9-7.9 1.8 1.8L4.8 13H3v-1.8z" />
+          <path d="M2.5 13.8h11" />
+        </svg>
+        {#if annotationCount > 0}
+          <span class="update-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
         class:active={focusMode}
         {disabled}
         onclick={onToggleFocusMode}
@@ -349,7 +394,7 @@
       <button
         type="button"
         class="icon-btn"
-        class:active={showToc}
+        class:active={showToc && rightTab === 'toc'}
         {disabled}
         onclick={onToggleToc}
         title="切换目录大纲"

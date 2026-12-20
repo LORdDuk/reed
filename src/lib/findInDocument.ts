@@ -5,6 +5,7 @@ export const MAX_FIND_MATCHES = 2000;
 interface HighlightLike {
   clear(): void;
   add(range: Range): void;
+  priority?: number;
 }
 
 interface HighlightRegistryLike {
@@ -43,12 +44,16 @@ export function setHighlightRanges(allRanges: Range[], activeRange: Range | null
   const api = getHighlightApi();
   if (api) {
     if (allRanges.length > 0) {
-      api.registry.set(HIGHLIGHT_ALL, new api.HighlightCtor(...allRanges));
+      const allHighlight = new api.HighlightCtor(...allRanges);
+      allHighlight.priority = 10;
+      api.registry.set(HIGHLIGHT_ALL, allHighlight);
     } else {
       api.registry.delete(HIGHLIGHT_ALL);
     }
     if (activeRange) {
-      api.registry.set(HIGHLIGHT_ACTIVE, new api.HighlightCtor(activeRange));
+      const activeHighlight = new api.HighlightCtor(activeRange);
+      activeHighlight.priority = 20;
+      api.registry.set(HIGHLIGHT_ACTIVE, activeHighlight);
     } else {
       api.registry.delete(HIGHLIGHT_ACTIVE);
     }
@@ -65,7 +70,7 @@ export function setHighlightRanges(allRanges: Range[], activeRange: Range | null
 }
 
 const SKIP_SELECTOR =
-  '.reed-code-header, .reed-copy-btn, .reed-mermaid-toolbar, .reed-mermaid-zoom-btn, .reed-mermaid-error-banner, .katex-mathml, script, style, noscript, [aria-hidden="true"]';
+  '.reed-code-header, .reed-copy-btn, .reed-mermaid-toolbar, .reed-mermaid-canvas, .reed-mermaid-zoom-btn, .reed-mermaid-error-banner, .katex-mathml, script, style, noscript, [aria-hidden="true"]';
 
 const BLOCK_BOUNDARY_TAGS = new Set([
   'ADDRESS',

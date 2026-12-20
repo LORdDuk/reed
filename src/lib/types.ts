@@ -204,3 +204,62 @@ export interface ConfirmRelativeResponse {
   recentFiles: RecentEntry[];
   fragment: string | null;
 }
+
+export interface SearchHit {
+  path: string;
+  fileName: string;
+  title: string;
+  format: DocumentFormat;
+  line: number;
+  sectionIndex?: number | null;
+  sectionTitle?: string | null;
+  snippet: string;
+  snippetBefore: string;
+  snippetMatch: string;
+  snippetAfter: string;
+}
+
+export interface SearchFileGroup {
+  path: string;
+  fileName: string;
+  workspaceRoot: string;
+  workspaceName: string;
+  relativePath: string;
+  title: string;
+  format: DocumentFormat;
+  totalMatches: number;
+  hits: SearchHit[];
+}
+
+export interface WorkspaceSearchResponse {
+  query: string;
+  groups: SearchFileGroup[];
+  totalHits: number;
+  matchedFiles: number;
+  searchedFiles: number;
+  skippedPdfFiles: number;
+  skippedLargeFiles: number;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
+
+export interface AnnotationAnchor {
+  exact: string;
+  prefix: string;
+  suffix: string;
+  sourceLine: number;
+  sectionIndex?: number | null;
+  headingId?: string | null;
+  headingTitle?: string | null;
+}
+
+export interface Annotation {
+  id: string;
+  anchor: AnnotationAnchor;
+  color: HighlightColor;
+  note: string;
+  createdAt: number;
+  updatedAt: number;
+}

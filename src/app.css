@@ -820,6 +820,73 @@ a:focus-visible {
   }
 }
 
+/* Non-invasive sidecar annotation highlights (CSS Custom Highlight API) */
+:root {
+  --ann-yellow-bg: rgba(235, 196, 72, 0.34);
+  --ann-green-bg: rgba(110, 178, 128, 0.3);
+  --ann-blue-bg: rgba(102, 152, 219, 0.28);
+  --ann-pink-bg: rgba(218, 122, 150, 0.28);
+  --ann-active-bg: rgba(235, 168, 52, 0.52);
+
+  --ann-yellow-dot: #d6a21f;
+  --ann-green-dot: #4b9460;
+  --ann-blue-dot: #3d78bf;
+  --ann-pink-dot: #c25b7b;
+}
+
+:root[data-theme='dark'] {
+  --ann-yellow-bg: rgba(226, 184, 70, 0.28);
+  --ann-green-bg: rgba(96, 168, 118, 0.27);
+  --ann-blue-bg: rgba(98, 152, 224, 0.28);
+  --ann-pink-bg: rgba(214, 118, 148, 0.28);
+  --ann-active-bg: rgba(232, 164, 58, 0.45);
+
+  --ann-yellow-dot: #e2b846;
+  --ann-green-dot: #6bb07e;
+  --ann-blue-dot: #6ba1e6;
+  --ann-pink-dot: #dc7c9b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='system'] {
+    --ann-yellow-bg: rgba(226, 184, 70, 0.28);
+    --ann-green-bg: rgba(96, 168, 118, 0.27);
+    --ann-blue-bg: rgba(98, 152, 224, 0.28);
+    --ann-pink-bg: rgba(214, 118, 148, 0.28);
+    --ann-active-bg: rgba(232, 164, 58, 0.45);
+
+    --ann-yellow-dot: #e2b846;
+    --ann-green-dot: #6bb07e;
+    --ann-blue-dot: #6ba1e6;
+    --ann-pink-dot: #dc7c9b;
+  }
+}
+
+::highlight(reed-ann-yellow) {
+  background-color: var(--ann-yellow-bg);
+  color: inherit;
+}
+
+::highlight(reed-ann-green) {
+  background-color: var(--ann-green-bg);
+  color: inherit;
+}
+
+::highlight(reed-ann-blue) {
+  background-color: var(--ann-blue-bg);
+  color: inherit;
+}
+
+::highlight(reed-ann-pink) {
+  background-color: var(--ann-pink-bg);
+  color: inherit;
+}
+
+::highlight(reed-ann-active) {
+  background-color: var(--ann-active-bg);
+  color: inherit;
+}
+
 /* In-document find highlights (CSS Custom Highlight API) */
 :root {
   --find-all-bg: rgba(217, 168, 56, 0.32);

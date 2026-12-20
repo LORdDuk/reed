@@ -1,10 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 
 import type {
+  Annotation,
+  AnnotationAnchor,
   BootstrapPayload,
   CloseBehavior,
   ConfirmRelativeResponse,
+  DocumentFormat,
   FileMutationResponse,
+  HighlightColor,
   OpenTargetResponse,
   RawHtmlPolicy,
   ReadFileResponse,
@@ -16,6 +20,7 @@ import type {
   RenderedDocument,
   ThemeMode,
   UpdateCheckResponse,
+  WorkspaceSearchResponse,
 } from './types';
 
 export function pickWorkspaceFile(): Promise<number | null> {
@@ -252,4 +257,71 @@ export function installAvailableUpdate(token: number): Promise<void> {
 
 export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>('open_external_url', { url });
+}
+
+export function searchWorkspace(params: {
+  query: string;
+  caseSensitive?: boolean;
+  formatFilter?: DocumentFormat | null;
+  rootFilter?: string | null;
+  limit?: number;
+}): Promise<WorkspaceSearchResponse> {
+  return invoke<WorkspaceSearchResponse>('search_workspace', {
+    query: params.query,
+    caseSensitive: params.caseSensitive ?? false,
+    formatFilter: params.formatFilter ?? null,
+    rootFilter: params.rootFilter ?? null,
+    limit: params.limit ?? 200,
+  });
+}
+
+export function listAnnotations(path: string): Promise<Annotation[]> {
+  return invoke<Annotation[]>('list_annotations', { path });
+}
+
+export function createAnnotation(
+  path: string,
+  anchor: AnnotationAnchor,
+  color: HighlightColor,
+  note: string,
+): Promise<Annotation> {
+  return invoke<Annotation>('create_annotation', { path, anchor, color, note });
+}
+
+export function updateAnnotation(
+  path: string,
+  id: string,
+  color?: HighlightColor | null,
+  note?: string | null,
+): Promise<Annotation> {
+  return invoke<Annotation>('update_annotation', {
+    path,
+    id,
+    color: color ?? null,
+    note: note ?? null,
+  });
+}
+
+export function deleteAnnotation(path: string, id: string): Promise<boolean> {
+  return invoke<boolean>('delete_annotation', { path, id });
+}
+
+export function exportAnnotationsMarkdown(
+  path: string,
+  docTitle?: string | null,
+): Promise<string> {
+  return invoke<string>('export_annotations_markdown', {
+    path,
+    docTitle: docTitle ?? null,
+  });
+}
+
+export function saveAnnotationsMarkdown(
+  path: string,
+  docTitle?: string | null,
+): Promise<string | null> {
+  return invoke<string | null>('save_annotations_markdown', {
+    path,
+    docTitle: docTitle ?? null,
+  });
 }

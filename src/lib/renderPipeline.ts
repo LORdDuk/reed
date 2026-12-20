@@ -1,11 +1,15 @@
+import { applyAnnotationHighlights, clearAnnotationHighlights } from './annotations';
 import { codeBlocksEnhancer } from './enhancers/codeBlocks';
 import { mathEnhancer } from './enhancers/math';
 import { mermaidEnhancer } from './enhancers/mermaid';
-import type { LightboxMedia, RenderedDocument, ThemeMode } from './types';
+import type { Annotation, LightboxMedia, RenderedDocument, ThemeMode } from './types';
 
 export interface EnhanceContext {
   isCancelled: () => boolean;
   theme: ThemeMode;
+  annotations?: Annotation[];
+  activeAnnotationId?: string | null;
+  onAnnotationsResolved?: (res: { rangeMap: Map<string, Range>; orphanedIds: Set<string> }) => void;
   onInspectMedia?: (media: LightboxMedia) => void;
   onCleanup?: (fn: () => void) => void;
 }
@@ -14,6 +18,21 @@ export interface RenderEnhancer {
   id: string;
   enhance(container: HTMLElement, doc: RenderedDocument, ctx: EnhanceContext): Promise<void> | void;
 }
+
+const annotationsEnhancer: RenderEnhancer = {
+  id: 'annotations',
+  enhance(container, doc, ctx) {
+    if (!ctx.annotations) return;
+    const res = applyAnnotationHighlights(
+      container,
+      ctx.annotations,
+      doc.section?.index ?? null,
+      ctx.activeAnnotationId ?? null,
+    );
+    ctx.onAnnotationsResolved?.(res);
+    ctx.onCleanup?.(() => clearAnnotationHighlights());
+  },
+};
 
 const enhancers: RenderEnhancer[] = [];
 
@@ -26,6 +45,7 @@ export function registerEnhancer(enhancer: RenderEnhancer): void {
 registerEnhancer(mathEnhancer);
 registerEnhancer(mermaidEnhancer);
 registerEnhancer(codeBlocksEnhancer);
+registerEnhancer(annotationsEnhancer);
 
 export async function runRenderPipeline(
   container: HTMLElement,

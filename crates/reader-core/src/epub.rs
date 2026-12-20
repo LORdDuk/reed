@@ -25,6 +25,10 @@ use crate::workspace::{
 };
 
 pub const MAX_EPUB_BYTES: u64 = 100 * 1024 * 1024;
+pub(crate) const MAX_EPUB_SEARCH_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EPUB_SEARCH_RAW_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EPUB_SEARCH_CHAPTERS: usize = 200;
+const MAX_EPUB_SEARCH_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_EPUB_XML_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_EPUB_CHAPTER_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_EPUB_ENTRIES: usize = 50_000;
@@ -139,20 +143,32 @@ pub fn book_asset_url(book_hex: &str, entry_posix: &str) -> String {
     }
 }
 
-/// Parse an EPUB 2/3 archive on disk and render the requested spine chapter.
-pub fn parse_epub_file(
-    epub_path: &Path,
-    section_index: Option<usize>,
-    asset_root: Option<&Path>,
-) -> Result<RenderedDocument, CoreError> {
+/// Lightweight searchable chapter text extracted from an EPUB archive.
+#[derive(Debug, Clone)]
+pub(crate) struct EpubSearchChapter {
+    pub section_index: usize,
+    pub title: String,
+    pub text: String,
+}
+
+struct LoadedEpubStructure {
+    archive: ZipArchive<fs::File>,
+    entry_index: Arc<ArchiveEntryIndex>,
+    book_title: String,
+    book_author: Option<String>,
+    spine_paths: Vec<String>,
+    toc: Vec<TocItem>,
+}
+
+fn load_epub_structure(epub_path: &Path, max_bytes: u64) -> Result<LoadedEpubStructure, CoreError> {
     let file = fs::File::open(epub_path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
-    if size_bytes > MAX_EPUB_BYTES {
+    if size_bytes > max_bytes {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(epub_path),
             size_bytes,
-            limit_bytes: MAX_EPUB_BYTES,
+            limit_bytes: max_bytes,
         });
     }
 
@@ -306,7 +322,6 @@ pub fn parse_epub_file(
         ));
     }
 
-    // Build TOC from EPUB 3 nav.xhtml first, then EPUB 2 toc.ncx, else spine fallback.
     let mut toc = Vec::new();
     if let Some(nav_path) = nav_zip_path.as_deref() {
         if let Ok(nav_bytes) =
@@ -353,16 +368,275 @@ pub fn parse_epub_file(
             .collect();
     }
 
+    Ok(LoadedEpubStructure {
+        archive,
+        entry_index,
+        book_title,
+        book_author,
+        spine_paths,
+        toc,
+    })
+}
+
+/// Extract plain-text chapter contents from an EPUB archive for workspace full-text search.
+pub(crate) fn extract_epub_searchable_chapters<F>(
+    epub_path: &Path,
+    is_cancelled: F,
+) -> Result<(String, Vec<EpubSearchChapter>), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let mut loaded = load_epub_structure(epub_path, MAX_EPUB_SEARCH_BYTES)?;
+    let mut cleaner = Builder::default();
+    cleaner
+        .tags(HashSet::from([
+            "p",
+            "div",
+            "br",
+            "li",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "blockquote",
+            "tr",
+            "td",
+            "th",
+            "dt",
+            "dd",
+            "section",
+            "article",
+            "figcaption",
+            "header",
+            "footer",
+            "pre",
+        ]))
+        .generic_attributes(HashSet::new())
+        .tag_attributes(HashMap::new())
+        .add_clean_content_tags([
+            "script",
+            "style",
+            "head",
+            "title",
+            "noscript",
+            "svg",
+            "template",
+            "iframe",
+            "object",
+            "embed",
+        ]);
+
+    let mut total_bytes = 0usize;
+    let mut raw_bytes_read = 0u64;
+    let mut chapters = Vec::new();
+    for (idx, chapter_path) in loaded
+        .spine_paths
+        .iter()
+        .take(MAX_EPUB_SEARCH_CHAPTERS)
+        .enumerate()
+    {
+        if is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if total_bytes >= MAX_EPUB_SEARCH_TEXT_BYTES || raw_bytes_read >= MAX_EPUB_SEARCH_RAW_BYTES {
+            break;
+        }
+        let chapter_limit =
+            MAX_EPUB_CHAPTER_BYTES.min(MAX_EPUB_SEARCH_RAW_BYTES.saturating_sub(raw_bytes_read));
+        let Ok(chapter_bytes) = read_zip_entry_bounded(
+            &mut loaded.archive,
+            &loaded.entry_index,
+            chapter_path,
+            chapter_limit,
+        ) else {
+            continue;
+        };
+        raw_bytes_read = raw_bytes_read.saturating_add(chapter_bytes.len() as u64);
+        let (raw_html, _) = decode_text_bytes(&chapter_bytes);
+        let body = extract_html_body_inner(&raw_html);
+        let expanded = expand_xhtml_self_closing_tags(body);
+        let cleaned = cleaner.clean(&expanded).to_string();
+        let plain = html_blocks_to_plain_text(&cleaned);
+        if plain.is_empty() {
+            continue;
+        }
+        let remaining = MAX_EPUB_SEARCH_TEXT_BYTES.saturating_sub(total_bytes);
+        let bounded = truncate_utf8_prefix(&plain, remaining);
+        if bounded.is_empty() {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(bounded.len());
+        let title = loaded
+            .toc
+            .iter()
+            .find(|item| item.section_index == Some(idx) && !item.title.trim().is_empty())
+            .map(|item| item.title.clone())
+            .unwrap_or_else(|| format!("第 {} 章", idx + 1));
+        chapters.push(EpubSearchChapter {
+            section_index: idx,
+            title,
+            text: bounded,
+        });
+    }
+
+    Ok((loaded.book_title, chapters))
+}
+
+fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
+
+fn html_blocks_to_plain_text(html: &str) -> String {
+    let mut with_breaks = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut quote: Option<char> = None;
+    let mut tag_buf = String::new();
+    let mut pre_depth = 0usize;
+
+    for ch in html.chars() {
+        if in_tag {
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+            } else if ch == '>' {
+                in_tag = false;
+                let trimmed = tag_buf.trim();
+                let is_closing = trimmed.starts_with('/');
+                let name = trimmed
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name == "pre" {
+                    if is_closing {
+                        pre_depth = pre_depth.saturating_sub(1);
+                    } else {
+                        pre_depth += 1;
+                    }
+                    with_breaks.push('\n');
+                } else if matches!(name.as_str(), "td" | "th") {
+                    with_breaks.push(' ');
+                } else if !name.is_empty() {
+                    with_breaks.push('\n');
+                }
+            } else if tag_buf.len() < 32 {
+                tag_buf.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '<' {
+            in_tag = true;
+            quote = None;
+            tag_buf.clear();
+        } else if pre_depth == 0 && matches!(ch, '\r' | '\n' | '\t') {
+            with_breaks.push(' ');
+        } else {
+            with_breaks.push(ch);
+        }
+    }
+
+    let decoded = decode_basic_html_entities(&with_breaks);
+    let mut lines = Vec::new();
+    for raw_line in decoded.lines() {
+        let mut collapsed = String::with_capacity(raw_line.len());
+        let mut prev_space = false;
+        for ch in raw_line.chars() {
+            if ch == ' ' {
+                if !prev_space && !collapsed.is_empty() {
+                    collapsed.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                collapsed.push(ch);
+                prev_space = false;
+            }
+        }
+        let trimmed = collapsed.trim();
+        if !trimmed.is_empty() {
+            lines.push(collapsed.trim().to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after = &rest[amp_idx + 1..];
+        let limit = after.len().min(12);
+        if let Some(semi_rel) = after.as_bytes()[..limit].iter().position(|&b| b == b';') {
+            let entity = &after[..semi_rel];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi_rel + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse an EPUB 2/3 archive on disk and render the requested spine chapter.
+pub fn parse_epub_file(
+    epub_path: &Path,
+    section_index: Option<usize>,
+    asset_root: Option<&Path>,
+) -> Result<RenderedDocument, CoreError> {
+    let mut loaded = load_epub_structure(epub_path, MAX_EPUB_BYTES)?;
+    let spine_index_by_path: HashMap<String, usize> = loaded
+        .spine_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.to_ascii_lowercase(), i))
+        .collect();
+
     let active_idx = section_index
         .unwrap_or(0)
-        .min(spine_paths.len().saturating_sub(1));
-    let active_chapter_path = &spine_paths[active_idx];
-    let chapter_dir = zip_parent_dir(active_chapter_path).to_string();
+        .min(loaded.spine_paths.len().saturating_sub(1));
+    let active_chapter_path = loaded.spine_paths[active_idx].clone();
+    let chapter_dir = zip_parent_dir(&active_chapter_path).to_string();
 
     let chapter_bytes = read_zip_entry_bounded(
-        &mut archive,
-        &entry_index,
-        active_chapter_path,
+        &mut loaded.archive,
+        &loaded.entry_index,
+        &active_chapter_path,
         MAX_EPUB_CHAPTER_BYTES,
     )?;
     let (chapter_raw_html, encoding_label) = decode_text_bytes(&chapter_bytes);
@@ -373,7 +647,7 @@ pub fn parse_epub_file(
         active_idx,
         &chapter_dir,
         book_hex.as_deref(),
-        &entry_index,
+        &loaded.entry_index,
         &spine_index_by_path,
     );
 
@@ -384,11 +658,11 @@ pub fn parse_epub_file(
         make_epub_anchor_id(active_idx, None)
     );
     if active_idx == 0 {
-        if let Some(author) = book_author.as_deref().filter(|a| !a.is_empty()) {
+        if let Some(author) = loaded.book_author.as_deref().filter(|a| !a.is_empty()) {
             let _ = writeln!(
                 html,
                 "<p class=\"epub-book-meta\">{} · {}</p>",
-                escape_html(&book_title),
+                escape_html(&loaded.book_title),
                 escape_html(author)
             );
         }
@@ -398,13 +672,14 @@ pub fn parse_epub_file(
     let plain_text_for_stats = strip_html_tags_for_stats(&sanitized_body);
     let stats = compute_stats(&plain_text_for_stats);
 
-    let section_title = toc
+    let section_title = loaded
+        .toc
         .iter()
         .find(|item| item.section_index == Some(active_idx) && !item.title.trim().is_empty())
         .map(|item| item.title.clone())
         .unwrap_or_else(|| format!("第 {} 章", active_idx + 1));
 
-    let dialect_name = match book_author.as_deref().filter(|a| !a.is_empty()) {
+    let dialect_name = match loaded.book_author.as_deref().filter(|a| !a.is_empty()) {
         Some(author) => format!("EPUB · {author}"),
         None => "EPUB".to_string(),
     };
@@ -414,7 +689,7 @@ pub fn parse_epub_file(
         file_name: epub_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned()),
-        title: book_title,
+        title: loaded.book_title,
         format: DocumentFormat::Epub,
         encoding: Some(encoding_label),
         dialect: DialectInfo {
@@ -424,14 +699,14 @@ pub fn parse_epub_file(
             extensions: vec!["epub".to_string()],
         },
         html,
-        toc,
+        toc: loaded.toc,
         stats,
         section: Some(DocumentSectionInfo {
             index: active_idx,
-            total: spine_paths.len(),
+            total: loaded.spine_paths.len(),
             title: section_title,
             has_prev: active_idx > 0,
-            has_next: active_idx + 1 < spine_paths.len(),
+            has_next: active_idx + 1 < loaded.spine_paths.len(),
         }),
         resource_url: None,
         file_size_bytes: None,

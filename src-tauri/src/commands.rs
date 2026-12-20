@@ -2,13 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use reader_core::{
-    canonical_display_path, canonicalize_local_path, contains_file, inspect_relative_markdown,
+    canonical_display_path, canonicalize_local_path, contains_file,
+    export_annotations_markdown as render_annotations_markdown, inspect_relative_markdown,
     is_supported_document_file, is_unc_path, normalize_display_path, open_target,
     path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    read_document_in_scope_at_section, CloseBehavior, RawHtmlPolicy, ReaderPreferences,
-    ReadingPosition, RecentEntry, RelativeMarkdownResolution, RenderedDocument, ThemeMode,
-    WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot, WorkspaceTarget,
-    MAX_OPENED_WORKSPACES,
+    read_document_in_scope_at_section, Annotation, AnnotationAnchor, CloseBehavior,
+    DocumentFormat, HighlightColor, RawHtmlPolicy, ReaderPreferences, ReadingPosition,
+    RecentEntry, RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode,
+    WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot,
+    WorkspaceTarget, MAX_OPENED_WORKSPACES,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -2671,6 +2673,13 @@ pub(crate) fn rename_scoped_file_with_stamp(
     };
 
     let new_title_opt = next_doc.as_ref().map(|d| d.title.as_str());
+    // Migrate sidecar annotations outside `session` lock after readability rollback checks passed.
+    if !paths_equal(&canonical, &new_canonical) || old_name != valid_name {
+        if let Err(err) = state.annotations.rename_document(&canonical, &new_canonical) {
+            eprintln!("Failed to migrate annotations on rename: {err}");
+        }
+    }
+
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
     let _ = session.store.update_and_save(|persisted| {
         persisted.rename_file_history(&old_display, &new_display, &valid_name, new_title_opt);
@@ -3030,6 +3039,9 @@ where
     let active_changed = active_path_matches_target(active_path, &canonical);
 
     deleter(&canonical)?;
+    if let Err(err) = state.annotations.remove_document(&canonical) {
+        eprintln!("Failed to remove trashed file annotations: {err}");
+    }
 
     let current_workspaces = state.get_workspaces();
     let refreshed_workspaces =
@@ -3171,6 +3183,317 @@ where
         document: if effective_active_changed { next_doc } else { None },
         position: pos,
     })
+}
+
+fn validate_scoped_annotation_doc(path: &str, state: &AppState) -> Result<PathBuf, String> {
+    let raw = Path::new(path);
+    if is_unc_path(raw) {
+        return Err("不支持对网络路径或设备路径进行批注操作。".to_string());
+    }
+    let meta = fs::symlink_metadata(raw)
+        .map_err(|_| "目标文档不在当前已打开工作区内或不可用。".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("出于安全考虑，不支持对符号链接进行批注操作。".to_string());
+    }
+    let canonical = canonicalize_local_path(raw)
+        .map_err(|_| "目标文档不在当前已打开工作区内或不可用。".to_string())?;
+
+    // Check workspace membership BEFORE revealing file type or format details.
+    let workspaces = state.get_workspaces();
+    let allowed_ws = workspaces.iter().any(|ws| {
+        if !ws.scope.allows_document(&canonical) {
+            return false;
+        }
+        if ws.snapshot.kind == WorkspaceKind::Folder {
+            return !path_has_ignored_dir_relative_to(
+                &canonical,
+                Path::new(&ws.snapshot.root_path),
+            );
+        }
+        true
+    });
+    if !allowed_ws {
+        return Err("目标文档不在当前已打开工作区内或不可用。".to_string());
+    }
+    if !canonical.is_file() {
+        return Err("目标不是受支持的常规文档文件。".to_string());
+    }
+    match DocumentFormat::from_path(&canonical) {
+        Some(DocumentFormat::Pdf) => Err("PDF 文档暂不支持批注操作。".to_string()),
+        Some(DocumentFormat::Markdown | DocumentFormat::PlainText | DocumentFormat::Epub) => {
+            Ok(canonical)
+        }
+        None => Err("目标不是受支持的常规文档文件。".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn search_workspace(
+    query: String,
+    case_sensitive: Option<bool>,
+    format_filter: Option<DocumentFormat>,
+    root_filter: Option<String>,
+    limit: Option<usize>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSearchResponse, String> {
+    let my_seq = state.next_search_seq();
+    let opts = SearchOptions {
+        query,
+        case_sensitive: case_sensitive.unwrap_or(false),
+        limit: limit.unwrap_or(200),
+        max_hits_per_file: 5,
+        format_filter,
+        root_filter,
+    };
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        search_workspace_impl(opts, my_seq, &state)
+    })
+    .await
+}
+
+pub(crate) fn search_workspace_impl(
+    options: SearchOptions,
+    search_seq: u64,
+    state: &AppState,
+) -> Result<WorkspaceSearchResponse, String> {
+    let pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = state
+        .get_workspaces()
+        .into_iter()
+        .map(|ws| (ws.scope, ws.snapshot))
+        .collect();
+    state
+        .search_engine
+        .search_workspaces(&pairs, &options, || state.current_search_seq() != search_seq)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn list_annotations(path: String, app: AppHandle) -> Result<Vec<Annotation>, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        list_annotations_impl(&path, &state)
+    })
+    .await
+}
+
+pub(crate) fn list_annotations_impl(path: &str, state: &AppState) -> Result<Vec<Annotation>, String> {
+    let canonical = validate_scoped_annotation_doc(path, state)?;
+    state
+        .annotations
+        .list(&canonical)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn create_annotation(
+    path: String,
+    anchor: AnnotationAnchor,
+    color: HighlightColor,
+    note: String,
+    app: AppHandle,
+) -> Result<Annotation, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        create_annotation_impl(&path, anchor, color, note, &state)
+    })
+    .await
+}
+
+pub(crate) fn create_annotation_impl(
+    path: &str,
+    anchor: AnnotationAnchor,
+    color: HighlightColor,
+    note: String,
+    state: &AppState,
+) -> Result<Annotation, String> {
+    let canonical = validate_scoped_annotation_doc(path, state)?;
+    state
+        .annotations
+        .create(&canonical, anchor, color, note)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn update_annotation(
+    path: String,
+    id: String,
+    color: Option<HighlightColor>,
+    note: Option<String>,
+    app: AppHandle,
+) -> Result<Annotation, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        update_annotation_impl(&path, &id, color, note, &state)
+    })
+    .await
+}
+
+pub(crate) fn update_annotation_impl(
+    path: &str,
+    id: &str,
+    color: Option<HighlightColor>,
+    note: Option<String>,
+    state: &AppState,
+) -> Result<Annotation, String> {
+    let canonical = validate_scoped_annotation_doc(path, state)?;
+    state
+        .annotations
+        .update(&canonical, id, color, note)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_annotation(
+    path: String,
+    id: String,
+    app: AppHandle,
+) -> Result<bool, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        delete_annotation_impl(&path, &id, &state)
+    })
+    .await
+}
+
+pub(crate) fn delete_annotation_impl(
+    path: &str,
+    id: &str,
+    state: &AppState,
+) -> Result<bool, String> {
+    let canonical = validate_scoped_annotation_doc(path, state)?;
+    state
+        .annotations
+        .delete(&canonical, id)
+        .map_err(|err| err.to_string())
+}
+
+fn build_annotations_markdown_export(
+    path: &str,
+    doc_title: Option<&str>,
+    state: &AppState,
+) -> Result<(String, String), String> {
+    let canonical = validate_scoped_annotation_doc(path, state)?;
+    let items = state
+        .annotations
+        .list(&canonical)
+        .map_err(|err| err.to_string())?;
+    if items.is_empty() {
+        return Err("当前文档还没有批注可导出。".to_string());
+    }
+    let fallback_stem = canonical
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty());
+    let title = doc_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(fallback_stem.as_deref())
+        .unwrap_or("未命名文档");
+    let display_path = normalize_display_path(&canonical);
+    let md = render_annotations_markdown(title, &display_path, &items);
+    let file_stem = fallback_stem.as_deref().unwrap_or("annotations");
+    let default_file_name = format!("{}-批注.md", sanitize_export_file_stem(file_stem));
+    Ok((md, default_file_name))
+}
+
+#[tauri::command]
+pub async fn export_annotations_markdown(
+    path: String,
+    doc_title: Option<String>,
+    app: AppHandle,
+) -> Result<String, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        export_annotations_markdown_impl(&path, doc_title.as_deref(), &state)
+    })
+    .await
+}
+
+pub(crate) fn export_annotations_markdown_impl(
+    path: &str,
+    doc_title: Option<&str>,
+    state: &AppState,
+) -> Result<String, String> {
+    build_annotations_markdown_export(path, doc_title, state).map(|(md, _)| md)
+}
+
+fn sanitize_export_file_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    let head = trimmed.split_once('.').map(|(s, _)| s).unwrap_or(trimmed);
+    if trimmed.is_empty() || head.is_empty() || is_windows_reserved_stem(head) {
+        "annotations".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+#[tauri::command]
+pub async fn save_annotations_markdown(
+    path: String,
+    doc_title: Option<String>,
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+
+    let (markdown, default_name) = {
+        let app_clone = app.clone();
+        run_blocking(move || {
+            let state = app_clone.state::<AppState>();
+            build_annotations_markdown_export(&path, doc_title.as_deref(), &state)
+        })
+        .await?
+    };
+
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("导出批注为 Markdown")
+        .set_file_name(&default_name)
+        .add_filter("Markdown", &["md"]);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        dialog = dialog.set_parent(&window);
+    }
+
+    let picked = run_blocking(move || Ok(dialog.blocking_save_file())).await?;
+    let Some(picked_path) = picked else {
+        return Ok(None);
+    };
+
+    let dest = match picked_path {
+        FilePath::Path(p) => p,
+        FilePath::Url(_) => return Err("不支持导出到该目标位置。".to_string()),
+    };
+
+    run_blocking(move || {
+        reader_core::FileAnnotationStore::write_markdown_export(&dest, &markdown).map_err(|err| {
+            match err {
+                reader_core::CoreError::OutOfScope(_) => {
+                    "不支持导出到网络路径、设备路径或包含符号链接的目录。".to_string()
+                }
+                reader_core::CoreError::InvalidPath(_) => {
+                    "导出文件名不合法，请使用 .md / .markdown 扩展名且避免保留名称或覆盖符号链接。"
+                        .to_string()
+                }
+                other => format!("保存导出文件失败：{other}"),
+            }
+        })?;
+        Ok(Some(normalize_display_path(&dest)))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -4417,5 +4740,186 @@ mod tests {
         )
         .unwrap();
         assert!(state.get_active_mdasset_scope().is_none());
+    }
+
+    #[test]
+    fn search_workspace_enforces_scope_filters_and_counts_pdfs() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let dir_a = temp.path().join("folder-a");
+        let dir_b = temp.path().join("folder-b");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(dir_a.join("guide.md"), "# Guide\nKeyword horizon appears here.\n").unwrap();
+        fs::write(dir_a.join("notes.txt"), "Another horizon line.\n").unwrap();
+        fs::write(dir_a.join("scan.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+        fs::write(dir_b.join("memo.md"), "Folder B horizon match.\n").unwrap();
+        fs::write(outside.join("secret.md"), "horizon must never leak.\n").unwrap();
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&dir_a, None, &state).unwrap();
+        open_workspace_internal(&dir_b, None, &state).unwrap();
+
+        let seq = state.next_search_seq();
+        let all = search_workspace_impl(
+            SearchOptions {
+                query: "horizon".into(),
+                ..Default::default()
+            },
+            seq,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(all.total_hits, 3);
+        assert_eq!(all.skipped_pdf_files, 1);
+        assert!(all.groups.iter().all(|g| !g.path.contains("outside")));
+
+        let only_a_md = search_workspace_impl(
+            SearchOptions {
+                query: "horizon".into(),
+                format_filter: Some(DocumentFormat::Markdown),
+                root_filter: Some(normalize_display_path(&dir_a)),
+                ..Default::default()
+            },
+            seq,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(only_a_md.total_hits, 1);
+        assert_eq!(only_a_md.groups[0].file_name, "guide.md");
+    }
+
+    #[test]
+    fn annotation_commands_enforce_scope_crud_export_and_migrate_on_rename() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("state.json");
+        let docs = temp.path().join("docs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let note = docs.join("book.md");
+        let outside_note = outside.join("secret.md");
+        fs::write(&note, "# Book\n\nNotable passage here.\n").unwrap();
+        fs::write(&outside_note, "# Secret\nHidden.\n").unwrap();
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&docs, None, &state).unwrap();
+
+        // Out-of-scope and UNC paths rejected.
+        assert!(list_annotations_impl(&outside_note.to_string_lossy(), &state).is_err());
+        assert!(list_annotations_impl(r"\\server\share\book.md", &state).is_err());
+
+        let anchor = AnnotationAnchor {
+            exact: "Notable passage".to_string(),
+            prefix: String::new(),
+            suffix: " here.".to_string(),
+            source_line: 3,
+            section_index: None,
+            heading_id: Some("book".to_string()),
+            heading_title: Some("Book".to_string()),
+        };
+        let created = create_annotation_impl(
+            &note.to_string_lossy(),
+            anchor,
+            HighlightColor::Yellow,
+            "My thought".to_string(),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(list_annotations_impl(&note.to_string_lossy(), &state).unwrap().len(), 1);
+
+        let updated = update_annotation_impl(
+            &note.to_string_lossy(),
+            &created.id,
+            Some(HighlightColor::Blue),
+            Some("Updated note".to_string()),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(updated.color, HighlightColor::Blue);
+        assert_eq!(updated.note, "Updated note");
+
+        let exported =
+            export_annotations_markdown_impl(&note.to_string_lossy(), Some("My Book"), &state)
+                .unwrap();
+        assert!(exported.contains("# 《My Book》批注笔记"));
+        assert!(exported.contains("> Notable passage"));
+        assert!(exported.contains("靛蓝"));
+        assert!(exported.contains("Updated note"));
+
+        // Renaming document migrates sidecar annotations seamlessly.
+        let s = state.register_request(None, None);
+        rename_scoped_file_with_stamp(
+            &note.to_string_lossy(),
+            "book-renamed.md",
+            Some(&note.to_string_lossy()),
+            s,
+            &state,
+        )
+        .unwrap();
+        let renamed = docs.join("book-renamed.md");
+        let after_rename = list_annotations_impl(&renamed.to_string_lossy(), &state).unwrap();
+        assert_eq!(after_rename.len(), 1);
+        assert_eq!(after_rename[0].note, "Updated note");
+
+        assert!(delete_annotation_impl(&renamed.to_string_lossy(), &created.id, &state).unwrap());
+        assert!(list_annotations_impl(&renamed.to_string_lossy(), &state).unwrap().is_empty());
+
+        // Empty export rejected consistently.
+        assert!(
+            export_annotations_markdown_impl(&renamed.to_string_lossy(), None, &state).is_err()
+        );
+        // Reserved dotted stem sanitized.
+        assert_eq!(sanitize_export_file_stem("CON.notes"), "annotations");
+
+        // PDF annotation commands rejected.
+        let pdf = docs.join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+        assert!(list_annotations_impl(&pdf.to_string_lossy(), &state).is_err());
+
+        // Trashing a document cleans up its sidecar annotations so recreating the path won't resurrect them.
+        let disposable = docs.join("disposable.md");
+        fs::write(&disposable, "# Bye\n\nTemporary quote.\n").unwrap();
+        create_annotation_impl(
+            &disposable.to_string_lossy(),
+            AnnotationAnchor {
+                exact: "Temporary quote.".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                source_line: 3,
+                section_index: None,
+                heading_id: None,
+                heading_title: None,
+            },
+            HighlightColor::Yellow,
+            "should be deleted".to_string(),
+            &state,
+        )
+        .unwrap();
+        let ts = state.register_request(None, None);
+        trash_scoped_file_with_deleter(
+            &disposable.to_string_lossy(),
+            None,
+            ts,
+            &state,
+            |p| fs::remove_file(p).map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        fs::write(&disposable, "# Reborn\n").unwrap();
+        assert!(list_annotations_impl(&disposable.to_string_lossy(), &state)
+            .unwrap()
+            .is_empty());
+
+        // Nested explicitly opened folder inside an ignored dir allows annotations.
+        let nested_docs = docs.join(".docs");
+        fs::create_dir_all(&nested_docs).unwrap();
+        let nested_note = nested_docs.join("hidden-ok.md");
+        fs::write(&nested_note, "# Nested\n").unwrap();
+        open_workspace_internal(&nested_docs, None, &state).unwrap();
+        assert!(list_annotations_impl(&nested_note.to_string_lossy(), &state).is_ok());
     }
 }

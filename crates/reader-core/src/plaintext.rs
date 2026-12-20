@@ -167,6 +167,89 @@ fn normalize_line_endings(input: Cow<'_, str>) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct TxtSearchSection {
+    pub section_index: Option<usize>,
+    pub title: Option<String>,
+    pub start_line: usize,
+    pub text: String,
+}
+
+pub(crate) fn extract_txt_searchable_sections(
+    bytes: &[u8],
+    path: Option<&Path>,
+) -> (String, Vec<TxtSearchSection>) {
+    let (decoded, _encoding_label) = decode_text_bytes(bytes);
+
+    let mut headings: Vec<DetectedHeading> = Vec::new();
+    let mut total_headings = 0usize;
+    let mut first_visible: Option<(usize, usize)> = None;
+    let mut scan_offset = 0usize;
+
+    for (idx, raw_line) in decoded.split('\n').enumerate() {
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() {
+            if first_visible.is_none() {
+                first_visible = Some((scan_offset, idx + 1));
+            }
+            if raw_line.len() <= 1024 {
+                if let Some((level, heading_title)) = detect_txt_heading(trimmed) {
+                    total_headings += 1;
+                    if headings.len() < MAX_TXT_HEADINGS {
+                        headings.push(DetectedHeading {
+                            byte_offset: scan_offset,
+                            line_num: idx + 1,
+                            level,
+                            title: heading_title,
+                        });
+                    }
+                }
+            }
+        }
+        scan_offset = scan_offset.saturating_add(raw_line.len() + 1);
+    }
+
+    let first_heading_title = headings.first().map(|h| h.title.clone());
+    let title = path
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .or(first_heading_title)
+        .unwrap_or_else(|| "Untitled".to_string());
+
+    if decoded.len() <= TXT_SECTION_THRESHOLD_BYTES {
+        return (
+            title,
+            vec![TxtSearchSection {
+                section_index: None,
+                title: None,
+                start_line: 1,
+                text: decoded,
+            }],
+        );
+    }
+
+    let sections = build_sections_by_bytes(
+        &decoded,
+        &headings,
+        total_headings,
+        first_visible,
+        TXT_SECTION_THRESHOLD_BYTES,
+        TXT_FALLBACK_CHUNK_BYTES.max(1024),
+    );
+    let out = sections
+        .into_iter()
+        .enumerate()
+        .map(|(idx, sec)| TxtSearchSection {
+            section_index: Some(idx),
+            title: Some(sec.title),
+            start_line: sec.start_line,
+            text: decoded[sec.start_byte..sec.end_byte].to_string(),
+        })
+        .collect();
+    (title, out)
+}
+
 /// Parse plain-text bytes using default section threshold (`256 KiB`).
 pub fn parse_plain_text_bytes(
     bytes: &[u8],

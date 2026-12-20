@@ -7,9 +7,13 @@
     checkForUpdates,
     closeWorkspaceRoot,
     confirmRelativeMarkdown,
+    createAnnotation,
+    deleteAnnotation,
+    exportAnnotationsMarkdown,
     finalizeExit,
     hideToTray,
     installAvailableUpdate,
+    listAnnotations,
     openAuthorizedTarget,
     openRecentFile,
     openRelativeMarkdown,
@@ -24,6 +28,7 @@
     removeRecentFile,
     renameScopedFile,
     revealInExplorer,
+    saveAnnotationsMarkdown,
     saveReadingPosition,
     setAutoCheckUpdates,
     setCloseBehavior,
@@ -32,6 +37,7 @@
     setTheme,
     showMainWindow,
     trashScopedFile,
+    updateAnnotation,
   } from './lib/api';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
@@ -44,6 +50,7 @@
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
+  import WorkspaceSearchModal from './lib/components/WorkspaceSearchModal.svelte';
   import { copyTextToClipboard } from './lib/clipboard';
   import { extractExternalUrlLabel } from './lib/urlSafety';
   import {
@@ -66,8 +73,11 @@
     toggleMaximizeWindow,
   } from './lib/window';
   import type {
+    Annotation,
+    AnnotationAnchor,
     CloseBehavior,
     FileMutationResponse,
+    HighlightColor,
     InstallKind,
     LightboxMedia,
     PendingRelativePrompt,
@@ -76,6 +86,7 @@
     ReadingPosition,
     RecentEntry,
     RenderedDocument,
+    SearchHit,
     ThemeMode,
     TocItem,
     UpdateAvailableInfo,
@@ -113,6 +124,29 @@
   let checkingUpdate = $state(false);
   let quickSwitcherOpen = $state(false);
   let shortcutsOpen = $state(false);
+  let workspaceSearchOpen = $state(false);
+  let workspaceSearchInitialQuery = $state('');
+  let workspaceSearchRootFilter = $state<string | null>(null);
+  let rightTab = $state<'toc' | 'annotations'>('toc');
+  let documentAnnotations = $state<Annotation[]>([]);
+  let activeAnnotationId = $state<string | null>(null);
+  let orphanedAnnotationIds = $state<Set<string>>(new Set());
+  let annotationExportBusy = $state(false);
+  let annotationLoadSeq = 0;
+  let loadedAnnotationKey: string | null = null;
+  let annotationOpChain: Promise<void> = Promise.resolve();
+  let pendingSearchJump = $state<{
+    path: string;
+    line: number;
+    sectionIndex: number | null;
+    query: string;
+    caseSensitive: boolean;
+  } | null>(null);
+  let pendingAnnotationJump = $state<{
+    path: string;
+    id: string;
+    sectionIndex: number | null;
+  } | null>(null);
   let pdfExternallyChanged = $state(false);
   let findBarRef = $state<FindBar | null>(null);
   let findOpen = $state(false);
@@ -324,6 +358,16 @@
         if (lower === 'f' && !event.shiftKey) {
           event.preventDefault();
           handleOpenFindBar();
+          return;
+        }
+        if (lower === 'f' && event.shiftKey) {
+          event.preventDefault();
+          handleOpenWorkspaceSearch();
+          return;
+        }
+        if (lower === 'a' && event.shiftKey) {
+          event.preventDefault();
+          handleToggleAnnotationsTab();
           return;
         }
         if (lower === 'p' && !event.shiftKey) {
@@ -584,6 +628,350 @@
     };
   });
 
+  function clearPendingJumps() {
+    pendingSearchJump = null;
+    pendingAnnotationJump = null;
+  }
+
+  $effect(() => {
+    const docPath = activeDocument?.path ?? null;
+    const isPdf = activeDocument?.format === 'pdf';
+    const nextKey = docPath ? `${docPath.replace(/\\/g, '/').toLowerCase()}|${isPdf ? 'pdf' : 'doc'}` : null;
+    if (nextKey === loadedAnnotationKey) {
+      return;
+    }
+    loadedAnnotationKey = nextKey;
+    const mySeq = ++annotationLoadSeq;
+    documentAnnotations = [];
+    activeAnnotationId = null;
+    orphanedAnnotationIds = new Set();
+    if (!docPath || isPdf) {
+      return;
+    }
+    void listAnnotations(docPath)
+      .then((items) => {
+        if (mySeq !== annotationLoadSeq) return;
+        documentAnnotations = items;
+      })
+      .catch(() => {
+        if (mySeq !== annotationLoadSeq) return;
+        documentAnnotations = [];
+      });
+  });
+
+  function handleOpenWorkspaceSearch(initialQuery = '', rootFilter: string | null = null) {
+    if (loading) return;
+    contextMenu = null;
+    quickSwitcherOpen = false;
+    workspaceSearchInitialQuery = initialQuery;
+    workspaceSearchRootFilter = rootFilter;
+    workspaceSearchOpen = true;
+  }
+
+  function handleToggleAnnotationsTab() {
+    if (loading || !activeDocument) return;
+    if (focusMode) {
+      focusMode = false;
+    }
+    if (showToc && rightTab === 'annotations') {
+      showToc = false;
+    } else {
+      rightTab = 'annotations';
+      showToc = true;
+      if (filesOverlayMode) showFiles = false;
+    }
+  }
+
+  function applyPendingSearchJumpIfReady() {
+    const pending = pendingSearchJump;
+    if (!pending || !activeDocument?.path || !samePathCI(pending.path, activeDocument.path)) {
+      return;
+    }
+    if (
+      activeDocument.section &&
+      pending.sectionIndex != null &&
+      pending.sectionIndex !== activeDocument.section.index
+    ) {
+      return;
+    }
+    if (!markdownView) return;
+    pendingSearchJump = null;
+    const res = markdownView.jumpToSearchHit(pending.line, pending.query, pending.caseSensitive);
+    if (res.total > 0) {
+      findOpen = true;
+      findQuery = pending.query;
+      findCaseSensitive = pending.caseSensitive;
+      findMatchCount = res.total;
+      findActiveIndex = res.current;
+      findSearching = false;
+    } else {
+      findOpen = false;
+      findMatchCount = 0;
+      findActiveIndex = -1;
+      findSearching = false;
+      showToast(`已定位到第 ${pending.line} 行`);
+    }
+  }
+
+  function applyPendingAnnotationJumpIfReady() {
+    const pending = pendingAnnotationJump;
+    if (!pending || !activeDocument?.path || !samePathCI(pending.path, activeDocument.path)) {
+      return;
+    }
+    if (
+      activeDocument.section &&
+      pending.sectionIndex != null &&
+      pending.sectionIndex !== activeDocument.section.index
+    ) {
+      return;
+    }
+    if (!markdownView) return;
+    pendingAnnotationJump = null;
+    activeAnnotationId = pending.id;
+    const found = markdownView.jumpToAnnotation(pending.id);
+    if (!found) {
+      showToast('原文可能已变更，暂无法在当前页定位');
+    }
+  }
+
+  async function handleSelectSearchHit(hit: SearchHit, query: string, caseSensitive: boolean) {
+    if (loading) return;
+    recordCurrentCheckpoint();
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    pendingJumpTarget = null;
+    clearPendingJumps();
+    pdfExternallyChanged = false;
+
+    const targetJump = {
+      path: hit.path,
+      line: hit.line,
+      sectionIndex: hit.sectionIndex ?? null,
+      query,
+      caseSensitive,
+    };
+
+    if (activeDocument?.path && samePathCI(activeDocument.path, hit.path)) {
+      const sameSection =
+        !activeDocument.section ||
+        hit.sectionIndex == null ||
+        hit.sectionIndex === activeDocument.section.index;
+      if (sameSection && markdownView) {
+        requestSeq += 1;
+        busyLabel = null;
+        const res = markdownView.jumpToSearchHit(hit.line, query, caseSensitive);
+        if (res.total > 0) {
+          findOpen = true;
+          findQuery = query;
+          findCaseSensitive = caseSensitive;
+          findMatchCount = res.total;
+          findActiveIndex = res.current;
+          findSearching = false;
+        } else {
+          findOpen = false;
+          findMatchCount = 0;
+          findActiveIndex = -1;
+          findSearching = false;
+          showToast(`已定位到第 ${hit.line} 行`);
+        }
+        if (filesOverlayMode) showFiles = false;
+        return;
+      }
+      if (hit.sectionIndex != null) {
+        pendingSearchJump = targetJump;
+        await handleSelectSection(hit.sectionIndex, null, false, true);
+        if (filesOverlayMode) showFiles = false;
+        return;
+      }
+    }
+
+    clearFindStateOnly();
+    pendingSearchJump = targetJump;
+    const seq = ++requestSeq;
+    busyLabel = '正在跳转到搜索结果...';
+    try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) {
+        clearPendingJumps();
+        return;
+      }
+      const res = await readMarkdownFile(hit.path, sessionEpoch, seq);
+      if (seq !== requestSeq) {
+        clearPendingJumps();
+        return;
+      }
+      workspace = res.workspace;
+      if (
+        res.document.section &&
+        hit.sectionIndex != null &&
+        res.document.section.index !== hit.sectionIndex
+      ) {
+        const secRes = await readDocumentSection(
+          res.document.path ?? hit.path,
+          hit.sectionIndex,
+          sessionEpoch,
+          seq,
+        );
+        if (seq !== requestSeq) {
+          clearPendingJumps();
+          return;
+        }
+        workspace = secRes.workspace;
+        activeDocument = secRes.document;
+        initialPosition = secRes.position;
+        recentFiles = secRes.recentFiles;
+      } else {
+        activeDocument = res.document;
+        initialPosition = res.position;
+        recentFiles = res.recentFiles;
+      }
+      if (filesOverlayMode) showFiles = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      pendingSearchJump = null;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  function handleCreateAnnotation(
+    anchor: AnnotationAnchor,
+    color: HighlightColor,
+    note: string,
+  ): Promise<Annotation | null> {
+    const docPath = activeDocument?.path;
+    if (!docPath || activeDocument?.format === 'pdf') return Promise.resolve(null);
+    const opPromise = annotationOpChain.then(async (): Promise<Annotation | null> => {
+      const myLoadSeq = ++annotationLoadSeq;
+      try {
+        const created = await createAnnotation(docPath, anchor, color, note);
+        if (samePathCI(activeDocument?.path, docPath) && myLoadSeq === annotationLoadSeq) {
+          documentAnnotations = [...documentAnnotations, created].sort(
+            (a, b) =>
+              (a.anchor.sectionIndex ?? 0) - (b.anchor.sectionIndex ?? 0) ||
+              a.anchor.sourceLine - b.anchor.sourceLine ||
+              a.createdAt - b.createdAt,
+          );
+          activeAnnotationId = created.id;
+        }
+        showToast(note.trim() ? '已保存批注' : '已添加高亮');
+        return created;
+      } catch (err) {
+        errorMessage = err instanceof Error ? err.message : String(err);
+        return null;
+      }
+    });
+    annotationOpChain = opPromise.then(() => undefined, () => undefined);
+    return opPromise;
+  }
+
+  async function handleUpdateAnnotation(
+    id: string,
+    color: HighlightColor | null,
+    note: string | null,
+  ) {
+    const docPath = activeDocument?.path;
+    if (!docPath) return;
+    const opPromise = annotationOpChain.then(async () => {
+      const myLoadSeq = ++annotationLoadSeq;
+      try {
+        const updated = await updateAnnotation(docPath, id, color, note);
+        if (samePathCI(activeDocument?.path, docPath) && myLoadSeq === annotationLoadSeq) {
+          documentAnnotations = documentAnnotations.map((item) =>
+            item.id === id ? updated : item,
+          );
+        }
+      } catch (err) {
+        errorMessage = err instanceof Error ? err.message : String(err);
+      }
+    });
+    annotationOpChain = opPromise;
+    await opPromise;
+  }
+
+  async function handleDeleteAnnotation(id: string) {
+    const docPath = activeDocument?.path;
+    if (!docPath) return;
+    const opPromise = annotationOpChain.then(async () => {
+      const myLoadSeq = ++annotationLoadSeq;
+      try {
+        await deleteAnnotation(docPath, id);
+        if (samePathCI(activeDocument?.path, docPath) && myLoadSeq === annotationLoadSeq) {
+          documentAnnotations = documentAnnotations.filter((item) => item.id !== id);
+          if (activeAnnotationId === id) {
+            activeAnnotationId = null;
+          }
+        }
+        showToast('已删除批注');
+      } catch (err) {
+        errorMessage = err instanceof Error ? err.message : String(err);
+      }
+    });
+    annotationOpChain = opPromise;
+    await opPromise;
+  }
+
+  async function handleJumpToAnnotation(ann: Annotation) {
+    if (!activeDocument?.path) return;
+    clearPendingJumps();
+    activeAnnotationId = ann.id;
+    if (
+      activeDocument.section &&
+      ann.anchor.sectionIndex != null &&
+      ann.anchor.sectionIndex !== activeDocument.section.index
+    ) {
+      pendingAnnotationJump = {
+        path: activeDocument.path,
+        id: ann.id,
+        sectionIndex: ann.anchor.sectionIndex,
+      };
+      if (tocOverlayMode) {
+        showToc = false;
+      }
+      await handleSelectSection(ann.anchor.sectionIndex, null, true, true);
+      return;
+    }
+    const found = markdownView?.jumpToAnnotation(ann.id) ?? false;
+    if (!found) {
+      showToast('原文可能已变更，暂无法在当前页定位');
+    }
+    if (tocOverlayMode) {
+      showToc = false;
+    }
+  }
+
+  async function handleCopyAnnotationsMarkdown() {
+    const docPath = activeDocument?.path;
+    if (!docPath || annotationExportBusy) return;
+    annotationExportBusy = true;
+    try {
+      const md = await exportAnnotationsMarkdown(docPath, activeDocument?.title ?? null);
+      const ok = await copyTextToClipboard(md);
+      showToast(ok ? '已复制批注 Markdown' : '复制失败');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      annotationExportBusy = false;
+    }
+  }
+
+  async function handleSaveAnnotationsMarkdown() {
+    const docPath = activeDocument?.path;
+    if (!docPath || annotationExportBusy) return;
+    annotationExportBusy = true;
+    try {
+      const savedPath = await saveAnnotationsMarkdown(docPath, activeDocument?.title ?? null);
+      if (savedPath) {
+        showToast(`已导出批注到 ${fileBaseName(savedPath)}`);
+      }
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      annotationExportBusy = false;
+    }
+  }
+
   function syncHistoryFlags() {
     canGoBack = navHistory.canGoBack();
     canGoForward = navHistory.canGoForward();
@@ -819,6 +1207,7 @@
 
     errorMessage = null;
     pendingRelativePrompt = null;
+    clearPendingJumps();
     clearFindStateOnly();
     pdfExternallyChanged = false;
 
@@ -918,12 +1307,17 @@
 
   function handleToggleToc() {
     if (loading) return;
-    if (focusMode && !showToc) {
+    if (focusMode) {
       focusMode = false;
     }
-    showToc = !showToc;
-    if (showToc && filesOverlayMode) {
-      showFiles = false;
+    if (showToc && rightTab === 'toc') {
+      showToc = false;
+    } else {
+      rightTab = 'toc';
+      showToc = true;
+      if (filesOverlayMode) {
+        showFiles = false;
+      }
     }
   }
 
@@ -961,6 +1355,7 @@
     recordCurrentCheckpoint();
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    clearPendingJumps();
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
@@ -990,6 +1385,7 @@
     errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    clearPendingJumps();
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
@@ -1023,6 +1419,7 @@
     }
     recordCurrentCheckpoint();
     pendingJumpTarget = null;
+    clearPendingJumps();
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
@@ -1055,6 +1452,7 @@
     }
     recordCurrentCheckpoint();
     pendingJumpTarget = null;
+    clearPendingJumps();
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
@@ -1096,6 +1494,7 @@
       workspace = res.workspace;
       if (res.activeChanged) {
         clearFindStateOnly();
+        clearPendingJumps();
         pdfExternallyChanged = false;
         pendingRelativePrompt = null;
         pendingJumpTarget = null;
@@ -1391,6 +1790,13 @@
         },
         {
           type: 'action',
+          id: 'search-folder',
+          label: '在此文件夹中搜索…',
+          shortcut: 'Ctrl+Shift+F',
+          onSelect: () => handleOpenWorkspaceSearch('', ws.rootPath),
+        },
+        {
+          type: 'action',
           id: 'refresh',
           label: '刷新目录',
           onSelect: () => void handleRefreshAllWorkspaces(),
@@ -1423,6 +1829,13 @@
           id: 'toggle',
           label: collapsed ? '展开文件夹' : '折叠文件夹',
           onSelect: () => fileTreeRef?.toggleDir(node.path),
+        },
+        {
+          type: 'action',
+          id: 'search-subfolder',
+          label: '在此文件夹中搜索…',
+          shortcut: 'Ctrl+Shift+F',
+          onSelect: () => handleOpenWorkspaceSearch('', node.path),
         },
         {
           type: 'action',
@@ -1514,6 +1927,31 @@
     const items: ContextMenuItem[] = [];
 
     if (info.selectionText) {
+      if (activeDocument?.format !== 'pdf' && activeDocument?.path) {
+        const preCapturedAnchor = markdownView?.extractCurrentSelectionAnchor() ?? null;
+        const sel = window.getSelection();
+        const preCapturedRect =
+          sel && !sel.isCollapsed && sel.rangeCount > 0
+            ? sel.getRangeAt(0).getBoundingClientRect()
+            : new DOMRect(event.clientX, event.clientY, 0, 0);
+        if (preCapturedAnchor) {
+          items.push(
+            {
+              type: 'action',
+              id: 'highlight-selection',
+              label: '高亮选中文本',
+              onSelect: () => void handleCreateAnnotation(preCapturedAnchor, 'yellow', ''),
+            },
+            {
+              type: 'action',
+              id: 'annotate-selection',
+              label: '添加批注…',
+              onSelect: () =>
+                markdownView?.openNoteComposerForSelection(preCapturedAnchor, preCapturedRect),
+            },
+          );
+        }
+      }
       items.push(
         {
           type: 'action',
@@ -1536,6 +1974,16 @@
             findOpen = true;
             findQuery = cleanQuery;
             void tick().then(() => void executeFind(findQuery, findCaseSensitive, true));
+          },
+        },
+        {
+          type: 'action',
+          id: 'search-ws-selection',
+          label: '在工作区中搜索选中内容…',
+          shortcut: 'Ctrl+Shift+F',
+          onSelect: () => {
+            const cleanQuery = info.selectionText.replace(/\s+/g, ' ').trim().slice(0, 80);
+            handleOpenWorkspaceSearch(cleanQuery, null);
           },
         },
         { type: 'separator', id: 'sep-sel' },
@@ -1964,6 +2412,7 @@
     errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    clearPendingJumps();
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
@@ -2003,6 +2452,7 @@
     errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
+    clearPendingJumps();
     dialogPending = true;
     const seq = ++requestSeq;
     busyLabel = openFolder ? '正在打开所在文件夹...' : '正在切换文档...';
@@ -2032,10 +2482,14 @@
     sectionIndex: number,
     targetHeadingId?: string | null,
     recordHistory = true,
+    preservePendingJump = false,
   ) {
     if (loading || !activeDocument?.path) return;
     if (recordHistory) {
       recordCurrentCheckpoint();
+    }
+    if (!preservePendingJump) {
+      clearPendingJumps();
     }
     clearFindStateOnly();
     errorMessage = null;
@@ -2056,6 +2510,7 @@
       recentFiles = res.recentFiles;
     } catch (err) {
       if (seq !== requestSeq) return;
+      clearPendingJumps();
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       if (seq === requestSeq) busyLabel = null;
@@ -2063,6 +2518,7 @@
   }
 
   function handleJumpHeading(item: TocItem) {
+    clearPendingJumps();
     recordCurrentCheckpoint();
     if (activeDocument?.format === 'pdf') {
       pdfView?.jumpToOutline(item);
@@ -2089,6 +2545,9 @@
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
+    hasWorkspaces={workspaces.length > 0}
+    annotationCount={documentAnnotations.length}
+    {rightTab}
     {progress}
     {theme}
     {preferences}
@@ -2119,6 +2578,8 @@
     onGoBack={() => void navigateHistory('back')}
     onGoForward={() => void navigateHistory('forward')}
     onOpenFind={handleOpenFindBar}
+    onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
+    onToggleAnnotations={handleToggleAnnotationsTab}
     onOpenShortcuts={() => (shortcutsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
@@ -2347,6 +2808,8 @@
               document={activeDocument}
               {initialPosition}
               {pendingJumpTarget}
+              annotations={documentAnnotations}
+              {activeAnnotationId}
               {theme}
               {focusMode}
               busy={busyLabel !== null}
@@ -2363,8 +2826,21 @@
               onOpenRelativeFile={handleOpenRelativeFile}
               onOpenExternalUrl={handleOpenExternalUrl}
               onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
+              onCreateAnnotation={handleCreateAnnotation}
+              onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
+              onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+              onSelectAnnotation={(id) => {
+                activeAnnotationId = id;
+              }}
+              onOrphanedAnnotationsChange={(set) => {
+                orphanedAnnotationIds = set;
+              }}
               onRenderReady={() => {
-                if (findOpen && findQuery) {
+                if (pendingSearchJump) {
+                  applyPendingSearchJumpIfReady();
+                } else if (pendingAnnotationJump) {
+                  applyPendingAnnotationJumpIfReady();
+                } else if (findOpen && findQuery) {
                   void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
                 }
               }}
@@ -2379,9 +2855,22 @@
               activeSectionIndex={activeDocument.format === 'pdf'
                 ? null
                 : (activeDocument.section?.index ?? null)}
+              activeTab={rightTab}
+              documentPath={activeDocument.path}
+              documentFormat={activeDocument.format}
+              annotations={documentAnnotations}
+              {activeAnnotationId}
+              {orphanedAnnotationIds}
+              exportBusy={annotationExportBusy}
               overlay={tocOverlayMode}
               onClose={() => (showToc = false)}
+              onChangeTab={(tab) => (rightTab = tab)}
               onJump={handleJumpHeading}
+              onJumpAnnotation={(ann) => void handleJumpToAnnotation(ann)}
+              onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
+              onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+              onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
+              onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
             />
           {/if}
         </div>
@@ -2429,6 +2918,16 @@
     onSelectWorkspaceFile={(path) => void handleSelectFile(path)}
     onSelectRecent={(path) => void handleSelectRecent(path)}
     onClose={() => (quickSwitcherOpen = false)}
+  />
+
+  <WorkspaceSearchModal
+    open={workspaceSearchOpen}
+    {workspaces}
+    initialQuery={workspaceSearchInitialQuery}
+    initialRootFilter={workspaceSearchRootFilter}
+    onSelectHit={(hit, query, caseSensitive) =>
+      void handleSelectSearchHit(hit, query, caseSensitive)}
+    onClose={() => (workspaceSearchOpen = false)}
   />
 
   <ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />

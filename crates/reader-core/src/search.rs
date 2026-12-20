@@ -1,0 +1,1227 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::epub::{extract_epub_searchable_chapters, MAX_EPUB_SEARCH_BYTES};
+use crate::error::CoreError;
+use crate::extensions::{SearchEngine, SearchHit};
+use crate::format::DocumentFormat;
+use crate::plaintext::extract_txt_searchable_sections;
+use crate::workspace::{
+    canonical_display_path, canonicalize_local_path, is_unc_path, normalize_display_path,
+    open_target, path_compare_key, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
+    strip_prefix_components, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
+    MAX_DOCUMENT_BYTES,
+};
+
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1_000;
+const MAX_SEARCH_FILES: usize = 2_000;
+const MAX_QUERY_CHARS: usize = 512;
+const MAX_TXT_SEARCH_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_UNREAD_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_SEARCH_LIMIT: usize = 200;
+const MAX_SEARCH_LIMIT: usize = 500;
+const DEFAULT_MAX_HITS_PER_FILE: usize = 5;
+const MAX_HITS_PER_FILE_CAP: usize = 50;
+const SNIPPET_BEFORE_CHARS: usize = 48;
+const SNIPPET_AFTER_CHARS: usize = 64;
+const CANCEL_CHECK_LINE_INTERVAL: usize = 256;
+
+/// Query configuration for workspace-wide full-text search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchOptions {
+    pub query: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    #[serde(default = "default_max_hits_per_file")]
+    pub max_hits_per_file: usize,
+    #[serde(default)]
+    pub format_filter: Option<DocumentFormat>,
+    #[serde(default)]
+    pub root_filter: Option<String>,
+}
+
+fn default_search_limit() -> usize {
+    DEFAULT_SEARCH_LIMIT
+}
+
+fn default_max_hits_per_file() -> usize {
+    DEFAULT_MAX_HITS_PER_FILE
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            case_sensitive: false,
+            limit: DEFAULT_SEARCH_LIMIT,
+            max_hits_per_file: DEFAULT_MAX_HITS_PER_FILE,
+            format_filter: None,
+            root_filter: None,
+        }
+    }
+}
+
+/// Search hits grouped by matching file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchFileGroup {
+    pub path: String,
+    pub file_name: String,
+    pub workspace_root: String,
+    pub workspace_name: String,
+    pub relative_path: String,
+    pub title: String,
+    pub format: DocumentFormat,
+    pub total_matches: usize,
+    pub hits: Vec<SearchHit>,
+}
+
+/// Result payload returned by `WorkspaceSearchEngine::search_workspaces`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchResponse {
+    pub query: String,
+    pub groups: Vec<SearchFileGroup>,
+    pub total_hits: usize,
+    pub matched_files: usize,
+    pub searched_files: usize,
+    pub skipped_pdf_files: usize,
+    pub skipped_large_files: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    path_key: String,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedSection {
+    section_index: Option<usize>,
+    section_title: Option<String>,
+    start_line: usize,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDocumentText {
+    title: String,
+    sections: Vec<IndexedSection>,
+    byte_size: usize,
+}
+
+#[derive(Debug, Default)]
+struct SearchCache {
+    entries: HashMap<CacheKey, Arc<CachedDocumentText>>,
+    order: VecDeque<CacheKey>,
+    total_bytes: usize,
+    indexed_roots: Vec<PathBuf>,
+}
+
+impl SearchCache {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<CachedDocumentText>> {
+        let found = self.entries.get(key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(found)
+    }
+
+    fn contains(&self, key: &CacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn insert(&mut self, key: CacheKey, doc: Arc<CachedDocumentText>) {
+        if doc.byte_size > MAX_CACHE_BYTES / 4 {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_size);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while (self.entries.len() >= MAX_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(doc.byte_size) > MAX_CACHE_BYTES)
+            && !self.order.is_empty()
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(evicted) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_size);
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(doc.byte_size);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, doc);
+    }
+}
+
+/// Thread-safe, bounded-cache workspace full-text search engine implementing `SearchEngine`.
+#[derive(Debug, Default)]
+pub struct WorkspaceSearchEngine {
+    cache: Mutex<SearchCache>,
+}
+
+impl WorkspaceSearchEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Search across all supplied `(WorkspaceScope, WorkspaceSnapshot)` pairs with optional cancellation.
+    pub fn search_workspaces<F>(
+        &self,
+        workspaces: &[(WorkspaceScope, WorkspaceSnapshot)],
+        options: &SearchOptions,
+        is_cancelled: F,
+    ) -> Result<WorkspaceSearchResponse, CoreError>
+    where
+        F: Fn() -> bool,
+    {
+        let start_time = Instant::now();
+        let query = options.query.trim();
+        if query.is_empty() || options.limit == 0 {
+            return Ok(WorkspaceSearchResponse {
+                query: query.to_string(),
+                groups: Vec::new(),
+                total_hits: 0,
+                matched_files: 0,
+                searched_files: 0,
+                skipped_pdf_files: 0,
+                skipped_large_files: 0,
+                truncated: false,
+                elapsed_ms: start_time.elapsed().as_millis() as u64,
+            });
+        }
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(CoreError::Render(format!(
+                "搜索关键词过长（最多 {MAX_QUERY_CHARS} 字符）。"
+            )));
+        }
+
+        let limit = options.limit.clamp(1, MAX_SEARCH_LIMIT);
+        let max_hits_per_file = options.max_hits_per_file.clamp(1, MAX_HITS_PER_FILE_CAP);
+        let folded_query = if options.case_sensitive {
+            None
+        } else {
+            Some(fold_for_search(query))
+        };
+
+        let resolved_root_filter: Option<PathBuf> = match options
+            .root_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_filter) => {
+                let raw_path = Path::new(raw_filter);
+                if is_unc_path(raw_path) {
+                    return Ok(empty_response(query, start_time));
+                }
+                if fs::symlink_metadata(raw_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Ok(empty_response(query, start_time));
+                }
+                let Ok(canon) = canonicalize_local_path(raw_path) else {
+                    return Ok(empty_response(query, start_time));
+                };
+                Some(canon)
+            }
+            None => None,
+        };
+
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut groups: Vec<SearchFileGroup> = Vec::new();
+        let mut total_hits = 0usize;
+        let mut searched_files = 0usize;
+        let mut skipped_pdf_files = 0usize;
+        let mut skipped_large_files = 0usize;
+        let mut truncated = false;
+        let mut unread_scan_bytes = 0u64;
+
+        'outer: for (scope, snapshot) in workspaces {
+            let ws_root_canon = canonical_display_path(Path::new(&snapshot.root_path));
+            if let Some(ref filter_canon) = resolved_root_filter {
+                let matches_root = paths_equal(&ws_root_canon, filter_canon)
+                    || (snapshot.kind == WorkspaceKind::Folder
+                        && path_is_within(filter_canon, &ws_root_canon));
+                if !matches_root {
+                    continue;
+                }
+            }
+
+            let mut file_nodes = Vec::new();
+            collect_file_nodes(&snapshot.tree, &mut file_nodes);
+
+            for node in file_nodes {
+                if is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+
+                let node_path = Path::new(&node.path);
+                if is_unc_path(node_path) {
+                    continue;
+                }
+                // Reject symlinks before canonicalizing to avoid non-document/UNC dereference.
+                if fs::symlink_metadata(node_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
+
+                let Ok(canonical) = canonicalize_local_path(node_path) else {
+                    continue;
+                };
+                if !canonical.is_file() || !scope.allows_document(&canonical) {
+                    continue;
+                }
+                if snapshot.kind == WorkspaceKind::Folder
+                    && path_has_ignored_dir_relative_to(&canonical, scope.asset_root())
+                {
+                    continue;
+                }
+                if let Some(ref filter_canon) = resolved_root_filter {
+                    if snapshot.kind == WorkspaceKind::Folder
+                        && !path_is_within(&canonical, filter_canon)
+                    {
+                        continue;
+                    }
+                }
+
+                // Always derive format from the canonical resolved target path.
+                let Some(format) = DocumentFormat::from_path(&canonical) else {
+                    continue;
+                };
+                if let Some(fmt_filter) = options.format_filter {
+                    if format != fmt_filter {
+                        continue;
+                    }
+                }
+
+                let canonical_display = normalize_display_path(&canonical);
+                let dedup_key = path_compare_key(&canonical_display);
+                if !seen_files.insert(dedup_key.clone()) {
+                    continue;
+                }
+
+                if format == DocumentFormat::Pdf {
+                    skipped_pdf_files += 1;
+                    continue;
+                }
+
+                if searched_files >= MAX_SEARCH_FILES {
+                    truncated = true;
+                    break 'outer;
+                }
+
+                let Ok(meta) = fs::metadata(&canonical) else {
+                    continue;
+                };
+                let file_size = meta.len();
+                let max_bytes = match format {
+                    DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
+                    DocumentFormat::PlainText => MAX_TXT_SEARCH_BYTES,
+                    DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
+                    DocumentFormat::Pdf => continue,
+                };
+                if file_size > max_bytes {
+                    skipped_large_files += 1;
+                    continue;
+                }
+
+                let modified = meta.modified().ok();
+                let cache_key = CacheKey {
+                    path_key: dedup_key,
+                    size: file_size,
+                    modified,
+                };
+
+                let cached = self
+                    .cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.get(&cache_key));
+
+                let doc_text = match cached {
+                    Some(hit) => hit,
+                    None => {
+                        if unread_scan_bytes.saturating_add(file_size) > MAX_UNREAD_SCAN_BYTES {
+                            // Continue so already-cached or smaller files can still be searched.
+                            truncated = true;
+                            continue;
+                        }
+                        unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
+                        let extracted = match extract_document_text(
+                            &canonical,
+                            format,
+                            max_bytes,
+                            &is_cancelled,
+                        ) {
+                            Ok(doc) => Arc::new(doc),
+                            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                            Err(_) => continue,
+                        };
+                        if let Ok(mut guard) = self.cache.lock() {
+                            guard.insert(cache_key, Arc::clone(&extracted));
+                        }
+                        extracted
+                    }
+                };
+
+                searched_files += 1;
+
+                let remaining_global = limit.saturating_sub(total_hits);
+                let hit_budget = remaining_global.min(max_hits_per_file);
+                let (file_hits, file_total_matches) = search_indexed_document(
+                    &canonical_display,
+                    &node.name,
+                    &doc_text,
+                    format,
+                    query,
+                    folded_query.as_deref(),
+                    options.case_sensitive,
+                    hit_budget,
+                    &is_cancelled,
+                )?;
+
+                if file_total_matches > 0 {
+                    if remaining_global == 0 {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    total_hits += file_hits.len();
+                    if file_hits.len() < file_total_matches && file_hits.len() == remaining_global {
+                        truncated = true;
+                    }
+                    let relative_path = if snapshot.kind == WorkspaceKind::Folder {
+                        strip_prefix_components(&canonical, &ws_root_canon)
+                            .map(|rel| normalize_display_path(&rel).replace('\\', "/"))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| node.name.clone())
+                    } else {
+                        node.name.clone()
+                    };
+
+                    groups.push(SearchFileGroup {
+                        path: canonical_display,
+                        file_name: node.name.clone(),
+                        workspace_root: snapshot.root_path.clone(),
+                        workspace_name: snapshot.display_name.clone(),
+                        relative_path,
+                        title: doc_text.title.clone(),
+                        format,
+                        total_matches: file_total_matches,
+                        hits: file_hits,
+                    });
+                }
+            }
+        }
+
+        if is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        groups.sort_by(|a, b| {
+            b.total_matches
+                .cmp(&a.total_matches)
+                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+        });
+        let matched_files = groups.len();
+
+        Ok(WorkspaceSearchResponse {
+            query: query.to_string(),
+            groups,
+            total_hits,
+            matched_files,
+            searched_files,
+            skipped_pdf_files,
+            skipped_large_files,
+            truncated,
+            elapsed_ms: start_time.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn empty_response(query: &str, start_time: Instant) -> WorkspaceSearchResponse {
+    WorkspaceSearchResponse {
+        query: query.to_string(),
+        groups: Vec::new(),
+        total_hits: 0,
+        matched_files: 0,
+        searched_files: 0,
+        skipped_pdf_files: 0,
+        skipped_large_files: 0,
+        truncated: false,
+        elapsed_ms: start_time.elapsed().as_millis() as u64,
+    }
+}
+
+impl SearchEngine for WorkspaceSearchEngine {
+    fn index_workspace(&self, root: &Path) -> Result<(), CoreError> {
+        let canonical = canonicalize_local_path(root)?;
+        let snapshot = open_target(&canonical)?;
+        let scope = WorkspaceScope::from_snapshot(&snapshot)?;
+
+        let mut file_nodes = Vec::new();
+        collect_file_nodes(&snapshot.tree, &mut file_nodes);
+
+        let mut indexed_files = 0usize;
+        let mut indexed_bytes = 0u64;
+        for node in file_nodes {
+            if indexed_files >= MAX_SEARCH_FILES {
+                break;
+            }
+            let p = Path::new(&node.path);
+            if is_unc_path(p)
+                || fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                continue;
+            }
+            let Ok(doc_canon) = canonicalize_local_path(p) else {
+                continue;
+            };
+            if !doc_canon.is_file() || !scope.allows_document(&doc_canon) {
+                continue;
+            }
+            if snapshot.kind == WorkspaceKind::Folder
+                && path_has_ignored_dir_relative_to(&doc_canon, scope.asset_root())
+            {
+                continue;
+            }
+            let Some(format) = DocumentFormat::from_path(&doc_canon) else {
+                continue;
+            };
+            if format == DocumentFormat::Pdf {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&doc_canon) else {
+                continue;
+            };
+            let max_bytes = match format {
+                DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
+                DocumentFormat::PlainText => MAX_TXT_SEARCH_BYTES,
+                DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
+                DocumentFormat::Pdf => continue,
+            };
+            if meta.len() > max_bytes
+                || indexed_bytes.saturating_add(meta.len()) > MAX_UNREAD_SCAN_BYTES
+            {
+                continue;
+            }
+            let key = CacheKey {
+                path_key: path_compare_key(&normalize_display_path(&doc_canon)),
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            };
+            indexed_files += 1;
+            let already_cached = self
+                .cache
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.contains(&key));
+            if already_cached {
+                continue;
+            }
+            indexed_bytes = indexed_bytes.saturating_add(meta.len());
+            if let Ok(doc_text) = extract_document_text(&doc_canon, format, max_bytes, &|| false) {
+                if let Ok(mut guard) = self.cache.lock() {
+                    guard.insert(key, Arc::new(doc_text));
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.cache.lock() {
+            if !guard
+                .indexed_roots
+                .iter()
+                .any(|existing| paths_equal(existing, &canonical))
+            {
+                guard.indexed_roots.push(canonical);
+            }
+        }
+        Ok(())
+    }
+
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let roots: Vec<PathBuf> = self
+            .cache
+            .lock()
+            .map(|guard| guard.indexed_roots.clone())
+            .unwrap_or_default();
+
+        let mut workspaces = Vec::new();
+        for root in roots {
+            if let Ok(snapshot) = open_target(&root) {
+                if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
+                    workspaces.push((scope, snapshot));
+                }
+            }
+        }
+
+        let response = self.search_workspaces(
+            &workspaces,
+            &SearchOptions {
+                query: query.to_string(),
+                limit,
+                max_hits_per_file: limit,
+                ..SearchOptions::default()
+            },
+            || false,
+        )?;
+        Ok(response.groups.into_iter().flat_map(|g| g.hits).collect())
+    }
+}
+
+fn collect_file_nodes<'a>(nodes: &'a [WorkspaceNode], out: &mut Vec<&'a WorkspaceNode>) {
+    for node in nodes {
+        if node.is_dir {
+            collect_file_nodes(&node.children, out);
+        } else {
+            out.push(node);
+        }
+    }
+}
+
+fn read_file_bounded(canonical: &Path, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
+    let file = File::open(canonical)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CoreError::InvalidPath(normalize_display_path(canonical)));
+    }
+    if meta.len() > max_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(canonical),
+            size_bytes: meta.len(),
+            limit_bytes: max_bytes,
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(canonical),
+            size_bytes: bytes.len() as u64,
+            limit_bytes: max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
+fn extract_document_text<F>(
+    canonical: &Path,
+    format: DocumentFormat,
+    max_bytes: u64,
+    is_cancelled: &F,
+) -> Result<CachedDocumentText, CoreError>
+where
+    F: Fn() -> bool,
+{
+    match format {
+        DocumentFormat::Markdown => {
+            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| CoreError::NotUtf8(normalize_display_path(canonical)))?;
+            let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let title = extract_markdown_title(clean, canonical);
+            let normalized = if clean.contains('\r') {
+                clean.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                clean.to_string()
+            };
+            let byte_size = normalized.len();
+            Ok(CachedDocumentText {
+                title,
+                sections: vec![IndexedSection {
+                    section_index: None,
+                    section_title: None,
+                    start_line: 1,
+                    text: normalized,
+                }],
+                byte_size,
+            })
+        }
+        DocumentFormat::PlainText => {
+            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let (title, txt_sections) = extract_txt_searchable_sections(&bytes, Some(canonical));
+            let mut byte_size = 0usize;
+            let sections = txt_sections
+                .into_iter()
+                .map(|s| {
+                    byte_size = byte_size.saturating_add(s.text.len());
+                    IndexedSection {
+                        section_index: s.section_index,
+                        section_title: s.title,
+                        start_line: s.start_line,
+                        text: s.text,
+                    }
+                })
+                .collect();
+            Ok(CachedDocumentText {
+                title,
+                sections,
+                byte_size,
+            })
+        }
+        DocumentFormat::Epub => {
+            let (title, chapters) = extract_epub_searchable_chapters(canonical, is_cancelled)?;
+            let mut byte_size = 0usize;
+            let sections = chapters
+                .into_iter()
+                .map(|c| {
+                    byte_size = byte_size.saturating_add(c.text.len());
+                    IndexedSection {
+                        section_index: Some(c.section_index),
+                        section_title: Some(c.title),
+                        start_line: 1,
+                        text: c.text,
+                    }
+                })
+                .collect();
+            Ok(CachedDocumentText {
+                title,
+                sections,
+                byte_size,
+            })
+        }
+        DocumentFormat::Pdf => Err(CoreError::InvalidPath(normalize_display_path(canonical))),
+    }
+}
+
+fn extract_markdown_title(source: &str, path: &Path) -> String {
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_char, fence_len)) = active_fence {
+            let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+            if count >= fence_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            if first == '`' || first == '~' {
+                let count = trimmed.chars().take_while(|&c| c == first).count();
+                if count >= 3 {
+                    active_fence = Some((first, count));
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let heading = rest.trim().trim_end_matches('#').trim();
+            if !heading.is_empty() {
+                return heading.to_string();
+            }
+        }
+    }
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Untitled".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_indexed_document<F>(
+    path: &str,
+    file_name: &str,
+    doc: &CachedDocumentText,
+    format: DocumentFormat,
+    query: &str,
+    folded_query: Option<&str>,
+    case_sensitive: bool,
+    hit_budget: usize,
+    is_cancelled: &F,
+) -> Result<(Vec<SearchHit>, usize), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let mut hits = Vec::new();
+    let mut total_matches = 0usize;
+    let mut lines_scanned = 0usize;
+
+    for section in &doc.sections {
+        for (rel_idx, line) in section.text.split('\n').enumerate() {
+            lines_scanned += 1;
+            if lines_scanned.is_multiple_of(CANCEL_CHECK_LINE_INTERVAL) && is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let line_no = section.start_line.saturating_add(rel_idx);
+            let spans = find_match_byte_spans(line, query, folded_query, case_sensitive);
+            if spans.is_empty() {
+                continue;
+            }
+            total_matches = total_matches.saturating_add(spans.len());
+
+            if hits.len() < hit_budget {
+                let (m_start, m_end) = spans[0];
+                let (snippet_before, snippet_match, snippet_after) =
+                    build_snippet_parts(line, m_start, m_end);
+                let snippet = format!("{snippet_before}{snippet_match}{snippet_after}");
+                hits.push(SearchHit {
+                    path: path.to_string(),
+                    file_name: file_name.to_string(),
+                    title: doc.title.clone(),
+                    format,
+                    line: line_no,
+                    section_index: section.section_index,
+                    section_title: section.section_title.clone(),
+                    snippet,
+                    snippet_before,
+                    snippet_match,
+                    snippet_after,
+                });
+            }
+        }
+    }
+
+    Ok((hits, total_matches))
+}
+
+fn fold_char_for_search(ch: char) -> impl Iterator<Item = char> {
+    let normalized = if ch == 'ς' { 'σ' } else { ch };
+    normalized.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
+}
+
+fn fold_for_search(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        for lc in fold_char_for_search(ch) {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+/// Find non-overlapping `(orig_start_byte, orig_end_byte)` spans in `line` without ever slicing
+/// `line` with byte offsets from a lowercased copy (safe for Unicode length-changing folds like `İ`/`ß`).
+fn find_match_byte_spans(
+    line: &str,
+    query: &str,
+    folded_query: Option<&str>,
+    case_sensitive: bool,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    if query.is_empty() || line.is_empty() {
+        return spans;
+    }
+
+    if case_sensitive || folded_query.is_none() {
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(query) {
+            let start = from + rel;
+            let end = start + query.len();
+            spans.push((start, end));
+            from = end;
+        }
+        return spans;
+    }
+
+    let needle = folded_query.expect("checked above");
+    if needle.is_empty() {
+        return spans;
+    }
+
+    // Fast ASCII path avoids allocating `byte_to_orig`.
+    if line.is_ascii() && needle.is_ascii() {
+        let folded = line.to_ascii_lowercase();
+        let mut from = 0usize;
+        while let Some(rel) = folded[from..].find(needle) {
+            let start = from + rel;
+            let end = start + needle.len();
+            spans.push((start, end));
+            from = end;
+        }
+        return spans;
+    }
+
+    let folded = fold_for_search(line);
+    if !folded.contains(needle) {
+        return spans;
+    }
+
+    // Build byte-offset map only for lines that actually match.
+    let mut byte_to_orig: Vec<(usize, usize)> = Vec::with_capacity(folded.len());
+    for (orig_start, ch) in line.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower_ch in fold_char_for_search(ch) {
+            for _ in 0..lower_ch.len_utf8() {
+                byte_to_orig.push((orig_start, orig_end));
+            }
+        }
+    }
+
+    let mut from = 0usize;
+    while let Some(rel) = folded[from..].find(needle) {
+        let f_start = from + rel;
+        let f_end = f_start + needle.len();
+        let starts_at_char_edge =
+            f_start == 0 || byte_to_orig.get(f_start) != byte_to_orig.get(f_start - 1);
+        let ends_at_char_edge =
+            f_end == byte_to_orig.len() || byte_to_orig.get(f_end) != byte_to_orig.get(f_end - 1);
+        if starts_at_char_edge && ends_at_char_edge {
+            if let (Some(&(o_start, _)), Some(&(_, o_end))) =
+                (byte_to_orig.get(f_start), byte_to_orig.get(f_end - 1))
+            {
+                if line.is_char_boundary(o_start) && line.is_char_boundary(o_end) && o_start < o_end
+                {
+                    spans.push((o_start, o_end));
+                }
+            }
+        }
+        from = f_end;
+    }
+
+    spans
+}
+
+fn build_snippet_parts(line: &str, m_start: usize, m_end: usize) -> (String, String, String) {
+    let raw_before = &line[..m_start];
+    let raw_match = &line[m_start..m_end];
+    let raw_after = &line[m_end..];
+
+    let snippet_before = match raw_before.char_indices().rev().nth(SNIPPET_BEFORE_CHARS) {
+        Some((cut_idx, ch)) => {
+            let start = cut_idx + ch.len_utf8();
+            format!("…{}", raw_before[start..].trim_start())
+        }
+        None => raw_before.trim_start().to_string(),
+    };
+
+    let snippet_after = match raw_after.char_indices().nth(SNIPPET_AFTER_CHARS) {
+        Some((cut_idx, _)) => format!("{}…", raw_after[..cut_idx].trim_end()),
+        None => raw_after.trim_end().to_string(),
+    };
+
+    (snippet_before, raw_match.to_string(), snippet_after)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use tempfile::TempDir;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    use super::*;
+    use crate::plaintext::TXT_SECTION_THRESHOLD_BYTES;
+
+    fn make_epub(path: &Path) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/content.opf", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Test Novel</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/toc.ncx", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="n1" playOrder="1"><navLabel><text>Intro</text></navLabel><content src="ch1.xhtml"/></navPoint>
+    <navPoint id="n2" playOrder="2"><navLabel><text>Climax</text></navLabel><content src="ch2.xhtml"/></navPoint>
+  </navMap>
+</ncx>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+        zip.write_all(
+            br#"<html><head><title>Ch1</title></head><body><script src="x.js" /><p title="a > leakedAttr">The quick
+brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var secretToken = 'hidden';</script></body></html>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/ch2.xhtml", opts).unwrap();
+        zip.write_all(
+            br#"<html><body><style>.x{content:'hidden'}</style><p>Here lies the Constellation clue &amp; secret.</p></body></html>"#,
+        )
+        .unwrap();
+
+        zip.finish().unwrap();
+    }
+
+    fn ws_pair(path: &Path) -> (WorkspaceScope, WorkspaceSnapshot) {
+        let snapshot = open_target(path).unwrap();
+        let scope = WorkspaceScope::from_snapshot(&snapshot).unwrap();
+        (scope, snapshot)
+    }
+
+    #[test]
+    fn searches_markdown_cjk_and_case_sensitivity() {
+        let temp = TempDir::new().unwrap();
+        let md = temp.path().join("guide.md");
+        fs::write(
+            &md,
+            "```bash\n# not a title\n```\n\n# 阅读指南\n\n第一行包含 ReedCore 引擎。\n第二行包含 reedcore 说明。\n",
+        )
+        .unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+
+        let ci = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "reedcore".into(),
+                    case_sensitive: false,
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(ci.total_hits, 2);
+        assert_eq!(ci.groups[0].title, "阅读指南");
+        assert_eq!(ci.groups[0].hits[0].line, 7);
+        assert_eq!(ci.groups[0].hits[0].snippet_match, "ReedCore");
+
+        let cs = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "ReedCore".into(),
+                    case_sensitive: true,
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(cs.total_hits, 1);
+        assert_eq!(cs.groups[0].hits[0].line, 7);
+    }
+
+    #[test]
+    fn handles_unicode_case_folding_greek_sigma_and_expansion_boundaries() {
+        let line = "Prefix İstanbul xİ middle ΧΑΟΣ Straße suffix";
+        let needle_istanbul = fold_for_search("istanbul");
+        assert!(find_match_byte_spans(line, "istanbul", Some(&needle_istanbul), false).is_empty());
+
+        // Partial match ending mid-expansion of 'İ' -> "i\u{307}" must NOT match.
+        let needle_xi = fold_for_search("xi");
+        assert!(find_match_byte_spans(line, "xi", Some(&needle_xi), false).is_empty());
+
+        // Greek final sigma must fold identically in both query and line.
+        let needle_greek = fold_for_search("ΧΑΟΣ");
+        let greek_spans = find_match_byte_spans(line, "ΧΑΟΣ", Some(&needle_greek), false);
+        assert_eq!(greek_spans.len(), 1);
+        assert_eq!(&line[greek_spans[0].0..greek_spans[0].1], "ΧΑΟΣ");
+
+        let needle_end = fold_for_search("suffix");
+        let spans_end = find_match_byte_spans(line, "suffix", Some(&needle_end), false);
+        assert_eq!(spans_end.len(), 1);
+        assert_eq!(&line[spans_end[0].0..spans_end[0].1], "suffix");
+    }
+
+    #[test]
+    fn searches_sectioned_txt_and_epub_xhtml_edge_cases() {
+        let temp = TempDir::new().unwrap();
+        let big_txt = temp.path().join("novel.txt");
+        let mut content = String::from("第一章 开始\n");
+        for _ in 0..((TXT_SECTION_THRESHOLD_BYTES / 60) + 100) {
+            content.push_str("这是一段很长的普通正文用来触发章节分段处理。\n");
+        }
+        content.push_str("第二章 终局\n神秘的星辰碎片在这里被找到。\n");
+        fs::write(&big_txt, content).unwrap();
+
+        let epub_path = temp.path().join("book.epub");
+        make_epub(&epub_path);
+        let pdf_path = temp.path().join("paper.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+
+        let txt_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "星辰碎片".into(),
+                    format_filter: Some(DocumentFormat::PlainText),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(txt_res.total_hits, 1);
+        assert!(txt_res.groups[0].hits[0].section_index.unwrap() >= 1);
+
+        // Self-closing <script /> must NOT swallow chapter 1, pretty-printed wraps join for phrases,
+        // table cells separate with space, and title="a > leakedAttr" does NOT leak.
+        let phrase_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "quick brown".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(phrase_res.total_hits, 1);
+
+        let table_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "Alice Smith".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(table_res.total_hits, 1);
+
+        let attr_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "leakedAttr".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(attr_res.total_hits, 0);
+
+        let epub_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "constellation".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(epub_res.skipped_pdf_files, 1);
+        assert_eq!(epub_res.total_hits, 1);
+        assert_eq!(epub_res.groups[0].hits[0].section_index, Some(1));
+        assert_eq!(
+            epub_res.groups[0].hits[0].section_title.as_deref(),
+            Some("Climax")
+        );
+        assert!(epub_res.groups[0].hits[0].snippet.contains('&'));
+
+        let hidden_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "secretToken".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(hidden_res.total_hits, 0);
+    }
+
+    #[test]
+    fn supports_subfolder_root_filter_exact_limit_cache_and_cancelled_error() {
+        let temp_a = TempDir::new().unwrap();
+        let sub_a = temp_a.path().join("sub");
+        fs::create_dir_all(&sub_a).unwrap();
+        let file_top = temp_a.path().join("top.md");
+        let file_sub = sub_a.join("inside.md");
+        fs::write(&file_top, "alpha token\n").unwrap();
+        fs::write(&file_sub, "alpha token\n").unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp_a.path())];
+
+        // Exact limit == total matches must NOT falsely report truncated.
+        let exact = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "alpha".into(),
+                    limit: 2,
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(exact.total_hits, 2);
+        assert!(!exact.truncated);
+
+        // Subfolder root_filter matches only files under that subfolder.
+        let sub_filtered = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "alpha".into(),
+                    root_filter: Some(normalize_display_path(&sub_a)),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(sub_filtered.matched_files, 1);
+        assert_eq!(sub_filtered.groups[0].file_name, "inside.md");
+
+        // Zero limit in SearchEngine trait returns empty list cleanly.
+        engine.index_workspace(temp_a.path()).unwrap();
+        assert!(engine.search("alpha", 0).unwrap().is_empty());
+        assert_eq!(engine.search("alpha", 10).unwrap().len(), 2);
+
+        // Cancellation returns CoreError::Cancelled.
+        let cancelled = engine.search_workspaces(
+            &workspaces,
+            &SearchOptions {
+                query: "token".into(),
+                ..Default::default()
+            },
+            || true,
+        );
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+    }
+}

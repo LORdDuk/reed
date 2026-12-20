@@ -1,0 +1,760 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte';
+  import { searchWorkspace } from '../api';
+  import type {
+    DocumentFormat,
+    SearchHit,
+    WorkspaceSearchResponse,
+    WorkspaceSnapshot,
+  } from '../types';
+
+  interface Props {
+    open: boolean;
+    workspaces: WorkspaceSnapshot[];
+    initialQuery?: string;
+    initialRootFilter?: string | null;
+    onSelectHit: (hit: SearchHit, query: string, caseSensitive: boolean) => void;
+    onClose: () => void;
+  }
+
+  let {
+    open,
+    workspaces,
+    initialQuery = '',
+    initialRootFilter = null,
+    onSelectHit,
+    onClose,
+  }: Props = $props();
+
+  let query = $state('');
+  let caseSensitive = $state(false);
+  let formatFilter = $state<DocumentFormat | null>(null);
+  let rootFilter = $state<string | null>(null);
+  let response = $state<WorkspaceSearchResponse | null>(null);
+  let searching = $state(false);
+  let errorMsg = $state<string | null>(null);
+  let selectedIndex = $state(0);
+
+  let inputEl = $state<HTMLInputElement | null>(null);
+  let dialogEl = $state<HTMLDivElement | null>(null);
+  let resultsEl = $state<HTMLDivElement | null>(null);
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let localSearchSeq = 0;
+  let previouslyFocused: HTMLElement | null = null;
+
+  const flatHits = $derived.by(() => {
+    if (!response) return [] as SearchHit[];
+    const list: SearchHit[] = [];
+    for (const group of response.groups) {
+      for (const hit of group.hits) {
+        list.push(hit);
+      }
+    }
+    return list;
+  });
+
+  const activeRootName = $derived.by(() => {
+    if (!rootFilter) return null;
+    const match = workspaces.find(
+      (ws) => ws.rootPath.toLowerCase() === rootFilter?.toLowerCase(),
+    );
+    return match?.displayName ?? rootFilter.split(/[\\/]/).filter(Boolean).pop() ?? rootFilter;
+  });
+
+  const formatOptions: { id: DocumentFormat | null; label: string }[] = [
+    { id: null, label: '全部' },
+    { id: 'markdown', label: 'MD' },
+    { id: 'plain-text', label: 'TXT' },
+    { id: 'epub', label: 'EPUB' },
+  ];
+
+  function clearDebounce() {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+
+  async function runSearch(immediateQuery: string) {
+    const trimmed = immediateQuery.trim();
+    const mySeq = ++localSearchSeq;
+    errorMsg = null;
+
+    if (!trimmed) {
+      response = null;
+      searching = false;
+      selectedIndex = 0;
+      return;
+    }
+
+    searching = true;
+    try {
+      const res = await searchWorkspace({
+        query: trimmed,
+        caseSensitive,
+        formatFilter,
+        rootFilter,
+        limit: 200,
+      });
+      if (mySeq !== localSearchSeq) return;
+      response = res;
+      selectedIndex = 0;
+    } catch (err) {
+      if (mySeq !== localSearchSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(msg)) {
+        return;
+      }
+      errorMsg = msg;
+      response = null;
+    } finally {
+      if (mySeq === localSearchSeq) {
+        searching = false;
+      }
+    }
+  }
+
+  function scheduleSearch() {
+    clearDebounce();
+    if (!query.trim()) {
+      void runSearch('');
+      return;
+    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void runSearch(query);
+    }, 160);
+  }
+
+  function chooseHit(hit: SearchHit) {
+    const q = response?.query || query.trim();
+    onClose();
+    onSelectHit(hit, q, caseSensitive);
+  }
+
+  function scrollActiveIntoView() {
+    void tick().then(() => {
+      const el = resultsEl?.querySelector<HTMLElement>(`[data-hit-idx="${selectedIndex}"]`);
+      el?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function formatBadge(format: DocumentFormat): string {
+    if (format === 'markdown') return 'MD';
+    if (format === 'plain-text') return 'TXT';
+    if (format === 'epub') return 'EPUB';
+    return 'PDF';
+  }
+
+  function formatHitLocation(hit: SearchHit): string {
+    if (hit.format === 'epub' && hit.sectionIndex != null) {
+      return hit.sectionTitle ? hit.sectionTitle : `第 ${hit.sectionIndex + 1} 章`;
+    }
+    if (hit.sectionIndex != null) {
+      return `第 ${hit.sectionIndex + 1} 节 · 行 ${hit.line}`;
+    }
+    return `行 ${hit.line}`;
+  }
+
+  $effect(() => {
+    if (!open) {
+      clearDebounce();
+      localSearchSeq += 1;
+      return;
+    }
+
+    const initQ = untrack(() => initialQuery);
+    const initRoot = untrack(() => initialRootFilter);
+    query = initQ;
+    rootFilter = initRoot;
+    errorMsg = null;
+    selectedIndex = 0;
+    previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    void tick().then(() => {
+      if (!open) return;
+      inputEl?.focus();
+      inputEl?.select();
+    });
+
+    untrack(() => {
+      if (initQ.trim()) {
+        void runSearch(initQ);
+      } else {
+        response = null;
+        searching = false;
+      }
+    });
+
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (
+        document.querySelector(
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="shortcuts-dialog"]',
+        ) !== null
+      ) {
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if (event.key === 'ArrowDown') {
+        if (event.target instanceof HTMLSelectElement) return;
+        if (flatHits.length > 0) {
+          event.preventDefault();
+          selectedIndex = (selectedIndex + 1) % flatHits.length;
+          scrollActiveIntoView();
+        }
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        if (event.target instanceof HTMLSelectElement) return;
+        if (flatHits.length > 0) {
+          event.preventDefault();
+          selectedIndex = (selectedIndex - 1 + flatHits.length) % flatHits.length;
+          scrollActiveIntoView();
+        }
+        return;
+      }
+      if (event.key === 'Enter' && event.target === inputEl) {
+        event.preventDefault();
+        if (debounceTimer) {
+          clearDebounce();
+          void runSearch(query);
+          return;
+        }
+        const chosen = flatHits[selectedIndex];
+        if (chosen) {
+          chooseHit(chosen);
+        } else if (query.trim()) {
+          void runSearch(query);
+        }
+        return;
+      }
+      if (event.key === 'Tab' && dialogEl) {
+        const focusables = Array.from(
+          dialogEl.querySelectorAll<HTMLElement>(
+            'input:not(:disabled), button:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey) {
+          if (document.activeElement === first || !dialogEl.contains(document.activeElement)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialogEl.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleCaptureKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      clearDebounce();
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+      previouslyFocused = null;
+    };
+  });
+
+  function hitGlobalIndex(groupIdx: number, localIdx: number): number {
+    if (!response) return -1;
+    let offset = 0;
+    for (let i = 0; i < groupIdx; i += 1) {
+      offset += response.groups[i].hits.length;
+    }
+    return offset + localIdx;
+  }
+</script>
+
+{#if open}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="ws-backdrop" onclick={onClose}>
+    <div
+      class="ws-card"
+      bind:this={dialogEl}
+      data-modal-layer="workspace-search"
+      role="dialog"
+      tabindex="-1"
+      aria-modal="true"
+      aria-label="工作区全文搜索"
+      onclick={(event) => event.stopPropagation()}
+    >
+      <div class="ws-input-row">
+        <svg class="ws-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="M10.5 10.5L13.8 13.8" />
+        </svg>
+        <input
+          bind:this={inputEl}
+          type="text"
+          class="ws-input"
+          bind:value={query}
+          oninput={scheduleSearch}
+          placeholder="在已打开工作区中全文搜索..."
+          aria-label="工作区搜索关键字"
+          spellcheck="false"
+        />
+        <button
+          type="button"
+          class="ws-toggle"
+          class:active={caseSensitive}
+          onclick={() => {
+            caseSensitive = !caseSensitive;
+            clearDebounce();
+            if (query.trim()) void runSearch(query);
+            inputEl?.focus();
+          }}
+          title="区分大小写"
+          aria-label="区分大小写"
+          aria-pressed={caseSensitive}
+        >
+          Aa
+        </button>
+        <span class="esc-hint">Esc</span>
+      </div>
+
+      <div class="ws-filters">
+        <div class="format-chips" role="group" aria-label="文档格式筛选">
+          {#each formatOptions as opt}
+            <button
+              type="button"
+              class="chip-btn"
+              class:active={formatFilter === opt.id}
+              onclick={() => {
+                formatFilter = opt.id;
+                clearDebounce();
+                if (query.trim()) void runSearch(query);
+                inputEl?.focus();
+              }}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+
+        {#if activeRootName}
+          <span class="scope-pill" title={rootFilter ?? ''}>
+            仅搜索：{activeRootName}
+            <button
+              type="button"
+              class="scope-clear"
+              aria-label="清除文件夹范围筛选"
+              onclick={() => {
+                rootFilter = null;
+                clearDebounce();
+                if (query.trim()) void runSearch(query);
+                inputEl?.focus();
+              }}
+            >
+              ×
+            </button>
+          </span>
+        {:else if workspaces.length > 1}
+          <select
+            class="root-select"
+            value={rootFilter ?? ''}
+            aria-label="选择搜索范围"
+            onchange={(event) => {
+              const val = (event.currentTarget as HTMLSelectElement).value;
+              rootFilter = val || null;
+              clearDebounce();
+              if (query.trim()) void runSearch(query);
+            }}
+          >
+            <option value="">全部工作区 ({workspaces.length})</option>
+            {#each workspaces as ws (ws.rootPath)}
+              <option value={ws.rootPath}>{ws.displayName}</option>
+            {/each}
+          </select>
+        {/if}
+      </div>
+
+      <div class="ws-results" bind:this={resultsEl}>
+        {#if workspaces.length === 0}
+          <div class="ws-empty">请先打开一个文档或文件夹后再进行全文搜索。</div>
+        {:else if errorMsg}
+          <div class="ws-error" role="alert">{errorMsg}</div>
+        {:else if !query.trim()}
+          <div class="ws-empty">输入关键字搜索 Markdown、TXT 和 EPUB 正文内容。</div>
+        {:else if searching && !response}
+          <div class="ws-empty">正在检索工作区...</div>
+        {:else if response && response.groups.length === 0}
+          <div class="ws-empty">
+            {searching ? '正在检索工作区...' : `没有找到包含「${response.query}」的内容`}
+          </div>
+        {:else if response}
+          {#each response.groups as group, gIdx (group.path)}
+            <section class="ws-group">
+              <div class="ws-group-header">
+                <div class="ws-group-meta">
+                  <span class="ws-badge">{formatBadge(group.format)}</span>
+                  <span class="ws-group-name">{group.fileName}</span>
+                  <span class="ws-group-path" title={group.path}>
+                    {workspaces.length > 1 ? `${group.workspaceName} / ` : ''}{group.relativePath}
+                  </span>
+                </div>
+                <span class="ws-group-count">{group.totalMatches} 处匹配</span>
+              </div>
+
+              <ul class="ws-hit-list" role="listbox">
+                {#each group.hits as hit, hIdx (`${hit.path}:${hit.sectionIndex ?? 'd'}:${hit.line}:${hIdx}`)}
+                  {@const globalIdx = hitGlobalIndex(gIdx, hIdx)}
+                  <li role="option" aria-selected={globalIdx === selectedIndex}>
+                    <button
+                      type="button"
+                      class="ws-hit-row"
+                      class:selected={globalIdx === selectedIndex}
+                      data-hit-idx={globalIdx}
+                      onmouseenter={() => (selectedIndex = globalIdx)}
+                      onclick={() => chooseHit(hit)}
+                    >
+                      <span class="ws-hit-loc">{formatHitLocation(hit)}</span>
+                      <span class="ws-hit-snippet">
+                        {hit.snippetBefore}<mark class="ws-hit-mark">{hit.snippetMatch}</mark>{hit.snippetAfter}
+                      </span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/each}
+        {/if}
+      </div>
+
+      {#if response && query.trim()}
+        <div class="ws-footer">
+          <span>
+            {response.matchedFiles} 个文件共 {response.totalHits} 条结果（已扫描 {response.searchedFiles} 个文件 · {response.elapsedMs} ms）
+            {#if searching} · 更新中...{/if}
+          </span>
+          <span class="ws-footer-notes">
+            {#if response.truncated}
+              已达到结果上限，请缩小关键字或格式范围
+            {:else if response.skippedPdfFiles > 0}
+              已跳过 {response.skippedPdfFiles} 个 PDF 文件（暂仅支持文内查找）
+            {/if}
+          </span>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .ws-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 192;
+    background: rgba(15, 23, 42, 0.36);
+    backdrop-filter: blur(3px);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 64px 20px 24px;
+  }
+
+  .ws-card {
+    width: min(680px, 100%);
+    max-height: min(600px, 78vh);
+    display: flex;
+    flex-direction: column;
+    border-radius: 12px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.28);
+    overflow: hidden;
+    outline: none;
+  }
+
+  .ws-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .ws-icon {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: var(--text-muted);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  .ws-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13.5px;
+    outline: none;
+  }
+
+  .ws-toggle {
+    height: 24px;
+    min-width: 28px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ws-toggle.active {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
+  }
+
+  .esc-hint {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .ws-filters {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 14px;
+    background: color-mix(in srgb, var(--bg-sidebar) 60%, var(--bg-paper));
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .format-chips {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .chip-btn {
+    height: 23px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .chip-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .chip-btn.active {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 35%, transparent);
+    font-weight: 500;
+  }
+
+  .scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-active);
+    color: var(--text-accent);
+  }
+
+  .scope-clear {
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .root-select {
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-paper);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    max-width: 220px;
+  }
+
+  .ws-results {
+    flex: 1;
+    min-height: 120px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ws-empty {
+    padding: 34px 16px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+
+  .ws-error {
+    padding: 16px;
+    margin: 6px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    color: var(--error-text);
+    background: var(--error-bg);
+    border: 1px solid var(--error-border);
+  }
+
+  .ws-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ws-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 8px 3px;
+  }
+
+  .ws-group-meta {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ws-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-sidebar);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .ws-group-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .ws-group-path {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-group-count {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .ws-hit-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ws-hit-row {
+    width: 100%;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    padding: 6px 10px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    text-align: left;
+    cursor: pointer;
+    color: var(--text-secondary);
+  }
+
+  .ws-hit-row.selected {
+    background: var(--bg-active);
+    color: var(--text-primary);
+  }
+
+  .ws-hit-loc {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-width: 58px;
+  }
+
+  .ws-hit-snippet {
+    font-size: 12.5px;
+    line-height: 1.45;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-hit-mark {
+    background: var(--find-all-bg);
+    color: var(--text-primary);
+    border-radius: 2px;
+    padding: 0 1px;
+  }
+
+  .ws-footer {
+    padding: 7px 14px;
+    border-top: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-sidebar) 50%, var(--bg-paper));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .ws-footer-notes {
+    color: var(--text-secondary);
+  }
+</style>

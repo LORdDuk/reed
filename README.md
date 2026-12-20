@@ -8,7 +8,7 @@
 
 *A quiet, paper-like local reader for Markdown, TXT, EPUB, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.7.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.9.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -26,41 +26,56 @@
 
 **留白（Reed）** 想做的是一件更克制的事——**把注意力还给文字本身**（**留白**，是让正文与空间呼吸；**Reed**，既是 *read* 的谐音，也是古代造纸的芦苇）：
 
-- **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、专注四套阅读预设配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心，而不是“像后台管理系统一样堆满卡片”。
-- **一个 Rust 核心统领解析与安全边界**：将 Markdown 解析、目录抽取、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
-- **桌面端极轻体积，向跨平台核心演进**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（含按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）；NSIS 安装程序约 **5.47 MiB**，绿色版主程序仅约 **10.16 MiB**。同时在 `reader-core` 中为后续的全文检索、批注与 PDF 导出预留了扩展 trait。
+- **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、系统自适应与专注模式配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心。
+- **一个 Rust 核心统领解析、检索、批注与安全边界**：将 Markdown 解析、目录抽取、全文检索、非侵入式批注存储、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
+- **桌面端轻量高效，支持签名自动更新**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）；NSIS 安装程序约 **7.09 MiB**（v0.8.0 参考），绿色便携版约 **8.28 MiB**。
 
 ---
 
 ## 核心特性
 
 ### 阅读体验与界面布局
-- **Markdown / TXT / EPUB / PDF 多格式与富文档渲染**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，并支持**窗口拖拽打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档（含 `07-rich-markdown-demo.md`）；Markdown 原生启用 **LaTeX 数学公式**（按需懒加载 KaTeX）、**Mermaid 图表**（懒加载 + 主题联动 + 灯箱放大）、**26+ 语言代码块高亮/复制/横向溢出提示**、**图片点击灯箱缩放**、**外链一键在默认浏览器打开**，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
-- **双侧栏联动与窄窗自适应**：左侧文件树（含最近阅读列表与格式角标）与右侧大纲目录实时同步阅读章节与页码；窄窗口下自动切换为抽屉模式，不挤压正文阅读宽度。
-- **可调排版、专注模式与系统托盘**：支持浅色 / 护眼 / 深色主题切换、专注模式（一键隐去干扰）、字号 / 行距 / 正文宽度调节，自动记忆上次阅读的文档、章节/页码位置、滚动位置与标题锚点；支持单实例运行、右下角系统托盘常驻与可记忆的关闭行为确认。
+- **Markdown / TXT / EPUB / PDF 多格式与富文档渲染**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，支持**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档；Markdown 原生启用 **LaTeX 数学公式**（按需懒加载 KaTeX）、**Mermaid 图表**（懒加载 + 主题联动 + 灯箱放大）、**26+ 语言代码块高亮/复制/横向溢出提示**、**图片点击灯箱缩放**、**外链在默认浏览器打开**，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
+- **多根目录书架与实时文件监听**：左侧文件树支持**同时挂载多个文件夹与独立文件**（上限 20 个根），右键菜单支持打开、资源管理器定位、复制路径/文件名、安全重命名与**移入系统回收站**；内置基于 `notify` 的实时文件监听，外部修改文档或变动目录树后自动同步刷新。
+- **文内查找与工作区全文检索**：
+  - `Ctrl+F` **文内查找**：基于 CSS Custom Highlight API（无损 DOM），支持 Markdown / TXT / EPUB / PDF、`Aa` 区分大小写与 `F3 / Shift+F3` 步进。
+  - `Ctrl+Shift+F` **工作区全文检索**：跨所有已打开工作区检索 Markdown / TXT / EPUB 正文（含大 TXT 分段章节与 EPUB 章节定位），支持大小写、格式芯片与文件夹/子目录范围筛选、LRU 缓存、实时取消、Unicode 安全折叠与章节/行号直达。
+- **非侵入式侧车批注与高亮（`Ctrl+Shift+A`）**：
+  - 在不改动原文件的前提下，于应用数据目录 `<app_data_dir>/annotations/<sha256>.json` 维护侧车批注；
+  - 支持划词悬浮条快速四色高亮（暖黄 / 苔绿 / 靛蓝 / 绛粉）、点击高亮编辑笔记、右侧栏 **`目录 | 批注`** 双标签管理（按颜色筛选、跳回原文、孤立标记提示、内联编辑）；
+  - 重命名文档自动迁移批注侧车，移入回收站自动清理；支持一键**复制或原生对话框导出 `.md` 批注笔记**。
+- **高效导航与自动更新**：支持阅读历史前进/后退（`Alt+←/→`、鼠标侧键）、快速切换文档（`Ctrl+P`）、快捷键速查（`Ctrl+/`）、专注模式、系统托盘常驻、自定义 NSIS 安装包品牌图标与向导图，以及 **Ed25519 签名应用内自动更新**。
 
 ### 安全性、稳定性与性能约束
-- **事务化工作区切换与持久化**：状态文件写入采用 `NamedTempFile::persist` 原子替换策略，配合后端请求序号校验，避免快速切换文档或工作区时旧请求覆盖新状态，也防止启动恢复覆盖用户刚打开的文档。
-- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`），开启「安全内嵌 HTML」时亦统一经 `ammonia` HTML5 白名单清洗；EPUB 章节同样经 `ammonia` 清洗，仅通过受限自定义协议加载工作区内授权资源（`mdasset://` 图片、`bookasset://` EPUB 内嵌插图、`pdfdoc://` 带严格范围校验的 PDF `Range` 分片流），不开放全局 `file://` 权限；外链仅允许 `http://` / `https://` / `mailto:` 经用户确认后调用系统浏览器打开；PDF、KaTeX、Mermaid 与高亮引擎均按需懒加载且禁用 `eval`。
-- **明确的读取与扫描上限**：针对超大仓库、巨型文档或压缩包提供防卡死、虚拟化分页卸载及防 ZIP 炸弹边界保护，保障界面响应流畅。
+- **事务化工作区切换与持久化**：状态文件、批注侧车与 Markdown 导出均采用 `NamedTempFile::persist` 原子替换策略，配合后端请求序号校验避免并发竞态；损坏或不可读的批注侧车拒绝覆盖写，防止数据丢失。
+- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`），开启「安全内嵌 HTML」时统一经 `ammonia` HTML5 白名单清洗；仅通过受限自定义协议加载授权工作区资源（`mdasset://`、`bookasset://`、`pdfdoc://`），不开放全局 `file://` 权限；所有文件操作、检索、批注与导出均严拒 UNC/网络路径与符号链接绕过。
+- **明确的读取、扫描与解压上限**：针对超大仓库、巨型文档与压缩包提供防卡死、虚拟化分页卸载、EPUB 累计原始解压字节预算及防 ZIP 炸弹保护。
 
 ---
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.7.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.9.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.7.0_x64-setup.exe` | Windows x64 安装程序（NSIS） | 希望直接安装、创建快捷方式使用 |
-| `reed-v0.7.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.9.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v0.9.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
-### 快速上手
-1. 启动 **留白 · Reed** 后，可直接点击界面上的 **示例文档** 浏览内置的架构与方言说明。
-2. 点击 **打开文件** 或 **打开文件夹** 加载本地 Markdown 文档库；状态与阅读进度保存在系统应用数据目录中。
-3. 在阅读单文件时若点击指向同级或其它目录的相对 `.md` 链接，受单文件权限边界保护不会静默越界读取；如需跨文件跳转，请以 **打开文件夹** 方式开启工作区。
+### 常用快捷键
+| 快捷键 | 功能 |
+|---|---|
+| `Ctrl + O` / `Ctrl + Shift + O` | 打开文件 / 打开文件夹 |
+| `Ctrl + P` | 快速切换文档与最近阅读 |
+| `Ctrl + F` | 当前文档内查找（含 PDF） |
+| `Ctrl + Shift + F` | 工作区全文搜索（MD / TXT / EPUB） |
+| `Ctrl + Shift + A` | 打开或切换右侧批注笔记栏 |
+| `Ctrl + B` | 展开或收起左侧文件栏 |
+| `Alt + ← / →`（或鼠标侧键） | 阅读历史后退 / 前进 |
+| `F3 / Shift + F3` | 下一个 / 上一个查找匹配 |
+| `Ctrl + /` | 打开快捷键速查 |
 
 ---
 
@@ -80,16 +95,18 @@
 
 ### 2. 资源配额与沙箱边界
 
-所有文件读取与资源访问均由 [`workspace.rs`](./crates/reader-core/src/workspace.rs) 统一裁决：
+所有文件读取、检索与资源访问均由 [`workspace.rs`](./crates/reader-core/src/workspace.rs)、[`search.rs`](./crates/reader-core/src/search.rs) 与 [`annotations.rs`](./crates/reader-core/src/annotations.rs) 统一裁决：
 
 | 保护项 | 默认阈值 / 规则 | 用途 |
 |---|---|---|
 | 最大目录扫描深度 | `12` 层（`MAX_SCAN_DEPTH`） | 防止深层嵌套或符号链接循环扫描 |
-| 最大收录 Markdown 文件数 | `5,000` 篇（`MAX_SCAN_FILES`） | 超过后标记 `truncated` 并向前端提示 |
-| 单次扫描遍历条目上限 | `50,000` 条（`MAX_SCAN_ENTRIES`） | 避免含大量非 Markdown 文件的目录拖慢枚举 |
-| 单篇 Markdown 大小上限 | `10 MiB`（`MAX_DOCUMENT_BYTES`） | 防止超大文本一次性阻塞解析与 WebView 渲染 |
+| 最大收录文档数 | `5,000` 篇（`MAX_SCAN_FILES`） | 超过后标记 `truncated` 并向前端提示 |
+| 单次扫描遍历条目上限 | `50,000` 条（`MAX_SCAN_ENTRIES`） | 避免含大量非文档文件的目录拖慢枚举 |
+| 单篇 Markdown 大小上限 | `10 MiB`（`MAX_DOCUMENT_BYTES`） | 防止超大文本一次性阻塞解析与渲染 |
 | 单个 TXT / EPUB / PDF 上限 | `50 MiB` / `100 MiB` / `200 MiB` | TXT 超过 `256 KiB` 自动分页；EPUB 按章解压（单章 `8 MiB`）；PDF 通过 `pdfdoc://` 单次分片上限 `8 MiB` |
-| 单个本地/内嵌图片资源上限 | `20 MiB`（`MAX_ASSET_BYTES`） | 通过 `mdasset://` 与 `bookasset://` 协议读取并严格防 ZIP 炸弹，限制在工作区白名单内 |
+| 全文搜索安全预算 | 单次 `2,000` 文件 / 未缓存扫描 `128 MiB` / EPUB 累计解压 `16 MiB` / LRU 缓存 `64 MiB` | 防止搜索内存暴涨与 EPUB 压缩炸弹 |
+| 批注限制 | 单篇最多 `500` 条（单条引文 `4,000` 字符、备注 `10,000` 字符） | 侧车 JSON 原子写入、导出限定 Markdown 扩展名 |
+| 单个本地/内嵌图片资源上限 | `20 MiB`（`MAX_ASSET_BYTES`） | 通过 `mdasset://` 与 `bookasset://` 协议读取并严格防 ZIP 炸弹 |
 | 允许的本地图片扩展名 | `png` `jpg` `jpeg` `gif` `webp` `svg` `bmp` `ico` `avif` | 非白名单或跨出工作区路径一律拒绝 |
 
 ---
@@ -105,40 +122,48 @@ reed/
 │           ├── dialect.rs    # gfm-commonmark 方言与安全配置
 │           ├── format.rs     # 多格式文件类型路由 (DocumentFormat)
 │           ├── markdown.rs   # comrak 单次 AST 解析与 TOC 抽取
-│           ├── plaintext.rs  # TXT 编码探测、章节识别与分页渲染
-│           ├── epub.rs       # 纯 Rust ZIP/OPF/NCX/XHTML 解析、ammonia 消毒与内嵌资源校验
+│           ├── plaintext.rs  # TXT 编码探测、章节识别、分页渲染与检索分段提取
+│           ├── epub.rs       # 纯 Rust ZIP/OPF/NCX/XHTML 解析、ammonia 消毒与检索抽取
 │           ├── pdf.rs        # 纯 Rust PDF 魔数校验与 HTTP Range 沙箱分片读取
+│           ├── search.rs     # 工作区全文检索引擎 (SearchEngine 实现 + LRU 缓存)
+│           ├── annotations.rs # 非侵入式侧车批注存储 (AnnotationStore 实现 + SHA-256 + 导出)
 │           ├── workspace.rs  # 工作区扫描、路径沙箱、配额限制
-│           ├── state.rs      # 阅读位置/偏好持久化 (NamedTempFile::persist)
-│           ├── extensions.rs # 未来能力 trait 槽位定义
+│           ├── state.rs      # 多根目录/阅读位置/偏好持久化 (NamedTempFile::persist)
+│           ├── extensions.rs # 扩展 trait 定义
 │           └── error.rs      # 统一错误类型
-├── src-tauri/                # Tauri 2 桌面宿主层（IPC 命令、单实例、托盘、自定义资源协议）
+├── src-tauri/                # Tauri 2 桌面宿主层（IPC、监听、更新、托盘、自定义协议）
 │   └── src/
-│       ├── commands.rs       # 前端调用命令与工作区切换事务
+│       ├── commands.rs       # 前端调用命令、工作区事务、安全重命名/回收站、检索与批注导出
 │       ├── protocol.rs       # mdasset://、bookasset:// 与 pdfdoc:// (Range + CORS) 协议处理器
+│       ├── watcher.rs        # notify 多根目录实时文件变更监听
+│       ├── updater.rs        # Ed25519 签名自动更新器
 │       ├── state.rs          # 进程内并发与请求序号状态
 │       └── tray.rs           # 无底自适应系统托盘与优雅退出协调
 ├── src/                      # Svelte 5 + Vite + TypeScript 轻量阅读界面
 │   ├── App.svelte
-│   ├── app.css               # 纸感主题、排版变量与窄窗响应式规则
-│   └── lib/components/       # Toolbar, FileTree, MarkdownView, PdfView (懒加载), TocSidebar 等
+│   ├── app.css               # 纸感主题、排版变量、查找与四色高亮样式
+│   └── lib/
+│       ├── annotations.ts    # DOM 文本引文锚定、重定位与高亮优先级控制
+│       ├── findInDocument.ts # 文内查找与 CSS Custom Highlight API 封装
+│       ├── navigationHistory.ts # 阅读历史栈
+│       ├── renderPipeline.ts # KaTeX / Mermaid / 代码高亮 / 批注增强管线
+│       └── components/       # Toolbar, FileTree, MarkdownView, PdfView, TocSidebar,
+│                             # WorkspaceSearchModal, AnnotationsPanel, FindBar,
+│                             # QuickSwitcher, ContextMenu, RenameDialog, ShortcutsDialog 等
 └── samples/                  # 内置示例文档与架构图资源
 ```
 
-[`crates/reader-core/src/extensions.rs`](./crates/reader-core/src/extensions.rs) 已预留以下核心扩展接口（当前尚未启用运行时实现）：
+[`crates/reader-core/src/extensions.rs`](./crates/reader-core/src/extensions.rs) 中，`SearchEngine`（`WorkspaceSearchEngine`）、`AnnotationStore`（`FileAnnotationStore`）以及文件监听（`watcher.rs`）已正式落地；以下接口仍预留给后续版本：
 
-- `DocumentHook`：文档渲染前后钩子（用于后续接入 KaTeX 数学公式、Mermaid 图表与代码高亮增强）
-- `SearchEngine`：工作区全文检索接口
-- `AnnotationStore`：本地划词批注与高亮存储接口
-- `FileWatcher`：本地文档变更监听（如接入 `notify`）
-- `PdfExporter`：导出带排版与批注的 PDF 文档
+- `DocumentHook`：文档渲染前后可扩展 AST/HTML 钩子
+- `PdfExporter`：原生 WebView2 / 移动端 PDF 导出适配
 
 ---
 
 ## 本地开发与打包（Windows）
 
 ### 环境要求
-- **Node.js**（建议 20 LTS 或以上）与 `npm`
+- **Node.js**（建议 22 LTS 或以上）与 `npm`
 - **Rust 工具链**（`rustc` / `cargo`，需搭配可用的 Windows 链接器；开发调试与当前 CI/打包配置同样兼容 MinGW GNU 工具链，见 [`src-tauri/Cargo.toml`](./src-tauri/Cargo.toml) 中桌面端 `rlib` 配置说明）
 - **Microsoft Edge WebView2 Runtime**（Windows 10/11 通常已预装）
 
@@ -146,21 +171,22 @@ reed/
 
 ```powershell
 # 1. 安装前端依赖
-npm install
+npm ci
 
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建与 Rust 核心+宿主单元测试（88 项测试）
+# 3. 类型检查、前端构建、Clippy 与 Rust 单元测试（113 项测试）
 npm run check
 npm run build
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
 # 4. 打包 Windows 安装程序与独立可执行文件
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.7.0_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.9.0_x64-setup.exe`。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
@@ -169,13 +195,15 @@ npx tauri build --bundles nsis -- --locked
 ## 演进路线
 
 - [x] **v0.1.0**：Rust 单核解析与 TOC 同步、纸感多主题与排版调节、窄屏自适应、安全路径沙箱与 `mdasset://` 图片协议、阅读进度持久化、Windows x64 安装包与绿色版发布
-- [x] **v0.2.0**：无边框融合标题栏与嵌入式圆角阅读画布、全新几何书脊 R 品牌标识（C1）与无底深浅自适应托盘图标（N1）、单实例保护、系统托盘与关闭确认弹窗（含不再提醒及设置重设）、历史路径规范化去重
-- [x] **v0.3.0**：核心多格式文档抽象 `DocumentFormat`，支持 TXT 阅读（UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、中英文章节 TOC 提取、>256 KiB 长文本按章分页与跨节跳转/进度恢复）
+- [x] **v0.2.0**：无边框融合标题栏与嵌入式圆角阅读画布、全新几何书脊 R 品牌标识（C1）与无底深浅自适应托盘图标（N1）、单实例保护、系统托盘与关闭确认弹窗、历史路径规范化去重
+- [x] **v0.3.0**：核心多格式文档抽象 `DocumentFormat`，支持 TXT 阅读（UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、中英文章节 TOC 提取、>256 KiB 长文本按章分页与跨节进度恢复）
 - [x] **v0.4.0**：接入 EPUB 电子书阅读（纯 Rust ZIP/OPF/nav.xhtml/toc.ncx 目录抽取、ammonia HTML5 消毒、`bookasset://` 内嵌插图安全协议与跨章节引用跳转）
-- [x] **v0.5.0 – v0.5.3**：接入 PDF 固定版式阅读（Rust `pdfdoc://` Range 分片流协议、CORS/CSP 防护、懒加载 `pdf.js` 虚拟化高 DPI 渲染与书签大纲联动），并完成 TXT/EPUB/PDF 稳定性、混合页面尺寸坐标对齐及托盘/关闭进度保护打磨
-- [x] **v0.6.0 – v0.6.2**：接入 LaTeX 数学公式（KaTeX 懒加载）、Mermaid 图表（主题联动与灯箱缩放）、代码块语法高亮/复制/横向滚动提示、图片与图表灯箱预览、外链在默认浏览器打开、受控安全内嵌 HTML 开关（`ammonia` 白名单）、窗口拖拽及 CLI/单实例直接打开文档，并完成主题重绘、Mermaid SVG ID 隔离、灯箱缩放滚动与热启动状态清理打磨，并完成全面安全、并发与前端渲染审计加固
-- [x] **v0.7.0**：接入 Tauri 官方签名应用内自动更新（Ed25519 验签、NSIS 安装版一键下载安装重启、便携版降级引导、启动延迟静默检查开关）与 GitHub Actions 签名发版流水线（自动生成 `latest.json` 与 `.sig`）
-- [ ] **检索、批注与跨平台**：`Ctrl+F` 文内查找、工作区全文检索、文件变更监听（`notify`）、非侵入式划词批注、原生导出 PDF 与 Android 适配
+- [x] **v0.5.0 – v0.5.3**：接入 PDF 固定版式阅读（Rust `pdfdoc://` Range 分片流协议、CORS/CSP 防护、懒加载 `pdf.js` 虚拟化高 DPI 渲染与书签大纲联动），打磨多格式稳定性与关闭进度保护
+- [x] **v0.6.0 – v0.6.2**：接入 LaTeX 数学公式（KaTeX）、Mermaid 图表（主题联动与灯箱缩放）、代码高亮/复制/横向溢出提示、图片灯箱、外链默认浏览器确认打开、受控安全内嵌 HTML 开关、拖拽与 CLI 打开，并完成全量安全与并发审计加固
+- [x] **v0.7.0**：接入 Tauri 官方 Ed25519 签名应用内自动更新与 GitHub Actions 签名发版流水线（自动生成 `latest.json` 与 `.sig`）
+- [x] **v0.8.0**：多根目录书架、右键菜单与安全文件操作（重命名/资源管理器定位/系统回收站）、NSIS 安装包品牌图标与向导图、实时文件监听（`notify`）、文内查找（`Ctrl+F` 含 PDF）、阅读历史前进/后退、快速切换（`Ctrl+P`）、快捷键速查（`Ctrl+/`）及 CI 流水线
+- [x] **v0.9.0**：工作区全文检索（`Ctrl+Shift+F`，跨多根目录搜索 MD / TXT / EPUB，LRU 缓存与 Unicode 安全匹配）、非侵入式侧车批注与四色高亮（`Ctrl+Shift+A`，支持选区悬浮条、编辑弹层、重命名迁移、删除清理及复制/导出 Markdown 笔记），并完成全量安全与并发自检修复
+- [ ] **v0.10.0+**：原生 PDF 导出与纸面打印样式、自定义字体与段间距排版偏好、宽屏双栏/翻页体验增强与 Android 适配
 
 ---
 

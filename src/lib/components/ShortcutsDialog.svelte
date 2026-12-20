@@ -27,7 +27,9 @@
       title: '查找与阅读',
       items: [
         { keys: 'Ctrl + F', desc: '在当前文档中查找（含 PDF）' },
+        { keys: 'Ctrl + Shift + F', desc: '工作区全文搜索（MD / TXT / EPUB）' },
         { keys: 'F3 / Shift + F3', desc: '下一个 / 上一个匹配项' },
+        { keys: 'Ctrl + Shift + A', desc: '打开或切换右侧批注笔记栏' },
         { keys: 'Ctrl + B', desc: '展开或收起左侧文件栏' },
         { keys: 'Esc', desc: '关闭浮层或退出专注阅读' },
         { keys: 'Ctrl + /', desc: '打开快捷键速查' },

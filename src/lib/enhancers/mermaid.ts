@@ -164,6 +164,7 @@ function createRenderedDiagramBlock(
   });
   canvas.addEventListener('click', (event) => {
     if ((event.target as Element | null)?.closest('a')) return;
+    event.stopPropagation();
     triggerInspect();
   });
 

@@ -1,6 +1,15 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import MediaLightbox from './MediaLightbox.svelte';
+  import {
+    applyAnnotationHighlights,
+    clearAnnotationHighlights,
+    extractSelectionAnchor,
+    findElementForSourceLine,
+    HIGHLIGHT_COLORS,
+    hitTestAnnotationAtPoint,
+    parseSourcePos,
+  } from '../annotations';
   import { copyTextToClipboard } from '../clipboard';
   import { rerenderMermaidForTheme } from '../enhancers/mermaid';
   import {
@@ -12,12 +21,22 @@
   } from '../findInDocument';
   import { runRenderPipeline } from '../renderPipeline';
   import { validateSafeExternalUrl } from '../urlSafety';
-  import type { LightboxMedia, ReadingPosition, RenderedDocument, ThemeMode } from '../types';
+  import type {
+    Annotation,
+    AnnotationAnchor,
+    HighlightColor,
+    LightboxMedia,
+    ReadingPosition,
+    RenderedDocument,
+    ThemeMode,
+  } from '../types';
 
   interface Props {
     document: RenderedDocument | null;
     initialPosition: ReadingPosition | null;
     pendingJumpTarget?: { id: string; token: number } | null;
+    annotations?: Annotation[];
+    activeAnnotationId?: string | null;
     theme: ThemeMode;
     focusMode?: boolean;
     busy?: boolean;
@@ -31,6 +50,15 @@
     onOpenExternalUrl: (url: string) => Promise<void>;
     onSelectSection?: (sectionIndex: number, targetHeadingId?: string | null) => void;
     onRenderReady?: () => void;
+    onCreateAnnotation?: (
+      anchor: AnnotationAnchor,
+      color: HighlightColor,
+      note: string,
+    ) => Promise<Annotation | null> | void;
+    onUpdateAnnotation?: (id: string, color: HighlightColor | null, note: string | null) => void;
+    onDeleteAnnotation?: (id: string) => void;
+    onSelectAnnotation?: (id: string | null) => void;
+    onOrphanedAnnotationsChange?: (orphaned: Set<string>) => void;
     onReaderContextMenu?: (
       event: MouseEvent,
       info: {
@@ -45,6 +73,8 @@
     document: doc,
     initialPosition,
     pendingJumpTarget = null,
+    annotations = [],
+    activeAnnotationId = null,
     theme,
     focusMode = false,
     busy = false,
@@ -58,14 +88,43 @@
     onOpenExternalUrl,
     onSelectSection,
     onRenderReady,
+    onCreateAnnotation,
+    onUpdateAnnotation,
+    onDeleteAnnotation,
+    onSelectAnnotation,
+    onOrphanedAnnotationsChange,
     onReaderContextMenu,
   }: Props = $props();
 
+  let paneEl = $state<HTMLElement | null>(null);
   let viewportEl = $state<HTMLDivElement | null>(null);
   let articleEl = $state<HTMLElement | null>(null);
   let linkNotice = $state<string | null>(null);
   let externalPromptUrl = $state<string | null>(null);
   let lightboxMedia = $state<LightboxMedia | null>(null);
+
+  let selectionPill = $state<{
+    x: number;
+    y: number;
+    rect: DOMRect;
+    anchor: AnnotationAnchor;
+    text: string;
+  } | null>(null);
+  let annotationPopover = $state<{
+    mode: 'create' | 'edit';
+    x: number;
+    y: number;
+    annotationId: string | null;
+    anchor: AnnotationAnchor;
+    color: HighlightColor;
+    note: string;
+  } | null>(null);
+  let popoverNoteEl = $state<HTMLTextAreaElement | null>(null);
+  let annotationRanges = new Map<string, Range>();
+  let renderReadyForDoc = $state<RenderedDocument | null>(null);
+  let mouseUpTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastAppliedAnnotationsRef: Annotation[] | null = null;
+  let lastAppliedActiveId: string | null = null;
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -123,6 +182,215 @@
     setHighlightRanges(findRanges, activeRange);
     scrollRangeIntoCenter(viewportEl, activeRange);
     return { total: findRanges.length, current: activeFindIndex };
+  }
+
+  export function jumpToSearchHit(
+    line: number,
+    query: string,
+    caseSensitive: boolean,
+  ): { total: number; current: number } {
+    if (!articleEl || !viewportEl) {
+      return { total: 0, current: -1 };
+    }
+    if (query) {
+      findRanges = collectTextRanges(articleEl, query, caseSensitive);
+      if (findRanges.length > 0) {
+        let bestIdx = 0;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < findRanges.length; i += 1) {
+          const container = findRanges[i].startContainer;
+          const el = container instanceof Element ? container : container.parentElement;
+          const pos = parseSourcePos(el);
+          if (pos) {
+            const dist =
+              line >= pos.startLine && line <= pos.endLine
+                ? 0
+                : Math.min(Math.abs(line - pos.startLine), Math.abs(line - pos.endLine));
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestIdx = i;
+            }
+          }
+        }
+        activeFindIndex = bestIdx;
+        setHighlightRanges(findRanges, findRanges[bestIdx]);
+        scrollRangeIntoCenter(viewportEl, findRanges[bestIdx]);
+        return { total: findRanges.length, current: bestIdx };
+      }
+    }
+    clearFind();
+    const targetEl = findElementForSourceLine(articleEl, line);
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    return { total: 0, current: -1 };
+  }
+
+  export function extractCurrentSelectionAnchor(): AnnotationAnchor | null {
+    if (!articleEl || !doc) return null;
+    const sel = window.getSelection();
+    if (!sel) return null;
+    return extractSelectionAnchor(articleEl, sel, doc);
+  }
+
+  function clampFloatingPos(
+    rect: DOMRect,
+    width: number,
+    height: number,
+    preferBelow = false,
+  ): { x: number; y: number } {
+    if (!paneEl) {
+      return { x: Math.max(8, rect.left), y: Math.max(8, rect.bottom + 8) };
+    }
+    const paneRect = paneEl.getBoundingClientRect();
+    let x = rect.left - paneRect.left + rect.width / 2 - width / 2;
+    x = Math.max(10, Math.min(x, Math.max(10, paneRect.width - width - 10)));
+    let y = preferBelow
+      ? rect.bottom - paneRect.top + 8
+      : rect.top - paneRect.top - height - 8;
+    if (!preferBelow && y < 10) {
+      y = rect.bottom - paneRect.top + 8;
+    }
+    if (preferBelow && y + height > paneRect.height - 10) {
+      y = Math.max(10, rect.top - paneRect.top - height - 8);
+    }
+    const maxY = Math.max(10, paneRect.height - height - 10);
+    return { x, y: Math.max(10, Math.min(y, maxY)) };
+  }
+
+  export function openNoteComposerForSelection(
+    preAnchor?: AnnotationAnchor,
+    preRect?: DOMRect,
+  ): void {
+    if (!articleEl || !doc) return;
+    let anchor = preAnchor ?? null;
+    let rect = preRect ?? null;
+    if (!anchor || !rect) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+      anchor = anchor ?? extractSelectionAnchor(articleEl, sel, doc);
+      rect = rect ?? sel.getRangeAt(0).getBoundingClientRect();
+    }
+    if (!anchor) return;
+    const pos = clampFloatingPos(rect, 286, 196, true);
+    selectionPill = null;
+    annotationPopover = {
+      mode: 'create',
+      x: pos.x,
+      y: pos.y,
+      annotationId: null,
+      anchor,
+      color: 'yellow',
+      note: '',
+    };
+    void tick().then(() => popoverNoteEl?.focus());
+  }
+
+  export function jumpToAnnotation(annotationId: string): boolean {
+    if (!viewportEl) return false;
+    const range = annotationRanges.get(annotationId);
+    if (!range) return false;
+    scrollRangeIntoCenter(viewportEl, range);
+    return true;
+  }
+
+  function clearMouseUpTimer() {
+    if (mouseUpTimer) {
+      clearTimeout(mouseUpTimer);
+      mouseUpTimer = null;
+    }
+  }
+
+  function closeAnnotationOverlays() {
+    clearMouseUpTimer();
+    selectionPill = null;
+    annotationPopover = null;
+  }
+
+  async function quickHighlightSelection(color: HighlightColor) {
+    if (!selectionPill) return;
+    const { anchor } = selectionPill;
+    selectionPill = null;
+    window.getSelection()?.removeAllRanges();
+    await onCreateAnnotation?.(anchor, color, '');
+  }
+
+  function openComposerFromPill() {
+    if (!selectionPill) return;
+    const anchor = selectionPill.anchor;
+    const pos = clampFloatingPos(selectionPill.rect, 286, 196, true);
+    selectionPill = null;
+    annotationPopover = {
+      mode: 'create',
+      x: pos.x,
+      y: pos.y,
+      annotationId: null,
+      anchor,
+      color: 'yellow',
+      note: '',
+    };
+    void tick().then(() => popoverNoteEl?.focus());
+  }
+
+  async function savePopover() {
+    if (!annotationPopover) return;
+    const current = annotationPopover;
+    annotationPopover = null;
+    if (current.mode === 'create') {
+      window.getSelection()?.removeAllRanges();
+      await onCreateAnnotation?.(current.anchor, current.color, current.note);
+    } else if (current.annotationId) {
+      onUpdateAnnotation?.(current.annotationId, current.color, current.note);
+    }
+  }
+
+  function handlePopoverKeyDown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      annotationPopover = null;
+      return;
+    }
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void savePopover();
+    }
+  }
+
+  function handleArticleMouseUp(event: MouseEvent) {
+    if (event.button !== 0 || !articleEl || !doc || !onCreateAnnotation) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('.ann-float-pill, .ann-popover')) return;
+    clearMouseUpTimer();
+    mouseUpTimer = setTimeout(() => {
+      mouseUpTimer = null;
+      if (!articleEl || !doc) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        selectionPill = null;
+        return;
+      }
+      const anchor = extractSelectionAnchor(articleEl, sel, doc);
+      if (!anchor) {
+        selectionPill = null;
+        return;
+      }
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        selectionPill = null;
+        return;
+      }
+      const pos = clampFloatingPos(rect, 218, 36, false);
+      annotationPopover = null;
+      selectionPill = {
+        x: pos.x,
+        y: pos.y,
+        rect,
+        anchor,
+        text: sel.toString(),
+      };
+    }, 10);
   }
 
   function clearPendingTimers() {
@@ -275,6 +543,11 @@
     clearPendingTimers();
     externalPromptUrl = null;
     lightboxMedia = null;
+    closeAnnotationOverlays();
+    annotationRanges = new Map();
+    renderReadyForDoc = null;
+    lastAppliedAnnotationsRef = null;
+    lastAppliedActiveId = null;
     if (externalTimer) {
       clearTimeout(externalTimer);
       externalTimer = null;
@@ -283,6 +556,7 @@
     if (!currentDoc) {
       suppressScrollUntil = 0;
       renderedForTheme = null;
+      clearAnnotationHighlights();
       onProgressChange(0);
       onActiveHeadingChange(null);
       return;
@@ -298,6 +572,15 @@
       await runRenderPipeline(articleEl, currentDoc, {
         isCancelled: () => cancelled,
         theme: activeTheme,
+        annotations: untrack(() => annotations),
+        activeAnnotationId: untrack(() => activeAnnotationId),
+        onAnnotationsResolved: (res) => {
+          if (cancelled) return;
+          annotationRanges = res.rangeMap;
+          lastAppliedAnnotationsRef = untrack(() => annotations);
+          lastAppliedActiveId = untrack(() => activeAnnotationId);
+          onOrphanedAnnotationsChange?.(res.orphanedIds);
+        },
         onInspectMedia: (media) => {
           lightboxMedia = media;
         },
@@ -321,6 +604,7 @@
         if (cancelled) return;
       }
 
+      renderReadyForDoc = currentDoc;
       requestAnimationFrame(() => {
         if (cancelled) return;
         const jump = untrack(() => pendingJumpTarget);
@@ -343,6 +627,7 @@
     return () => {
       cancelled = true;
       themeRenderToken += 1;
+      clearMouseUpTimer();
       clearPendingTimers();
       clearFind();
       suppressScrollUntil = 0;
@@ -350,6 +635,26 @@
         cleanup();
       }
     };
+  });
+
+  $effect(() => {
+    const currentDoc = doc;
+    const list = annotations;
+    const activeId = activeAnnotationId;
+    if (!currentDoc || renderReadyForDoc !== currentDoc || !articleEl) return;
+    if (list === lastAppliedAnnotationsRef && activeId === lastAppliedActiveId) {
+      return;
+    }
+    const res = applyAnnotationHighlights(
+      articleEl,
+      list,
+      currentDoc.section?.index ?? null,
+      activeId,
+    );
+    lastAppliedAnnotationsRef = list;
+    lastAppliedActiveId = activeId;
+    annotationRanges = res.rangeMap;
+    onOrphanedAnnotationsChange?.(res.orphanedIds);
   });
 
   $effect(() => {
@@ -372,7 +677,45 @@
   });
 
   onMount(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const onDocKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && (selectionPill || annotationPopover)) {
+        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+          return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeAnnotationOverlays();
+      }
+    };
+    const onDocMouseDown = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target && target.closest('.ann-float-pill, .ann-popover')) {
+        return;
+      }
+      if (target && viewportEl && target === viewportEl) {
+        const vpRect = viewportEl.getBoundingClientRect();
+        if (
+          event.clientX >= vpRect.left + viewportEl.clientWidth ||
+          event.clientY >= vpRect.top + viewportEl.clientHeight
+        ) {
+          return;
+        }
+      }
+      if (selectionPill) selectionPill = null;
+      if (annotationPopover) annotationPopover = null;
+    };
+    window.addEventListener('keydown', onDocKeyDown, true);
+    window.addEventListener('mousedown', onDocMouseDown);
+
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return () => {
+        clearMouseUpTimer();
+        window.removeEventListener('keydown', onDocKeyDown, true);
+        window.removeEventListener('mousedown', onDocMouseDown);
+        if (noticeTimer) clearTimeout(noticeTimer);
+        if (externalTimer) clearTimeout(externalTimer);
+      };
+    }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onSchemeChange = () => {
       if (theme !== 'system' || !doc || !articleEl) return;
@@ -389,6 +732,9 @@
     };
     mq.addEventListener('change', onSchemeChange);
     return () => {
+      clearMouseUpTimer();
+      window.removeEventListener('keydown', onDocKeyDown, true);
+      window.removeEventListener('mousedown', onDocMouseDown);
       mq.removeEventListener('change', onSchemeChange);
       if (noticeTimer) clearTimeout(noticeTimer);
       if (externalTimer) clearTimeout(externalTimer);
@@ -397,6 +743,7 @@
 
   function handleScroll() {
     if (!doc || !viewportEl) return;
+    if (selectionPill) selectionPill = null;
     const current = computeCurrentState();
     onProgressChange(current.scrollRatio);
     onActiveHeadingChange(current.activeHeadingId);
@@ -539,6 +886,30 @@
           src: img.currentSrc,
           alt: img.alt || '图片预览',
         };
+        return;
+      }
+      if (!target?.closest('button, .reed-code-header, .reed-mermaid-toolbar')) {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) {
+          const hit = hitTestAnnotationAtPoint(annotationRanges, event.clientX, event.clientY);
+          if (hit) {
+            const ann = annotations.find((item) => item.id === hit.id);
+            if (ann) {
+              const pos = clampFloatingPos(hit.rect, 286, 178, true);
+              selectionPill = null;
+              onSelectAnnotation?.(ann.id);
+              annotationPopover = {
+                mode: 'edit',
+                x: pos.x,
+                y: pos.y,
+                annotationId: ann.id,
+                anchor: ann.anchor,
+                color: ann.color,
+                note: ann.note,
+              };
+            }
+          }
+        }
       }
       return;
     }
@@ -563,6 +934,7 @@
 
   function handlePaneContextMenu(event: MouseEvent) {
     if (!onReaderContextMenu || !doc) return;
+    closeAnnotationOverlays();
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -602,7 +974,7 @@
   }
 </script>
 
-<main class="reader-pane" class:focus-mode={focusMode} aria-busy={busy}>
+<main class="reader-pane" class:focus-mode={focusMode} aria-busy={busy} bind:this={paneEl}>
   {#if externalPromptUrl}
     {@const pendingUrl = externalPromptUrl}
     <div class="link-notice is-external" role="status">
@@ -646,6 +1018,7 @@
       class:is-busy={busy}
       bind:this={viewportEl}
       onscroll={handleScroll}
+      onmouseup={handleArticleMouseUp}
       oncontextmenu={handlePaneContextMenu}
     >
       <div class="reader-container">
@@ -709,6 +1082,126 @@
       <div class="empty-actions">
         <button type="button" onclick={onOpenFile}>打开文件</button>
         <button type="button" onclick={onOpenFolder}>打开文件夹</button>
+      </div>
+    </div>
+  {/if}
+
+  {#if selectionPill}
+    {@const pill = selectionPill}
+    <div
+      class="ann-float-pill"
+      style={`left: ${pill.x}px; top: ${pill.y}px;`}
+      role="toolbar"
+      tabindex="-1"
+      aria-label="高亮与批注"
+      onmousedown={(event) => event.preventDefault()}
+    >
+      {#each HIGHLIGHT_COLORS as col (col.id)}
+        <button
+          type="button"
+          class="pill-dot dot-{col.id}"
+          title={`高亮为${col.label}`}
+          aria-label={`高亮为${col.label}`}
+          onclick={() => void quickHighlightSelection(col.id)}
+        ></button>
+      {/each}
+      <span class="pill-sep" aria-hidden="true"></span>
+      <button type="button" class="pill-action" onclick={openComposerFromPill}>批注</button>
+      <button
+        type="button"
+        class="pill-action"
+        onclick={async () => {
+          const ok = await copyTextToClipboard(pill.text);
+          selectionPill = null;
+          showNotice(ok ? '已复制选中文本' : '复制失败');
+        }}
+      >
+        复制
+      </button>
+    </div>
+  {/if}
+
+  {#if annotationPopover}
+    {@const pop = annotationPopover}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="ann-popover"
+      style={`left: ${pop.x}px; top: ${pop.y}px;`}
+      role="region"
+      aria-label={pop.mode === 'create' ? '添加批注' : '编辑批注'}
+      onmousedown={(event) => event.stopPropagation()}
+    >
+      <div class="pop-quote">{pop.anchor.exact}</div>
+      <div class="pop-colors">
+        {#each HIGHLIGHT_COLORS as col (col.id)}
+          <button
+            type="button"
+            class="pill-dot dot-{col.id}"
+            class:active={pop.color === col.id}
+            title={col.label}
+            aria-label={`颜色：${col.label}`}
+            onclick={() => {
+              if (annotationPopover) {
+                annotationPopover.color = col.id;
+              }
+            }}
+          ></button>
+        {/each}
+      </div>
+      <textarea
+        bind:this={popoverNoteEl}
+        rows="3"
+        placeholder="输入批注笔记...（Ctrl+Enter 保存）"
+        value={pop.note}
+        oninput={(event) => {
+          if (annotationPopover) {
+            annotationPopover.note = (event.currentTarget as HTMLTextAreaElement).value;
+          }
+        }}
+        onkeydown={handlePopoverKeyDown}
+      ></textarea>
+      <div class="pop-actions">
+        <div class="pop-left">
+          <button
+            type="button"
+            class="pop-btn"
+            onclick={async () => {
+              const ok = await copyTextToClipboard(pop.anchor.exact);
+              showNotice(ok ? '已复制引文' : '复制失败');
+            }}
+          >
+            复制
+          </button>
+          {#if pop.mode === 'edit' && pop.annotationId}
+            <button
+              type="button"
+              class="pop-btn danger"
+              onclick={() => {
+                const id = pop.annotationId;
+                annotationPopover = null;
+                if (id) onDeleteAnnotation?.(id);
+              }}
+            >
+              删除
+            </button>
+          {/if}
+        </div>
+        <div class="pop-right">
+          <button
+            type="button"
+            class="pop-btn"
+            onclick={() => (annotationPopover = null)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="pop-btn primary"
+            onclick={() => void savePopover()}
+          >
+            保存
+          </button>
+        </div>
       </div>
     </div>
   {/if}
@@ -863,6 +1356,161 @@
 
   .notice-btn:hover {
     background: var(--bg-hover);
+  }
+
+  .ann-float-pill {
+    position: absolute;
+    z-index: 55;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border-radius: 999px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+  }
+
+  .pill-dot {
+    width: 14px;
+    height: 14px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1.5px solid transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .pill-dot.dot-yellow {
+    background: var(--ann-yellow-dot);
+  }
+  .pill-dot.dot-green {
+    background: var(--ann-green-dot);
+  }
+  .pill-dot.dot-blue {
+    background: var(--ann-blue-dot);
+  }
+  .pill-dot.dot-pink {
+    background: var(--ann-pink-dot);
+  }
+
+  .pill-dot.active {
+    outline: 2px solid var(--text-primary);
+    outline-offset: 1px;
+  }
+
+  .pill-sep {
+    width: 1px;
+    height: 13px;
+    background: var(--border-subtle);
+  }
+
+  .pill-action {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .pill-action:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .ann-popover {
+    position: absolute;
+    z-index: 55;
+    width: 286px;
+    padding: 10px 11px;
+    border-radius: 10px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pop-quote {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    padding-left: 8px;
+    border-left: 2px solid var(--border-strong);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .pop-colors {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ann-popover textarea {
+    width: 100%;
+    resize: vertical;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+
+  .ann-popover textarea:focus {
+    border-color: color-mix(in srgb, var(--text-accent) 55%, var(--border-strong));
+  }
+
+  .pop-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .pop-left,
+  .pop-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .pop-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .pop-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .pop-btn.primary {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border-color: color-mix(in srgb, var(--text-accent) 40%, transparent);
+    font-weight: 500;
+  }
+
+  .pop-btn.danger:hover {
+    color: var(--error-text);
+    border-color: var(--error-border);
+    background: var(--error-bg);
   }
 
   .empty-state {

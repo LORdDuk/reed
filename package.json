@@ -1,7 +1,7 @@
 {
   "name": "reed",
   "private": true,
-  "version": "0.8.0",
+  "version": "0.9.0",
   "type": "module",
   "scripts": {
     "sync:pdfjs": "node scripts/sync-pdfjs-assets.mjs",

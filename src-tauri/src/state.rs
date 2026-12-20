@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use reader_core::{
@@ -99,6 +99,25 @@ pub struct SessionState {
     pub last_position_save_seq: HashMap<String, u64>,
 }
 
+/// Authorized single-use PDF export target bound to its source document and session epoch.
+#[derive(Debug, Clone)]
+pub struct AuthorizedPdfExport {
+    pub dest_path: PathBuf,
+    pub source_doc_path: PathBuf,
+    pub session_epoch: u64,
+}
+
+/// Owned RAII guard that releases the active PDF export lock when dropped.
+pub struct PdfExportGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for PdfExportGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Resolved backend action when the user requests to close the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseIntent {
@@ -121,6 +140,9 @@ pub struct AppState {
     pub annotations: FileAnnotationStore,
     pub search_engine: WorkspaceSearchEngine,
     search_seq: AtomicU64,
+    pdf_export_in_progress: Arc<AtomicBool>,
+    pdf_export_token_seq: AtomicU64,
+    pending_pdf_export: Mutex<Option<(u64, AuthorizedPdfExport)>>,
 }
 
 impl AppState {
@@ -151,7 +173,77 @@ impl AppState {
             annotations: FileAnnotationStore::new(annotations_dir),
             search_engine: WorkspaceSearchEngine::new(),
             search_seq: AtomicU64::new(0),
+            pdf_export_in_progress: Arc::new(AtomicBool::new(false)),
+            pdf_export_token_seq: AtomicU64::new(0),
+            pending_pdf_export: Mutex::new(None),
         }
+    }
+
+    pub fn is_pdf_export_in_progress(&self) -> bool {
+        self.pdf_export_in_progress.load(Ordering::Acquire)
+    }
+
+    pub fn try_begin_pdf_export(&self) -> Option<PdfExportGuard> {
+        if self
+            .pdf_export_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(PdfExportGuard {
+                flag: Arc::clone(&self.pdf_export_in_progress),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn authorize_pdf_export(
+        &self,
+        dest_path: PathBuf,
+        source_doc_path: PathBuf,
+        session_epoch: u64,
+    ) -> u64 {
+        let token = self.pdf_export_token_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut guard = self
+            .pending_pdf_export
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = Some((
+            token,
+            AuthorizedPdfExport {
+                dest_path,
+                source_doc_path,
+                session_epoch,
+            },
+        ));
+        token
+    }
+
+    pub fn clear_pending_pdf_export(&self) {
+        let mut guard = self
+            .pending_pdf_export
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = None;
+    }
+
+    pub fn take_authorized_pdf_export(&self, token: u64) -> Option<AuthorizedPdfExport> {
+        let mut guard = self
+            .pending_pdf_export
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.as_ref().is_some_and(|(stored, _)| *stored == token) {
+            guard.take().map(|(_, entry)| entry)
+        } else {
+            None
+        }
+    }
+
+    pub fn current_session_epoch(&self) -> u64 {
+        self.request_tracker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .session_epoch
     }
 
     pub fn next_search_seq(&self) -> u64 {
@@ -518,6 +610,7 @@ impl AppState {
     }
 
     pub fn begin_new_session(&self) -> RequestStamp {
+        self.clear_pending_pdf_export();
         let mut tracker = self
             .request_tracker
             .lock()

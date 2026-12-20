@@ -30,6 +30,8 @@
         { keys: 'Ctrl + Shift + F', desc: '工作区全文搜索（MD / TXT / EPUB）' },
         { keys: 'F3 / Shift + F3', desc: '下一个 / 上一个匹配项' },
         { keys: 'Ctrl + Shift + A', desc: '打开或切换右侧批注笔记栏' },
+        { keys: 'Ctrl + Shift + P', desc: '导出为 PDF / 打印' },
+        { keys: '← / → / PgUp / PgDn', desc: '翻页或双栏模式翻页' },
         { keys: 'Ctrl + B', desc: '展开或收起左侧文件栏' },
         { keys: 'Esc', desc: '关闭浮层或退出专注阅读' },
         { keys: 'Ctrl + /', desc: '打开快捷键速查' },
@@ -49,7 +51,7 @@
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
       if (
         document.querySelector(
-          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"]',
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"]',
         ) !== null
       ) {
         return;

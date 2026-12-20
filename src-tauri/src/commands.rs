@@ -7,10 +7,10 @@ use reader_core::{
     is_supported_document_file, is_unc_path, normalize_display_path, open_target,
     path_has_ignored_dir_relative_to, path_is_within, paths_equal,
     read_document_in_scope_at_section, Annotation, AnnotationAnchor, CloseBehavior,
-    DocumentFormat, HighlightColor, RawHtmlPolicy, ReaderPreferences, ReadingPosition,
-    RecentEntry, RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode,
-    WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot,
-    WorkspaceTarget, MAX_OPENED_WORKSPACES,
+    DocumentFormat, HighlightColor, PageOrientation, PaperSize, PdfExportOptions,
+    RawHtmlPolicy, ReaderPreferences, ReadingPosition, RecentEntry, RelativeMarkdownResolution,
+    RenderedDocument, SearchOptions, ThemeMode, WorkspaceKind, WorkspaceNode, WorkspaceScope,
+    WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget, MAX_OPENED_WORKSPACES,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -268,7 +268,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         let s = session.store.state();
         (
             s.theme,
-            s.preferences,
+            s.preferences.clone(),
             s.close_behavior,
             s.raw_html_policy,
             s.auto_check_updates,
@@ -1190,15 +1190,21 @@ pub async fn set_reader_preferences(
 ) -> Result<ReaderPreferences, String> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let sanitized = preferences.sanitized();
-        let mut session = state.session.lock().map_err(|e| e.to_string())?;
-        session
-            .store
-            .update_and_save(|persisted| persisted.set_preferences(sanitized))
-            .map_err(|err| err.to_string())?;
-        Ok(sanitized)
+        set_reader_preferences_impl(preferences, &state)
     })
     .await
+}
+
+pub(crate) fn set_reader_preferences_impl(
+    preferences: ReaderPreferences,
+    state: &AppState,
+) -> Result<ReaderPreferences, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_preferences(preferences))
+        .map_err(|err| err.to_string())?;
+    Ok(session.store.state().preferences.clone())
 }
 
 #[tauri::command]
@@ -3496,6 +3502,188 @@ pub async fn save_annotations_markdown(
     .await
 }
 
+fn ensure_active_exportable_document(state: &AppState) -> Result<PathBuf, String> {
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    let Some(doc_path) = session.active_document_path.clone() else {
+        return Err("当前没有可导出的打开文档。".to_string());
+    };
+    if session.active_format == Some(DocumentFormat::Pdf) {
+        return Err("PDF 文档本身不支持再次导出为 PDF。".to_string());
+    }
+    Ok(doc_path)
+}
+
+fn sanitize_pdf_export_file_name(raw_title: Option<&str>, active_doc_path: Option<&Path>) -> String {
+    let fallback_stem = active_doc_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let raw_stem = raw_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_stem);
+    let without_ext = if raw_stem.len() > 4 && raw_stem[raw_stem.len() - 4..].eq_ignore_ascii_case(".pdf") {
+        &raw_stem[..raw_stem.len() - 4]
+    } else {
+        raw_stem
+    };
+    let cleaned: String = without_ext
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let truncated: String = cleaned.trim().chars().take(120).collect();
+    let trimmed = truncated.trim_end_matches(['.', ' ']);
+    let head = trimmed
+        .split_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(trimmed)
+        .trim_end_matches(['.', ' ']);
+    let stem = if trimmed.is_empty() || head.is_empty() || is_windows_reserved_stem(head) {
+        "document".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    format!("{stem}.pdf")
+}
+
+fn map_pdf_export_validation_error(err: reader_core::CoreError) -> String {
+    match err {
+        reader_core::CoreError::OutOfScope(_) => {
+            "不支持导出到网络路径、设备路径或包含符号链接的目录。".to_string()
+        }
+        reader_core::CoreError::InvalidPath(_) => {
+            "导出文件名不合法，请使用 .pdf 扩展名且避免保留名称或覆盖符号链接。".to_string()
+        }
+        other => format!("导出路径校验失败：{other}"),
+    }
+}
+
+#[tauri::command]
+pub async fn pick_pdf_export_target(
+    doc_title: Option<String>,
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<u64>, String> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+
+    let (default_name, source_doc_path, session_epoch) = {
+        let app_clone = app.clone();
+        run_blocking(move || {
+            let state = app_clone.state::<AppState>();
+            if state.is_pdf_export_in_progress() {
+                return Err("正在导出 PDF，请等待当前导出完成。".to_string());
+            }
+            let active_path = ensure_active_exportable_document(&state)?;
+            let epoch = state.current_session_epoch();
+            let default_name = sanitize_pdf_export_file_name(
+                doc_title.as_deref(),
+                Some(active_path.as_path()),
+            );
+            Ok((default_name, active_path, epoch))
+        })
+        .await?
+    };
+
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("导出为 PDF")
+        .set_file_name(&default_name)
+        .add_filter("PDF", &["pdf"]);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        dialog = dialog.set_parent(&window);
+    }
+
+    let picked = run_blocking(move || Ok(dialog.blocking_save_file())).await?;
+    let Some(picked_path) = picked else {
+        app.state::<AppState>().clear_pending_pdf_export();
+        return Ok(None);
+    };
+
+    let dest = match picked_path {
+        FilePath::Path(p) => p,
+        FilePath::Url(_) => {
+            app.state::<AppState>().clear_pending_pdf_export();
+            return Err("不支持导出到该目标位置。".to_string());
+        }
+    };
+
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let current_doc = ensure_active_exportable_document(&state).inspect_err(|_| {
+            state.clear_pending_pdf_export();
+        })?;
+        if !paths_equal(&current_doc, &source_doc_path)
+            || state.current_session_epoch() != session_epoch
+        {
+            state.clear_pending_pdf_export();
+            return Err("当前打开的文档已变更，请重新选择导出位置。".to_string());
+        }
+        let safe_dest = reader_core::validate_pdf_export_path(&dest).map_err(|err| {
+            state.clear_pending_pdf_export();
+            map_pdf_export_validation_error(err)
+        })?;
+        let token = state.authorize_pdf_export(safe_dest, source_doc_path, session_epoch);
+        Ok(Some(token))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn export_authorized_pdf(
+    token: u64,
+    paper_size: PaperSize,
+    orientation: PageOrientation,
+    include_backgrounds: bool,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<String, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let guard = state
+            .try_begin_pdf_export()
+            .ok_or_else(|| "正在导出 PDF，请等待当前导出完成。".to_string())?;
+        let authorized = state
+            .take_authorized_pdf_export(token)
+            .ok_or_else(|| "PDF 导出授权已失效，请重新选择保存位置。".to_string())?;
+        if authorized.session_epoch != state.current_session_epoch() {
+            return Err("会话状态已刷新，请重新选择 PDF 保存位置。".to_string());
+        }
+        let current_doc = ensure_active_exportable_document(&state)?;
+        if !paths_equal(&current_doc, &authorized.source_doc_path) {
+            return Err("当前文档已切换，已取消导出以免写入错误文件。".to_string());
+        }
+
+        let display_dest = normalize_display_path(&authorized.dest_path);
+        let options = PdfExportOptions {
+            output_path: display_dest.clone(),
+            paper_size,
+            orientation,
+            include_backgrounds,
+            margin_top_in: 0.55,
+            margin_bottom_in: 0.55,
+            margin_left_in: 0.55,
+            margin_right_in: 0.55,
+        };
+        crate::pdf_export::WebView2PdfExporter::new(window)
+            .export_pdf_with_guard(&options, guard)
+            .map_err(|err| match err {
+                reader_core::CoreError::OutOfScope(_)
+                | reader_core::CoreError::InvalidPath(_) => map_pdf_export_validation_error(err),
+                other => other.to_string(),
+            })?;
+        Ok(display_dest)
+    })
+    .await
+}
+
 #[cfg(test)]
 pub(crate) fn open_workspace_internal(
     path: &Path,
@@ -4921,5 +5109,80 @@ mod tests {
         fs::write(&nested_note, "# Nested\n").unwrap();
         open_workspace_internal(&nested_docs, None, &state).unwrap();
         assert!(list_annotations_impl(&nested_note.to_string_lossy(), &state).is_ok());
+    }
+
+    #[test]
+    fn reader_preferences_and_pdf_export_authorization_guards() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("chapter.md");
+        let pdf = docs.join("paper.pdf");
+        fs::write(&note, "# Hello\n\nBody.\n").unwrap();
+        fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let state = AppState::new(temp.path().join("state.json"));
+        let saved = set_reader_preferences_impl(
+            ReaderPreferences {
+                font_size: 19,
+                line_height: 1.9,
+                content_width: 900,
+                paragraph_spacing: 3.5,
+                font_family: reader_core::FontFamilyPreset::Serif,
+                custom_font_family: "  LXGW; \"WenKai\"  ".to_string(),
+                reading_layout: reader_core::ReadingLayout::Dual,
+            },
+            &state,
+        )
+        .unwrap();
+        assert!((saved.paragraph_spacing - 2.0).abs() < f64::EPSILON);
+        assert_eq!(saved.font_family, reader_core::FontFamilyPreset::Serif);
+        assert_eq!(saved.custom_font_family, "LXGW WenKai");
+        assert_eq!(saved.reading_layout, reader_core::ReadingLayout::Dual);
+
+        // No active document rejected.
+        assert!(ensure_active_exportable_document(&state).is_err());
+
+        // Markdown active document allowed.
+        open_workspace_internal(&note, None, &state).unwrap();
+        assert!(ensure_active_exportable_document(&state).is_ok());
+
+        // PDF active document rejected.
+        open_workspace_internal(&pdf, None, &state).unwrap();
+        assert!(ensure_active_exportable_document(&state).is_err());
+
+        // Authorized PDF export token is single-use and bound to source doc + session epoch.
+        let out_pdf = docs.join("out.pdf");
+        let epoch = state.current_session_epoch();
+        let token = state.authorize_pdf_export(out_pdf.clone(), note.clone(), epoch);
+        assert!(state.take_authorized_pdf_export(token + 999).is_none());
+        let consumed = state.take_authorized_pdf_export(token).expect("valid token");
+        assert_eq!(consumed.dest_path, out_pdf);
+        assert_eq!(consumed.source_doc_path, note);
+        assert_eq!(consumed.session_epoch, epoch);
+        assert!(state.take_authorized_pdf_export(token).is_none());
+
+        // Session reload clears any pending PDF export token.
+        let stale_token = state.authorize_pdf_export(out_pdf.clone(), note.clone(), epoch);
+        let _ = state.begin_new_session();
+        assert!(state.take_authorized_pdf_export(stale_token).is_none());
+
+        // Concurrency guard allows only one active export at a time.
+        let guard = state.try_begin_pdf_export().expect("first guard");
+        assert!(state.is_pdf_export_in_progress());
+        assert!(state.try_begin_pdf_export().is_none());
+        drop(guard);
+        assert!(!state.is_pdf_export_in_progress());
+        assert!(state.try_begin_pdf_export().is_some());
+
+        // Filename sanitization handles empty, reserved, double-.pdf, and illegal chars.
+        assert_eq!(sanitize_pdf_export_file_name(Some("CON.draft"), None), "document.pdf");
+        assert_eq!(sanitize_pdf_export_file_name(Some("a/b:c*"), None), "a_b_c_.pdf");
+        assert_eq!(sanitize_pdf_export_file_name(Some("report.pdf"), None), "report.pdf");
+        assert_eq!(
+            sanitize_pdf_export_file_name(None, Some(Path::new("D:/books/essay.md"))),
+            "essay.pdf"
+        );
+        assert_eq!(sanitize_pdf_export_file_name(Some("   "), None), "document.pdf");
     }
 }

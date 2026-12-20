@@ -39,10 +39,20 @@ export type LightboxMedia =
   | { kind: 'image'; src: string; alt: string }
   | { kind: 'svg'; svgHtml: string; title: string };
 
+export type FontFamilyPreset = 'system' | 'serif' | 'sans' | 'kai' | 'mono';
+export type ReadingLayout = 'scroll' | 'paged' | 'dual';
+export type PaperSize = 'a4' | 'letter';
+export type PageOrientation = 'portrait' | 'landscape';
+export type PrintTheme = 'light' | 'sepia';
+
 export interface ReaderPreferences {
   fontSize: number;
   lineHeight: number;
   contentWidth: number;
+  paragraphSpacing: number;
+  fontFamily: FontFamilyPreset;
+  customFontFamily: string;
+  readingLayout: ReadingLayout;
 }
 
 export interface DialectInfo {

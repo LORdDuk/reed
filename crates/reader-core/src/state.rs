@@ -40,13 +40,110 @@ pub enum CloseBehavior {
     Exit,
 }
 
-/// Persisted typography preferences for the reader viewport.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Built-in font family presets for the reader viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FontFamilyPreset {
+    #[default]
+    System,
+    Serif,
+    Sans,
+    Kai,
+    Mono,
+}
+
+/// Reading layout mode for reflowable documents (Markdown / TXT / EPUB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadingLayout {
+    #[default]
+    Scroll,
+    Paged,
+    Dual,
+}
+
+fn default_paragraph_spacing() -> f64 {
+    1.05
+}
+
+const MAX_CUSTOM_FONT_CHARS: usize = 64;
+
+fn is_disallowed_font_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\''
+            | '\\'
+            | ';'
+            | '{'
+            | '}'
+            | '('
+            | ')'
+            | '<'
+            | '>'
+            | '/'
+            | '*'
+            | '\0'
+            | '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip control, bidi/zero-width format characters, and CSS syntax metacharacters
+/// from a user-supplied font family name.
+pub fn sanitize_custom_font_family(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    let mut char_count = 0usize;
+    for ch in raw.chars() {
+        if is_disallowed_font_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if prev_ws {
+            if char_count + 1 >= MAX_CUSTOM_FONT_CHARS {
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+            prev_ws = false;
+        }
+        if char_count >= MAX_CUSTOM_FONT_CHARS {
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+    }
+    out.trim().to_string()
+}
+
+/// Persisted typography and layout preferences for the reader viewport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReaderPreferences {
     pub font_size: u16,
     pub line_height: f64,
     pub content_width: u16,
+    #[serde(default = "default_paragraph_spacing")]
+    pub paragraph_spacing: f64,
+    #[serde(default)]
+    pub font_family: FontFamilyPreset,
+    #[serde(default)]
+    pub custom_font_family: String,
+    #[serde(default)]
+    pub reading_layout: ReadingLayout,
 }
 
 impl Default for ReaderPreferences {
@@ -55,6 +152,10 @@ impl Default for ReaderPreferences {
             font_size: 16,
             line_height: 1.85,
             content_width: 760,
+            paragraph_spacing: default_paragraph_spacing(),
+            font_family: FontFamilyPreset::System,
+            custom_font_family: String::new(),
+            reading_layout: ReadingLayout::Scroll,
         }
     }
 }
@@ -68,10 +169,20 @@ impl ReaderPreferences {
             1.85
         };
         let content_width = self.content_width.clamp(640, 1120);
+        let paragraph_spacing = if self.paragraph_spacing.is_finite() {
+            (self.paragraph_spacing.clamp(0.5, 2.0) * 100.0).round() / 100.0
+        } else {
+            default_paragraph_spacing()
+        };
+        let custom_font_family = sanitize_custom_font_family(&self.custom_font_family);
         Self {
             font_size,
             line_height,
             content_width,
+            paragraph_spacing,
+            font_family: self.font_family,
+            custom_font_family,
+            reading_layout: self.reading_layout,
         }
     }
 }
@@ -530,7 +641,7 @@ impl PersistedState {
     }
 
     pub fn migrate_and_deduplicate(&mut self) {
-        self.preferences = self.preferences.sanitized();
+        self.preferences = std::mem::take(&mut self.preferences).sanitized();
 
         if let Some(target) = self.last_target.as_mut() {
             target.path = normalize_persisted_path(&target.path);
@@ -824,6 +935,7 @@ mod tests {
                     font_size: 40,
                     line_height: 3.0,
                     content_width: 300,
+                    ..ReaderPreferences::default()
                 });
                 s.record_open_target(target.clone());
                 s.record_open_file(
@@ -918,6 +1030,7 @@ mod tests {
                     font_size: 20,
                     line_height: 2.0,
                     content_width: 960,
+                    ..ReaderPreferences::default()
                 });
             })
             .expect_err("persist to read-only target must fail");
@@ -1463,5 +1576,84 @@ mod tests {
         let reloaded = StateStore::load(state_path);
         assert!(reloaded.state().opened_targets.is_empty());
         assert!(reloaded.state().last_target.is_none());
+    }
+
+    #[test]
+    fn v09_preferences_json_deserializes_with_v010_defaults() {
+        let legacy_json = r#"{
+            "fontSize": 18,
+            "lineHeight": 1.9,
+            "contentWidth": 840
+        }"#;
+        let prefs: ReaderPreferences = serde_json::from_str(legacy_json).expect("legacy prefs");
+        assert_eq!(prefs.font_size, 18);
+        assert!((prefs.line_height - 1.9).abs() < f64::EPSILON);
+        assert_eq!(prefs.content_width, 840);
+        assert!((prefs.paragraph_spacing - 1.05).abs() < f64::EPSILON);
+        assert_eq!(prefs.font_family, FontFamilyPreset::System);
+        assert_eq!(prefs.custom_font_family, "");
+        assert_eq!(prefs.reading_layout, ReadingLayout::Scroll);
+    }
+
+    #[test]
+    fn preferences_sanitize_spacing_custom_font_and_round_trip_enums() {
+        let dirty = ReaderPreferences {
+            font_size: 17,
+            line_height: 1.75,
+            content_width: 800,
+            paragraph_spacing: f64::NAN,
+            font_family: FontFamilyPreset::Kai,
+            custom_font_family: "  霞鹜文楷\n\"GB; } url(evil) /*Screen*/  ".to_string(),
+            reading_layout: ReadingLayout::Dual,
+        };
+        let clean = dirty.sanitized();
+        assert!((clean.paragraph_spacing - 1.05).abs() < f64::EPSILON);
+        assert_eq!(clean.custom_font_family, "霞鹜文楷 GB urlevil Screen");
+        assert_eq!(clean.font_family, FontFamilyPreset::Kai);
+        assert_eq!(clean.reading_layout, ReadingLayout::Dual);
+
+        let clamped_high = ReaderPreferences {
+            paragraph_spacing: 9.9,
+            custom_font_family: "霞鹜文楷 GB Screen".to_string(),
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert!((clamped_high.paragraph_spacing - 2.0).abs() < f64::EPSILON);
+        assert_eq!(clamped_high.custom_font_family, "霞鹜文楷 GB Screen");
+
+        let clamped_non_finite = ReaderPreferences {
+            line_height: f64::NAN,
+            paragraph_spacing: f64::INFINITY,
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert!((clamped_non_finite.line_height - 1.85).abs() < f64::EPSILON);
+        assert!((clamped_non_finite.paragraph_spacing - 1.05).abs() < f64::EPSILON);
+
+        let clamped_low = ReaderPreferences {
+            paragraph_spacing: 0.1,
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert!((clamped_low.paragraph_spacing - 0.5).abs() < f64::EPSILON);
+
+        let clamped_neg_inf = ReaderPreferences {
+            paragraph_spacing: f64::NEG_INFINITY,
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert!((clamped_neg_inf.paragraph_spacing - 1.05).abs() < f64::EPSILON);
+
+        let bidi_stripped = sanitize_custom_font_family("A\u{202E}\u{200B}\u{FEFF}B");
+        assert_eq!(bidi_stripped, "AB");
+
+        let serialized = serde_json::to_string(&clean).expect("serialize");
+        let parsed: ReaderPreferences = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(parsed, clean);
+        assert!(serialized.contains("\"fontFamily\":\"kai\""));
+        assert!(serialized.contains("\"readingLayout\":\"dual\""));
+
+        let overlong = sanitize_custom_font_family(&"字".repeat(100));
+        assert_eq!(overlong.chars().count(), 64);
     }
 }

@@ -10,6 +10,8 @@ import type {
   FileMutationResponse,
   HighlightColor,
   OpenTargetResponse,
+  PageOrientation,
+  PaperSize,
   RawHtmlPolicy,
   ReadFileResponse,
   ReaderPreferences,
@@ -323,5 +325,25 @@ export function saveAnnotationsMarkdown(
   return invoke<string | null>('save_annotations_markdown', {
     path,
     docTitle: docTitle ?? null,
+  });
+}
+
+export function pickPdfExportTarget(docTitle?: string | null): Promise<number | null> {
+  return invoke<number | null>('pick_pdf_export_target', {
+    docTitle: docTitle ?? null,
+  });
+}
+
+export function exportAuthorizedPdf(params: {
+  token: number;
+  paperSize: PaperSize;
+  orientation: PageOrientation;
+  includeBackgrounds: boolean;
+}): Promise<string> {
+  return invoke<string>('export_authorized_pdf', {
+    token: params.token,
+    paperSize: params.paperSize,
+    orientation: params.orientation,
+    includeBackgrounds: params.includeBackgrounds,
   });
 }

@@ -8,7 +8,7 @@
 
 *A quiet, paper-like local reader for Markdown, TXT, EPUB, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.9.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v0.10.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -26,7 +26,8 @@
 
 **留白（Reed）** 想做的是一件更克制的事——**把注意力还给文字本身**（**留白**，是让正文与空间呼吸；**Reed**，既是 *read* 的谐音，也是古代造纸的芦苇）：
 
-- **纸面层次与低干扰排版**：浅色、暖纸护眼、深色、系统自适应与专注模式配合字号、行高与版心宽度调节，弱化边框与阴影，让正文字体与留白成为视觉中心。
+- **纸面层次、自定义字体与低干扰排版**：浅色、暖纸护眼、深色、系统自适应与专注模式配合字号、行距、**段距（`0.50`–`2.00em`）**、版心宽度、**字体预设（无衬线 / 衬线 / 楷体 / 等宽）与自定义系统字体**调节，弱化边框与阴影，让正文字体与留白成为视觉中心。
+- **宽屏双栏翻页与原生 PDF 导出**：重排格式（Markdown / TXT / EPUB）支持**滚动 / 翻页 / 双栏**三种阅读模式（宽屏自动双栏、窄屏自动回退单栏翻页，支持键盘与滚轮翻页及跨章节衔接），PDF 支持**双页并排**浏览；内置基于 Windows WebView2 `PrintToPdf` 的**原生 PDF 导出与 `@media print` 纸面打印样式**（`Ctrl+Shift+P`）。
 - **一个 Rust 核心统领解析、检索、批注与安全边界**：将 Markdown 解析、目录抽取、全文检索、非侵入式批注存储、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
 - **桌面端轻量高效，支持签名自动更新**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）；NSIS 安装程序约 **7.09 MiB**（v0.8.0 参考），绿色便携版约 **8.28 MiB**。
 
@@ -44,6 +45,9 @@
   - 在不改动原文件的前提下，于应用数据目录 `<app_data_dir>/annotations/<sha256>.json` 维护侧车批注；
   - 支持划词悬浮条快速四色高亮（暖黄 / 苔绿 / 靛蓝 / 绛粉）、点击高亮编辑笔记、右侧栏 **`目录 | 批注`** 双标签管理（按颜色筛选、跳回原文、孤立标记提示、内联编辑）；
   - 重命名文档自动迁移批注侧车，移入回收站自动清理；支持一键**复制或原生对话框导出 `.md` 批注笔记**。
+- **原生 PDF 导出与纸面打印（`Ctrl+Shift+P`）**：
+  - 桌面端基于 Windows WebView2 `ICoreWebView2_7::PrintToPdf` 实现 `PdfExporter` 接口，配合原子暂存与 `%PDF-` 文件头校验，安全导出当前 Markdown / TXT / EPUB 章节；
+  - 支持 A4 / Letter 纸张、纵向 / 横向、纯白纸面 / 暖纸护眼风格、背景底色开关（保留底色 / 极简省墨），导出或系统打印时自动将 Mermaid 图表切换至浅色纸面配色并在结束后无损恢复。
 - **高效导航与自动更新**：支持阅读历史前进/后退（`Alt+←/→`、鼠标侧键）、快速切换文档（`Ctrl+P`）、快捷键速查（`Ctrl+/`）、专注模式、系统托盘常驻、自定义 NSIS 安装包品牌图标与向导图，以及 **Ed25519 签名应用内自动更新**。
 
 ### 安全性、稳定性与性能约束
@@ -55,23 +59,25 @@
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.9.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v0.10.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.9.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
-| `reed-v0.9.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_0.10.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v0.10.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 
 ### 常用快捷键
 | 快捷键 | 功能 |
 |---|---|
 | `Ctrl + O` / `Ctrl + Shift + O` | 打开文件 / 打开文件夹 |
 | `Ctrl + P` | 快速切换文档与最近阅读 |
+| `Ctrl + Shift + P` | 导出为 PDF / 系统打印 |
 | `Ctrl + F` | 当前文档内查找（含 PDF） |
 | `Ctrl + Shift + F` | 工作区全文搜索（MD / TXT / EPUB） |
 | `Ctrl + Shift + A` | 打开或切换右侧批注笔记栏 |
+| `← / → / PgUp / PgDn` | 分页/双栏模式翻页（PDF 同步支持） |
 | `Ctrl + B` | 展开或收起左侧文件栏 |
 | `Alt + ← / →`（或鼠标侧键） | 阅读历史后退 / 前进 |
 | `F3 / Shift + F3` | 下一个 / 上一个查找匹配 |
@@ -133,30 +139,31 @@ reed/
 │           └── error.rs      # 统一错误类型
 ├── src-tauri/                # Tauri 2 桌面宿主层（IPC、监听、更新、托盘、自定义协议）
 │   └── src/
-│       ├── commands.rs       # 前端调用命令、工作区事务、安全重命名/回收站、检索与批注导出
+│       ├── commands.rs       # 前端调用命令、工作区事务、安全重命名/回收站、检索、批注与 PDF 导出授权
+│       ├── pdf_export.rs     # Windows WebView2 PrintToPdf 导出器 (PdfExporter 实现)
 │       ├── protocol.rs       # mdasset://、bookasset:// 与 pdfdoc:// (Range + CORS) 协议处理器
 │       ├── watcher.rs        # notify 多根目录实时文件变更监听
 │       ├── updater.rs        # Ed25519 签名自动更新器
-│       ├── state.rs          # 进程内并发与请求序号状态
+│       ├── state.rs          # 进程内并发、授权令牌与请求序号状态
 │       └── tray.rs           # 无底自适应系统托盘与优雅退出协调
 ├── src/                      # Svelte 5 + Vite + TypeScript 轻量阅读界面
 │   ├── App.svelte
-│   ├── app.css               # 纸感主题、排版变量、查找与四色高亮样式
+│   ├── app.css               # 纸感主题、排版变量、@media print 纸面样式、查找与四色高亮
 │   └── lib/
 │       ├── annotations.ts    # DOM 文本引文锚定、重定位与高亮优先级控制
 │       ├── findInDocument.ts # 文内查找与 CSS Custom Highlight API 封装
 │       ├── navigationHistory.ts # 阅读历史栈
 │       ├── renderPipeline.ts # KaTeX / Mermaid / 代码高亮 / 批注增强管线
+│       ├── typography.ts     # 字体预设栈与自定义字体安全清洗
 │       └── components/       # Toolbar, FileTree, MarkdownView, PdfView, TocSidebar,
-│                             # WorkspaceSearchModal, AnnotationsPanel, FindBar,
-│                             # QuickSwitcher, ContextMenu, RenameDialog, ShortcutsDialog 等
+│                             # ExportPdfDialog, WorkspaceSearchModal, AnnotationsPanel,
+│                             # FindBar, QuickSwitcher, ContextMenu, RenameDialog, ShortcutsDialog 等
 └── samples/                  # 内置示例文档与架构图资源
 ```
 
-[`crates/reader-core/src/extensions.rs`](./crates/reader-core/src/extensions.rs) 中，`SearchEngine`（`WorkspaceSearchEngine`）、`AnnotationStore`（`FileAnnotationStore`）以及文件监听（`watcher.rs`）已正式落地；以下接口仍预留给后续版本：
+[`crates/reader-core/src/extensions.rs`](./crates/reader-core/src/extensions.rs) 中，`SearchEngine`（`WorkspaceSearchEngine`）、`AnnotationStore`（`FileAnnotationStore`）、文件监听（`watcher.rs`）以及 `PdfExporter`（`WebView2PdfExporter`）均已正式落地；以下接口仍预留给后续版本：
 
 - `DocumentHook`：文档渲染前后可扩展 AST/HTML 钩子
-- `PdfExporter`：原生 WebView2 / 移动端 PDF 导出适配
 
 ---
 
@@ -176,7 +183,7 @@ npm ci
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建、Clippy 与 Rust 单元测试（113 项测试）
+# 3. 类型检查、前端构建、Clippy 与 Rust 单元测试（119 项测试）
 npm run check
 npm run build
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -186,7 +193,7 @@ cargo test --workspace --locked
 npx tauri build --bundles nsis -- --locked
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.9.0_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.10.0_x64-setup.exe`。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
@@ -203,7 +210,8 @@ npx tauri build --bundles nsis -- --locked
 - [x] **v0.7.0**：接入 Tauri 官方 Ed25519 签名应用内自动更新与 GitHub Actions 签名发版流水线（自动生成 `latest.json` 与 `.sig`）
 - [x] **v0.8.0**：多根目录书架、右键菜单与安全文件操作（重命名/资源管理器定位/系统回收站）、NSIS 安装包品牌图标与向导图、实时文件监听（`notify`）、文内查找（`Ctrl+F` 含 PDF）、阅读历史前进/后退、快速切换（`Ctrl+P`）、快捷键速查（`Ctrl+/`）及 CI 流水线
 - [x] **v0.9.0**：工作区全文检索（`Ctrl+Shift+F`，跨多根目录搜索 MD / TXT / EPUB，LRU 缓存与 Unicode 安全匹配）、非侵入式侧车批注与四色高亮（`Ctrl+Shift+A`，支持选区悬浮条、编辑弹层、重命名迁移、删除清理及复制/导出 Markdown 笔记），并完成全量安全与并发自检修复
-- [ ] **v0.10.0+**：原生 PDF 导出与纸面打印样式、自定义字体与段间距排版偏好、宽屏双栏/翻页体验增强与 Android 适配
+- [x] **v0.10.0**：原生 WebView2 PDF 导出与 `@media print` 纸面打印样式（`Ctrl+Shift+P`，支持 A4/Letter、纵横向、纯白/暖纸风格、背景开关与 Mermaid 浅色自动切换）、字体预设/安全自定义系统字体与段距自定义（`0.50`–`2.00em`）、宽屏双栏/翻页阅读模式（含窄屏自适应与跨章节衔接）及 PDF 双页并排浏览，并完成三方自审加固
+- [ ] **v1.0.0+**：`DocumentHook` 扩展钩子与 Android 移动端打包适配
 
 ---
 

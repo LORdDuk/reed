@@ -10,6 +10,7 @@
     createAnnotation,
     deleteAnnotation,
     exportAnnotationsMarkdown,
+    exportAuthorizedPdf,
     finalizeExit,
     hideToTray,
     installAvailableUpdate,
@@ -19,6 +20,7 @@
     openRelativeMarkdown,
     openSampleWorkspace,
     openExternalUrl,
+    pickPdfExportTarget,
     pickWorkspaceFile,
     pickWorkspaceFolder,
     readDocumentSection,
@@ -41,6 +43,7 @@
   } from './lib/api';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
+  import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
   import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
   import FindBar from './lib/components/FindBar.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
@@ -52,6 +55,7 @@
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
   import WorkspaceSearchModal from './lib/components/WorkspaceSearchModal.svelte';
   import { copyTextToClipboard } from './lib/clipboard';
+  import { buildReaderFontStack, DEFAULT_READER_PREFERENCES } from './lib/typography';
   import { extractExternalUrlLabel } from './lib/urlSafety';
   import {
     checkpointToReadingPosition,
@@ -105,11 +109,9 @@
   let pendingRelativePrompt = $state<PendingRelativePrompt | null>(null);
 
   let theme = $state<ThemeMode>('system');
-  let preferences = $state<ReaderPreferences>({
-    fontSize: 16,
-    lineHeight: 1.85,
-    contentWidth: 760,
-  });
+  let preferences = $state<ReaderPreferences>({ ...DEFAULT_READER_PREFERENCES });
+  let exportPdfOpen = $state(false);
+  let printingPdf = $state(false);
   let closeBehavior = $state<CloseBehavior>('ask');
   let rawHtmlPolicy = $state<RawHtmlPolicy>('omit');
   let autoCheckUpdates = $state(true);
@@ -247,7 +249,16 @@
     rootStyle.setProperty('--reader-font-size', `${preferences.fontSize}px`);
     rootStyle.setProperty('--reader-line-height', String(preferences.lineHeight));
     rootStyle.setProperty('--reader-max-width', `${preferences.contentWidth}px`);
+    rootStyle.setProperty('--reader-paragraph-spacing', `${preferences.paragraphSpacing ?? 1.05}em`);
+    rootStyle.setProperty(
+      '--reader-font-family',
+      buildReaderFontStack(preferences.fontFamily ?? 'system', preferences.customFontFamily ?? ''),
+    );
   });
+
+  const typographyKey = $derived(
+    `${preferences.fontSize}|${preferences.lineHeight}|${preferences.contentWidth}|${preferences.paragraphSpacing ?? 1.05}|${preferences.fontFamily ?? 'system'}|${preferences.customFontFamily ?? ''}|${preferences.readingLayout ?? 'scroll'}`,
+  );
 
   $effect(() => {
     const isPdf = activeDocument?.format === 'pdf';
@@ -340,6 +351,9 @@
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        if (printingPdf) {
+          return;
+        }
         const lower = event.key.toLowerCase();
         if (lower === 'o') {
           event.preventDefault();
@@ -374,6 +388,11 @@
           event.preventDefault();
           contextMenu = null;
           quickSwitcherOpen = true;
+          return;
+        }
+        if (lower === 'p' && event.shiftKey) {
+          event.preventDefault();
+          handleOpenExportPdf();
           return;
         }
         if ((event.key === '/' || event.key === '?') && !event.shiftKey) {
@@ -658,6 +677,130 @@
         documentAnnotations = [];
       });
   });
+
+  function handleOpenExportPdf() {
+    if (loading || printingPdf || !activeDocument || activeDocument.format === 'pdf') return;
+    contextMenu = null;
+    quickSwitcherOpen = false;
+    shortcutsOpen = false;
+    exportPdfOpen = true;
+  }
+
+  async function waitTwoFrames(): Promise<void> {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+  }
+
+  async function handleExportPdf(settings: ExportPdfSettings) {
+    if (!activeDocument || activeDocument.format === 'pdf' || printingPdf) return;
+    const exportDoc = activeDocument;
+    const docTitle = exportDoc.title || exportDoc.fileName || 'document';
+    let token: number | null = null;
+    try {
+      dialogPending = true;
+      token = await pickPdfExportTarget(docTitle);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+      return;
+    } finally {
+      dialogPending = false;
+    }
+    if (token === null) return;
+
+    exportPdfOpen = false;
+    printingPdf = true;
+    const rootEl = globalThis.document.documentElement;
+    const prevPrintTheme = rootEl.getAttribute('data-print-theme');
+    const prevPrintBg = rootEl.getAttribute('data-print-backgrounds');
+    let switchedMermaid = false;
+    try {
+      rootEl.setAttribute('data-print-theme', settings.printTheme);
+      rootEl.setAttribute('data-print-backgrounds', settings.includeBackgrounds ? 'true' : 'false');
+      if (markdownView) {
+        switchedMermaid = await markdownView.preparePrintMermaid(settings.printTheme);
+      }
+      await tick();
+      await waitTwoFrames();
+      const savedPath = await exportAuthorizedPdf({
+        token,
+        paperSize: settings.paperSize,
+        orientation: settings.orientation,
+        includeBackgrounds: settings.includeBackgrounds,
+      });
+      showToast(`已导出 PDF：${fileBaseName(savedPath)}`);
+    } catch (err) {
+      errorMessage = `导出 PDF 失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (prevPrintTheme === null) {
+        rootEl.removeAttribute('data-print-theme');
+      } else {
+        rootEl.setAttribute('data-print-theme', prevPrintTheme);
+      }
+      if (prevPrintBg === null) {
+        rootEl.removeAttribute('data-print-backgrounds');
+      } else {
+        rootEl.setAttribute('data-print-backgrounds', prevPrintBg);
+      }
+      if (switchedMermaid && markdownView && activeDocument === exportDoc) {
+        await markdownView.restorePrintMermaid(theme).catch(() => {});
+      }
+      printingPdf = false;
+    }
+  }
+
+  async function handleSystemPrint(settings: ExportPdfSettings) {
+    if (!activeDocument || activeDocument.format === 'pdf' || printingPdf) return;
+    const exportDoc = activeDocument;
+    exportPdfOpen = false;
+    printingPdf = true;
+    const rootEl = globalThis.document.documentElement;
+    const prevPrintTheme = rootEl.getAttribute('data-print-theme');
+    const prevPrintBg = rootEl.getAttribute('data-print-backgrounds');
+    let switchedMermaid = false;
+    let restored = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (restored) return;
+      restored = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      window.removeEventListener('afterprint', cleanup);
+      if (prevPrintTheme === null) {
+        rootEl.removeAttribute('data-print-theme');
+      } else {
+        rootEl.setAttribute('data-print-theme', prevPrintTheme);
+      }
+      if (prevPrintBg === null) {
+        rootEl.removeAttribute('data-print-backgrounds');
+      } else {
+        rootEl.setAttribute('data-print-backgrounds', prevPrintBg);
+      }
+      if (switchedMermaid && markdownView && activeDocument === exportDoc) {
+        void markdownView.restorePrintMermaid(theme).catch(() => {});
+      }
+      printingPdf = false;
+    };
+
+    try {
+      rootEl.setAttribute('data-print-theme', settings.printTheme);
+      rootEl.setAttribute('data-print-backgrounds', settings.includeBackgrounds ? 'true' : 'false');
+      if (markdownView) {
+        switchedMermaid = await markdownView.preparePrintMermaid(settings.printTheme);
+      }
+      await tick();
+      await waitTwoFrames();
+      window.addEventListener('afterprint', cleanup, { once: true });
+      fallbackTimer = setTimeout(cleanup, 60_000);
+      window.print();
+    } catch (err) {
+      cleanup();
+      errorMessage = `调用系统打印失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
 
   function handleOpenWorkspaceSearch(initialQuery = '', rootFilter: string | null = null) {
     if (loading) return;
@@ -2044,6 +2187,14 @@
         label: focusMode ? '退出专注模式' : '进入专注模式',
         onSelect: () => toggleFocusMode(),
       },
+      {
+        type: 'action',
+        id: 'export-pdf',
+        label: '导出为 PDF / 打印…',
+        shortcut: 'Ctrl+Shift+P',
+        disabled: !docPath || activeDocument?.format === 'pdf',
+        onSelect: () => handleOpenExportPdf(),
+      },
     );
 
     if (docPath) {
@@ -2483,6 +2634,7 @@
     targetHeadingId?: string | null,
     recordHistory = true,
     preservePendingJump = false,
+    edge: 'start' | 'end' = 'start',
   ) {
     if (loading || !activeDocument?.path) return;
     if (recordHistory) {
@@ -2506,7 +2658,16 @@
         : null;
       workspace = res.workspace;
       activeDocument = res.document;
-      initialPosition = res.position;
+      initialPosition =
+        !targetHeadingId && edge === 'end'
+          ? {
+              scrollTop: 0,
+              scrollRatio: 1,
+              activeHeadingId: null,
+              sectionIndex: res.document.section?.index ?? sectionIndex,
+              updatedAt: Math.floor(Date.now() / 1000),
+            }
+          : res.position;
       recentFiles = res.recentFiles;
     } catch (err) {
       if (seq !== requestSeq) return;
@@ -2545,6 +2706,7 @@
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
+    activeDocumentIsPdf={activeDocument?.format === 'pdf'}
     hasWorkspaces={workspaces.length > 0}
     annotationCount={documentAnnotations.length}
     {rightTab}
@@ -2580,6 +2742,7 @@
     onOpenFind={handleOpenFindBar}
     onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
     onToggleAnnotations={handleToggleAnnotationsTab}
+    onOpenExportPdf={handleOpenExportPdf}
     onOpenShortcuts={() => (shortcutsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
@@ -2811,6 +2974,10 @@
               annotations={documentAnnotations}
               {activeAnnotationId}
               {theme}
+              readingLayout={preferences.readingLayout ?? 'scroll'}
+              contentWidth={preferences.contentWidth}
+              {typographyKey}
+              printing={printingPdf}
               {focusMode}
               busy={busyLabel !== null}
               onPendingJumpHandled={(token) => {
@@ -2825,7 +2992,8 @@
               onOpenFolder={handleOpenFolder}
               onOpenRelativeFile={handleOpenRelativeFile}
               onOpenExternalUrl={handleOpenExternalUrl}
-              onSelectSection={(idx, headingId) => void handleSelectSection(idx, headingId)}
+              onSelectSection={(idx, headingId, edge) =>
+                void handleSelectSection(idx, headingId, true, false, edge ?? 'start')}
               onCreateAnnotation={handleCreateAnnotation}
               onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
               onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
@@ -2931,6 +3099,20 @@
   />
 
   <ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />
+
+  <ExportPdfDialog
+    open={exportPdfOpen}
+    docTitle={activeDocument?.title ?? activeDocument?.fileName ?? 'document'}
+    sectionInfo={activeDocument?.section ?? null}
+    busy={printingPdf || dialogPending}
+    onExportPdf={(settings) => void handleExportPdf(settings)}
+    onSystemPrint={(settings) => void handleSystemPrint(settings)}
+    onClose={() => {
+      if (!printingPdf && !dialogPending) {
+        exportPdfOpen = false;
+      }
+    }}
+  />
 
   <RenameDialog
     open={renameTarget !== null}

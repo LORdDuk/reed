@@ -1,5 +1,13 @@
 <script lang="ts">
-  import type { CloseBehavior, RawHtmlPolicy, ReaderPreferences, ThemeMode } from '../types';
+  import { DEFAULT_READER_PREFERENCES, sanitizeCustomFontName } from '../typography';
+  import type {
+    CloseBehavior,
+    FontFamilyPreset,
+    RawHtmlPolicy,
+    ReaderPreferences,
+    ReadingLayout,
+    ThemeMode,
+  } from '../types';
 
   interface Props {
     theme: ThemeMode;
@@ -57,6 +65,31 @@
     { label: '超宽', value: 1060 },
   ];
 
+  const layoutOptions: { value: ReadingLayout; label: string }[] = [
+    { value: 'scroll', label: '滚动' },
+    { value: 'paged', label: '翻页' },
+    { value: 'dual', label: '双栏' },
+  ];
+
+  const fontPresets: { value: FontFamilyPreset; label: string }[] = [
+    { value: 'system', label: '无衬线' },
+    { value: 'serif', label: '衬线' },
+    { value: 'kai', label: '楷体' },
+    { value: 'mono', label: '等宽' },
+  ];
+
+  let customFontDraft = $state('');
+  let customFontFocused = $state(false);
+  let customFontInputEl = $state<HTMLInputElement | null>(null);
+  let skipNextCustomFontBlur = false;
+
+  $effect(() => {
+    const incoming = preferences.customFontFamily ?? '';
+    if (!customFontFocused) {
+      customFontDraft = incoming;
+    }
+  });
+
   function stepFontSize(delta: number) {
     const next = Math.min(24, Math.max(13, preferences.fontSize + delta));
     if (next !== preferences.fontSize) {
@@ -72,18 +105,66 @@
     }
   }
 
+  function stepParagraphSpacing(delta: number) {
+    const raw = Math.round(((preferences.paragraphSpacing ?? 1.05) + delta) * 100) / 100;
+    const next = Math.min(2.0, Math.max(0.5, raw));
+    if (next !== preferences.paragraphSpacing) {
+      onChangePreferences({ ...preferences, paragraphSpacing: next });
+    }
+  }
+
   function selectWidth(contentWidth: number) {
     if (contentWidth !== preferences.contentWidth) {
       onChangePreferences({ ...preferences, contentWidth });
     }
   }
 
+  function selectLayout(readingLayout: ReadingLayout) {
+    if (readingLayout !== preferences.readingLayout) {
+      onChangePreferences({ ...preferences, readingLayout });
+    }
+  }
+
+  function selectFontPreset(fontFamily: FontFamilyPreset) {
+    if (fontFamily !== preferences.fontFamily) {
+      onChangePreferences({ ...preferences, fontFamily });
+    }
+  }
+
+  function commitCustomFont() {
+    const cleaned = sanitizeCustomFontName(customFontDraft);
+    customFontDraft = cleaned;
+    if (cleaned !== (preferences.customFontFamily ?? '')) {
+      onChangePreferences({ ...preferences, customFontFamily: cleaned });
+    }
+  }
+
+  function clearCustomFont() {
+    customFontDraft = '';
+    if (preferences.customFontFamily) {
+      onChangePreferences({ ...preferences, customFontFamily: '' });
+    }
+  }
+
+  function handleCustomFontKeyDown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      skipNextCustomFontBlur = true;
+      commitCustomFont();
+      customFontInputEl?.blur();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      skipNextCustomFontBlur = true;
+      customFontDraft = preferences.customFontFamily ?? '';
+      customFontInputEl?.blur();
+    }
+  }
+
   function resetPreferences() {
-    onChangePreferences({
-      fontSize: 16,
-      lineHeight: 1.85,
-      contentWidth: 760,
-    });
+    customFontDraft = '';
+    onChangePreferences({ ...DEFAULT_READER_PREFERENCES });
   }
 </script>
 
@@ -112,6 +193,80 @@
   </div>
 
   <div class="pop-divider" aria-hidden="true"></div>
+
+  <div class="pop-row pop-row-col">
+    <span class="pop-label">阅读模式</span>
+    <div class="pop-segments-3">
+      {#each layoutOptions as opt}
+        <button
+          type="button"
+          class:selected={preferences.readingLayout === opt.value}
+          {disabled}
+          onclick={() => selectLayout(opt.value)}
+        >
+          {opt.label}
+        </button>
+      {/each}
+    </div>
+    {#if preferences.readingLayout === 'dual'}
+      <span class="pop-sub-hint">宽屏自动双栏翻页，窄屏自动回退单栏翻页</span>
+    {/if}
+  </div>
+
+  <div class="pop-row pop-row-col">
+    <span class="pop-label">正文字体</span>
+    <div class="pop-segments">
+      {#each fontPresets as preset}
+        <button
+          type="button"
+          class:selected={preferences.fontFamily === preset.value}
+          {disabled}
+          onclick={() => selectFontPreset(preset.value)}
+        >
+          {preset.label}
+        </button>
+      {/each}
+    </div>
+  </div>
+
+  <div class="pop-row pop-row-col">
+    <span class="pop-label">自定义字体（可选）</span>
+    <div class="custom-font-wrap">
+      <input
+        type="text"
+        class="custom-font-input"
+        bind:this={customFontInputEl}
+        bind:value={customFontDraft}
+        {disabled}
+        maxlength="64"
+        placeholder="如 霞鹜文楷 / Georgia"
+        aria-label="自定义字体名称"
+        data-escape-local="true"
+        onfocus={() => (customFontFocused = true)}
+        onblur={() => {
+          customFontFocused = false;
+          if (skipNextCustomFontBlur) {
+            skipNextCustomFontBlur = false;
+            return;
+          }
+          commitCustomFont();
+        }}
+        onkeydown={handleCustomFontKeyDown}
+      />
+      {#if customFontDraft}
+        <button
+          type="button"
+          class="clear-font-btn"
+          {disabled}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={clearCustomFont}
+          aria-label="清空自定义字体"
+        >
+          ×
+        </button>
+      {/if}
+    </div>
+  </div>
 
   <div class="pop-row">
     <span class="pop-label">字号</span>
@@ -153,6 +308,29 @@
         onclick={() => stepLineHeight(0.1)}
         disabled={disabled || preferences.lineHeight >= 2.2}
         aria-label="增大行距"
+      >
+        +
+      </button>
+    </div>
+  </div>
+
+  <div class="pop-row">
+    <span class="pop-label">段距</span>
+    <div class="pop-stepper">
+      <button
+        type="button"
+        onclick={() => stepParagraphSpacing(-0.15)}
+        disabled={disabled || (preferences.paragraphSpacing ?? 1.05) <= 0.5}
+        aria-label="减小段距"
+      >
+        -
+      </button>
+      <span class="pop-value">{(preferences.paragraphSpacing ?? 1.05).toFixed(2)}em</span>
+      <button
+        type="button"
+        onclick={() => stepParagraphSpacing(0.15)}
+        disabled={disabled || (preferences.paragraphSpacing ?? 1.05) >= 2.0}
+        aria-label="增大段距"
       >
         +
       </button>
@@ -293,7 +471,9 @@
     position: absolute;
     top: calc(100% + 8px);
     right: 0;
-    width: 262px;
+    width: 282px;
+    max-height: min(76vh, 560px);
+    overflow-y: auto;
     padding: 12px;
     border-radius: 10px;
     background: var(--bg-paper);
@@ -438,7 +618,14 @@
     gap: 4px;
   }
 
-  .pop-segments button {
+  .pop-segments-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+  }
+
+  .pop-segments button,
+  .pop-segments-3 button {
     height: 26px;
     padding: 0 4px;
     border-radius: var(--radius-sm);
@@ -452,16 +639,68 @@
     color: var(--text-secondary);
   }
 
-  .pop-segments button:not(:disabled):hover {
+  .pop-segments button:not(:disabled):hover,
+  .pop-segments-3 button:not(:disabled):hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
 
-  .pop-segments button.selected {
+  .pop-segments button.selected,
+  .pop-segments-3 button.selected {
     background: var(--bg-active);
     color: var(--text-accent);
     border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
     font-weight: 500;
+  }
+
+  .pop-sub-hint {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.3;
+  }
+
+  .custom-font-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .custom-font-input {
+    width: 100%;
+    height: 28px;
+    padding: 0 26px 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .custom-font-input:focus {
+    border-color: color-mix(in srgb, var(--text-accent) 55%, var(--border-strong));
+  }
+
+  .clear-font-btn {
+    position: absolute;
+    right: 4px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .clear-font-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .pop-close-segments {

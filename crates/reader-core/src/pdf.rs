@@ -6,7 +6,10 @@ use crate::dialect::{DialectInfo, RawHtmlPolicy};
 use crate::error::CoreError;
 use crate::format::{is_pdf_file, DocumentFormat};
 use crate::markdown::{DocumentStats, RenderedDocument};
-use crate::workspace::{compute_relative_hex, hex_decode_utf8, normalize_display_path, WorkspaceScope};
+use crate::workspace::{
+    canonicalize_local_path, compute_relative_hex, hex_decode_utf8, is_unc_path,
+    normalize_display_path, WorkspaceScope,
+};
 
 pub const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
 pub const MAX_PDF_RANGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -337,6 +340,228 @@ fn ensure_pdf_magic(file: &mut fs::File) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let cleaned = stem.trim_end_matches([' ', '.']);
+    let upper = cleaned.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+        let mut chars = rest.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            return ch.is_ascii_digit() || matches!(ch, '¹' | '²' | '³');
+        }
+    }
+    false
+}
+
+fn validate_pdf_export_file_name(file_name: &str) -> Result<(), CoreError> {
+    if file_name.is_empty()
+        || file_name.trim().is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.starts_with(' ')
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "Invalid PDF export file name: {file_name}"
+        )));
+    }
+    let stem = file_name
+        .split_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name)
+        .trim_end_matches([' ', '.']);
+    if stem.is_empty() || is_windows_reserved_name(stem) {
+        return Err(CoreError::InvalidPath(format!(
+            "Reserved PDF export file name: {file_name}"
+        )));
+    }
+    if !is_pdf_file(Path::new(file_name)) {
+        return Err(CoreError::InvalidPath(format!(
+            "Export file must use a .pdf extension: {file_name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an absolute destination path for native PDF export without creating directories.
+/// Rejects relative paths, UNC paths, symlink ancestors/leaves, directories, reserved Windows
+/// names, non-UTF-8 filenames, and non-`.pdf` extensions.
+pub fn validate_pdf_export_path(dest: &Path) -> Result<PathBuf, CoreError> {
+    if is_unc_path(dest) {
+        return Err(CoreError::OutOfScope(normalize_display_path(dest)));
+    }
+    if !dest.is_absolute() {
+        return Err(CoreError::InvalidPath(
+            "PDF export path must be absolute".to_string(),
+        ));
+    }
+
+    let file_name_os = dest
+        .file_name()
+        .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(dest)))?;
+    let file_name = file_name_os
+        .to_str()
+        .ok_or_else(|| CoreError::InvalidPath("PDF export file name is not valid UTF-8".to_string()))?;
+    validate_pdf_export_file_name(file_name)?;
+
+    let raw_parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(dest)))?;
+    if is_unc_path(raw_parent) {
+        return Err(CoreError::OutOfScope(normalize_display_path(raw_parent)));
+    }
+
+    // Reject any existing symlink along ancestor prefixes before touching the destination or canonicalizing.
+    let mut prefix = PathBuf::new();
+    for comp in raw_parent.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+    }
+
+    let canon_parent = canonicalize_local_path(raw_parent)?;
+    if !canon_parent.is_dir() {
+        return Err(CoreError::InvalidPath(normalize_display_path(&canon_parent)));
+    }
+
+    let safe_dest = canon_parent.join(file_name);
+    match fs::symlink_metadata(&safe_dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(CoreError::InvalidPath(
+                    "Refusing to overwrite a symbolic link or directory".to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::Io(err)),
+    }
+
+    Ok(safe_dest)
+}
+
+/// Atomic staging handle for native PDF exports.
+/// WebView2 writes directly to `temp_path()` while the OS handle is closed; `commit()` verifies
+/// non-symlink file type, size, and `%PDF-` signature before atomically replacing `final_path()`.
+pub struct PdfExportStage {
+    temp_path: tempfile::TempPath,
+    final_path: PathBuf,
+}
+
+impl PdfExportStage {
+    pub fn prepare(dest: &Path) -> Result<Self, CoreError> {
+        let safe_dest = validate_pdf_export_path(dest)?;
+        let parent = safe_dest
+            .parent()
+            .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(&safe_dest)))?;
+        let temp_file = tempfile::Builder::new()
+            .prefix(".reed-pdf-")
+            .suffix(".tmp.pdf")
+            .tempfile_in(parent)?;
+        Ok(Self {
+            temp_path: temp_file.into_temp_path(),
+            final_path: safe_dest,
+        })
+    }
+
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    pub fn final_path(&self) -> &Path {
+        &self.final_path
+    }
+
+    pub fn commit(self) -> Result<PathBuf, CoreError> {
+        let sym_meta = fs::symlink_metadata(&self.temp_path)?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err(CoreError::InvalidPath(
+                "Refusing to commit a non-regular or symlinked temporary PDF file".to_string(),
+            ));
+        }
+        let size_bytes = sym_meta.len();
+        if size_bytes == 0 {
+            return Err(CoreError::Render("Generated PDF file is empty".to_string()));
+        }
+        if size_bytes > MAX_PDF_BYTES {
+            return Err(CoreError::FileTooLarge {
+                path: normalize_display_path(&self.final_path),
+                size_bytes,
+                limit_bytes: MAX_PDF_BYTES,
+            });
+        }
+
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc_o_nofollow());
+        }
+        let mut file = open_opts.open(&self.temp_path)?;
+        ensure_pdf_magic(&mut file)?;
+        let _ = file.sync_all();
+        drop(file);
+
+        // Final parent & leaf checks right before atomic replace to narrow TOCTOU window.
+        if let Some(parent) = self.final_path.parent() {
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                return Err(CoreError::OutOfScope(normalize_display_path(parent)));
+            }
+        }
+        match fs::symlink_metadata(&self.final_path) {
+            Ok(dest_meta) => {
+                if dest_meta.file_type().is_symlink() || dest_meta.is_dir() {
+                    return Err(CoreError::InvalidPath(
+                        "Refusing to overwrite a symbolic link or directory".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+
+        self.temp_path
+            .persist(&self.final_path)
+            .map_err(|err| CoreError::Io(err.error))?;
+        Ok(self.final_path)
+    }
+}
+
+#[cfg(unix)]
+const fn libc_o_nofollow() -> i32 {
+    // O_NOFOLLOW value on Linux/Android/macOS (avoid extra `libc` dependency).
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+    {
+        0x20000
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -520,5 +745,108 @@ mod tests {
             ),
             Err(CoreError::FileTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn validate_pdf_export_path_enforces_extension_reserved_names_and_existing_parent() {
+        let temp = TempDir::new().unwrap();
+        let valid = temp.path().join("book.pdf");
+        assert!(validate_pdf_export_path(&valid).is_ok());
+
+        let upper_ext = temp.path().join("BOOK.PDF");
+        assert!(validate_pdf_export_path(&upper_ext).is_ok());
+
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("notes.md")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("CON.pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("NUL.a.pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("CON .pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("COM0.pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("LPT0.pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("CONIN$.pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("report.pdf:stream")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(&temp.path().join("bad..pdf ")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(Path::new("relative.pdf")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_pdf_export_path(Path::new(r"\\server\share\out.pdf")),
+            Err(CoreError::OutOfScope(_))
+        ));
+
+        let dir_target = temp.path().join("folder.pdf");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(matches!(
+            validate_pdf_export_path(&dir_target),
+            Err(CoreError::InvalidPath(_))
+        ));
+
+        let missing_parent = temp.path().join("does-not-exist").join("out.pdf");
+        assert!(validate_pdf_export_path(&missing_parent).is_err());
+    }
+
+    #[test]
+    fn pdf_export_stage_commits_valid_pdf_and_cleans_up_invalid_or_dropped_temp() {
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("export.pdf");
+
+        // Dropping uncommitted stage removes temp file and never creates final file.
+        let temp_dropped_path = {
+            let stage = PdfExportStage::prepare(&dest).unwrap();
+            let p = stage.temp_path().to_path_buf();
+            assert!(p.exists());
+            p
+        };
+        assert!(!temp_dropped_path.exists());
+        assert!(!dest.exists());
+
+        // Valid commit writes PDF atomically.
+        let stage = PdfExportStage::prepare(&dest).unwrap();
+        fs::write(stage.temp_path(), b"%PDF-1.7\n%hello\n%%EOF\n").unwrap();
+        let committed = stage.commit().unwrap();
+        assert_eq!(committed, validate_pdf_export_path(&dest).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-1.7\n%hello\n%%EOF\n");
+
+        // Invalid magic fails commit, leaves existing destination untouched, and removes temp file.
+        let bad_stage = PdfExportStage::prepare(&dest).unwrap();
+        let bad_tmp = bad_stage.temp_path().to_path_buf();
+        fs::write(&bad_tmp, b"NOT A PDF").unwrap();
+        assert!(matches!(bad_stage.commit(), Err(CoreError::Render(_))));
+        assert!(!bad_tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-1.7\n%hello\n%%EOF\n");
+
+        // Empty temp file fails commit and leaves destination intact.
+        let empty_stage = PdfExportStage::prepare(&dest).unwrap();
+        let empty_tmp = empty_stage.temp_path().to_path_buf();
+        assert!(matches!(empty_stage.commit(), Err(CoreError::Render(_))));
+        assert!(!empty_tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-1.7\n%hello\n%%EOF\n");
     }
 }

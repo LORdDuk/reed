@@ -3,6 +3,9 @@
   --reader-font-size: 16px;
   --reader-line-height: 1.85;
   --reader-max-width: 760px;
+  --reader-paragraph-spacing: 1.05em;
+  --reader-font-family:
+    'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-canvas: 12px;
@@ -209,6 +212,7 @@ a:focus-visible {
 /* Editorial Markdown Prose Typography */
 .md-prose {
   color: var(--text-primary);
+  font-family: var(--reader-font-family);
   font-size: var(--reader-font-size, 16px);
   line-height: var(--reader-line-height, 1.85);
   font-weight: 400;
@@ -266,7 +270,7 @@ a:focus-visible {
 }
 
 .md-prose p {
-  margin: 1.05em 0;
+  margin: var(--reader-paragraph-spacing, 1.05em) 0;
 }
 
 .md-prose strong {
@@ -407,7 +411,7 @@ a:focus-visible {
 
 .md-prose.is-txt p.txt-para {
   text-indent: 2em;
-  margin: 0.85em 0;
+  margin: calc(var(--reader-paragraph-spacing, 1.05em) * 0.8) 0;
   text-align: justify;
 }
 
@@ -439,7 +443,7 @@ a:focus-visible {
 }
 
 .md-prose.is-epub p {
-  margin: 0.9em 0;
+  margin: calc(var(--reader-paragraph-spacing, 1.05em) * 0.86) 0;
 }
 
 .md-prose.is-epub figure {
@@ -922,4 +926,299 @@ a:focus-visible {
 .textLayer ::highlight(reed-find-active) {
   background-color: var(--find-active-bg);
   color: transparent;
+}
+
+/* Paper-ready print & native WebView2 PDF export styles */
+@page {
+  margin: 14mm 15mm;
+}
+
+@media print {
+  :root,
+  :root[data-theme='light'],
+  :root[data-theme='sepia'],
+  :root[data-theme='dark'],
+  :root[data-theme='system'] {
+    --bg-app: #ffffff !important;
+    --bg-sidebar: #f6f6f3 !important;
+    --bg-paper: #ffffff !important;
+    --bg-panel: #ffffff !important;
+    --bg-elevated: #ecebe5 !important;
+    --bg-hover: rgba(41, 41, 35, 0.055) !important;
+    --bg-active: rgba(47, 94, 158, 0.09) !important;
+    --text-primary: #1c1c18 !important;
+    --text-secondary: #4e4d46 !important;
+    --text-muted: #6f6d65 !important;
+    --text-accent: #25508a !important;
+    --border-subtle: #dedad0 !important;
+    --border-strong: #c2bdb1 !important;
+    --error-text: #9f2d20 !important;
+    --error-border: #d89a93 !important;
+    --error-bg: #fbf1ef !important;
+    --code-bg: #f4f2ec !important;
+    --code-border: #e0dcd2 !important;
+    --quote-border: #b8b1a2 !important;
+    --quote-bg: #f7f6f2 !important;
+    --table-stripe: #f8f7f3 !important;
+    color-scheme: light !important;
+  }
+
+  :root[data-print-theme='sepia'],
+  :root[data-theme][data-print-theme='sepia'] {
+    --bg-app: #f7f1e3 !important;
+    --bg-sidebar: #efe7d4 !important;
+    --bg-paper: #f7f1e3 !important;
+    --bg-panel: #f7f1e3 !important;
+    --bg-elevated: #e8dec6 !important;
+    --text-primary: #31261b !important;
+    --text-secondary: #5e4e3e !important;
+    --text-muted: #7a6855 !important;
+    --text-accent: #8c491b !important;
+    --border-subtle: #d8c9ac !important;
+    --border-strong: #bfac89 !important;
+    --code-bg: #efe7d4 !important;
+    --code-border: #dfd1b4 !important;
+    --quote-border: #bca37a !important;
+    --quote-bg: #f1e9d7 !important;
+    --table-stripe: #f2ebd9 !important;
+    color-scheme: light !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  :root[data-print-backgrounds='false'],
+  :root[data-theme][data-print-backgrounds='false'] {
+    --bg-app: #ffffff !important;
+    --bg-paper: #ffffff !important;
+    --bg-panel: #ffffff !important;
+    --code-bg: #ffffff !important;
+    --quote-bg: #ffffff !important;
+    --table-stripe: #ffffff !important;
+    --error-bg: #ffffff !important;
+    -webkit-print-color-adjust: economy !important;
+    print-color-adjust: economy !important;
+  }
+
+  html,
+  body,
+  #app {
+    height: auto !important;
+    width: auto !important;
+    overflow: visible !important;
+    background: var(--bg-paper) !important;
+    color: var(--text-primary) !important;
+  }
+
+  /* Hide UI chrome, sidebars, drawers, overlays, popovers, and non-content controls */
+  header.titlebar,
+  aside.sidebar,
+  aside.toc-sidebar,
+  .drawer-backdrop,
+  .find-bar,
+  .scope-prompt,
+  .error-banner,
+  .drop-overlay,
+  .toast-notice,
+  .modal-backdrop,
+  .switcher-backdrop,
+  .rename-backdrop,
+  .ws-backdrop,
+  .pdf-controls,
+  .loading-pane,
+  .context-menu,
+  .link-notice,
+  .ann-float-pill,
+  .ann-popover,
+  .section-pager,
+  .page-flip-bar,
+  .reed-copy-btn,
+  .reed-mermaid-toolbar,
+  .lightbox-backdrop,
+  .empty-state {
+    display: none !important;
+  }
+
+  /* Unwrap flex/height/overflow/column/transform constraints so all pages flow cleanly */
+  .app-shell,
+  .workspace-body,
+  .reading-canvas,
+  .canvas-body,
+  .reader-pane,
+  .reader-scroll,
+  .reader-container,
+  .paged-stage,
+  .paged-track {
+    display: block !important;
+    position: static !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: transparent !important;
+    opacity: 1 !important;
+    transform: none !important;
+    columns: auto !important;
+    column-count: 1 !important;
+    column-width: auto !important;
+    column-gap: 0 !important;
+    column-rule: none !important;
+  }
+
+  .doc-meta {
+    margin-bottom: 18pt !important;
+    padding-bottom: 8pt !important;
+    border-bottom: 1pt solid var(--border-subtle) !important;
+    opacity: 1 !important;
+  }
+
+  .md-prose {
+    font-size: 11pt !important;
+    line-height: 1.72 !important;
+    color: var(--text-primary) !important;
+  }
+
+  .md-prose h1,
+  .md-prose h2,
+  .md-prose h3,
+  .md-prose h4,
+  .md-prose h5,
+  .md-prose h6 {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  .md-prose p,
+  .md-prose li {
+    orphans: 3;
+    widows: 3;
+  }
+
+  .md-prose tr,
+  .md-prose blockquote,
+  .md-prose figure,
+  .md-prose img,
+  .md-prose .reed-mermaid-block,
+  .md-prose .reed-math-block {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .md-prose .reed-code-block,
+  .md-prose .reed-mermaid-block,
+  .md-prose .reed-math-block {
+    overflow: visible !important;
+  }
+
+  .md-prose pre {
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  .md-prose .reed-code-block.has-scroll-right::after {
+    display: none !important;
+  }
+
+  .md-prose table {
+    display: table !important;
+    width: 100% !important;
+    overflow: visible !important;
+  }
+
+  .md-prose img,
+  .md-prose svg {
+    max-width: 100% !important;
+    max-height: none !important;
+    height: auto !important;
+  }
+
+  .md-prose .reed-mermaid-canvas {
+    overflow: visible !important;
+    padding: 10pt !important;
+  }
+
+  /* Force readable light-mode syntax highlighting even when app theme is dark */
+  :root[data-theme='dark'] .md-prose .hljs-keyword,
+  :root[data-theme='dark'] .md-prose .hljs-selector-tag,
+  :root[data-theme='dark'] .md-prose .hljs-subst,
+  :root[data-theme='system'] .md-prose .hljs-keyword,
+  :root[data-theme='system'] .md-prose .hljs-selector-tag,
+  :root[data-theme='system'] .md-prose .hljs-subst {
+    color: #7b3e82 !important;
+  }
+
+  :root[data-theme='dark'] .md-prose .hljs-string,
+  :root[data-theme='dark'] .md-prose .hljs-doctag,
+  :root[data-theme='dark'] .md-prose .hljs-regexp,
+  :root[data-theme='system'] .md-prose .hljs-string,
+  :root[data-theme='system'] .md-prose .hljs-doctag,
+  :root[data-theme='system'] .md-prose .hljs-regexp {
+    color: #2f6f4e !important;
+  }
+
+  :root[data-theme='dark'] .md-prose .hljs-number,
+  :root[data-theme='dark'] .md-prose .hljs-literal,
+  :root[data-theme='dark'] .md-prose .hljs-variable,
+  :root[data-theme='dark'] .md-prose .hljs-template-variable,
+  :root[data-theme='dark'] .md-prose .hljs-tag .hljs-attr,
+  :root[data-theme='system'] .md-prose .hljs-number,
+  :root[data-theme='system'] .md-prose .hljs-literal,
+  :root[data-theme='system'] .md-prose .hljs-variable,
+  :root[data-theme='system'] .md-prose .hljs-template-variable,
+  :root[data-theme='system'] .md-prose .hljs-tag .hljs-attr {
+    color: #a65322 !important;
+  }
+
+  :root[data-theme='dark'] .md-prose .hljs-title,
+  :root[data-theme='dark'] .md-prose .hljs-section,
+  :root[data-theme='dark'] .md-prose .hljs-selector-id,
+  :root[data-theme='dark'] .md-prose .hljs-type,
+  :root[data-theme='dark'] .md-prose .hljs-class .hljs-title,
+  :root[data-theme='system'] .md-prose .hljs-title,
+  :root[data-theme='system'] .md-prose .hljs-section,
+  :root[data-theme='system'] .md-prose .hljs-selector-id,
+  :root[data-theme='system'] .md-prose .hljs-type,
+  :root[data-theme='system'] .md-prose .hljs-class .hljs-title {
+    color: #275896 !important;
+  }
+
+  :root[data-theme='dark'] .md-prose .hljs-built_in,
+  :root[data-theme='dark'] .md-prose .hljs-attribute,
+  :root[data-theme='dark'] .md-prose .hljs-meta,
+  :root[data-theme='system'] .md-prose .hljs-built_in,
+  :root[data-theme='system'] .md-prose .hljs-attribute,
+  :root[data-theme='system'] .md-prose .hljs-meta {
+    color: #8b6518 !important;
+  }
+
+  :root[data-theme='dark'] .md-prose .hljs-addition,
+  :root[data-theme='system'] .md-prose .hljs-addition {
+    color: #2f6f4e !important;
+    background: rgba(47, 111, 78, 0.08) !important;
+  }
+
+  :root[data-theme='dark'] .md-prose .hljs-deletion,
+  :root[data-theme='system'] .md-prose .hljs-deletion {
+    color: #9f2d20 !important;
+    background: rgba(159, 45, 32, 0.08) !important;
+  }
+
+  ::highlight(reed-find-all),
+  ::highlight(reed-find-active),
+  ::highlight(reed-ann-yellow),
+  ::highlight(reed-ann-green),
+  ::highlight(reed-ann-blue),
+  ::highlight(reed-ann-pink),
+  ::highlight(reed-ann-active) {
+    background-color: transparent !important;
+    color: inherit !important;
+  }
 }

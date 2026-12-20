@@ -6,6 +6,7 @@
   interface Props {
     title: string;
     hasDocument: boolean;
+    activeDocumentIsPdf?: boolean;
     hasWorkspaces?: boolean;
     annotationCount?: number;
     rightTab?: 'toc' | 'annotations';
@@ -41,6 +42,7 @@
     onOpenFind: () => void;
     onOpenWorkspaceSearch?: () => void;
     onToggleAnnotations?: () => void;
+    onOpenExportPdf?: () => void;
     onOpenShortcuts: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
@@ -56,6 +58,7 @@
   let {
     title,
     hasDocument,
+    activeDocumentIsPdf = false,
     hasWorkspaces = false,
     annotationCount = 0,
     rightTab = 'toc',
@@ -91,6 +94,7 @@
     onOpenFind,
     onOpenWorkspaceSearch,
     onToggleAnnotations,
+    onOpenExportPdf,
     onOpenShortcuts,
     onChangeTheme,
     onChangePreferences,
@@ -141,6 +145,9 @@
         return;
       }
       if (event.key === 'Escape') {
+        if (event.target instanceof Element && event.target.closest('[data-escape-local]')) {
+          return;
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
         appearanceOpen = false;
@@ -375,6 +382,21 @@
         {#if annotationCount > 0}
           <span class="update-dot" aria-hidden="true"></span>
         {/if}
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={disabled || !hasDocument || activeDocumentIsPdf}
+        onclick={() => onOpenExportPdf?.()}
+        title={activeDocumentIsPdf ? 'PDF 文档暂不支持再次导出' : '导出为 PDF / 打印 (Ctrl+Shift+P)'}
+        aria-label="导出为 PDF 或打印"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4 6V2.5h8V6" />
+          <rect x="2.5" y="6" width="11" height="5.5" rx="1.4" />
+          <path d="M4.5 9.5h7v4h-7z" />
+        </svg>
       </button>
 
       <button

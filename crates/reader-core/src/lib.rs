@@ -21,7 +21,10 @@ pub use epub::{
     BOOK_ASSET_PROTOCOL_SCHEME, MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
 };
 pub use error::CoreError;
-pub use extensions::{AnnotationAnchor, AnnotationStore, SearchEngine, SearchHit};
+pub use extensions::{
+    AnnotationAnchor, AnnotationStore, PageOrientation, PaperSize, PdfExportOptions, PdfExporter,
+    SearchEngine, SearchHit,
+};
 pub use format::{
     is_epub_file, is_markdown_file, is_pdf_file, is_supported_document_file, is_txt_file,
     DocumentFormat, EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, PDF_EXTENSIONS, TXT_EXTENSIONS,
@@ -32,8 +35,8 @@ pub use markdown::{
 };
 pub use pdf::{
     parse_http_range_header, parse_pdf_metadata, pdf_doc_url, read_scoped_pdf_slice,
-    PdfRangeRequest, ScopedPdfSlice, MAX_PDF_BYTES, MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES,
-    PDF_PROTOCOL_SCHEME,
+    validate_pdf_export_path, PdfExportStage, PdfRangeRequest, ScopedPdfSlice, MAX_PDF_BYTES,
+    MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES, PDF_PROTOCOL_SCHEME,
 };
 pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,
@@ -41,8 +44,9 @@ pub use plaintext::{
 };
 pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, WorkspaceSearchResponse};
 pub use state::{
-    CloseBehavior, PersistedState, ReaderPreferences, ReadingPosition, RecentEntry, StateStore,
-    ThemeMode, WorkspaceTarget, MAX_OPENED_WORKSPACES,
+    sanitize_custom_font_family, CloseBehavior, FontFamilyPreset, PersistedState,
+    ReaderPreferences, ReadingLayout, ReadingPosition, RecentEntry, StateStore, ThemeMode,
+    WorkspaceTarget, MAX_OPENED_WORKSPACES,
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, canonicalize_local_path, contains_file,

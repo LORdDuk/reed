@@ -1,4 +1,5 @@
 mod commands;
+mod pdf_export;
 mod protocol;
 mod state;
 mod tray;
@@ -184,6 +185,8 @@ pub fn run() {
             commands::delete_annotation,
             commands::export_annotations_markdown,
             commands::save_annotations_markdown,
+            commands::pick_pdf_export_target,
+            commands::export_authorized_pdf,
             commands::close_workspace_root,
             commands::remove_recent_file,
             commands::reveal_in_explorer,

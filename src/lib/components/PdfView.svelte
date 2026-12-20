@@ -138,7 +138,10 @@
   let customScale = $state(1.0);
   let userRotation = $state<0 | 90 | 180 | 270>(0);
   let invertPages = $state(false);
+  let dualPage = $state(false);
   let pageMetas = $state<PageLayoutMeta[]>([]);
+
+  const effectiveDual = $derived(dualPage && viewportWidth >= 900 && totalPages >= 2);
 
   let pdfDoc: PDFDocumentProxy | null = null;
   let loadingTask: PDFDocumentLoadingTask | null = null;
@@ -195,7 +198,10 @@
     const myStep = ++pdfStepEpoch;
     pendingScrollToActiveMatch = shouldScroll;
 
-    if (currentPage !== match.pageNum) {
+    const isAlreadyInView =
+      currentPage === match.pageNum ||
+      (effectiveDual && match.pageNum === currentPage + 1);
+    if (!isAlreadyInView) {
       await jumpToPageAsync(match.pageNum);
       if (mySearch !== pdfSearchEpoch || myStep !== pdfStepEpoch) return;
       await tick();
@@ -365,7 +371,9 @@
     const effectiveRot = (meta.rotation + userRotation) % 360;
     const baseW = effectiveRot === 90 || effectiveRot === 270 ? meta.heightPt : meta.widthPt;
     const baseH = effectiveRot === 90 || effectiveRot === 270 ? meta.widthPt : meta.heightPt;
-    const availableW = Math.max(320, viewportWidth - 64);
+    const availableW = effectiveDual
+      ? Math.max(240, (viewportWidth - 88) / 2)
+      : Math.max(320, viewportWidth - 64);
     const scale =
       zoomMode === 'fit-width'
         ? Math.min(FIT_MAX_PDF_SCALE, Math.max(MIN_PDF_SCALE, availableW / Math.max(1, baseW)))
@@ -424,7 +432,7 @@
       measured: true,
     };
 
-    if (dimsChanged && aboveViewport && viewportEl) {
+    if (!effectiveDual && dimsChanged && aboveViewport && viewportEl) {
       const newHeight = pageDisplaySize(pageNum).height;
       const deltaPx = newHeight - oldHeight;
       if (deltaPx !== 0) {
@@ -643,12 +651,13 @@
   }
 
   function evictDistantPages(keepSet: Set<number>) {
-    if (renderedKeys.size <= MAX_RENDERED_PAGES) return;
+    const cap = effectiveDual ? 14 : MAX_RENDERED_PAGES;
+    if (renderedKeys.size <= cap) return;
     const candidates = Array.from(renderedKeys.keys())
       .filter((p) => !keepSet.has(p))
       .sort((a, b) => Math.abs(b - currentPage) - Math.abs(a - currentPage));
     for (const p of candidates) {
-      if (renderedKeys.size <= MAX_RENDERED_PAGES) break;
+      if (renderedKeys.size <= cap) break;
       evictPage(p);
     }
   }
@@ -929,6 +938,13 @@
           hi = mid - 1;
         }
       }
+      if (effectiveDual && candidate > 1) {
+        const curEl = slotEls.get(candidate);
+        const prevEl = slotEls.get(candidate - 1);
+        if (curEl && prevEl && Math.abs(curEl.getBoundingClientRect().top - prevEl.getBoundingClientRect().top) <= 2) {
+          candidate -= 1;
+        }
+      }
       const el = slotEls.get(candidate);
       if (el) {
         const rect = el.getBoundingClientRect();
@@ -1138,6 +1154,15 @@
     void tick().then(() => scheduleVisibleRenders());
   }
 
+  function toggleDualPage() {
+    const savedPage = currentPage;
+    dualPage = !dualPage;
+    resetAllPageTasks();
+    void tick().then(() => {
+      jumpToPage(savedPage);
+    });
+  }
+
   function commitPageInput() {
     const parsed = Number.parseInt(pageInput.trim(), 10);
     if (Number.isNaN(parsed)) {
@@ -1158,8 +1183,10 @@
       if (!viewportEl) return;
       const next = viewportEl.clientWidth;
       if (next > 0 && Math.abs(next - viewportWidth) > 2) {
+        const prevDual = dualPage && viewportWidth >= 900 && totalPages >= 2;
         viewportWidth = next;
-        if (zoomMode === 'fit-width' && totalPages > 0) {
+        const nextDual = dualPage && next >= 900 && totalPages >= 2;
+        if ((zoomMode === 'fit-width' || prevDual !== nextDual) && totalPages > 0) {
           resetAllPageTasks();
           void tick().then(() => scheduleVisibleRenders());
         }
@@ -1180,6 +1207,30 @@
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
+      const target = event.target as HTMLElement | null;
+      const isEditing =
+        target !== null &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !isEditing && totalPages > 0) {
+        const step = effectiveDual ? 2 : 1;
+        if (event.key === 'ArrowRight' || event.key === 'PageDown') {
+          event.preventDefault();
+          const atLastSpread = effectiveDual
+            ? currentPage + 1 >= totalPages
+            : currentPage >= totalPages;
+          if (!atLastSpread) {
+            jumpToPage(currentPage + step);
+          }
+          return;
+        }
+        if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
+          event.preventDefault();
+          if (currentPage > 1) {
+            jumpToPage(currentPage - step);
+          }
+          return;
+        }
+      }
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       if (event.key === '=' || event.key === '+') {
         event.preventDefault();
@@ -1442,7 +1493,7 @@
         type="button"
         class="ctrl-btn"
         disabled={pdfLoading || currentPage <= 1}
-        onclick={() => jumpToPage(currentPage - 1)}
+        onclick={() => jumpToPage(currentPage - (effectiveDual ? 2 : 1))}
         title="上一页"
         aria-label="上一页"
       >
@@ -1482,8 +1533,8 @@
       <button
         type="button"
         class="ctrl-btn"
-        disabled={pdfLoading || currentPage >= totalPages}
-        onclick={() => jumpToPage(currentPage + 1)}
+        disabled={pdfLoading || (effectiveDual ? currentPage + 1 >= totalPages : currentPage >= totalPages)}
+        onclick={() => jumpToPage(currentPage + (effectiveDual ? 2 : 1))}
         title="下一页"
         aria-label="下一页"
       >
@@ -1526,6 +1577,16 @@
     </div>
 
     <div class="control-group">
+      <button
+        type="button"
+        class="ctrl-btn text-btn"
+        class:active={dualPage && totalPages >= 2}
+        disabled={pdfLoading || totalPages < 2}
+        onclick={toggleDualPage}
+        title="双页并排阅读（宽屏自动启用，窄屏回退单页）"
+      >
+        双页
+      </button>
       <button
         type="button"
         class="ctrl-btn text-btn"
@@ -1574,7 +1635,7 @@
     {:else if pdfLoading}
       <div class="pdf-status-box">正在按需解析 PDF 页面与目录...</div>
     {:else}
-      <div class="pdf-pages" class:inverted={invertPages}>
+      <div class="pdf-pages" class:inverted={invertPages} class:is-dual={effectiveDual}>
         {#each pageMetas as _, idx (idx)}
           {@const pageNum = idx + 1}
           {@const dims = pageDisplaySize(pageNum)}
@@ -1706,6 +1767,13 @@
     flex-direction: column;
     align-items: center;
     gap: 18px;
+  }
+
+  .pdf-pages.is-dual {
+    display: grid;
+    grid-template-columns: repeat(2, auto);
+    justify-content: center;
+    gap: 18px 16px;
   }
 
   .pdf-page-slot {

@@ -187,6 +187,9 @@
         return;
       }
       if (event.key === 'Escape') {
+        if (event.target instanceof Element && event.target.closest('[data-escape-local]')) {
+          return;
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
         openMenuOpen = false;

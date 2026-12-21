@@ -102,12 +102,78 @@ jobs:
           node scripts/prepare-android-cargo.mjs
           npx tauri android init --ci --skip-targets-install
 
-      - name: Build Android APK (aarch64 debug-signed)
-        run: npx tauri android build --apk --debug --target aarch64 --ci
+      - name: Build Android APK (aarch64 release split-per-abi)
+        run: npx tauri android build --apk --split-per-abi --target aarch64 --ci
+
+      - name: Zipalign & sign release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          echo "Built APK candidates:"
+          find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -exec ls -lh {} +
+
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
+          fi
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "No APK found after tauri android build" >&2
+            exit 1
+          fi
+
+          mkdir -p dist-apk
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            OUT_APK="dist-apk/reed-android-arm64-release.apk"
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          else
+            echo "No ANDROID_KEYSTORE_* secrets configured; signing release APK with CI self-signed test key for installable testing."
+            KEYSTORE_FILE="$RUNNER_TEMP/ci-test.keystore"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -alias reed-ci \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Reed CI, O=Reed"
+            OUT_APK="dist-apk/reed-android-arm64-release-testkey.apk"
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias reed-ci \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          fi
+
+          "$APKSIGNER" verify --verbose "$OUT_APK"
+          ls -lh "$OUT_APK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: reed-android-aarch64-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: dist-apk/*.apk
           if-no-files-found: error

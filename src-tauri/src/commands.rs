@@ -7093,7 +7093,7 @@ mod tests {
         let (validated_path, fmt) =
             validate_external_editor_target(&doc.to_string_lossy(), &state).expect("valid doc");
         assert_eq!(fmt, DocumentFormat::Markdown);
-        assert!(paths_equal(&validated_path, &doc));
+        assert!(paths_equal(&validated_path, &canonical_display_path(&doc)));
         assert!(validate_external_editor_target(&outside.to_string_lossy(), &state).is_err());
         assert!(validate_external_editor_target(&non_doc.to_string_lossy(), &state).is_err());
         assert!(validate_external_editor_target(r"\\server\share\a.md", &state).is_err());

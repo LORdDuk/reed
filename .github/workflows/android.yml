@@ -70,16 +70,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android NDK 27
         run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
           set +o pipefail
-          yes | sdkmanager --licenses > /dev/null
+          yes | "$SDKMANAGER" --licenses > /dev/null
           set -o pipefail
-          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" > /dev/null
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain (Android aarch64)
         uses: dtolnay/rust-toolchain@stable
@@ -98,7 +103,7 @@ jobs:
           npx tauri android init --ci --skip-targets-install
 
       - name: Build Android APK (aarch64 debug-signed)
-        run: npx tauri android build --apk --debug --target aarch64 -- --locked
+        run: npx tauri android build --apk --debug --target aarch64 --ci
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

@@ -1,9 +1,9 @@
 //! Extension points for Reed (留白).
 //!
-//! `SearchEngine`, `AnnotationStore`, and `PdfExporter` are implemented by
+//! `SearchEngine`, `AnnotationStore`, `DocumentHook`, and `PdfExporter` are implemented by
 //! `crate::search::WorkspaceSearchEngine`, `crate::annotations::FileAnnotationStore`,
-//! and the Tauri desktop shell respectively.
-//! The remaining traits (`DocumentHook`, `FileWatcher`) are reserved for future milestones.
+//! `DocumentHookPipeline`, and the Tauri desktop shell respectively.
+//! The remaining trait (`FileWatcher`) is reserved for future milestones.
 
 use std::path::Path;
 
@@ -11,13 +11,105 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::format::DocumentFormat;
-use crate::markdown::RenderedDocument;
+use crate::markdown::{compute_reading_minutes, RenderedDocument};
 
-/// Post-parse hook for future AST/HTML transforms or metadata extraction.
-#[allow(dead_code)]
+/// Post-parse hook for AST/HTML transforms, title resolution, or metadata enrichment.
 pub trait DocumentHook: Send + Sync {
     fn name(&self) -> &'static str;
     fn on_rendered(&self, _doc: &mut RenderedDocument) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+/// Built-in hook that promotes YAML frontmatter `title` when a Markdown document has no H1 heading.
+#[derive(Debug, Default)]
+pub struct FrontMatterTitleHook;
+
+impl DocumentHook for FrontMatterTitleHook {
+    fn name(&self) -> &'static str {
+        "front-matter-title"
+    }
+
+    fn on_rendered(&self, doc: &mut RenderedDocument) -> Result<(), CoreError> {
+        if doc.format != DocumentFormat::Markdown {
+            return Ok(());
+        }
+        let has_h1 = doc
+            .toc
+            .iter()
+            .any(|item| item.level == 1 && !item.title.trim().is_empty());
+        if has_h1 {
+            return Ok(());
+        }
+        if let Some(fm_title) = doc
+            .front_matter
+            .as_ref()
+            .and_then(|fm| fm.title.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            doc.title = fm_title.to_string();
+        }
+        Ok(())
+    }
+}
+
+/// Built-in hook that ensures `stats.reading_minutes` is populated when word counts are present.
+#[derive(Debug, Default)]
+pub struct ReadingTimeHook;
+
+impl DocumentHook for ReadingTimeHook {
+    fn name(&self) -> &'static str {
+        "reading-time"
+    }
+
+    fn on_rendered(&self, doc: &mut RenderedDocument) -> Result<(), CoreError> {
+        if doc.stats.words > 0 && doc.stats.reading_minutes == 0 {
+            if doc.stats.cjk_chars == 0 && doc.stats.latin_words == 0 {
+                doc.stats.reading_minutes = compute_reading_minutes(0, doc.stats.words);
+            } else {
+                doc.stats.reading_minutes =
+                    compute_reading_minutes(doc.stats.cjk_chars, doc.stats.latin_words);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ordered pipeline of post-parse `DocumentHook` implementations.
+#[derive(Default)]
+pub struct DocumentHookPipeline {
+    hooks: Vec<Box<dyn DocumentHook>>,
+}
+
+impl DocumentHookPipeline {
+    pub fn new() -> Self {
+        Self { hooks: Vec::new() }
+    }
+
+    pub fn with_default_hooks() -> Self {
+        let mut pipeline = Self::new();
+        pipeline.register(Box::new(FrontMatterTitleHook));
+        pipeline.register(Box::new(ReadingTimeHook));
+        pipeline
+    }
+
+    pub fn register(&mut self, hook: Box<dyn DocumentHook>) {
+        self.hooks.push(hook);
+    }
+
+    pub fn len(&self) -> usize {
+        self.hooks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+
+    pub fn run(&self, doc: &mut RenderedDocument) -> Result<(), CoreError> {
+        for hook in &self.hooks {
+            hook.on_rendered(doc)?;
+        }
         Ok(())
     }
 }
@@ -198,5 +290,40 @@ mod tests {
         let json = serde_json::to_string(&clean).unwrap();
         assert!(json.contains("\"paperSize\":\"letter\""));
         assert!(json.contains("\"orientation\":\"landscape\""));
+    }
+
+    #[test]
+    fn document_hook_pipeline_runs_default_and_custom_hooks() {
+        struct TagTitleHook;
+        impl DocumentHook for TagTitleHook {
+            fn name(&self) -> &'static str {
+                "tag-title"
+            }
+            fn on_rendered(&self, doc: &mut RenderedDocument) -> Result<(), CoreError> {
+                doc.title = format!("[hook] {}", doc.title);
+                Ok(())
+            }
+        }
+
+        let mut pipeline = DocumentHookPipeline::with_default_hooks();
+        assert_eq!(pipeline.len(), 2);
+        assert!(!pipeline.is_empty());
+        pipeline.register(Box::new(TagTitleHook));
+
+        let mut doc = crate::markdown::parse_markdown_with_hooks(
+            "---\ntitle: YAML Title\n---\n\nSome content here.\n",
+            None,
+            None,
+            &crate::dialect::MarkdownDialect::default(),
+            &pipeline,
+        )
+        .expect("parse with hooks");
+
+        assert_eq!(doc.title, "[hook] YAML Title");
+        doc.stats.reading_minutes = 0;
+        DocumentHookPipeline::with_default_hooks()
+            .run(&mut doc)
+            .expect("rerun default hooks");
+        assert!(doc.stats.reading_minutes >= 1);
     }
 }

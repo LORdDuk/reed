@@ -63,6 +63,10 @@ impl MarkdownDialect {
         options.extension.footnotes = true;
         options.extension.header_id_prefix = Some(self.header_id_prefix.clone());
 
+        // Enable frontmatter metadata extraction and GitHub-style alerts (`> [!NOTE]`, etc.).
+        options.extension.front_matter_delimiter = Some("---".to_owned());
+        options.extension.alerts = true;
+
         // Enable LaTeX `$...$` / `$$...$$` / ``$`...`$`` / ```` ```math ```` when `math` is active.
         options.extension.math_dollars = self.math;
         options.extension.math_code = self.math;
@@ -84,6 +88,8 @@ impl MarkdownDialect {
             "footnotes".to_string(),
             "header-ids".to_string(),
             "sourcepos".to_string(),
+            "front-matter".to_string(),
+            "alerts".to_string(),
         ];
         if self.math {
             extensions.push("math".to_string());

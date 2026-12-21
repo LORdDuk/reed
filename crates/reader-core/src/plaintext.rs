@@ -6,6 +6,7 @@ use chardetng::EncodingDetector;
 use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8};
 
 use crate::dialect::{DialectInfo, RawHtmlPolicy};
+use crate::extensions::DocumentHookPipeline;
 use crate::format::DocumentFormat;
 use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
 use crate::workspace::normalize_display_path;
@@ -339,7 +340,7 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         let mut html = String::with_capacity(decoded.len().min(512 * 1024));
         render_slice_html(&decoded, 0, 1, &headings, 0, &mut html);
 
-        return RenderedDocument {
+        let mut doc = RenderedDocument {
             path: normalized_path,
             file_name,
             title,
@@ -352,7 +353,10 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
             section: None,
             resource_url: None,
             file_size_bytes: None,
+            front_matter: None,
         };
+        let _ = DocumentHookPipeline::with_default_hooks().run(&mut doc);
+        return doc;
     }
 
     let sections = build_sections_by_bytes(
@@ -424,7 +428,7 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         &mut active_html,
     );
 
-    RenderedDocument {
+    let mut doc = RenderedDocument {
         path: normalized_path,
         file_name,
         title,
@@ -443,7 +447,10 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         }),
         resource_url: None,
         file_size_bytes: None,
-    }
+        front_matter: None,
+    };
+    let _ = DocumentHookPipeline::with_default_hooks().run(&mut doc);
+    doc
 }
 
 fn render_slice_html(

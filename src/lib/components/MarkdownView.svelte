@@ -12,6 +12,7 @@
   } from '../annotations';
   import { copyTextToClipboard } from '../clipboard';
   import { rerenderMermaidForTheme } from '../enhancers/mermaid';
+  import { classifyHorizontalSwipe, isCenterTapZone } from '../platform';
   import {
     clearDocumentFind,
     collectTextRanges,
@@ -45,8 +46,11 @@
     typographyKey?: string;
     printing?: boolean;
     focusMode?: boolean;
+    mobileMode?: boolean;
+    isSecondary?: boolean;
     busy?: boolean;
     onPendingJumpHandled?: (token: number) => void;
+    onTapCenter?: () => void;
     onPositionChange: (path: string, position: ReadingPosition) => void;
     onActiveHeadingChange: (headingId: string | null) => void;
     onProgressChange: (ratio: number) => void;
@@ -54,6 +58,11 @@
     onOpenFolder: () => void;
     onOpenRelativeFile?: (relativeHref: string) => void;
     onOpenExternalUrl: (url: string) => Promise<void>;
+    onExportMermaidDiagram?: (
+      format: 'svg' | 'png',
+      svgHtml: string,
+      source: string,
+    ) => Promise<void> | void;
     onSelectSection?: (
       sectionIndex: number,
       targetHeadingId?: string | null,
@@ -91,8 +100,11 @@
     typographyKey = '',
     printing = false,
     focusMode = false,
+    mobileMode = false,
+    isSecondary = false,
     busy = false,
     onPendingJumpHandled,
+    onTapCenter,
     onPositionChange,
     onActiveHeadingChange,
     onProgressChange,
@@ -100,6 +112,7 @@
     onOpenFolder,
     onOpenRelativeFile,
     onOpenExternalUrl,
+    onExportMermaidDiagram,
     onSelectSection,
     onRenderReady,
     onCreateAnnotation,
@@ -118,6 +131,9 @@
   let linkNotice = $state<string | null>(null);
   let externalPromptUrl = $state<string | null>(null);
   let lightboxMedia = $state<LightboxMedia | null>(null);
+  let lightboxGallery = $state<LightboxMedia[]>([]);
+  let lightboxIndex = $state(0);
+  let frontMatterExpanded = $state(false);
 
   let pagedViewportW = $state(760);
   let pagedViewportH = $state(600);
@@ -198,9 +214,10 @@
       targetArticle,
       targetTheme,
       () => token !== themeRenderToken || targetArticle !== articleEl,
-      (media) => {
-        lightboxMedia = media;
+      (media, element) => {
+        openLightboxWithGallery(media, element);
       },
+      onExportMermaidDiagram ? handleMermaidExportClick : undefined,
     );
     return true;
   }
@@ -217,9 +234,10 @@
       targetArticle,
       originalTheme,
       () => token !== themeRenderToken || targetArticle !== articleEl,
-      (media) => {
-        lightboxMedia = media;
+      (media, element) => {
+        openLightboxWithGallery(media, element);
       },
+      onExportMermaidDiagram ? handleMermaidExportClick : undefined,
     );
   }
 
@@ -325,6 +343,74 @@
     }, 240);
   }
 
+  export function turnPage(delta: 1 | -1): void {
+    stepPage(delta);
+  }
+
+  let touchStartInfo: {
+    x: number;
+    y: number;
+    time: number;
+    inScrollable: boolean;
+  } | null = null;
+
+  function handleTouchStart(event: TouchEvent) {
+    if (!mobileMode && !isPaginated) return;
+    if (event.touches.length !== 1) {
+      touchStartInfo = null;
+      return;
+    }
+    const touch = event.touches[0];
+    const target = event.target instanceof Element ? event.target : null;
+    const inScrollable =
+      target?.closest('pre, table, .reed-mermaid-canvas, .reed-math-block, input, textarea, button, a, summary') !==
+      null;
+    touchStartInfo = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+      inScrollable,
+    };
+  }
+
+  function handleTouchEnd(event: TouchEvent) {
+    const start = touchStartInfo;
+    touchStartInfo = null;
+    if (!start || event.changedTouches.length !== 1) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const elapsed = Date.now() - start.time;
+
+    if (!start.inScrollable && isPaginated) {
+      const swipe = classifyHorizontalSwipe(dx, dy, elapsed);
+      if (swipe === 'next') {
+        stepPage(1);
+        return;
+      }
+      if (swipe === 'prev') {
+        stepPage(-1);
+        return;
+      }
+    }
+
+    if (mobileMode && !start.inScrollable && Math.abs(dx) < 12 && Math.abs(dy) < 12 && elapsed < 300) {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('a, button, input, textarea, select, summary, img, .reed-mermaid-canvas, .ann-float-pill, .ann-popover')) {
+        return;
+      }
+      if (!isSecondary && hitTestAnnotationAtPoint(annotationRanges, touch.clientX, touch.clientY)) {
+        return;
+      }
+      if (isCenterTapZone(touch.clientX, touch.clientY, window.innerWidth, window.innerHeight)) {
+        onTapCenter?.();
+      }
+    }
+  }
+
   function stepPage(delta: 1 | -1) {
     if (!isPaginated || !doc) return;
     const target = currentSpreadIndex + delta;
@@ -413,8 +499,71 @@
     stepPage(primary > 0 ? 1 : -1);
   }
 
+  function collectArticleGallery(): { items: LightboxMedia[]; elements: Element[] } {
+    if (!articleEl) return { items: [], elements: [] };
+    const nodes = Array.from(articleEl.querySelectorAll('img[src], .reed-mermaid-block'));
+    const items: LightboxMedia[] = [];
+    const elements: Element[] = [];
+
+    for (const node of nodes) {
+      if (node instanceof HTMLImageElement && node.currentSrc) {
+        items.push({
+          kind: 'image',
+          src: node.currentSrc,
+          alt: node.alt || '图片预览',
+        });
+        elements.push(node);
+      } else if (node.classList.contains('reed-mermaid-block')) {
+        const svgEl = node.querySelector('svg');
+        if (!svgEl) continue;
+        let svgHtml = svgEl.outerHTML;
+        const origId = svgEl.getAttribute('id');
+        if (origId) {
+          svgHtml = svgHtml.replaceAll(origId, `${origId}-lb`);
+        }
+        items.push({
+          kind: 'svg',
+          svgHtml,
+          title: 'Mermaid 图表',
+          source: (node as HTMLElement).dataset.mermaidSource ?? undefined,
+        });
+        elements.push(node);
+      }
+    }
+    return { items, elements };
+  }
+
+  function openLightboxWithGallery(media: LightboxMedia, originEl?: Element | null): void {
+    const { items, elements } = collectArticleGallery();
+    let idx = originEl ? elements.indexOf(originEl) : -1;
+    if (idx < 0) {
+      idx = items.findIndex((item) =>
+        item.kind === 'image' && media.kind === 'image'
+          ? item.src === media.src
+          : item.kind === 'svg' &&
+            media.kind === 'svg' &&
+            item.source !== undefined &&
+            item.source === media.source,
+      );
+    }
+    if (idx >= 0 && items.length > 0) {
+      lightboxGallery = items;
+      lightboxIndex = idx;
+      lightboxMedia = items[idx];
+    } else {
+      lightboxGallery = [media];
+      lightboxIndex = 0;
+      lightboxMedia = media;
+    }
+  }
+
+  function handleMermaidExportClick(format: 'svg' | 'png', svgHtml: string, source: string): void {
+    if (!onExportMermaidDiagram) return;
+    void onExportMermaidDiagram(format, svgHtml, source);
+  }
+
   export function openImageLightbox(media: LightboxMedia): void {
-    lightboxMedia = media;
+    openLightboxWithGallery(media, null);
   }
 
   export function runFind(
@@ -862,6 +1011,7 @@
   }
 
   $effect(() => {
+    if (isSecondary) return;
     const currentDoc = doc;
     const pos = initialPosition;
     const activeTheme = untrack(() => theme);
@@ -869,6 +1019,9 @@
     clearPendingTimers();
     externalPromptUrl = null;
     lightboxMedia = null;
+    lightboxGallery = [];
+    lightboxIndex = 0;
+    frontMatterExpanded = false;
     closeAnnotationOverlays();
     annotationRanges = new Map();
     renderReadyForDoc = null;
@@ -883,7 +1036,9 @@
     if (!currentDoc) {
       suppressScrollUntil = 0;
       renderedForTheme = null;
-      clearAnnotationHighlights();
+      if (!isSecondary) {
+        clearAnnotationHighlights();
+      }
       onProgressChange(0);
       onActiveHeadingChange(null);
       return;
@@ -899,19 +1054,22 @@
       await runRenderPipeline(articleEl, currentDoc, {
         isCancelled: () => cancelled,
         theme: activeTheme,
-        annotations: untrack(() => annotations),
-        activeAnnotationId: untrack(() => activeAnnotationId),
-        onAnnotationsResolved: (res) => {
-          if (cancelled) return;
-          annotationRanges = res.rangeMap;
-          lastAppliedArticleEl = articleEl;
-          lastAppliedAnnotationsRef = untrack(() => annotations);
-          lastAppliedActiveId = untrack(() => activeAnnotationId);
-          onOrphanedAnnotationsChange?.(res.orphanedIds);
+        annotations: isSecondary ? undefined : untrack(() => annotations),
+        activeAnnotationId: isSecondary ? null : untrack(() => activeAnnotationId),
+        onAnnotationsResolved: isSecondary
+          ? undefined
+          : (res) => {
+              if (cancelled) return;
+              annotationRanges = res.rangeMap;
+              lastAppliedArticleEl = articleEl;
+              lastAppliedAnnotationsRef = untrack(() => annotations);
+              lastAppliedActiveId = untrack(() => activeAnnotationId);
+              onOrphanedAnnotationsChange?.(res.orphanedIds);
+            },
+        onInspectMedia: (media, element) => {
+          openLightboxWithGallery(media, element);
         },
-        onInspectMedia: (media) => {
-          lightboxMedia = media;
-        },
+        onExportMermaid: onExportMermaidDiagram ? handleMermaidExportClick : undefined,
         onCleanup: (fn) => {
           cleanups.push(fn);
         },
@@ -925,9 +1083,10 @@
           articleEl,
           latestTheme,
           () => cancelled,
-          (media) => {
-            lightboxMedia = media;
+          (media, element) => {
+            openLightboxWithGallery(media, element);
           },
+          onExportMermaidDiagram ? handleMermaidExportClick : undefined,
         );
         if (cancelled) return;
       }
@@ -974,7 +1133,9 @@
       themeRenderToken += 1;
       clearMouseUpTimer();
       clearPendingTimers();
-      clearFind();
+      if (!isSecondary) {
+        clearFind();
+      }
       suppressScrollUntil = 0;
       for (const cleanup of cleanups) {
         cleanup();
@@ -983,6 +1144,7 @@
   });
 
   $effect(() => {
+    if (isSecondary) return;
     const currentDoc = doc;
     const list = annotations;
     const activeId = activeAnnotationId;
@@ -1021,9 +1183,10 @@
       targetArticle,
       activeTheme,
       () => token !== themeRenderToken || targetArticle !== articleEl,
-      (media) => {
-        lightboxMedia = media;
+      (media, element) => {
+        openLightboxWithGallery(media, element);
       },
+      onExportMermaidDiagram ? handleMermaidExportClick : undefined,
     );
   });
 
@@ -1190,7 +1353,9 @@
       if (selectionPill) selectionPill = null;
       if (annotationPopover) annotationPopover = null;
     };
-    window.addEventListener('keydown', onDocKeyDown, true);
+    if (!isSecondary) {
+      window.addEventListener('keydown', onDocKeyDown, true);
+    }
     window.addEventListener('mousedown', onDocMouseDown);
 
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -1211,9 +1376,10 @@
         targetArticle,
         'system',
         () => token !== themeRenderToken || targetArticle !== articleEl,
-        (media) => {
-          lightboxMedia = media;
+        (media, element) => {
+          openLightboxWithGallery(media, element);
         },
+        onExportMermaidDiagram ? handleMermaidExportClick : undefined,
       );
     };
     mq.addEventListener('change', onSchemeChange);
@@ -1369,11 +1535,14 @@
     if (!anchor) {
       const img = target?.closest('img') as HTMLImageElement | null;
       if (img && img.currentSrc) {
-        lightboxMedia = {
-          kind: 'image',
-          src: img.currentSrc,
-          alt: img.alt || '图片预览',
-        };
+        openLightboxWithGallery(
+          {
+            kind: 'image',
+            src: img.currentSrc,
+            alt: img.alt || '图片预览',
+          },
+          img,
+        );
         return;
       }
       if (!target?.closest('button, .reed-code-header, .reed-mermaid-toolbar')) {
@@ -1460,6 +1629,7 @@
           kind: 'svg',
           svgHtml,
           title: 'Mermaid 图表预览',
+          source: mermaidBlock?.dataset.mermaidSource ?? undefined,
         };
       }
     }
@@ -1514,6 +1684,9 @@
       onscroll={handleScroll}
       onwheel={handlePagedWheel}
       onmouseup={handleArticleMouseUp}
+      ontouchstart={handleTouchStart}
+      ontouchend={handleTouchEnd}
+      ontouchcancel={() => (touchStartInfo = null)}
       oncontextmenu={handlePaneContextMenu}
     >
       <div
@@ -1536,9 +1709,75 @@
                 {doc.dialect.name}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{doc.stats.lines} 行 · {doc.stats.words} 词</span>
+              <span
+                title={`中文 ${doc.stats.cjkChars ?? 0} 字 · 英文 ${doc.stats.latinWords ?? 0} 词 · ${doc.stats.chars} 字符`}
+              >
+                {doc.stats.lines} 行 · {doc.stats.words} 词{#if (doc.stats.readingMinutes ?? 0) > 0} · 约 {doc.stats.readingMinutes} 分钟{/if}
+              </span>
             </span>
           </div>
+
+          {#if doc.frontMatter}
+            {@const fm = doc.frontMatter}
+            {@const hasExtra = (fm.extra?.length ?? 0) > 0 || Boolean(fm.raw?.trim())}
+            <section class="doc-frontmatter" aria-label="文档元信息">
+              <div class="fm-primary">
+                {#if fm.author || fm.date}
+                  <div class="fm-meta-row">
+                    {#if fm.author}
+                      <span class="fm-meta-item"><strong>作者</strong> {fm.author}</span>
+                    {/if}
+                    {#if fm.date}
+                      <span class="fm-meta-item"><strong>日期</strong> {fm.date}</span>
+                    {/if}
+                  </div>
+                {/if}
+                {#if fm.description}
+                  <p class="fm-desc">{fm.description}</p>
+                {/if}
+                {#if fm.tags && fm.tags.length > 0}
+                  <div class="fm-tags">
+                    {#each fm.tags as tag}
+                      <span class="fm-tag">#{tag}</span>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+              {#if hasExtra}
+                <div class="fm-footer">
+                  <button
+                    type="button"
+                    class="fm-toggle"
+                    aria-expanded={frontMatterExpanded}
+                    onclick={() => {
+                      frontMatterExpanded = !frontMatterExpanded;
+                      if (isPaginated) {
+                        void tick().then(() => scheduleMeasureSpreads(true));
+                      }
+                    }}
+                  >
+                    {frontMatterExpanded ? '收起元信息' : '更多信息'}
+                  </button>
+                </div>
+                {#if frontMatterExpanded}
+                  <div class="fm-details">
+                    {#if fm.extra && fm.extra.length > 0}
+                      <dl class="fm-kv">
+                        {#each fm.extra as field}
+                          <div class="fm-kv-row">
+                            <dt>{field.key}</dt>
+                            <dd>{field.value}</dd>
+                          </div>
+                        {/each}
+                      </dl>
+                    {:else if fm.raw?.trim()}
+                      <pre class="fm-raw">{fm.raw}</pre>
+                    {/if}
+                  </div>
+                {/if}
+              {/if}
+            </section>
+          {/if}
 
           {#key doc}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1627,7 +1866,9 @@
       <p>打开本地 Markdown、TXT、EPUB 或 PDF 文件/文件夹开始阅读。</p>
       <div class="empty-actions">
         <button type="button" onclick={onOpenFile}>打开文件</button>
-        <button type="button" onclick={onOpenFolder}>打开文件夹</button>
+        {#if !mobileMode}
+          <button type="button" onclick={onOpenFolder}>打开文件夹</button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -1754,6 +1995,18 @@
 
   <MediaLightbox
     media={lightboxMedia}
+    gallery={lightboxGallery}
+    galleryIndex={lightboxIndex}
+    onNavigate={(nextIdx) => {
+      if (nextIdx >= 0 && nextIdx < lightboxGallery.length) {
+        lightboxIndex = nextIdx;
+        lightboxMedia = lightboxGallery[nextIdx];
+      }
+    }}
+    onExportDiagram={onExportMermaidDiagram
+      ? (format, svgMedia) =>
+          onExportMermaidDiagram(format, svgMedia.svgHtml, svgMedia.source ?? '')
+      : undefined}
     onClose={() => (lightboxMedia = null)}
     onLinkClick={(href) => handleLinkNavigation(href)}
   />
@@ -1833,6 +2086,122 @@
   .meta-dialect {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .doc-frontmatter {
+    break-inside: avoid;
+    margin: -8px 0 22px;
+    padding: 10px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-sidebar) 48%, var(--bg-paper));
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .fm-primary {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .fm-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    color: var(--text-secondary);
+  }
+
+  .fm-meta-item strong {
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-right: 4px;
+  }
+
+  .fm-desc {
+    margin: 0;
+    line-height: 1.55;
+    color: var(--text-primary);
+  }
+
+  .fm-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .fm-tag {
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
+  }
+
+  .fm-footer {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .fm-toggle {
+    padding: 1px 6px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .fm-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .fm-details {
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+
+  .fm-kv {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .fm-kv-row {
+    display: grid;
+    grid-template-columns: minmax(84px, auto) 1fr;
+    gap: 10px;
+    font-size: 12px;
+  }
+
+  .fm-kv-row dt {
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .fm-kv-row dd {
+    margin: 0;
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+
+  .fm-raw {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-x: auto;
+    white-space: pre-wrap;
   }
 
   .link-notice {

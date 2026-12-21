@@ -2,12 +2,15 @@
   import AppearancePopover from './AppearancePopover.svelte';
   import OpenMenu from './OpenMenu.svelte';
   import type {
+    AnnotationStorageMode,
     CloseBehavior,
     DocumentFormat,
+    FavoriteEntry,
     RawHtmlPolicy,
     ReaderPreferences,
     RecentEntry,
     ThemeMode,
+    TreeSortMode,
     WorkspaceNode,
     WorkspaceSnapshot,
   } from '../types';
@@ -17,10 +20,20 @@
     | { kind: 'workspace-file'; workspace: WorkspaceSnapshot; name: string; format?: DocumentFormat }
     | { kind: 'sub-dir'; node: WorkspaceNode; collapsed: boolean }
     | { kind: 'folder-file'; node: WorkspaceNode; workspace: WorkspaceSnapshot }
+    | { kind: 'favorite'; entry: FavoriteEntry }
     | { kind: 'recent'; entry: RecentEntry }
     | { kind: 'empty' };
 
   const COLLAPSED_STORAGE_KEY = 'reed:collapsed-dirs';
+  const SORT_STORAGE_KEY = 'reed:tree-sort';
+
+  const SORT_CYCLE: TreeSortMode[] = ['name-asc', 'name-desc', 'mtime-desc', 'mtime-asc'];
+  const SORT_LABELS: Record<TreeSortMode, string> = {
+    'name-asc': '名称 A–Z',
+    'name-desc': '名称 Z–A',
+    'mtime-desc': '最近修改',
+    'mtime-asc': '最早修改',
+  };
 
   const themeLabels: Record<ThemeMode, string> = {
     system: '自动',
@@ -33,12 +46,16 @@
     workspaces: WorkspaceSnapshot[];
     activeWorkspaceRoot: string | null;
     activeFilePath: string | null;
+    favoriteFiles: FavoriteEntry[];
     recentFiles: RecentEntry[];
+    width?: number;
     samplesAvailable: boolean;
     theme: ThemeMode;
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
+    annotationStorage?: AnnotationStorageMode;
+    backupBusy?: boolean;
     autoCheckUpdates: boolean;
     appVersion: string;
     updateAvailableVersion: string | null;
@@ -47,8 +64,10 @@
     dialogPending?: boolean;
     disabled?: boolean;
     overlay?: boolean;
+    mobileMode?: boolean;
     onClose?: () => void;
     onSelectFile: (path: string) => void;
+    onSelectFavorite: (path: string) => void;
     onSelectRecent: (path: string) => void;
     onCloseWorkspaceRoot: (rootPath: string) => void;
     onNodeContextMenu: (event: MouseEvent, target: SidebarContextTarget) => void;
@@ -59,6 +78,9 @@
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeAnnotationStorage?: (mode: AnnotationStorageMode) => void;
+    onExportBackup?: () => void;
+    onImportBackup?: () => void;
     onChangeAutoCheckUpdates: (enabled: boolean) => void;
     onCheckUpdates: () => void;
     onOpenShortcuts: () => void;
@@ -68,12 +90,16 @@
     workspaces,
     activeWorkspaceRoot,
     activeFilePath,
+    favoriteFiles,
     recentFiles,
+    width,
     samplesAvailable,
     theme,
     preferences,
     closeBehavior,
     rawHtmlPolicy,
+    annotationStorage = 'app-data',
+    backupBusy = false,
     autoCheckUpdates,
     appVersion,
     updateAvailableVersion,
@@ -82,8 +108,10 @@
     dialogPending = false,
     disabled = false,
     overlay = false,
+    mobileMode = false,
     onClose,
     onSelectFile,
+    onSelectFavorite,
     onSelectRecent,
     onCloseWorkspaceRoot,
     onNodeContextMenu,
@@ -94,6 +122,9 @@
     onChangePreferences,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
+    onChangeAnnotationStorage,
+    onExportBackup,
+    onImportBackup,
     onChangeAutoCheckUpdates,
     onCheckUpdates,
     onOpenShortcuts,
@@ -110,7 +141,21 @@
     }
   }
 
+  function loadInitialSortMode(): TreeSortMode {
+    try {
+      const raw = window.localStorage.getItem(SORT_STORAGE_KEY);
+      if (raw && SORT_CYCLE.includes(raw as TreeSortMode)) {
+        return raw as TreeSortMode;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'name-asc';
+  }
+
   let collapsedDirs = $state<Record<string, boolean>>(loadInitialCollapsed());
+  let sortMode = $state<TreeSortMode>(loadInitialSortMode());
+  let favoritesExpanded = $state(true);
   let recentExpanded = $state(true);
   let filterQuery = $state('');
   let openMenuOpen = $state(false);
@@ -130,9 +175,75 @@
     workspaces.reduce((sum, ws) => sum + (ws.kind === 'single-file' ? 1 : ws.fileCount), 0),
   );
 
+  const favoriteKeySet = $derived(
+    new Set(favoriteFiles.map((item) => normalizeKey(item.path))),
+  );
+
+  function sortNodes(nodes: WorkspaceNode[], mode: TreeSortMode): WorkspaceNode[] {
+    const sorted = [...nodes].map((node) =>
+      node.isDir ? { ...node, children: sortNodes(node.children, mode) } : node,
+    );
+    sorted.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      if (mode === 'mtime-desc' || mode === 'mtime-asc') {
+        const ta = a.modifiedAt ?? 0;
+        const tb = b.modifiedAt ?? 0;
+        if (ta !== tb) {
+          return mode === 'mtime-desc' ? tb - ta : ta - tb;
+        }
+      }
+      const nameCmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+      if (nameCmp !== 0) {
+        return mode === 'name-desc' ? -nameCmp : nameCmp;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return sorted;
+  }
+
+  function cycleSortMode() {
+    const idx = SORT_CYCLE.indexOf(sortMode);
+    const next = SORT_CYCLE[(idx + 1) % SORT_CYCLE.length];
+    sortMode = next;
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function sortWorkspaceItems(
+    items: { workspace: WorkspaceSnapshot; nodes: WorkspaceNode[] }[],
+    mode: TreeSortMode,
+  ) {
+    const folders = items.filter((it) => it.workspace.kind === 'folder');
+    const singles = items.filter((it) => it.workspace.kind === 'single-file');
+    singles.sort((a, b) => {
+      if (mode === 'mtime-desc' || mode === 'mtime-asc') {
+        const ma = a.workspace.tree[0]?.modifiedAt ?? 0;
+        const mb = b.workspace.tree[0]?.modifiedAt ?? 0;
+        if (ma !== mb) {
+          return mode === 'mtime-desc' ? mb - ma : ma - mb;
+        }
+      }
+      const cmp = a.workspace.displayName.localeCompare(b.workspace.displayName, 'zh-CN', {
+        numeric: true,
+        sensitivity: 'base',
+      });
+      return mode === 'name-desc' ? -cmp : cmp;
+    });
+    return [...folders, ...singles];
+  }
+
   const filteredWorkspaces = $derived.by(() => {
     if (!trimmedQuery) {
-      return workspaces.map((ws) => ({ workspace: ws, nodes: ws.tree }));
+      return sortWorkspaceItems(
+        workspaces.map((ws) => ({
+          workspace: ws,
+          nodes: ws.kind === 'folder' ? sortNodes(ws.tree, sortMode) : ws.tree,
+        })),
+        sortMode,
+      );
     }
     const out: { workspace: WorkspaceSnapshot; nodes: WorkspaceNode[] }[] = [];
     for (const ws of workspaces) {
@@ -144,13 +255,22 @@
           out.push({ workspace: ws, nodes: ws.tree });
         }
       } else {
-        const nodes = filterNodes(ws.tree, trimmedQuery);
+        const nodes = sortNodes(filterNodes(ws.tree, trimmedQuery), sortMode);
         if (nodes.length > 0) {
           out.push({ workspace: ws, nodes });
         }
       }
     }
-    return out;
+    return sortWorkspaceItems(out, sortMode);
+  });
+
+  const duplicateFavoriteFileNames = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const item of favoriteFiles) {
+      const key = item.fileName.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
   });
 
   const duplicateFileNames = $derived.by(() => {
@@ -230,6 +350,20 @@
 
   function isActiveRoot(path: string): boolean {
     return activeWorkspaceRoot !== null && normalizeKey(path) === normalizeKey(activeWorkspaceRoot);
+  }
+
+  function formatFavoriteSubtitle(item: FavoriteEntry): string {
+    const count = duplicateFavoriteFileNames.get(item.fileName.toLowerCase()) ?? 0;
+    if (count <= 1) return item.fileName;
+    const parts = item.path.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[parts.length - 2]}/${item.fileName}`;
+    }
+    return item.fileName;
+  }
+
+  function isFavorited(path: string): boolean {
+    return favoriteKeySet.has(normalizeKey(path));
   }
 
   function formatRecentSubtitle(item: RecentEntry): string {
@@ -314,7 +448,12 @@
               <path d="M3.5 2h4.4L10.5 4.6V12h-7z" />
             </svg>
             <span class="node-name">{node.name}</span>
-            {#if node.format === 'plain-text'}
+            {#if isFavorited(node.path)}
+              <span class="fav-dot" title="已收藏" aria-label="已收藏">★</span>
+            {/if}
+            {#if node.format === 'markdown'}
+              <span class="format-badge is-md">MD</span>
+            {:else if node.format === 'plain-text'}
               <span class="format-badge">TXT</span>
             {:else if node.format === 'epub'}
               <span class="format-badge is-epub">EPUB</span>
@@ -328,7 +467,13 @@
   </ul>
 {/snippet}
 
-<aside class="sidebar" class:overlay aria-label="文档与最近阅读">
+<aside
+  class="sidebar"
+  class:overlay
+  class:mobile-embedded={mobileMode}
+  style={!overlay && width ? `width: ${width}px;` : undefined}
+  aria-label="文档与最近阅读"
+>
   <div class="sidebar-top">
     <div class="open-wrap" bind:this={openWrap}>
       <button
@@ -341,13 +486,13 @@
           openMenuOpen = !openMenuOpen;
         }}
         aria-expanded={openMenuOpen}
-        title="打开文件、文件夹或内置示例 (Ctrl+O)"
+        title={mobileMode ? '导入文档或内置示例' : '打开文件、文件夹或内置示例 (Ctrl+O)'}
       >
         <span class="open-primary-left">
           <svg class="open-plus-icon" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 3.2v9.6M3.2 8h9.6" />
           </svg>
-          <span>打开文档或文件夹</span>
+          <span>{mobileMode ? '导入文档' : '打开文档或文件夹'}</span>
         </span>
         <svg class="open-chevron" viewBox="0 0 12 12" aria-hidden="true">
           <path d="M3 4.5L6 7.5l3-3" />
@@ -357,6 +502,7 @@
       {#if openMenuOpen}
         <OpenMenu
           {samplesAvailable}
+          {mobileMode}
           disabled={disabled || dialogPending}
           placement="bottom-start"
           {onOpenFile}
@@ -381,9 +527,28 @@
       <span class="section-title">
         {workspaces.length > 0 ? '已打开' : '未打开工作区'}
       </span>
-      {#if totalFileCount > 0}
-        <span class="count">{totalFileCount}</span>
-      {/if}
+      <span class="header-meta">
+        {#if workspaces.length > 0}
+          <button
+            type="button"
+            class="sort-btn"
+            onclick={cycleSortMode}
+            title={`当前排序：${SORT_LABELS[sortMode]}（点击切换）`}
+            aria-label={`切换文件排序，当前为 ${SORT_LABELS[sortMode]}`}
+          >
+            {sortMode === 'name-asc'
+              ? 'A-Z'
+              : sortMode === 'name-desc'
+                ? 'Z-A'
+                : sortMode === 'mtime-desc'
+                  ? '新→旧'
+                  : '旧→新'}
+          </button>
+        {/if}
+        {#if totalFileCount > 0}
+          <span class="count">{totalFileCount}</span>
+        {/if}
+      </span>
     </div>
 
     {#if totalFileCount > 1 || workspaces.length > 1 || filterQuery.length > 0}
@@ -494,7 +659,12 @@
                   <path d="M3.5 2h4.4L10.5 4.6V12h-7z" />
                 </svg>
                 <span class="node-name">{node?.name ?? ws.displayName}</span>
-                {#if node?.format === 'plain-text'}
+                {#if isFavorited(ws.rootPath)}
+                  <span class="fav-dot" title="已收藏" aria-label="已收藏">★</span>
+                {/if}
+                {#if node?.format === 'markdown'}
+                  <span class="format-badge is-md">MD</span>
+                {:else if node?.format === 'plain-text'}
                   <span class="format-badge">TXT</span>
                 {:else if node?.format === 'epub'}
                   <span class="format-badge is-epub">EPUB</span>
@@ -520,6 +690,57 @@
       {/if}
     </div>
   </div>
+
+  {#if favoriteFiles.length > 0}
+    <div class="sidebar-section favorites-section">
+      <button
+        type="button"
+        class="section-header clickable-header"
+        aria-expanded={favoritesExpanded}
+        onclick={() => (favoritesExpanded = !favoritesExpanded)}
+      >
+        <span class="section-title">收藏</span>
+        <span class="recent-meta">
+          <span class="count">{favoriteFiles.length}</span>
+          <svg
+            class="row-icon chevron"
+            class:rotated={favoritesExpanded}
+            viewBox="0 0 12 12"
+            aria-hidden="true"
+          >
+            <path d="M4.5 2.5L8 6l-3.5 3.5" />
+          </svg>
+        </span>
+      </button>
+
+      {#if favoritesExpanded}
+        <ul class="recent-list">
+          {#each favoriteFiles as item (item.path)}
+            <li>
+              <button
+                type="button"
+                class="recent-row"
+                class:active={isActive(item.path)}
+                onclick={() => onSelectFavorite(item.path)}
+                oncontextmenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onNodeContextMenu(event, { kind: 'favorite', entry: item });
+                }}
+                title={item.path}
+              >
+                <span class="recent-title fav-title">
+                  <span class="fav-star" aria-hidden="true">★</span>
+                  <span class="fav-title-text">{item.title || item.fileName}</span>
+                </span>
+                <span class="recent-file">{formatFavoriteSubtitle(item)}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
 
   {#if recentFiles.length > 0}
     <div class="sidebar-section recent-section">
@@ -569,61 +790,74 @@
     </div>
   {/if}
 
-  <div class="sidebar-footer" bind:this={appearanceWrap}>
-    <button
-      type="button"
-      class="appearance-entry-btn"
-      class:active={appearanceOpen}
-      {disabled}
-      onclick={() => {
-        openMenuOpen = false;
-        appearanceOpen = !appearanceOpen;
-      }}
-      aria-expanded={appearanceOpen}
-      title="外观、排版与关闭行为设置"
-    >
-      <span class="appearance-entry-left">
-        <svg class="footer-icon" viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="8" cy="8" r="2.2" />
-          <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
-        </svg>
-        <span>外观与设置</span>
-        {#if updateAvailableVersion}
-          <span class="update-dot" title={`发现新版本 v${updateAvailableVersion}`} aria-hidden="true"></span>
-        {/if}
-      </span>
-      <span class="theme-chip">{themeLabels[theme]}</span>
-    </button>
-
-    {#if appearanceOpen}
-      <AppearancePopover
-        {theme}
-        {preferences}
-        {closeBehavior}
-        {rawHtmlPolicy}
-        {autoCheckUpdates}
-        {appVersion}
-        {updateAvailableVersion}
-        {checkingUpdate}
-        {trayAvailable}
-        placement="top-start"
+  {#if !mobileMode}
+    <div class="sidebar-footer" bind:this={appearanceWrap}>
+      <button
+        type="button"
+        class="appearance-entry-btn"
+        class:active={appearanceOpen}
         {disabled}
-        {onChangeTheme}
-        {onChangePreferences}
-        {onChangeCloseBehavior}
-        {onChangeRawHtmlPolicy}
-        {onChangeAutoCheckUpdates}
-        onCheckUpdates={() => {
-          appearanceOpen = false;
-          onCheckUpdates();
+        onclick={() => {
+          openMenuOpen = false;
+          appearanceOpen = !appearanceOpen;
         }}
-        onOpenShortcuts={() => {
-          appearanceOpen = false;
-          onOpenShortcuts();
-        }}
-      />
-    {/if}
-  </div>
+        aria-expanded={appearanceOpen}
+        title="外观、排版与关闭行为设置"
+      >
+        <span class="appearance-entry-left">
+          <svg class="footer-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+          </svg>
+          <span>外观与设置</span>
+          {#if updateAvailableVersion}
+            <span class="update-dot" title={`发现新版本 v${updateAvailableVersion}`} aria-hidden="true"></span>
+          {/if}
+        </span>
+        <span class="theme-chip">{themeLabels[theme]}</span>
+      </button>
+
+      {#if appearanceOpen}
+        <AppearancePopover
+          {theme}
+          {preferences}
+          {closeBehavior}
+          {rawHtmlPolicy}
+          {annotationStorage}
+          {backupBusy}
+          {autoCheckUpdates}
+          {appVersion}
+          {updateAvailableVersion}
+          {checkingUpdate}
+          {trayAvailable}
+          placement="top-start"
+          {disabled}
+          {onChangeTheme}
+          {onChangePreferences}
+          {onChangeCloseBehavior}
+          {onChangeRawHtmlPolicy}
+          {onChangeAnnotationStorage}
+          onExportBackup={() => {
+            appearanceOpen = false;
+            onExportBackup?.();
+          }}
+          onImportBackup={() => {
+            appearanceOpen = false;
+            onImportBackup?.();
+          }}
+          {onChangeAutoCheckUpdates}
+          onCheckUpdates={() => {
+            appearanceOpen = false;
+            onCheckUpdates();
+          }}
+          onOpenShortcuts={() => {
+            appearanceOpen = false;
+            onOpenShortcuts();
+          }}
+        />
+      {/if}
+    </div>
+  {/if}
 </aside>
 
 <style>
@@ -729,11 +963,65 @@
     flex: 1;
   }
 
-  .recent-section {
+  .recent-section,
+  .favorites-section {
     border-top: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
-    max-height: 32%;
+    max-height: 26%;
     margin-top: 4px;
     padding-top: 2px;
+  }
+
+  .header-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .sort-btn {
+    height: 19px;
+    padding: 0 5px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .sort-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-subtle);
+  }
+
+  .fav-dot {
+    font-size: 10px;
+    color: var(--brand-dot, #c86a3b);
+    flex-shrink: 0;
+    line-height: 1;
+  }
+
+  .fav-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .fav-star {
+    font-size: 10.5px;
+    color: var(--brand-dot, #c86a3b);
+    flex-shrink: 0;
+    line-height: 1;
+  }
+
+  .fav-title-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .section-header {
@@ -932,6 +1220,7 @@
     transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
   }
 
+  .sidebar.mobile-embedded .root-remove-btn,
   .ws-root-wrap:hover .root-remove-btn,
   .ws-root-wrap:focus-within .root-remove-btn {
     opacity: 1;
@@ -1027,6 +1316,11 @@
     background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
     color: var(--text-muted);
     flex-shrink: 0;
+  }
+
+  .format-badge.is-md {
+    color: var(--badge-md, #2e6f5e);
+    background: color-mix(in srgb, var(--badge-md, #2e6f5e) 12%, transparent);
   }
 
   .format-badge.is-epub {

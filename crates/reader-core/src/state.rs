@@ -16,6 +16,7 @@ use crate::workspace::{
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_RECENT_FILES: usize = 15;
+pub const MAX_FAVORITE_FILES: usize = 50;
 const MAX_SAVED_POSITIONS: usize = 1_000;
 pub const MAX_OPENED_WORKSPACES: usize = 20;
 
@@ -28,6 +29,15 @@ pub enum ThemeMode {
     Light,
     Sepia,
     Dark,
+}
+
+/// Where non-invasive annotation sidecar JSON files are persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnnotationStorageMode {
+    #[default]
+    AppData,
+    WorkspacePortable,
 }
 
 /// Window close action preference when the user closes the main window.
@@ -227,6 +237,20 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+/// Pinned/favorite document metadata including originating workspace context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoriteEntry {
+    pub path: String,
+    pub title: String,
+    pub file_name: String,
+    pub pinned_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_kind: Option<WorkspaceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+}
+
 /// Full JSON-persisted reader state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,6 +263,8 @@ pub struct PersistedState {
     pub close_behavior: CloseBehavior,
     #[serde(default)]
     pub raw_html_policy: RawHtmlPolicy,
+    #[serde(default)]
+    pub annotation_storage: AnnotationStorageMode,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -246,6 +272,8 @@ pub struct PersistedState {
     pub last_target: Option<WorkspaceTarget>,
     pub last_active_file: Option<String>,
     pub recent_files: Vec<RecentEntry>,
+    #[serde(default)]
+    pub favorite_files: Vec<FavoriteEntry>,
     pub positions: HashMap<String, ReadingPosition>,
 }
 
@@ -257,11 +285,13 @@ impl Default for PersistedState {
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
+            annotation_storage: AnnotationStorageMode::AppData,
             auto_check_updates: true,
             opened_targets: Vec::new(),
             last_target: None,
             last_active_file: None,
             recent_files: Vec::new(),
+            favorite_files: Vec::new(),
             positions: HashMap::new(),
         }
     }
@@ -282,6 +312,10 @@ impl PersistedState {
 
     pub fn set_raw_html_policy(&mut self, policy: RawHtmlPolicy) {
         self.raw_html_policy = policy;
+    }
+
+    pub fn set_annotation_storage(&mut self, mode: AnnotationStorageMode) {
+        self.annotation_storage = mode;
     }
 
     pub fn set_auto_check_updates(&mut self, enabled: bool) {
@@ -438,6 +472,7 @@ impl PersistedState {
         };
 
         self.recent_files.retain(|entry| !matches(&entry.path));
+        self.favorite_files.retain(|entry| !matches(&entry.path));
         self.positions.retain(|k, _| !matches_lexical(k));
         self.opened_targets
             .retain(|t| !(t.kind == WorkspaceKind::SingleFile && matches(&t.path)));
@@ -504,6 +539,39 @@ impl PersistedState {
         updated_recent.sort_by_key(|a| std::cmp::Reverse(a.last_opened_at));
         updated_recent.truncate(MAX_RECENT_FILES);
         self.recent_files = updated_recent;
+
+        let mut updated_favorites: Vec<FavoriteEntry> =
+            Vec::with_capacity(self.favorite_files.len());
+        let mut seen_fav_keys: HashMap<String, usize> = HashMap::new();
+        let evict_dest_fav_orphan =
+            new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key;
+        for mut entry in self.favorite_files.drain(..) {
+            if matches_old(&entry.path) {
+                entry.path = normalized_new.clone();
+                entry.file_name = new_file_name.to_string();
+                if let Some(title) = new_title {
+                    entry.title = title.to_string();
+                }
+                if entry.workspace_kind == Some(WorkspaceKind::SingleFile) {
+                    entry.workspace_root = Some(normalized_new.clone());
+                }
+            } else if evict_dest_fav_orphan && persisted_path_compare_key(&entry.path) == new_canonical_key {
+                // Evict stale orphaned favorite already at the destination path.
+                continue;
+            }
+            let key = persisted_path_compare_key(&entry.path);
+            if let Some(&idx) = seen_fav_keys.get(&key) {
+                if entry.pinned_at > updated_favorites[idx].pinned_at {
+                    updated_favorites[idx] = entry;
+                }
+            } else {
+                seen_fav_keys.insert(key, updated_favorites.len());
+                updated_favorites.push(entry);
+            }
+        }
+        updated_favorites.sort_by_key(|a| std::cmp::Reverse(a.pinned_at));
+        updated_favorites.truncate(MAX_FAVORITE_FILES);
+        self.favorite_files = updated_favorites;
 
         let matching_pos_keys: Vec<String> = self
             .positions
@@ -584,15 +652,91 @@ impl PersistedState {
         self.recent_files.insert(
             0,
             RecentEntry {
+                path: normalized_path.clone(),
+                title: title.clone(),
+                file_name,
+                last_opened_at: now,
+                workspace_kind: workspace_target.map(|t| t.kind),
+                workspace_root: normalized_root.clone(),
+            },
+        );
+        self.recent_files.truncate(MAX_RECENT_FILES);
+
+        for fav in &mut self.favorite_files {
+            let fav_key = path_compare_key(&fav.path);
+            if fav_key == target_key
+                || fav_key == raw_key
+                || persisted_path_compare_key(&fav.path) == target_key
+            {
+                if !title.trim().is_empty() {
+                    fav.title = title.clone();
+                }
+                if fav.workspace_kind.is_none() {
+                    fav.workspace_kind = workspace_target.map(|t| t.kind);
+                }
+                if fav.workspace_root.is_none() {
+                    fav.workspace_root = normalized_root.clone();
+                }
+            }
+        }
+    }
+
+    pub fn is_favorite(&self, path: &str) -> bool {
+        self.find_favorite(path).is_some()
+    }
+
+    pub fn find_favorite(&self, path: &str) -> Option<FavoriteEntry> {
+        let canonical_key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        self.favorite_files
+            .iter()
+            .find(|entry| {
+                let entry_key = path_compare_key(&entry.path);
+                entry_key == canonical_key
+                    || entry_key == raw_key
+                    || persisted_path_compare_key(&entry.path) == canonical_key
+            })
+            .cloned()
+    }
+
+    pub fn remove_favorite(&mut self, path: &str) -> bool {
+        let canonical_key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        let before = self.favorite_files.len();
+        self.favorite_files.retain(|entry| {
+            let ek = path_compare_key(&entry.path);
+            let eck = persisted_path_compare_key(&entry.path);
+            ek != canonical_key && ek != raw_key && eck != canonical_key && eck != raw_key
+        });
+        self.favorite_files.len() != before
+    }
+
+    pub fn toggle_favorite(
+        &mut self,
+        path: String,
+        title: String,
+        file_name: String,
+        workspace_target: Option<&WorkspaceTarget>,
+    ) -> bool {
+        if self.remove_favorite(&path) {
+            return false;
+        }
+        let now = unix_timestamp_secs();
+        let normalized_path = normalize_persisted_path(&path);
+        let normalized_root = workspace_target.map(|t| normalize_persisted_path(&t.path));
+        self.favorite_files.insert(
+            0,
+            FavoriteEntry {
                 path: normalized_path,
                 title,
                 file_name,
-                last_opened_at: now,
+                pinned_at: now,
                 workspace_kind: workspace_target.map(|t| t.kind),
                 workspace_root: normalized_root,
             },
         );
-        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.favorite_files.truncate(MAX_FAVORITE_FILES);
+        true
     }
 
     pub fn find_recent(&self, path: &str) -> Option<RecentEntry> {
@@ -740,6 +884,44 @@ impl PersistedState {
         merged_recent.truncate(MAX_RECENT_FILES);
         self.recent_files = merged_recent;
 
+        let mut merged_favorites: Vec<FavoriteEntry> =
+            Vec::with_capacity(self.favorite_files.len());
+        let mut fav_index: HashMap<String, usize> = HashMap::new();
+        for mut entry in self.favorite_files.drain(..) {
+            entry.path = normalize_persisted_path(&entry.path);
+            entry.workspace_root = entry
+                .workspace_root
+                .take()
+                .map(|root| normalize_persisted_path(&root));
+
+            let key = path_compare_key(&entry.path);
+            if let Some(&idx) = fav_index.get(&key) {
+                let existing = &mut merged_favorites[idx];
+                if entry.pinned_at > existing.pinned_at {
+                    if entry.workspace_kind.is_none() {
+                        entry.workspace_kind = existing.workspace_kind;
+                    }
+                    if entry.workspace_root.is_none() {
+                        entry.workspace_root = existing.workspace_root.clone();
+                    }
+                    *existing = entry;
+                } else {
+                    if existing.workspace_kind.is_none() {
+                        existing.workspace_kind = entry.workspace_kind;
+                    }
+                    if existing.workspace_root.is_none() {
+                        existing.workspace_root = entry.workspace_root;
+                    }
+                }
+            } else {
+                fav_index.insert(key, merged_favorites.len());
+                merged_favorites.push(entry);
+            }
+        }
+        merged_favorites.sort_by_key(|a| std::cmp::Reverse(a.pinned_at));
+        merged_favorites.truncate(MAX_FAVORITE_FILES);
+        self.favorite_files = merged_favorites;
+
         let mut merged_positions: HashMap<String, ReadingPosition> =
             HashMap::with_capacity(self.positions.len());
         for (raw_key, raw_pos) in self.positions.drain() {
@@ -853,6 +1035,10 @@ impl StateStore {
         self.state.set_raw_html_policy(policy);
     }
 
+    pub fn set_annotation_storage(&mut self, mode: AnnotationStorageMode) {
+        self.state.set_annotation_storage(mode);
+    }
+
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
         self.state.record_open_target(target);
     }
@@ -878,6 +1064,29 @@ impl StateStore {
 
     pub fn find_recent(&self, path: &str) -> Option<RecentEntry> {
         self.state.find_recent(path)
+    }
+
+    pub fn find_favorite(&self, path: &str) -> Option<FavoriteEntry> {
+        self.state.find_favorite(path)
+    }
+
+    pub fn is_favorite(&self, path: &str) -> bool {
+        self.state.is_favorite(path)
+    }
+
+    pub fn toggle_favorite(
+        &mut self,
+        path: String,
+        title: String,
+        file_name: String,
+        workspace_target: Option<&WorkspaceTarget>,
+    ) -> bool {
+        self.state
+            .toggle_favorite(path, title, file_name, workspace_target)
+    }
+
+    pub fn remove_favorite(&mut self, path: &str) -> bool {
+        self.state.remove_favorite(path)
     }
 
     pub fn save_position(&mut self, path: &str, position: ReadingPosition) {
@@ -1106,6 +1315,7 @@ mod tests {
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
+            annotation_storage: AnnotationStorageMode::AppData,
             auto_check_updates: true,
             opened_targets: Vec::new(),
             last_target: Some(WorkspaceTarget {
@@ -1113,6 +1323,7 @@ mod tests {
                 path: r"\\?\C:\Docs\".to_string(),
             }),
             last_active_file: Some(r"\\?\C:\Docs\Guide.md".to_string()),
+            favorite_files: Vec::new(),
             recent_files: vec![
                 RecentEntry {
                     path: r"\\?\C:\Docs\Guide.md".to_string(),
@@ -1197,10 +1408,12 @@ mod tests {
             preferences: ReaderPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
+            annotation_storage: AnnotationStorageMode::AppData,
             auto_check_updates: true,
             opened_targets: Vec::new(),
             last_target: None,
             last_active_file: None,
+            favorite_files: Vec::new(),
             recent_files: vec![
                 RecentEntry {
                     path: alias_note.clone(),
@@ -1448,14 +1661,18 @@ mod tests {
         fs::create_dir_all(&notes).unwrap();
         let standalone = temp.path().join("loose.md");
         let inside_docs = docs.join("guide.md");
-        let renamed_inside = docs.join("handbook.md");
+        let docs_canon = canonical_display_path(&docs);
+        let notes_canon = canonical_display_path(&notes);
+        let standalone_canon = canonical_display_path(&standalone);
+        let inside_canon = canonical_display_path(&inside_docs);
+        let renamed_inside = docs_canon.join("handbook.md");
         fs::write(&standalone, "# Loose").unwrap();
         fs::write(&inside_docs, "# Guide").unwrap();
 
-        let docs_str = normalize_display_path(&canonical_display_path(&docs));
-        let notes_str = normalize_display_path(&canonical_display_path(&notes));
-        let standalone_str = normalize_display_path(&canonical_display_path(&standalone));
-        let inside_str = normalize_display_path(&canonical_display_path(&inside_docs));
+        let docs_str = normalize_display_path(&docs_canon);
+        let notes_str = normalize_display_path(&notes_canon);
+        let standalone_str = normalize_display_path(&standalone_canon);
+        let inside_str = normalize_display_path(&inside_canon);
 
         let legacy_json = serde_json::json!({
             "version": 1,
@@ -1563,10 +1780,11 @@ mod tests {
         let state_path = temp.path().join("resurrect-state.json");
         let docs = temp.path().join("docs");
         fs::create_dir_all(&docs).unwrap();
+        let docs_canon = canonical_display_path(&docs);
         let note = docs.join("note.md");
-        let renamed = docs.join("dest.md");
+        let renamed = docs_canon.join("dest.md");
         fs::write(&note, "# Note").unwrap();
-        let docs_str = normalize_display_path(&canonical_display_path(&docs));
+        let docs_str = normalize_display_path(&docs_canon);
         let note_str = normalize_display_path(&canonical_display_path(&note));
         let renamed_str = normalize_display_path(&renamed);
 
@@ -1691,5 +1909,129 @@ mod tests {
 
         let overlong = sanitize_custom_font_family(&"字".repeat(100));
         assert_eq!(overlong.chars().count(), 64);
+    }
+
+    #[test]
+    fn favorites_toggle_rename_remove_and_migrate_deduplicate() {
+        let temp = TempDir::new().expect("tempdir");
+        let doc_a = temp.path().join("a.md");
+        let doc_b = temp.path().join("b.md");
+        fs::write(&doc_a, "# A").unwrap();
+        fs::write(&doc_b, "# B").unwrap();
+
+        let state_path = temp.path().join("fav-state.json");
+        let mut store = StateStore::load(state_path.clone());
+        let ws = WorkspaceTarget {
+            kind: WorkspaceKind::Folder,
+            path: temp.path().to_string_lossy().into_owned(),
+        };
+
+        assert!(store.toggle_favorite(
+            doc_a.to_string_lossy().into_owned(),
+            "Doc A".to_string(),
+            "a.md".to_string(),
+            Some(&ws),
+        ));
+        assert!(store.is_favorite(&doc_a.to_string_lossy()));
+        assert!(!store.toggle_favorite(
+            doc_a.to_string_lossy().into_owned(),
+            "Doc A".to_string(),
+            "a.md".to_string(),
+            Some(&ws),
+        ));
+        assert!(!store.is_favorite(&doc_a.to_string_lossy()));
+
+        assert!(store.toggle_favorite(
+            doc_a.to_string_lossy().into_owned(),
+            "Doc A".to_string(),
+            "a.md".to_string(),
+            Some(&ws),
+        ));
+        store
+            .update_and_save(|s| {
+                s.rename_file_history(
+                    &doc_a.to_string_lossy(),
+                    &doc_b.to_string_lossy(),
+                    "b.md",
+                    Some("Doc B"),
+                );
+            })
+            .expect("save rename");
+
+        let reloaded = StateStore::load(state_path);
+        assert_eq!(reloaded.state().favorite_files.len(), 1);
+        assert_eq!(reloaded.state().favorite_files[0].file_name, "b.md");
+        assert_eq!(reloaded.state().favorite_files[0].title, "Doc B");
+
+        let mut migrated = reloaded.state().clone();
+        migrated.favorite_files.push(FavoriteEntry {
+            path: doc_b.to_string_lossy().into_owned(),
+            title: "Doc B Newer".to_string(),
+            file_name: "b.md".to_string(),
+            pinned_at: migrated.favorite_files[0].pinned_at + 10,
+            workspace_kind: None,
+            workspace_root: None,
+        });
+        migrated.migrate_and_deduplicate();
+        assert_eq!(migrated.favorite_files.len(), 1);
+        assert_eq!(migrated.favorite_files[0].title, "Doc B Newer");
+        assert_eq!(
+            migrated.favorite_files[0].workspace_kind,
+            Some(WorkspaceKind::Folder)
+        );
+
+        migrated.remove_file_history(&doc_b.to_string_lossy());
+        assert!(migrated.favorite_files.is_empty());
+    }
+
+    #[test]
+    fn rename_evicts_orphaned_favorite_at_destination_path() {
+        let temp = TempDir::new().expect("tempdir");
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let docs_canon = canonical_display_path(&docs);
+        let src = docs_canon.join("src.md");
+        let dest = docs_canon.join("dest.md");
+        fs::write(&src, "# Source").unwrap();
+
+        let src_str = normalize_display_path(&src);
+        let dest_str = normalize_display_path(&dest);
+
+        let mut state = PersistedState::default();
+        // Seed an orphaned favorite at destination path from a previously deleted file.
+        state.favorite_files.push(FavoriteEntry {
+            path: dest_str.clone(),
+            title: "Stale Ghost".to_string(),
+            file_name: "dest.md".to_string(),
+            pinned_at: 999,
+            workspace_kind: Some(WorkspaceKind::Folder),
+            workspace_root: Some(normalize_display_path(&docs_canon)),
+        });
+
+        // Case 1: renaming an unfavorited file over dest clears the ghost favorite.
+        state.rename_file_history(&src_str, &dest_str, "dest.md", Some("Source"));
+        assert!(state.favorite_files.is_empty());
+
+        // Case 2: renaming a favorited file over dest replaces ghost metadata with the renamed file.
+        state.favorite_files.push(FavoriteEntry {
+            path: dest_str.clone(),
+            title: "Stale Ghost 2".to_string(),
+            file_name: "dest.md".to_string(),
+            pinned_at: 999,
+            workspace_kind: Some(WorkspaceKind::Folder),
+            workspace_root: Some(normalize_display_path(&docs_canon)),
+        });
+        state.favorite_files.push(FavoriteEntry {
+            path: src_str.clone(),
+            title: "Real Src".to_string(),
+            file_name: "src.md".to_string(),
+            pinned_at: 100,
+            workspace_kind: Some(WorkspaceKind::Folder),
+            workspace_root: Some(normalize_display_path(&docs_canon)),
+        });
+        state.rename_file_history(&src_str, &dest_str, "dest.md", Some("Real Dest"));
+        assert_eq!(state.favorite_files.len(), 1);
+        assert_eq!(state.favorite_files[0].title, "Real Dest");
+        assert_eq!(state.favorite_files[0].pinned_at, 100);
     }
 }

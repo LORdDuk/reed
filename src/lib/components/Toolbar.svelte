@@ -1,11 +1,18 @@
 <script lang="ts">
   import AppearancePopover from './AppearancePopover.svelte';
   import OpenMenu from './OpenMenu.svelte';
-  import type { CloseBehavior, RawHtmlPolicy, ReaderPreferences, ThemeMode } from '../types';
+  import type {
+    AnnotationStorageMode,
+    CloseBehavior,
+    RawHtmlPolicy,
+    ReaderPreferences,
+    ThemeMode,
+  } from '../types';
 
   interface Props {
     title: string;
     hasDocument: boolean;
+    isFavorite?: boolean;
     activeDocumentIsPdf?: boolean;
     hasWorkspaces?: boolean;
     annotationCount?: number;
@@ -15,6 +22,8 @@
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
+    annotationStorage?: AnnotationStorageMode;
+    backupBusy?: boolean;
     autoCheckUpdates: boolean;
     appVersion: string;
     updateAvailableVersion: string | null;
@@ -25,6 +34,7 @@
     showCompactOpen?: boolean;
     canGoBack?: boolean;
     canGoForward?: boolean;
+    splitOpen?: boolean;
     focusMode: boolean;
     samplesAvailable: boolean;
     busyLabel: string | null;
@@ -36,6 +46,7 @@
     onOpenSamples: () => void;
     onToggleFiles: () => void;
     onToggleToc: () => void;
+    onToggleSplit?: () => void;
     onToggleFocusMode: () => void;
     onGoBack: () => void;
     onGoForward: () => void;
@@ -43,11 +54,16 @@
     onOpenWorkspaceSearch?: () => void;
     onToggleAnnotations?: () => void;
     onOpenExportPdf?: () => void;
+    onToggleFavorite?: () => void;
+    onOpenExternalEditor?: () => void;
     onOpenShortcuts: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeAnnotationStorage?: (mode: AnnotationStorageMode) => void;
+    onExportBackup?: () => void;
+    onImportBackup?: () => void;
     onChangeAutoCheckUpdates: (enabled: boolean) => void;
     onCheckUpdates: () => void;
     onMinimize: () => void;
@@ -58,6 +74,7 @@
   let {
     title,
     hasDocument,
+    isFavorite = false,
     activeDocumentIsPdf = false,
     hasWorkspaces = false,
     annotationCount = 0,
@@ -67,6 +84,8 @@
     preferences,
     closeBehavior,
     rawHtmlPolicy,
+    annotationStorage = 'app-data',
+    backupBusy = false,
     autoCheckUpdates,
     appVersion,
     updateAvailableVersion,
@@ -77,6 +96,7 @@
     showCompactOpen = false,
     canGoBack = false,
     canGoForward = false,
+    splitOpen = false,
     focusMode,
     samplesAvailable,
     busyLabel,
@@ -88,6 +108,7 @@
     onOpenSamples,
     onToggleFiles,
     onToggleToc,
+    onToggleSplit,
     onToggleFocusMode,
     onGoBack,
     onGoForward,
@@ -95,11 +116,16 @@
     onOpenWorkspaceSearch,
     onToggleAnnotations,
     onOpenExportPdf,
+    onToggleFavorite,
+    onOpenExternalEditor,
     onOpenShortcuts,
     onChangeTheme,
     onChangePreferences,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
+    onChangeAnnotationStorage,
+    onExportBackup,
+    onImportBackup,
     onChangeAutoCheckUpdates,
     onCheckUpdates,
     onMinimize,
@@ -311,6 +337,8 @@
             {preferences}
             {closeBehavior}
             {rawHtmlPolicy}
+            {annotationStorage}
+            {backupBusy}
             {autoCheckUpdates}
             {appVersion}
             {updateAvailableVersion}
@@ -322,6 +350,15 @@
             {onChangePreferences}
             {onChangeCloseBehavior}
             {onChangeRawHtmlPolicy}
+            {onChangeAnnotationStorage}
+            onExportBackup={() => {
+              appearanceOpen = false;
+              onExportBackup?.();
+            }}
+            onImportBackup={() => {
+              appearanceOpen = false;
+              onImportBackup?.();
+            }}
             {onChangeAutoCheckUpdates}
             onCheckUpdates={() => {
               appearanceOpen = false;
@@ -387,6 +424,39 @@
       <button
         type="button"
         class="icon-btn"
+        class:active={isFavorite}
+        disabled={disabled || !hasDocument}
+        onclick={() => onToggleFavorite?.()}
+        title={isFavorite ? '取消收藏 (Ctrl+D)' : '收藏当前文档 (Ctrl+D)'}
+        aria-label={isFavorite ? '取消收藏当前文档' : '收藏当前文档'}
+        aria-pressed={isFavorite}
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M8 2.4l1.7 3.45 3.8.55-2.75 2.68.65 3.78L8 11.08l-3.4 1.78.65-3.78L2.5 6.4l3.8-.55z"
+            fill={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'none'}
+            stroke={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'currentColor'}
+          />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={disabled || !hasDocument}
+        onclick={() => onOpenExternalEditor?.()}
+        title="在外部编辑器中打开 (Ctrl+E)"
+        aria-label="在外部编辑器中打开"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M9.5 2.8h3.7v3.7M13.2 2.8L7.4 8.6" />
+          <path d="M12.2 9.4v2.7a1.2 1.2 0 0 1-1.2 1.2H3.9a1.2 1.2 0 0 1-1.2-1.2V5a1.2 1.2 0 0 1 1.2-1.2h2.7" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
         disabled={disabled || !hasDocument || activeDocumentIsPdf}
         onclick={() => onOpenExportPdf?.()}
         title={activeDocumentIsPdf ? 'PDF 文档暂不支持再次导出' : '导出为 PDF / 打印 (Ctrl+Shift+P)'}
@@ -396,6 +466,21 @@
           <path d="M4 6V2.5h8V6" />
           <rect x="2.5" y="6" width="11" height="5.5" rx="1.4" />
           <path d="M4.5 9.5h7v4h-7z" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        class:active={splitOpen}
+        disabled={disabled || !hasDocument}
+        onclick={() => onToggleSplit?.()}
+        title={splitOpen ? '关闭分屏对照 (Ctrl+\\)' : '分屏对照阅读 (Ctrl+\\)'}
+        aria-label={splitOpen ? '关闭分屏对照' : '开启分屏对照'}
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2" />
+          <line x1="8" y1="2.5" x2="8" y2="13.5" />
         </svg>
       </button>
 

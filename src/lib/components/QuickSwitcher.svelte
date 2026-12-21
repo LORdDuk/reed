@@ -1,6 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import type { DocumentFormat, RecentEntry, WorkspaceNode, WorkspaceSnapshot } from '../types';
+  import type {
+    DocumentFormat,
+    FavoriteEntry,
+    RecentEntry,
+    WorkspaceNode,
+    WorkspaceSnapshot,
+  } from '../types';
 
   interface SwitcherItem {
     id: string;
@@ -8,15 +14,18 @@
     subtitle: string;
     path: string;
     format: DocumentFormat | null;
-    source: 'workspace' | 'recent';
+    source: 'workspace' | 'favorite' | 'recent';
+    isFavorite?: boolean;
   }
 
   interface Props {
     open: boolean;
     workspaces: WorkspaceSnapshot[];
+    favoriteFiles?: FavoriteEntry[];
     recentFiles: RecentEntry[];
     activeFilePath: string | null;
     onSelectWorkspaceFile: (path: string) => void;
+    onSelectFavorite?: (path: string) => void;
     onSelectRecent: (path: string) => void;
     onClose: () => void;
   }
@@ -24,9 +33,11 @@
   let {
     open,
     workspaces,
+    favoriteFiles = [],
     recentFiles,
     activeFilePath,
     onSelectWorkspaceFile,
+    onSelectFavorite,
     onSelectRecent,
     onClose,
   }: Props = $props();
@@ -86,17 +97,44 @@
   }
 
   const allItems = $derived.by(() => {
+    const favSet = new Set(favoriteFiles.map((f) => f.path.toLowerCase()));
     const showRootPrefix = workspaces.length > 1;
+    const favItems: SwitcherItem[] = [];
     const wsItems: SwitcherItem[] = [];
     const seen = new Set<string>();
+
+    for (const fav of favoriteFiles) {
+      const key = fav.path.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      favItems.push({
+        id: `fav:${fav.path}`,
+        name: fav.title || fav.fileName,
+        subtitle: `★ 收藏 · ${fav.fileName}`,
+        path: fav.path,
+        format: null,
+        source: 'favorite',
+        isFavorite: true,
+      });
+    }
+
     for (const ws of workspaces) {
       const rootLabel = ws.kind === 'single-file' ? '单文件' : ws.displayName;
       const prefix = showRootPrefix && ws.kind === 'folder' ? ws.displayName : '';
       for (const item of flattenTree(ws.tree, rootLabel, prefix)) {
         const key = item.path.toLowerCase();
-        if (seen.has(key)) continue;
+        if (seen.has(key)) {
+          const existingFav = favItems.find((fi) => fi.path.toLowerCase() === key);
+          if (existingFav && !existingFav.format) {
+            existingFav.format = item.format;
+          }
+          continue;
+        }
         seen.add(key);
-        wsItems.push(item);
+        wsItems.push({
+          ...item,
+          isFavorite: favSet.has(key),
+        });
       }
     }
     const recentItems: SwitcherItem[] = [];
@@ -112,7 +150,7 @@
         source: 'recent',
       });
     }
-    return [...wsItems, ...recentItems];
+    return [...favItems, ...wsItems, ...recentItems];
   });
 
   const filteredItems = $derived.by(() => {
@@ -228,6 +266,8 @@
     onClose();
     if (item.source === 'workspace') {
       onSelectWorkspaceFile(item.path);
+    } else if (item.source === 'favorite' && onSelectFavorite) {
+      onSelectFavorite(item.path);
     } else {
       onSelectRecent(item.path);
     }
@@ -298,6 +338,8 @@
                 </div>
                 {#if formatBadge(item.format)}
                   <span class="row-badge">{formatBadge(item.format)}</span>
+                {:else if item.source === 'favorite'}
+                  <span class="row-badge recent">收藏</span>
                 {:else if item.source === 'recent'}
                   <span class="row-badge recent">最近</span>
                 {/if}

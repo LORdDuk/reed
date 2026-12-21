@@ -1,6 +1,7 @@
 <script lang="ts">
   import { DEFAULT_READER_PREFERENCES, sanitizeCustomFontName } from '../typography';
   import type {
+    AnnotationStorageMode,
     CloseBehavior,
     FontFamilyPreset,
     RawHtmlPolicy,
@@ -14,17 +15,23 @@
     preferences: ReaderPreferences;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
+    annotationStorage?: AnnotationStorageMode;
+    backupBusy?: boolean;
     autoCheckUpdates: boolean;
     appVersion: string;
     updateAvailableVersion: string | null;
     checkingUpdate: boolean;
     trayAvailable: boolean;
+    mobileMode?: boolean;
     placement?: 'bottom-end' | 'top-start';
     disabled?: boolean;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeAnnotationStorage?: (mode: AnnotationStorageMode) => void;
+    onExportBackup?: () => void;
+    onImportBackup?: () => void;
     onChangeAutoCheckUpdates: (enabled: boolean) => void;
     onCheckUpdates: () => void;
     onOpenShortcuts: () => void;
@@ -35,17 +42,23 @@
     preferences,
     closeBehavior,
     rawHtmlPolicy,
+    annotationStorage = 'app-data',
+    backupBusy = false,
     autoCheckUpdates,
     appVersion,
     updateAvailableVersion,
     checkingUpdate,
     trayAvailable,
+    mobileMode = false,
     placement = 'bottom-end',
     disabled = false,
     onChangeTheme,
     onChangePreferences,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
+    onChangeAnnotationStorage,
+    onExportBackup,
+    onImportBackup,
     onChangeAutoCheckUpdates,
     onCheckUpdates,
     onOpenShortcuts,
@@ -70,6 +83,10 @@
     { value: 'paged', label: '翻页' },
     { value: 'dual', label: '双栏' },
   ];
+
+  const visibleLayoutOptions = $derived(
+    mobileMode ? layoutOptions.filter((opt) => opt.value !== 'dual') : layoutOptions,
+  );
 
   const fontPresets: { value: FontFamilyPreset; label: string }[] = [
     { value: 'system', label: '无衬线' },
@@ -197,8 +214,8 @@
 
   <div class="pop-row pop-row-col">
     <span class="pop-label">阅读模式</span>
-    <div class="pop-segments-3">
-      {#each layoutOptions as opt}
+    <div class={mobileMode ? 'pop-segments' : 'pop-segments-3'}>
+      {#each visibleLayoutOptions as opt}
         <button
           type="button"
           class:selected={preferences.readingLayout === opt.value}
@@ -209,7 +226,7 @@
         </button>
       {/each}
     </div>
-    {#if preferences.readingLayout === 'dual'}
+    {#if !mobileMode && preferences.readingLayout === 'dual'}
       <span class="pop-sub-hint">宽屏自动双栏翻页，窄屏自动回退单栏翻页</span>
     {/if}
   </div>
@@ -360,36 +377,38 @@
 
   <div class="pop-divider" aria-hidden="true"></div>
 
-  <div class="pop-row">
-    <span class="pop-label">关闭窗口</span>
-    <div class="pop-close-segments">
-      <button
-        type="button"
-        class:selected={closeBehavior === 'ask'}
-        {disabled}
-        onclick={() => onChangeCloseBehavior('ask')}
-      >
-        询问
-      </button>
-      <button
-        type="button"
-        class:selected={closeBehavior === 'minimize-to-tray'}
-        disabled={disabled || !trayAvailable}
-        title={trayAvailable ? '关闭主窗口时缩小至右下角托盘' : '系统托盘当前不可用'}
-        onclick={() => onChangeCloseBehavior('minimize-to-tray')}
-      >
-        托盘
-      </button>
-      <button
-        type="button"
-        class:selected={closeBehavior === 'exit'}
-        {disabled}
-        onclick={() => onChangeCloseBehavior('exit')}
-      >
-        退出
-      </button>
+  {#if !mobileMode}
+    <div class="pop-row">
+      <span class="pop-label">关闭窗口</span>
+      <div class="pop-close-segments">
+        <button
+          type="button"
+          class:selected={closeBehavior === 'ask'}
+          {disabled}
+          onclick={() => onChangeCloseBehavior('ask')}
+        >
+          询问
+        </button>
+        <button
+          type="button"
+          class:selected={closeBehavior === 'minimize-to-tray'}
+          disabled={disabled || !trayAvailable}
+          title={trayAvailable ? '关闭主窗口时缩小至右下角托盘' : '系统托盘当前不可用'}
+          onclick={() => onChangeCloseBehavior('minimize-to-tray')}
+        >
+          托盘
+        </button>
+        <button
+          type="button"
+          class:selected={closeBehavior === 'exit'}
+          {disabled}
+          onclick={() => onChangeCloseBehavior('exit')}
+        >
+          退出
+        </button>
+      </div>
     </div>
-  </div>
+  {/if}
 
   <div class="pop-row">
     <span class="pop-label" title="是否保留 Markdown 中的安全 HTML 标签（脚本与事件会被过滤）">
@@ -417,54 +436,104 @@
     </div>
   </div>
 
-  <div class="pop-divider" aria-hidden="true"></div>
-
   <div class="pop-row">
-    <span class="pop-label" title="启动后延迟静默检查 GitHub Releases 是否有新版本">
-      启动检查
+    <span class="pop-label" title="选择批注文件的存储位置；便携模式会写入工作区 .reed/annotations/ 以便随 Git 或网盘同步">
+      批注存储
     </span>
     <div class="pop-html-segments">
       <button
         type="button"
-        class:selected={autoCheckUpdates}
-        {disabled}
-        onclick={() => onChangeAutoCheckUpdates(true)}
+        class:selected={annotationStorage === 'app-data'}
+        disabled={disabled || backupBusy}
+        title="存储在应用本地数据目录中"
+        onclick={() => onChangeAnnotationStorage?.('app-data')}
       >
-        开启
+        应用目录
       </button>
       <button
         type="button"
-        class:selected={!autoCheckUpdates}
-        {disabled}
-        onclick={() => onChangeAutoCheckUpdates(false)}
+        class:selected={annotationStorage === 'workspace-portable'}
+        disabled={disabled || backupBusy}
+        title="按文档写入工作区 .reed/annotations/，便于跨设备同步"
+        onclick={() => onChangeAnnotationStorage?.('workspace-portable')}
       >
-        关闭
+        工作区 .reed
       </button>
     </div>
   </div>
 
-  <div class="pop-row pop-update-row">
-    <span class="pop-version-text">版本 v{appVersion}</span>
-    <button
-      type="button"
-      class="check-update-btn"
-      class:has-update={updateAvailableVersion !== null}
-      disabled={disabled || checkingUpdate}
-      onclick={onCheckUpdates}
-    >
-      {#if checkingUpdate}
-        检查中...
-      {:else if updateAvailableVersion}
-        发现 v{updateAvailableVersion}
-      {:else}
-        检查更新
-      {/if}
-    </button>
+  <div class="pop-row">
+    <span class="pop-label" title="导出或导入主题、排版与批注备份包（不含内嵌 HTML 安全策略）">
+      配置与批注
+    </span>
+    <div class="pop-html-segments">
+      <button
+        type="button"
+        disabled={disabled || backupBusy}
+        onclick={() => onExportBackup?.()}
+      >
+        {backupBusy ? '处理中...' : '导出备份'}
+      </button>
+      <button
+        type="button"
+        disabled={disabled || backupBusy}
+        onclick={() => onImportBackup?.()}
+      >
+        导入备份
+      </button>
+    </div>
   </div>
 
-  <button type="button" class="shortcuts-entry-btn" {disabled} onclick={onOpenShortcuts}>
-    快捷键速查 (Ctrl+/)
-  </button>
+  {#if !mobileMode}
+    <div class="pop-divider" aria-hidden="true"></div>
+
+    <div class="pop-row">
+      <span class="pop-label" title="启动后延迟静默检查 GitHub Releases 是否有新版本">
+        启动检查
+      </span>
+      <div class="pop-html-segments">
+        <button
+          type="button"
+          class:selected={autoCheckUpdates}
+          {disabled}
+          onclick={() => onChangeAutoCheckUpdates(true)}
+        >
+          开启
+        </button>
+        <button
+          type="button"
+          class:selected={!autoCheckUpdates}
+          {disabled}
+          onclick={() => onChangeAutoCheckUpdates(false)}
+        >
+          关闭
+        </button>
+      </div>
+    </div>
+
+    <div class="pop-row pop-update-row">
+      <span class="pop-version-text">版本 v{appVersion}</span>
+      <button
+        type="button"
+        class="check-update-btn"
+        class:has-update={updateAvailableVersion !== null}
+        disabled={disabled || checkingUpdate}
+        onclick={onCheckUpdates}
+      >
+        {#if checkingUpdate}
+          检查中...
+        {:else if updateAvailableVersion}
+          发现 v{updateAvailableVersion}
+        {:else}
+          检查更新
+        {/if}
+      </button>
+    </div>
+
+    <button type="button" class="shortcuts-entry-btn" {disabled} onclick={onOpenShortcuts}>
+      快捷键速查 (Ctrl+/)
+    </button>
+  {/if}
 </div>
 
 <style>

@@ -3,10 +3,14 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   Annotation,
   AnnotationAnchor,
+  AnnotationStorageMode,
+  BackupExportSummary,
+  BackupImportSummary,
   BootstrapPayload,
   CloseBehavior,
   ConfirmRelativeResponse,
   DocumentFormat,
+  FavoriteEntry,
   FileMutationResponse,
   HighlightColor,
   OpenTargetResponse,
@@ -21,6 +25,7 @@ import type {
   RelativeOpenResponse,
   RenderedDocument,
   ThemeMode,
+  ToggleFavoriteResponse,
   UpdateCheckResponse,
   WorkspaceSearchResponse,
 } from './types';
@@ -83,6 +88,20 @@ export function readDocumentSection(
     sessionEpoch,
     requestSeq,
   });
+}
+
+export function readSecondaryDocument(
+  path: string,
+  sectionIndex?: number | null,
+): Promise<RenderedDocument> {
+  return invoke<RenderedDocument>('read_secondary_document', {
+    path,
+    sectionIndex: sectionIndex ?? null,
+  });
+}
+
+export function clearSecondaryDocument(): Promise<void> {
+  return invoke<void>('clear_secondary_document');
 }
 
 export function refreshActiveDocument(
@@ -201,6 +220,46 @@ export function openRecentFile(
   });
 }
 
+export function toggleFavoriteFile(
+  path: string,
+  title?: string | null,
+): Promise<ToggleFavoriteResponse> {
+  return invoke<ToggleFavoriteResponse>('toggle_favorite_file', {
+    path,
+    title: title ?? null,
+  });
+}
+
+export function openFavoriteFile(
+  path: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<OpenTargetResponse> {
+  return invoke<OpenTargetResponse>('open_favorite_file', {
+    path,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function openInExternalEditor(path: string): Promise<void> {
+  return invoke<void>('open_in_external_editor', { path });
+}
+
+export function saveExportedMedia(
+  format: 'svg' | 'png',
+  data: string,
+  defaultName?: string | null,
+): Promise<string | null> {
+  return invoke<string | null>('save_exported_media', {
+    format,
+    data,
+    defaultName: defaultName ?? null,
+  });
+}
+
+export type { FavoriteEntry };
+
 export function saveReadingPosition(
   path: string,
   position: ReadingPosition,
@@ -243,6 +302,18 @@ export function showMainWindow(): Promise<void> {
 
 export function setRawHtmlPolicy(policy: RawHtmlPolicy): Promise<RawHtmlPolicy> {
   return invoke<RawHtmlPolicy>('set_raw_html_policy', { policy });
+}
+
+export function setAnnotationStorage(mode: AnnotationStorageMode): Promise<AnnotationStorageMode> {
+  return invoke<AnnotationStorageMode>('set_annotation_storage', { mode });
+}
+
+export function exportSyncBackup(): Promise<BackupExportSummary | null> {
+  return invoke<BackupExportSummary | null>('export_sync_backup');
+}
+
+export function importSyncBackup(): Promise<BackupImportSummary | null> {
+  return invoke<BackupImportSummary | null>('import_sync_backup');
 }
 
 export function setAutoCheckUpdates(enabled: boolean): Promise<boolean> {

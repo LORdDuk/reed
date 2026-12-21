@@ -4,36 +4,77 @@
 
   interface Props {
     media: LightboxMedia | null;
+    gallery?: LightboxMedia[];
+    galleryIndex?: number;
+    onNavigate?: (index: number) => void;
+    onExportDiagram?: (
+      format: 'svg' | 'png',
+      media: Extract<LightboxMedia, { kind: 'svg' }>,
+    ) => Promise<void> | void;
     onClose: () => void;
     onLinkClick?: (href: string) => void;
   }
 
-  let { media, onClose, onLinkClick }: Props = $props();
+  let {
+    media,
+    gallery = [],
+    galleryIndex = 0,
+    onNavigate,
+    onExportDiagram,
+    onClose,
+    onLinkClick,
+  }: Props = $props();
 
   let zoom = $state(1);
+  let exporting = $state(false);
   let dialogEl = $state<HTMLDivElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
+  const hasGallery = $derived(gallery.length > 1 && typeof onNavigate === 'function');
 
   function clampZoom(next: number): number {
     return Math.min(3, Math.max(0.5, Math.round(next * 100) / 100));
   }
 
-  $effect(() => {
-    if (!media) return;
+  function stepGallery(delta: number) {
+    if (!hasGallery || !onNavigate) return;
+    const nextIdx = (galleryIndex + delta + gallery.length) % gallery.length;
+    onNavigate(nextIdx);
+  }
 
-    zoom = 1;
+  async function triggerExport(format: 'svg' | 'png') {
+    if (!media || media.kind !== 'svg' || !onExportDiagram || exporting) return;
+    exporting = true;
+    try {
+      await onExportDiagram(format, media);
+    } finally {
+      exporting = false;
+    }
+  }
+
+  const isOpen = $derived(media !== null);
+
+  $effect(() => {
+    if (media) {
+      zoom = 1;
+    }
+  });
+
+  $effect(() => {
+    if (!isOpen) return;
+
     previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     void tick().then(() => {
+      if (!isOpen) return;
       closeBtnEl?.focus();
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
       if (
         document.querySelector(
-          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="workspace-search"], [data-modal-layer="quick-switcher"], [data-modal-layer="shortcuts-dialog"]',
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="workspace-search"], [data-modal-layer="quick-switcher"], [data-modal-layer="shortcuts-dialog"], [data-modal-layer="mobile-sheet"]',
         ) !== null
       ) {
         return;
@@ -42,6 +83,18 @@
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
+        return;
+      }
+      if (event.key === 'ArrowLeft' && hasGallery) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        stepGallery(-1);
+        return;
+      }
+      if (event.key === 'ArrowRight' && hasGallery) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        stepGallery(1);
         return;
       }
       if (event.key === 'Tab' && dialogEl) {
@@ -125,6 +178,49 @@
         </span>
 
         <div class="lightbox-actions">
+          {#if hasGallery}
+            <button
+              type="button"
+              class="lb-btn"
+              onclick={() => stepGallery(-1)}
+              aria-label="上一张 (←)"
+              title="上一张 (←)"
+            >
+              ‹
+            </button>
+            <span class="lb-counter">{galleryIndex + 1} / {gallery.length}</span>
+            <button
+              type="button"
+              class="lb-btn"
+              onclick={() => stepGallery(1)}
+              aria-label="下一张 (→)"
+              title="下一张 (→)"
+            >
+              ›
+            </button>
+            <span class="lb-sep" aria-hidden="true"></span>
+          {/if}
+          {#if media.kind === 'svg' && onExportDiagram}
+            <button
+              type="button"
+              class="lb-btn text"
+              disabled={exporting}
+              onclick={() => void triggerExport('svg')}
+              title="导出为 SVG 矢量图"
+            >
+              导出 SVG
+            </button>
+            <button
+              type="button"
+              class="lb-btn text"
+              disabled={exporting}
+              onclick={() => void triggerExport('png')}
+              title="导出为高清 PNG 图片"
+            >
+              导出 PNG
+            </button>
+            <span class="lb-sep" aria-hidden="true"></span>
+          {/if}
           <button
             type="button"
             class="lb-btn"
@@ -282,6 +378,22 @@
     font-size: 12px;
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
+  }
+
+  .lb-counter {
+    min-width: 44px;
+    text-align: center;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lb-sep {
+    width: 1px;
+    height: 14px;
+    margin: 0 3px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .lightbox-stage {

@@ -1,8 +1,11 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::dialect::MarkdownDialect;
 use crate::epub::{parse_epub_file, MAX_EPUB_BYTES};
@@ -17,6 +20,7 @@ pub const MAX_SCAN_FILES: usize = 5_000;
 pub const MAX_SCAN_ENTRIES: usize = 50_000;
 pub const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_EXPORT_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 pub const ASSET_PROTOCOL_SCHEME: &str = "mdasset";
 
 /// Configurable limits for workspace directory scanning.
@@ -56,6 +60,8 @@ pub struct WorkspaceNode {
     pub is_dir: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<DocumentFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<u64>,
     pub children: Vec<WorkspaceNode>,
 }
 
@@ -297,6 +303,7 @@ pub fn open_target_with_limits(
             path: root_path.clone(),
             is_dir: false,
             format: Some(format),
+            modified_at: file_modified_unix_secs(&resolved),
             children: Vec::new(),
         };
 
@@ -609,8 +616,10 @@ pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path)
 
     if has_url_scheme(trimmed) {
         if let Ok(parsed) = ammonia::Url::parse(trimmed) {
-            let allowed_scheme = matches!(parsed.scheme(), "http" | "https" | "mdasset");
-            if allowed_scheme && !is_disallowed_markdown_image_protocol(trimmed) {
+            if matches!(parsed.scheme(), "http" | "https")
+                && !is_internal_protocol_url(trimmed)
+                && !is_disallowed_markdown_image_protocol(trimmed)
+            {
                 return ImageRewrite::Keep;
             }
         }
@@ -1199,6 +1208,7 @@ fn scan_directory_with_limits(
         name: String,
         path: PathBuf,
         is_dir: bool,
+        modified_at: Option<u64>,
     }
 
     let read_dir = match fs::read_dir(dir) {
@@ -1234,13 +1244,21 @@ fn scan_directory_with_limits(
                     name,
                     path: entry_path,
                     is_dir: true,
+                    modified_at: None,
                 });
             }
         } else if file_type.is_file() && is_supported_document_file(&entry_path) {
+            let modified_at = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
             candidates.push(CandidateEntry {
                 name,
                 path: entry_path,
                 is_dir: false,
+                modified_at,
             });
         }
     }
@@ -1270,12 +1288,14 @@ fn scan_directory_with_limits(
                 truncated,
             )?;
             if child_files > 0 {
+                let latest_child_mtime = children.iter().filter_map(|c| c.modified_at).max();
                 total_files += child_files;
                 nodes.push(WorkspaceNode {
                     name: candidate.name,
                     path: normalize_display_path(&candidate.path),
                     is_dir: true,
                     format: None,
+                    modified_at: latest_child_mtime,
                     children,
                 });
             }
@@ -1291,6 +1311,7 @@ fn scan_directory_with_limits(
                 path: normalize_display_path(&candidate.path),
                 is_dir: false,
                 format: DocumentFormat::from_path(&candidate.path),
+                modified_at: candidate.modified_at,
                 children: Vec::new(),
             });
         }
@@ -1298,6 +1319,243 @@ fn scan_directory_with_limits(
 
     nodes.sort_by(compare_nodes);
     Ok((nodes, total_files))
+}
+
+fn file_modified_unix_secs(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn is_windows_reserved_export_name(stem: &str) -> bool {
+    let cleaned = stem.trim_end_matches([' ', '.']);
+    let upper = cleaned.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+        let mut chars = rest.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            return ch.is_ascii_digit() || matches!(ch, '¹' | '²' | '³');
+        }
+    }
+    false
+}
+
+/// Pure-Rust RFC 4648 standard Base64 decoder (ignores ASCII whitespace, rejects non-canonical pad bits).
+pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, CoreError> {
+    fn val(b: u8) -> Result<u8, CoreError> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(CoreError::InvalidPath(
+                "Invalid character in Base64 payload".to_string(),
+            )),
+        }
+    }
+
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3));
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut saw_padding = false;
+
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if saw_padding {
+            return Err(CoreError::InvalidPath(
+                "Unexpected Base64 padding before end of input".to_string(),
+            ));
+        }
+        quad[qlen] = b;
+        qlen += 1;
+        if qlen == 4 {
+            let pad1 = quad[2] == b'=';
+            let pad2 = quad[3] == b'=';
+            if pad1 && !pad2 {
+                return Err(CoreError::InvalidPath(
+                    "Malformed Base64 padding".to_string(),
+                ));
+            }
+            if pad1 || pad2 {
+                saw_padding = true;
+            }
+            let a = val(quad[0])?;
+            let b_val = val(quad[1])?;
+            out.push((a << 2) | (b_val >> 4));
+            if pad1 {
+                if (b_val & 0x0f) != 0 {
+                    return Err(CoreError::InvalidPath(
+                        "Non-canonical Base64 padding bits".to_string(),
+                    ));
+                }
+            } else {
+                let c = val(quad[2])?;
+                out.push(((b_val & 0x0f) << 4) | (c >> 2));
+                if pad2 {
+                    if (c & 0x03) != 0 {
+                        return Err(CoreError::InvalidPath(
+                            "Non-canonical Base64 padding bits".to_string(),
+                        ));
+                    }
+                } else {
+                    let d = val(quad[3])?;
+                    out.push(((c & 0x03) << 6) | d);
+                }
+            }
+            qlen = 0;
+        }
+    }
+
+    if qlen != 0 {
+        return Err(CoreError::InvalidPath(
+            "Invalid Base64 payload length".to_string(),
+        ));
+    }
+
+    Ok(out)
+}
+
+/// Safely and atomically write exported bytes (e.g. SVG/PNG diagram exports) to disk.
+/// Rejects UNC/device paths, parent traversal, Windows reserved names, disallowed extensions,
+/// symlink ancestors, and symlink/directory targets.
+pub fn write_safe_export_file(
+    dest: &Path,
+    allowed_exts: &[&str],
+    bytes: &[u8],
+) -> Result<(), CoreError> {
+    if is_unc_path(dest) || !dest.is_absolute() {
+        return Err(CoreError::OutOfScope(normalize_display_path(dest)));
+    }
+    let dest_str = dest.to_string_lossy();
+    if dest_str.ends_with('/') || dest_str.ends_with('\\') {
+        return Err(CoreError::InvalidPath(normalize_display_path(dest)));
+    }
+    if dest
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::OutOfScope(normalize_display_path(dest)));
+    }
+
+    let file_name_os = dest
+        .file_name()
+        .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(dest)))?;
+    let file_name = file_name_os
+        .to_str()
+        .ok_or_else(|| CoreError::InvalidPath("Export file name is not valid UTF-8".to_string()))?;
+
+    if file_name.is_empty()
+        || file_name.trim() != file_name
+        || file_name == "."
+        || file_name == ".."
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "Invalid export file name: {file_name}"
+        )));
+    }
+
+    let stem = file_name
+        .split_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    if stem.is_empty() || is_windows_reserved_export_name(stem) {
+        return Err(CoreError::InvalidPath(format!(
+            "Reserved or invalid export file name: {file_name}"
+        )));
+    }
+
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if ext.is_empty() || !allowed_exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)) {
+        return Err(CoreError::InvalidPath(format!(
+            "Disallowed export extension: {file_name}"
+        )));
+    }
+
+    let raw_parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if is_unc_path(raw_parent) {
+        return Err(CoreError::OutOfScope(normalize_display_path(raw_parent)));
+    }
+
+    let mut prefix = PathBuf::new();
+    for comp in raw_parent.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoreError::NotFound(normalize_display_path(&prefix)));
+            }
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+    }
+
+    let canon_parent = canonicalize_local_path(raw_parent)?;
+    if !canon_parent.is_dir() {
+        return Err(CoreError::InvalidPath(normalize_display_path(&canon_parent)));
+    }
+
+    let safe_dest = canon_parent.join(file_name);
+    match fs::symlink_metadata(&safe_dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(CoreError::InvalidPath(
+                    "Refusing to overwrite a symbolic link or directory".to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::Io(err)),
+    }
+
+    let mut tmp = NamedTempFile::new_in(&canon_parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+
+    match fs::symlink_metadata(&safe_dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(CoreError::InvalidPath(
+                    "Refusing to overwrite a symbolic link or directory".to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::Io(err)),
+    }
+
+    tmp.persist(&safe_dest)
+        .map_err(|err| CoreError::Io(err.error))?;
+    Ok(())
 }
 
 fn has_unscanned_content(
@@ -1817,5 +2075,41 @@ mod tests {
         assert!(is_internal_protocol_url("https://bookasset.localhost../a/b.png"));
         assert!(is_internal_protocol_url("//pdfdoc.localhost./doc.pdf"));
         assert!(!is_internal_protocol_url("https://example.com/pic.png"));
+    }
+
+    #[test]
+    fn workspace_nodes_include_modified_at_and_safe_media_export_validates() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let sub = temp.path().join("notes");
+        fs::create_dir_all(&sub).unwrap();
+        let md = sub.join("hello.md");
+        fs::write(&md, "# Hello").unwrap();
+
+        let snap = open_target(temp.path()).expect("scan");
+        assert_eq!(snap.tree.len(), 1);
+        assert!(snap.tree[0].modified_at.is_some());
+        assert!(snap.tree[0].children[0].modified_at.is_some());
+
+        let decoded = decode_base64_standard("iVBORw0KGgo=").expect("valid base64");
+        assert_eq!(decoded, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert!(decode_base64_standard("not!valid").is_err());
+        assert!(decode_base64_standard("abc").is_err());
+        assert!(decode_base64_standard("AB==").is_err(), "non-zero pad bits must fail");
+        assert!(decode_base64_standard("AAB=").is_err(), "non-zero pad bits must fail");
+        assert!(decode_base64_standard("AA==AAAA").is_err(), "mid-stream padding must fail");
+
+        let good_svg = temp.path().join("chart.svg");
+        write_safe_export_file(&good_svg, &["svg"], b"<svg></svg>").expect("write svg");
+        assert_eq!(fs::read_to_string(&good_svg).unwrap(), "<svg></svg>");
+
+        assert!(write_safe_export_file(Path::new("relative.svg"), &["svg"], b"<svg/>").is_err());
+        assert!(write_safe_export_file(&temp.path().join("bad.exe"), &["svg"], b"<svg/>").is_err());
+        assert!(write_safe_export_file(&temp.path().join("CON.svg"), &["svg"], b"<svg/>").is_err());
+        assert!(
+            write_safe_export_file(Path::new(r"\\server\share\a.svg"), &["svg"], b"<svg/>")
+                .is_err()
+        );
+        let trailing_sep = format!("{}\\", temp.path().join("chart.svg").display());
+        assert!(write_safe_export_file(Path::new(&trailing_sep), &["svg"], b"<svg/>").is_err());
     }
 }

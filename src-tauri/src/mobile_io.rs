@@ -1,0 +1,511 @@
+#![cfg_attr(not(any(mobile, test)), allow(dead_code))]
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use reader_core::{
+    is_supported_document_file, normalize_display_path, MAX_DOCUMENT_BYTES, MAX_EPUB_BYTES,
+    MAX_PDF_BYTES, MAX_TXT_BYTES,
+};
+#[cfg(mobile)]
+use reader_core::MAX_OPENED_WORKSPACES;
+use tempfile::NamedTempFile;
+
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
+const MAGIC_SNIFF_BYTES: usize = 8;
+static UNIQUE_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum permitted imported byte length aligned with `reader-core` limits.
+pub fn max_import_bytes_for_ext(ext: &str) -> u64 {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "md" | "markdown" | "mdown" | "mkd" => MAX_DOCUMENT_BYTES,
+        "txt" => MAX_TXT_BYTES,
+        "epub" => MAX_EPUB_BYTES,
+        "pdf" => MAX_PDF_BYTES,
+        _ => MAX_DOCUMENT_BYTES,
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let cleaned = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    if matches!(
+        cleaned.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    if let Some(rest) = cleaned
+        .strip_prefix("COM")
+        .or_else(|| cleaned.strip_prefix("LPT"))
+    {
+        return rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit();
+    }
+    false
+}
+
+fn strip_saf_volume_prefix(segment: &str) -> &str {
+    // Strip known Android SAF document-ID prefixes (`primary:`, `home:`, `raw:`, `msf:`, or `<vol>:`)
+    // without chopping literal colons inside filenames like `2026-01-01 12:30.md`.
+    if let Some((prefix, rest)) = segment.split_once(':') {
+        let lower = prefix.to_ascii_lowercase();
+        let is_known_prefix = matches!(lower.as_str(), "primary" | "home" | "raw" | "msf")
+            || (prefix.len() >= 4
+                && prefix.len() <= 16
+                && prefix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+        if is_known_prefix && !rest.trim().is_empty() {
+            return rest;
+        }
+    }
+    segment
+}
+
+fn sanitize_segment_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control()
+                || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    cleaned
+        .trim()
+        .trim_matches('.')
+        .trim_end_matches([' ', '.'])
+        .to_string()
+}
+
+fn infer_extension_from_magic(header: &[u8]) -> Result<&'static str, String> {
+    if header.starts_with(b"%PDF-") {
+        Ok("pdf")
+    } else if header.starts_with(&[b'P', b'K', 0x03, 0x04]) {
+        Ok("epub")
+    } else if header.contains(&0u8) {
+        Err("不支持的二进制文件格式（仅支持 Markdown / TXT / EPUB / PDF）。".to_string())
+    } else {
+        Ok("md")
+    }
+}
+
+/// Decode an Android SAF `content://` URI or local path into a safe, supported filename.
+/// Rejects explicit unsupported extensions; falls back to magic-byte format detection only
+/// when no extension is present.
+pub fn extract_imported_file_name(
+    raw_uri_or_path: &str,
+    magic_header: &[u8],
+) -> Result<String, String> {
+    // Strip `?query` and `#fragment` BEFORE percent-decoding so encoded `%3F`/`%23` in filenames survive.
+    let trimmed = raw_uri_or_path.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+
+    // Decode up to twice because Android SAF URIs frequently encode `/` and `%` in document IDs.
+    let once = percent_decode_lossy(without_query);
+    let decoded = percent_decode_lossy(&once).replace('\\', "/");
+
+    let last_raw_segment = decoded
+        .rsplit('/')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("document");
+
+    // Strip leading SAF volume/document-ID prefix if present (e.g. `primary:a.md` or `raw:/.../a.pdf`).
+    let candidate = strip_saf_volume_prefix(last_raw_segment);
+
+    let safe = sanitize_segment_name(candidate);
+    let safe = if safe.is_empty() || safe == "." || safe == ".." {
+        "document".to_string()
+    } else {
+        safe
+    };
+
+    let (raw_stem, raw_ext) = match safe.rsplit_once('.') {
+        Some((s, e)) if !s.trim().is_empty() && !e.trim().is_empty() => (s, Some(e)),
+        _ => (safe.as_str(), None),
+    };
+
+    let stem: String = {
+        let s = raw_stem.trim().trim_end_matches([' ', '.']);
+        let prefix = s.split_once('.').map(|(p, _)| p).unwrap_or(s);
+        if s.is_empty() || is_windows_reserved_stem(prefix) {
+            "document".to_string()
+        } else {
+            s.chars().take(96).collect()
+        }
+    };
+
+    let chosen_ext = match raw_ext {
+        Some(ext) if is_supported_document_file(Path::new(&format!("a.{ext}"))) => {
+            ext.to_ascii_lowercase()
+        }
+        Some(ext) => {
+            return Err(format!(
+                "不支持导入 .{ext} 格式（仅支持 Markdown / TXT / EPUB / PDF）。"
+            ));
+        }
+        None => infer_extension_from_magic(magic_header)?.to_string(),
+    };
+
+    Ok(format!("{stem}.{chosen_ext}"))
+}
+
+fn ensure_library_dir_safe(library_dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(library_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("书架目录异常（不允许使用符号链接或非目录）。".to_string());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(library_dir).map_err(|e| format!("无法创建书架目录：{e}"))?;
+            let meta = fs::symlink_metadata(library_dir)
+                .map_err(|e| format!("无法校验书架目录：{e}"))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("书架目录异常（不允许使用符号链接或非目录）。".to_string());
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("无法访问书架目录：{err}")),
+    }
+}
+
+fn persist_unique_noclobber(
+    mut temp: NamedTempFile,
+    library_dir: &Path,
+    desired_name: &str,
+) -> Result<PathBuf, String> {
+    let (stem, ext) = match desired_name.rsplit_once('.') {
+        Some((s, e)) => (s, format!(".{e}")),
+        None => (desired_name, String::new()),
+    };
+
+    let initial = library_dir.join(desired_name);
+    temp = match temp.persist_noclobber(&initial) {
+        Ok(_) => return Ok(initial),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => err.file,
+        Err(err) => return Err(format!("保存导入文件失败：{}", err.error)),
+    };
+
+    for idx in 2..=9999 {
+        let candidate = library_dir.join(format!("{stem} ({idx}){ext}"));
+        temp = match temp.persist_noclobber(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => err.file,
+            Err(err) => return Err(format!("保存导入文件失败：{}", err.error)),
+        };
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = UNIQUE_SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let fallback = library_dir.join(format!("{stem}-{ts}-{seq}{ext}"));
+    temp.persist_noclobber(&fallback)
+        .map(|_| fallback)
+        .map_err(|err| format!("保存导入文件失败：{}", err.error))
+}
+
+/// Stream a document into `library_dir` atomically while enforcing per-format size limits.
+pub fn stage_stream_into_library<R: Read>(
+    mut reader: R,
+    library_dir: &Path,
+    raw_hint: &str,
+) -> Result<PathBuf, String> {
+    ensure_library_dir_safe(library_dir)?;
+
+    let mut sniff_buf = vec![0u8; MAGIC_SNIFF_BYTES];
+    let mut sniff_len = 0usize;
+    while sniff_len < MAGIC_SNIFF_BYTES {
+        match reader.read(&mut sniff_buf[sniff_len..]) {
+            Ok(0) => break,
+            Ok(n) => sniff_len += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("读取导入文件失败：{err}")),
+        }
+    }
+    sniff_buf.truncate(sniff_len);
+
+    let file_name = extract_imported_file_name(raw_hint, &sniff_buf)?;
+    let ext = Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("md");
+    let max_bytes = max_import_bytes_for_ext(ext);
+
+    let mut temp =
+        NamedTempFile::new_in(library_dir).map_err(|err| format!("创建临时导入文件失败：{err}"))?;
+    let mut written = sniff_buf.len() as u64;
+    if written > max_bytes {
+        return Err(format!(
+            "文件体积超过当前格式上限（{} MiB）。",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    io::Write::write_all(&mut temp, &sniff_buf)
+        .map_err(|err| format!("写入导入文件失败：{err}"))?;
+
+    let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
+    loop {
+        let read_n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("读取导入文件失败：{err}")),
+        };
+        written = written.saturating_add(read_n as u64);
+        if written > max_bytes {
+            return Err(format!(
+                "文件体积超过当前格式上限（{} MiB）。",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        io::Write::write_all(&mut temp, &chunk[..read_n])
+            .map_err(|err| format!("写入导入文件失败：{err}"))?;
+    }
+
+    io::Write::flush(&mut temp).map_err(|err| format!("刷新导入文件失败：{err}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|err| format!("同步导入文件失败：{err}"))?;
+
+    let dest = persist_unique_noclobber(temp, library_dir, &file_name)?;
+    Ok(PathBuf::from(normalize_display_path(&dest)))
+}
+
+#[cfg(mobile)]
+pub fn mobile_library_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("无法获取应用数据目录：{err}"))?;
+    Ok(base.join("library"))
+}
+
+#[cfg(mobile)]
+pub fn import_picked_files(
+    app: &tauri::AppHandle,
+    picked: Vec<tauri_plugin_dialog::FilePath>,
+) -> Result<Vec<PathBuf>, String> {
+    use tauri_plugin_fs::{FsExt, OpenOptions};
+
+    let library_dir = mobile_library_dir(app)?;
+    let limit = picked.len().min(MAX_OPENED_WORKSPACES);
+    let mut imported = Vec::with_capacity(limit);
+    for file_path in picked.into_iter().take(MAX_OPENED_WORKSPACES) {
+        let hint = file_path.to_string();
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let file = match app.fs().open(file_path, opts) {
+            Ok(f) => f,
+            Err(err) => {
+                for staged in &imported {
+                    let _ = fs::remove_file(staged);
+                }
+                return Err(format!("无法打开所选文档：{err}"));
+            }
+        };
+        match stage_stream_into_library(file, &library_dir, &hint) {
+            Ok(dest) => imported.push(dest),
+            Err(err) => {
+                for staged in &imported {
+                    let _ = fs::remove_file(staged);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(imported)
+}
+
+#[cfg(mobile)]
+pub fn write_mobile_picked_file(
+    app: &tauri::AppHandle,
+    dest: tauri_plugin_dialog::FilePath,
+    bytes: &[u8],
+) -> Result<String, String> {
+    use tauri_plugin_fs::{FsExt, OpenOptions};
+
+    let label = dest.to_string();
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut file = app
+        .fs()
+        .open(dest, opts)
+        .map_err(|err| format!("无法创建导出文件：{err}"))?;
+    io::Write::write_all(&mut file, bytes).map_err(|err| format!("写入导出文件失败：{err}"))?;
+    Ok(label)
+}
+
+#[cfg(mobile)]
+pub fn read_mobile_picked_file_bounded(
+    app: &tauri::AppHandle,
+    src: tauri_plugin_dialog::FilePath,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use tauri_plugin_fs::{FsExt, OpenOptions};
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = app
+        .fs()
+        .open(src, opts)
+        .map_err(|err| format!("无法读取所选文件：{err}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("读取文件失败：{err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("文件超过大小上限（{} MiB）。", max_bytes / (1024 * 1024)));
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn extract_file_name_decodes_saf_uris_and_magic_headers() {
+        assert_eq!(
+            extract_imported_file_name(
+                "content://com.android.externalstorage.documents/document/primary%3ADocuments%2F%E4%B8%AD%E6%96%87%E7%AC%94%E8%AE%B0.md",
+                b"# Title",
+            )
+            .unwrap(),
+            "中文笔记.md"
+        );
+        assert_eq!(
+            extract_imported_file_name(
+                "content://com.android.providers.downloads.documents/document/raw%3A%2Fstorage%2Femulated%2F0%2FDownload%2Fpaper%201.pdf",
+                b"%PDF-1.7",
+            )
+            .unwrap(),
+            "paper 1.pdf"
+        );
+        assert_eq!(
+            extract_imported_file_name(
+                "content://com.android.externalstorage.documents/document/primary%3ADocuments%2FC%23Notes.md?foo=bar",
+                b"# C#",
+            )
+            .unwrap(),
+            "C#Notes.md"
+        );
+        assert_eq!(
+            extract_imported_file_name(
+                "content://com.android.externalstorage.documents/document/primary%3ADocuments%2F2026-01-01%2012%3A30.md",
+                b"# Log",
+            )
+            .unwrap(),
+            "2026-01-01 12_30.md"
+        );
+        assert_eq!(
+            extract_imported_file_name(
+                "content://com.android.providers.downloads.documents/document/42",
+                b"%PDF-1.4",
+            )
+            .unwrap(),
+            "42.pdf"
+        );
+        assert_eq!(
+            extract_imported_file_name("content://provider/document/book_item", b"PK\x03\x04rest")
+                .unwrap(),
+            "book_item.epub"
+        );
+        assert_eq!(
+            extract_imported_file_name("content://provider/document/CON", b"hello").unwrap(),
+            "document.md"
+        );
+    }
+
+    #[test]
+    fn extract_file_name_rejects_unsupported_ext_and_binary_fallback() {
+        assert!(extract_imported_file_name("file:///bad:name*%3F.exe", b"hello").is_err());
+        assert!(extract_imported_file_name("file:///malware.exe", b"hello").is_err());
+        assert!(extract_imported_file_name("file:///photo.jpg", b"\xff\xd8\xff\xe0").is_err());
+        assert!(extract_imported_file_name("content://provider/document/blob", b"abc\x00def").is_err());
+        assert_eq!(
+            extract_imported_file_name("   ", b"%PDF-1.5").unwrap(),
+            "document.pdf"
+        );
+    }
+
+    #[test]
+    fn max_import_bytes_matches_reader_core_limits() {
+        assert_eq!(max_import_bytes_for_ext("md"), MAX_DOCUMENT_BYTES);
+        assert_eq!(max_import_bytes_for_ext("TXT"), MAX_TXT_BYTES);
+        assert_eq!(max_import_bytes_for_ext(".epub"), MAX_EPUB_BYTES);
+        assert_eq!(max_import_bytes_for_ext("pdf"), MAX_PDF_BYTES);
+    }
+
+    #[test]
+    fn stage_stream_deduplicates_filenames_and_preserves_content() {
+        let temp = TempDir::new().unwrap();
+        let lib = temp.path().join("library");
+
+        let p1 = stage_stream_into_library(
+            io::Cursor::new(b"# First\nHello"),
+            &lib,
+            "content://docs/primary%3Anotes.md",
+        )
+        .unwrap();
+        let p2 = stage_stream_into_library(
+            io::Cursor::new(b"# Second\nWorld"),
+            &lib,
+            "content://docs/primary%3Anotes.md",
+        )
+        .unwrap();
+
+        assert!(p1.ends_with("notes.md"));
+        assert!(p2.ends_with("notes (2).md"));
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "# First\nHello");
+        assert_eq!(fs::read_to_string(&p2).unwrap(), "# Second\nWorld");
+    }
+
+    #[test]
+    fn stage_stream_rejects_oversized_import_without_leaving_file() {
+        let temp = TempDir::new().unwrap();
+        let lib = temp.path().join("library");
+        let oversized = vec![b'a'; (MAX_DOCUMENT_BYTES as usize) + 16];
+
+        let err = stage_stream_into_library(io::Cursor::new(oversized), &lib, "big.md")
+            .expect_err("oversized markdown must fail");
+        assert!(err.contains("上限"));
+        assert!(!lib.join("big.md").exists());
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "identifier": "mobile",
+  "description": "Minimal mobile capability for Reed (留白) on Android and iOS",
+  "platforms": [
+    "android",
+    "iOS"
+  ],
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

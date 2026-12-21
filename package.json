@@ -1,7 +1,7 @@
 {
   "name": "reed",
   "private": true,
-  "version": "0.10.1",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "sync:pdfjs": "node scripts/sync-pdfjs-assets.mjs",
@@ -11,6 +11,14 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "check:tests": "tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:rust": "node scripts/run-cargo.mjs test --workspace --locked",
+    "lint:rust": "node scripts/run-cargo.mjs clippy --workspace --all-targets --locked -- -D warnings",
+    "fmt:rust": "node scripts/run-cargo.mjs fmt --all -- --check",
+    "verify": "node scripts/verify.mjs",
+    "verify:fast": "node scripts/verify.mjs --fast",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -24,10 +32,14 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5",
     "@tauri-apps/cli": "^2",
+    "@testing-library/svelte": "^5.4.2",
+    "@types/node": "^24.19.5",
+    "happy-dom": "^21.0.4",
     "svelte": "^5",
     "svelte-check": "^4",
     "tslib": "^2",
     "typescript": "^5",
-    "vite": "^6"
+    "vite": "^6",
+    "vitest": "^3.2.7"
   }
 }

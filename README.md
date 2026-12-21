@@ -8,11 +8,11 @@
 
 *A quiet, paper-like local reader for Markdown, TXT, EPUB, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v0.10.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.0.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square)](#下载与使用)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 
 [简介与理念](#简介与设计理念) · [核心特性](#核心特性) · [下载与使用](#下载与使用) · [方言与安全边界](#markdown-方言与安全边界) · [项目架构](#项目架构与扩展槽位) · [本地构建](#本地开发与打包windows) · [演进路线](#演进路线)
 
@@ -29,22 +29,25 @@
 - **纸面层次、自定义字体与低干扰排版**：浅色、暖纸护眼、深色、系统自适应与专注模式配合字号、行距、**段距（`0.50`–`2.00em`）**、版心宽度、**字体预设（无衬线 / 衬线 / 楷体 / 等宽）与自定义系统字体**调节，弱化边框与阴影，让正文字体与留白成为视觉中心。
 - **宽屏双栏翻页与原生 PDF 导出**：重排格式（Markdown / TXT / EPUB）支持**滚动 / 翻页 / 双栏**三种阅读模式（宽屏自动双栏、窄屏自动回退单栏翻页，支持键盘与滚轮翻页及跨章节衔接），PDF 支持**双页并排**浏览；内置基于 Windows WebView2 `PrintToPdf` 的**原生 PDF 导出与 `@media print` 纸面打印样式**（`Ctrl+Shift+P`）。
 - **一个 Rust 核心统领解析、检索、批注与安全边界**：将 Markdown 解析、目录抽取、全文检索、非侵入式批注存储、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
-- **桌面端轻量高效，支持签名自动更新**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，核心编译启用尺寸优化与裁剪（按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）；NSIS 安装程序约 **7.09 MiB**（v0.8.0 参考），绿色便携版约 **8.28 MiB**。
+- **桌面端与移动端一致的沉浸体验**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，支持 Ed25519 签名自动更新、无边框融合标题栏与系统托盘；移动端提供沉浸纸感触控界面（顶部/底部半透明栏、半屏抽屉、轻点呼出与水平滑动翻页）及 Android SAF 流式导入/导出桥接。核心编译启用尺寸优化与裁剪（按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）。
 
 ---
 
 ## 核心特性
 
 ### 阅读体验与界面布局
-- **Markdown / TXT / EPUB / PDF 多格式与富文档渲染**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，支持**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档；Markdown 原生启用 **LaTeX 数学公式**（按需懒加载 KaTeX）、**Mermaid 图表**（懒加载 + 主题联动 + 灯箱放大）、**26+ 语言代码块高亮/复制/横向溢出提示**、**图片点击灯箱缩放**、**外链在默认浏览器打开**，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
-- **多根目录书架与实时文件监听**：左侧文件树支持**同时挂载多个文件夹与独立文件**（上限 20 个根），右键菜单支持打开、资源管理器定位、复制路径/文件名、安全重命名与**移入系统回收站**；内置基于 `notify` 的实时文件监听，外部修改文档或变动目录树后自动同步刷新。
+- **Markdown / TXT / EPUB / PDF 多格式与富文档渲染**：支持打开 `.md` / `.markdown` / `.mdown` / `.mkd` / `.txt` / `.epub` / `.pdf` 文件或整个本地文档目录，支持**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档；Markdown 原生启用 **YAML Frontmatter 元信息卡片**、**GitHub Alerts 提示块**（`NOTE` / `TIP` / `IMPORTANT` / `WARNING` / `CAUTION`）、**LaTeX 数学公式**（按需懒加载 KaTeX）、**Mermaid 图表**（懒加载 + 主题联动 + 灯箱放大 + **SVG/PNG 导出**）、**26+ 语言代码块高亮/复制/横向溢出提示**、**同文档多图/图表灯箱左右切换**、**外链在默认浏览器打开**、**预计阅读时长统计**，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；TXT 支持 UTF-8 / UTF-16 / GBK / GB18030 自动编码识别与按章分页（上限 `50 MiB`）；EPUB 支持 EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒与内嵌插图渲染（上限 `100 MiB`）；PDF 支持基于 HTTP `Range` 分片流的按需渲染（上限 `200 MiB`）、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
+- **多根目录书架、收藏置顶与实时文件监听**：左侧文件树支持**同时挂载多个文件夹与独立文件**（上限 20 个根）、`MD`/`TXT`/`EPUB`/`PDF` 格式徽标、**收藏/置顶文档**（`Ctrl+D`，跨重启持久化并同步重命名/回收站）、按**名称/修改时间**排序与**拖拽调整侧栏宽度**；右键菜单支持打开、**在外部编辑器中打开**（`Ctrl+E`）、资源管理器定位、复制路径/文件名、安全重命名与**移入系统回收站**；内置基于 `notify` 的实时文件监听，外部修改文档或变动目录树后自动同步刷新。
 - **文内查找与工作区全文检索**：
   - `Ctrl+F` **文内查找**：基于 CSS Custom Highlight API（无损 DOM），支持 Markdown / TXT / EPUB / PDF、`Aa` 区分大小写与 `F3 / Shift+F3` 步进。
   - `Ctrl+Shift+F` **工作区全文检索**：跨所有已打开工作区检索 Markdown / TXT / EPUB 正文（含大 TXT 分段章节与 EPUB 章节定位），支持大小写、格式芯片与文件夹/子目录范围筛选、LRU 缓存、实时取消、Unicode 安全折叠与章节/行号直达。
-- **非侵入式侧车批注与高亮（`Ctrl+Shift+A`）**：
-  - 在不改动原文件的前提下，于应用数据目录 `<app_data_dir>/annotations/<sha256>.json` 维护侧车批注；
-  - 支持划词悬浮条快速四色高亮（暖黄 / 苔绿 / 靛蓝 / 绛粉）、点击高亮编辑笔记、右侧栏 **`目录 | 批注`** 双标签管理（按颜色筛选、跳回原文、孤立标记提示、内联编辑）；
-  - 重命名文档自动迁移批注侧车，移入回收站自动清理；支持一键**复制或原生对话框导出 `.md` 批注笔记**。
+- **非侵入式侧车批注与高亮（`Ctrl+Shift+A`，支持 PDF）**：
+  - 支持**应用数据目录**（`<app_data_dir>/annotations/<sha256>.json`）与**工作区便携同步模式**（`<root>/.reed/annotations/<sha256>.json`，便于随 Git/网盘跨设备同步，写时自动从应用目录迁入并拒绝符号链接）；
+  - 支持 Markdown / TXT / EPUB 划词悬浮条快速四色高亮（暖黄 / 苔绿 / 靛蓝 / 绛粉）与 **PDF 文本层划词摘录 + 页级批注**，右侧栏 **`目录 | 批注`** 双标签管理（按颜色筛选、跳回原文/页码、孤立标记提示、内联编辑）；
+  - 重命名文档自动迁移批注侧车，移入回收站自动清理；支持一键**复制或原生对话框导出 `.md` 批注笔记**，以及**配置与批注 JSON 备份导出/导入**（不包含 `raw_html_policy` 安全策略以防跨机提权）。
+- **双文档分屏对照（`Ctrl+\`）**：
+  - 宽屏（`>= 900px`）下支持左右并排阅读两篇文档（Markdown / TXT / EPUB / PDF 任意组合），可拖拽调节比例并记住偏好、一键交换左右文档、独立切换章节与实时文件监听同步；
+  - 副窗格自定义协议 URL 自动附加 `?pane=secondary` 隔离至独立 `secondary_scope`，导出/打印 PDF 时自动隐藏副窗格。
 - **原生 PDF 导出与纸面打印（`Ctrl+Shift+P`）**：
   - 桌面端基于 Windows WebView2 `ICoreWebView2_7::PrintToPdf` 实现 `PdfExporter` 接口，配合原子暂存与 `%PDF-` 文件头校验，安全导出当前 Markdown / TXT / EPUB 章节；
   - 支持 A4 / Letter 纸张、纵向 / 横向、纯白纸面 / 暖纸护眼风格、背景底色开关（保留底色 / 极简省墨），导出或系统打印时自动将 Mermaid 图表切换至浅色纸面配色并在结束后无损恢复。
@@ -59,26 +62,28 @@
 
 ## 下载与使用
 
-> 当前发布版本为 **v0.10.0（Windows x64）**，需要 Windows 10/11 环境下可用的 Microsoft Edge WebView2 Runtime（现代 Windows 系统通常已内置）。
+> 当前发布版本为 **v1.0.0 正式版（Windows x64 + Android）**，Windows 端需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 通过 GitHub Actions 自动构建（可在对应 Release 或 Actions 产物中下载）。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_0.10.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
-| `reed-v0.10.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_1.0.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v1.0.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `reed-android-aarch64-apk`（Actions Artifact） | Android `arm64-v8a` 测试签名 APK | 移动端体验沉浸纸感触控阅读与 SAF 文档导入 |
 
 ### 常用快捷键
 | 快捷键 | 功能 |
 |---|---|
 | `Ctrl + O` / `Ctrl + Shift + O` | 打开文件 / 打开文件夹 |
-| `Ctrl + P` | 快速切换文档与最近阅读 |
+| `Ctrl + P` | 快速切换文档、收藏与最近阅读 |
+| `Ctrl + D` / `Ctrl + E` | 收藏/取消收藏当前文档 / 在外部编辑器中打开 |
 | `Ctrl + Shift + P` | 导出为 PDF / 系统打印 |
 | `Ctrl + F` | 当前文档内查找（含 PDF） |
 | `Ctrl + Shift + F` | 工作区全文搜索（MD / TXT / EPUB） |
 | `Ctrl + Shift + A` | 打开或切换右侧批注笔记栏 |
 | `← / → / PgUp / PgDn` | 分页/双栏模式翻页（PDF 同步支持） |
-| `Ctrl + B` | 展开或收起左侧文件栏 |
+| `Ctrl + B` / `Ctrl + \` | 展开/收起左侧文件栏 / 开启或关闭双文档分屏对照 |
 | `Alt + ← / →`（或鼠标侧键） | 阅读历史后退 / 前进 |
 | `F3 / Shift + F3` | 下一个 / 上一个查找匹配 |
 | `Ctrl + /` | 打开快捷键速查 |
@@ -96,7 +101,8 @@
 | CommonMark 基础语法 | 已启用 | 标题、列表、引用、代码块、链接、图片等 |
 | GFM 扩展 | 已启用 | `table`、`tasklist`、`strikethrough`、`autolink`、`footnotes` |
 | 源码位置与标题锚点 | 已启用 | 启用 `sourcepos`（`data-sourcepos`）与 `header_id_prefix`，与 TOC 共用一次遍历 |
-| LaTeX 数学公式 / Mermaid | **已启用** | `math_dollars` + `math_code` 启用，前端按需懒加载 KaTeX 与主题联动 Mermaid |
+| LaTeX 数学公式 / Mermaid | **已启用** | `math_dollars` + `math_code` 启用，前端按需懒加载 KaTeX 与主题联动 Mermaid（支持 SVG/PNG 导出） |
+| YAML Frontmatter / Alerts | **已启用** | `front_matter_delimiter` (`---`) 抽取可折叠元信息卡片；`alerts` 支持 `NOTE`/`TIP`/`IMPORTANT`/`WARNING`/`CAUTION` |
 | 原始内嵌 HTML | **可选（默认关闭）** | 默认 `omit`；开启「安全渲染」后经 `ammonia` HTML5 白名单清洗（支持 `<details>`、`<kbd>`、`<mark>` 等）并过滤脚本与危险标签 |
 
 ### 2. 资源配额与沙箱边界
@@ -111,7 +117,7 @@
 | 单篇 Markdown 大小上限 | `10 MiB`（`MAX_DOCUMENT_BYTES`） | 防止超大文本一次性阻塞解析与渲染 |
 | 单个 TXT / EPUB / PDF 上限 | `50 MiB` / `100 MiB` / `200 MiB` | TXT 超过 `256 KiB` 自动分页；EPUB 按章解压（单章 `8 MiB`）；PDF 通过 `pdfdoc://` 单次分片上限 `8 MiB` |
 | 全文搜索安全预算 | 单次 `2,000` 文件 / 未缓存扫描 `128 MiB` / EPUB 累计解压 `16 MiB` / LRU 缓存 `64 MiB` | 防止搜索内存暴涨与 EPUB 压缩炸弹 |
-| 批注限制 | 单篇最多 `500` 条（单条引文 `4,000` 字符、备注 `10,000` 字符） | 侧车 JSON 原子写入、导出限定 Markdown 扩展名 |
+| 批注限制 | 单篇最多 `500` 条（单条引文 `4,000` 字符、备注 `10,000` 字符，侧车文件上限 `4 MiB`） | 侧车 JSON 原子写入、导出限定绝对路径 Markdown 扩展名 |
 | 单个本地/内嵌图片资源上限 | `20 MiB`（`MAX_ASSET_BYTES`） | 通过 `mdasset://` 与 `bookasset://` 协议读取并严格防 ZIP 炸弹 |
 | 允许的本地图片扩展名 | `png` `jpg` `jpeg` `gif` `webp` `svg` `bmp` `ico` `avif` | 非白名单或跨出工作区路径一律拒绝 |
 
@@ -141,11 +147,12 @@ reed/
 │   └── src/
 │       ├── commands.rs       # 前端调用命令、工作区事务、安全重命名/回收站、检索、批注与 PDF 导出授权
 │       ├── pdf_export.rs     # Windows WebView2 PrintToPdf 导出器 (PdfExporter 实现)
+│       ├── mobile_io.rs      # Android SAF (content://) 导入/导出桥接与魔数识别
 │       ├── protocol.rs       # mdasset://、bookasset:// 与 pdfdoc:// (Range + CORS) 协议处理器
-│       ├── watcher.rs        # notify 多根目录实时文件变更监听
-│       ├── updater.rs        # Ed25519 签名自动更新器
+│       ├── watcher.rs        # notify 多根目录实时文件变更监听（桌面端条件编译）
+│       ├── updater.rs        # Ed25519 签名自动更新器（移动端轻量桩）
 │       ├── state.rs          # 进程内并发、授权令牌与请求序号状态
-│       └── tray.rs           # 无底自适应系统托盘与优雅退出协调
+│       └── tray.rs           # 无底自适应系统托盘与优雅退出协调（桌面端条件编译）
 ├── src/                      # Svelte 5 + Vite + TypeScript 轻量阅读界面
 │   ├── App.svelte
 │   ├── app.css               # 纸感主题、排版变量、@media print 纸面样式、查找与四色高亮
@@ -161,9 +168,7 @@ reed/
 └── samples/                  # 内置示例文档与架构图资源
 ```
 
-[`crates/reader-core/src/extensions.rs`](./crates/reader-core/src/extensions.rs) 中，`SearchEngine`（`WorkspaceSearchEngine`）、`AnnotationStore`（`FileAnnotationStore`）、文件监听（`watcher.rs`）以及 `PdfExporter`（`WebView2PdfExporter`）均已正式落地；以下接口仍预留给后续版本：
-
-- `DocumentHook`：文档渲染前后可扩展 AST/HTML 钩子
+[`crates/reader-core/src/extensions.rs`](./crates/reader-core/src/extensions.rs) 中，`SearchEngine`（`WorkspaceSearchEngine`）、`AnnotationStore`（`FileAnnotationStore`）、`DocumentHook`（`DocumentHookPipeline`：内置 `FrontMatterTitleHook`、`ReadingTimeHook`）、文件监听（`watcher.rs`）以及 `PdfExporter`（`WebView2PdfExporter`）均已正式落地。
 
 ---
 
@@ -183,17 +188,30 @@ npm ci
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
-# 3. 类型检查、前端构建、Clippy 与 Rust 单元测试（119 项测试）
-npm run check
-npm run build
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+# 3. 一键执行完整本地门禁（svelte-check、测试类型检查、Vitest 前端/组件测试、构建、Clippy、Rust 单元测试）
+npm run verify
+
+# 也可按需分步运行：
+npm run verify:fast   # 跳过 vite build，加速开发迭代
+npm run check         # svelte-check
+npm run check:tests   # tsc -p tsconfig.test.json --noEmit
+npm test              # Vitest + happy-dom（27 项前端与 Svelte 5 组件测试）
+npm run test:watch    # Vitest 监听模式
+npm run lint:rust     # cargo clippy --workspace --all-targets --locked -- -D warnings（自动探测本地 Rust/MinGW）
+npm run fmt:rust      # cargo fmt --all -- --check
+npm run test:rust     # cargo test --workspace --locked（144 项 Rust 单元测试）
 
 # 4. 打包 Windows 安装程序与独立可执行文件
 npx tauri build --bundles nsis -- --locked
+
+# 5. Android 目标交叉检查与 APK 构建（需安装 JDK 17 + Android SDK/NDK）
+node scripts/run-cargo.mjs check -p reader-core --target aarch64-linux-android
+node scripts/prepare-android-cargo.mjs
+npx tauri android init --ci
+npx tauri android build --apk --target aarch64
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_0.10.0_x64-setup.exe`。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.0.0_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*` 标签由 GitHub Actions 自动构建。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
@@ -210,8 +228,11 @@ npx tauri build --bundles nsis -- --locked
 - [x] **v0.7.0**：接入 Tauri 官方 Ed25519 签名应用内自动更新与 GitHub Actions 签名发版流水线（自动生成 `latest.json` 与 `.sig`）
 - [x] **v0.8.0**：多根目录书架、右键菜单与安全文件操作（重命名/资源管理器定位/系统回收站）、NSIS 安装包品牌图标与向导图、实时文件监听（`notify`）、文内查找（`Ctrl+F` 含 PDF）、阅读历史前进/后退、快速切换（`Ctrl+P`）、快捷键速查（`Ctrl+/`）及 CI 流水线
 - [x] **v0.9.0**：工作区全文检索（`Ctrl+Shift+F`，跨多根目录搜索 MD / TXT / EPUB，LRU 缓存与 Unicode 安全匹配）、非侵入式侧车批注与四色高亮（`Ctrl+Shift+A`，支持选区悬浮条、编辑弹层、重命名迁移、删除清理及复制/导出 Markdown 笔记），并完成全量安全与并发自检修复
-- [x] **v0.10.0**：原生 WebView2 PDF 导出与 `@media print` 纸面打印样式（`Ctrl+Shift+P`，支持 A4/Letter、纵横向、纯白/暖纸风格、背景开关与 Mermaid 浅色自动切换）、字体预设/安全自定义系统字体与段距自定义（`0.50`–`2.00em`）、宽屏双栏/翻页阅读模式（含窄屏自适应与跨章节衔接）及 PDF 双页并排浏览，并完成三方自审加固
-- [ ] **v1.0.0+**：`DocumentHook` 扩展钩子与 Android 移动端打包适配
+- [x] **v0.10.0 – v0.10.1**：原生 WebView2 PDF 导出与 `@media print` 纸面打印样式（`Ctrl+Shift+P`，支持 A4/Letter、纵横向、纯白/暖纸风格、背景开关与 Mermaid 浅色自动切换）、字体预设/安全自定义系统字体与段距自定义（`0.50`–`2.00em`）、宽屏双栏/翻页阅读模式（含窄屏自适应与跨章节衔接）及 PDF 双页并排浏览，并完成全量审计加固
+- [x] **v0.11.0**：YAML Frontmatter 可折叠元信息卡片、GitHub Alerts 提示块、`DocumentHookPipeline` 扩展管线、中英混合字数与预计阅读时长、侧栏 `MD` 格式徽标、收藏置顶（`Ctrl+D`）、文件树按名称/修改时间排序、侧栏拖拽调宽、外部编辑器打开（`Ctrl+E`）、同文档多图/图表灯箱左右切换及 Mermaid SVG/PNG 导出
+- [x] **v0.12.0**：双文档分屏对照（`Ctrl+\`，`?pane=secondary` 协议范围隔离、拖拽比例、交换与实时监听同步）、工作区 `.reed/annotations/` 便携批注同步模式与配置/批注 JSON 备份导出导入（剔除 `raw_html_policy`）、PDF 文本层划词摘录与页级批注、以及基于 Node 原生运行器的前端单元测试（`npm test`）与 CI 接入
+- [x] **v0.13.0**：宿主层桌面/移动平台解耦（`cfg(desktop)` vs `cfg(mobile)` 与能力拆分）、Android SAF (`content://`) 流式导入/导出桥接与魔数格式识别（`mobile_io.rs`）、移动端沉浸纸感触控界面（`MobileChrome`、顶部/底部浮层与半屏抽屉、轻点呼出与水平滑动翻页、安全区适配）、Vitest + happy-dom + Svelte 5 组件测试升级、以及 Android 目标交叉检查与 GitHub Actions APK 构建流水线
+- [x] **v1.0.0 正式版**：全栈安全与并发深度自审加固（跨窗格 `mdasset` / `?pane=secondary` 协议严格隔离、`secondary_scope` 全生命周期回收、便携批注侧车 `4 MiB` 读取上限与防复活/防越界、导出路径绝对路径与符号链接防御、YAML Frontmatter 块标量与行内注释完善、分屏副窗格 `CSS.highlights` 与快捷键隔离、移动端浮层防遮挡 / 硬件返回键 `popstate` / 弹窗无障碍修复、Android SAF `persist_noclobber` 与格式校验加固、Android 零警告交叉编译及 CI/Release/Android 流水线统一），正式发布 `v1.0.0`
 
 ---
 

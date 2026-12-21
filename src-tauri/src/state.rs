@@ -2,18 +2,23 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+#[cfg(any(desktop, test))]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(any(desktop, test))]
+use reader_core::{CloseBehavior, is_supported_document_file};
 use reader_core::{
-    canonical_display_path, is_supported_document_file, is_unc_path,
-    path_has_ignored_dir_relative_to, path_is_within, paths_equal, CloseBehavior, DocumentFormat,
-    FileAnnotationStore, MarkdownDialect, RawHtmlPolicy, StateStore, WorkspaceKind, WorkspaceScope,
-    WorkspaceSearchEngine, WorkspaceSnapshot,
+    canonical_display_path, is_unc_path, path_has_ignored_dir_relative_to, path_is_within,
+    paths_equal, DocumentFormat, FileAnnotationStore, MarkdownDialect, RawHtmlPolicy, StateStore,
+    WorkspaceKind, WorkspaceScope, WorkspaceSearchEngine, WorkspaceSnapshot,
 };
 use tauri::{AppHandle, Manager};
 
 const MAX_AUTHORIZED_TARGETS: usize = 32;
+#[cfg(any(desktop, test))]
 const UNRESPONSIVE_EXIT_RETRY_WINDOW: Duration = Duration::from_secs(10);
+#[cfg(any(desktop, test))]
 const UNACKED_CLOSE_FORCE_AFTER: Duration = Duration::from_millis(1500);
 
 /// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
@@ -71,6 +76,7 @@ struct ExitState {
 }
 
 /// Outcome of requesting a graceful exit attempt.
+#[cfg(any(desktop, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeginExitOutcome {
     Started(u64),
@@ -119,6 +125,7 @@ impl Drop for PdfExportGuard {
 }
 
 /// Resolved backend action when the user requests to close the main window.
+#[cfg(any(desktop, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseIntent {
     AllowExit,
@@ -131,6 +138,8 @@ pub enum CloseIntent {
 pub struct AppState {
     pub session: Mutex<SessionState>,
     pub active_scope: RwLock<Option<ActiveScopeSnapshot>>,
+    pub secondary_scope: RwLock<Option<ActiveScopeSnapshot>>,
+    secondary_generation: AtomicU64,
     pub request_tracker: Mutex<RequestTracker>,
     authorized_targets: Mutex<AuthorizedTargets>,
     pub pending_launch_target: Mutex<Option<PendingLaunchTarget>>,
@@ -141,6 +150,7 @@ pub struct AppState {
     pub search_engine: WorkspaceSearchEngine,
     search_seq: AtomicU64,
     pdf_export_in_progress: Arc<AtomicBool>,
+    #[cfg(any(windows, test))]
     pdf_export_token_seq: AtomicU64,
     pending_pdf_export: Mutex<Option<(u64, AuthorizedPdfExport)>>,
 }
@@ -164,6 +174,8 @@ impl AppState {
                 last_position_save_seq: HashMap::new(),
             }),
             active_scope: RwLock::new(None),
+            secondary_scope: RwLock::new(None),
+            secondary_generation: AtomicU64::new(0),
             request_tracker: Mutex::new(RequestTracker::default()),
             authorized_targets: Mutex::new(AuthorizedTargets::default()),
             pending_launch_target: Mutex::new(None),
@@ -174,11 +186,13 @@ impl AppState {
             search_engine: WorkspaceSearchEngine::new(),
             search_seq: AtomicU64::new(0),
             pdf_export_in_progress: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(windows, test))]
             pdf_export_token_seq: AtomicU64::new(0),
             pending_pdf_export: Mutex::new(None),
         }
     }
 
+    #[cfg(any(windows, test))]
     pub fn is_pdf_export_in_progress(&self) -> bool {
         self.pdf_export_in_progress.load(Ordering::Acquire)
     }
@@ -197,6 +211,7 @@ impl AppState {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub fn authorize_pdf_export(
         &self,
         dest_path: PathBuf,
@@ -258,6 +273,7 @@ impl AppState {
         self.position_save_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    #[cfg(any(desktop, test))]
     pub fn authorize_target(&self, path: PathBuf) -> u64 {
         self.authorize_targets(vec![path])
     }
@@ -301,6 +317,7 @@ impl AppState {
         }
     }
 
+    #[cfg(any(desktop, test))]
     pub fn set_pending_launch_target(&self, path: PathBuf) {
         let mut slot = self
             .pending_launch_target
@@ -312,6 +329,7 @@ impl AppState {
         });
     }
 
+    #[cfg(any(desktop, test))]
     pub fn set_pending_launch_target_and_authorize(&self, path: PathBuf) -> u64 {
         let token = self.authorize_target(path.clone());
         let mut slot = self
@@ -416,6 +434,7 @@ impl AppState {
             .webview_ready
     }
 
+    #[cfg(any(desktop, test))]
     pub fn mark_allow_exit(&self) {
         let mut s = self
             .exit_state
@@ -435,6 +454,7 @@ impl AppState {
         s.pending_ui_close_at = None;
     }
 
+    #[cfg(any(desktop, test))]
     pub fn should_allow_exit(&self) -> bool {
         self.exit_state
             .lock()
@@ -457,6 +477,7 @@ impl AppState {
         }
     }
 
+    #[cfg(any(desktop, test))]
     pub fn begin_exit_attempt(&self) -> BeginExitOutcome {
         let mut s = self
             .exit_state
@@ -496,6 +517,7 @@ impl AppState {
         s.last_timed_out_at = None;
     }
 
+    #[cfg(any(desktop, test))]
     pub fn cancel_exit_if_generation(&self, generation: u64) -> bool {
         let mut s = self
             .exit_state
@@ -528,6 +550,7 @@ impl AppState {
         true
     }
 
+    #[cfg(any(desktop, test))]
     pub fn allow_immediate_exit(&self) {
         let mut s = self
             .exit_state
@@ -539,6 +562,7 @@ impl AppState {
         s.pending_ui_close_at = None;
     }
 
+    #[cfg(any(desktop, test))]
     pub fn reset_allow_exit(&self) {
         let mut s = self
             .exit_state
@@ -556,6 +580,7 @@ impl AppState {
         s.in_progress && !s.allow_exit && s.generation == generation
     }
 
+    #[cfg(any(desktop, test))]
     pub fn get_close_behavior(&self) -> CloseBehavior {
         self.session
             .lock()
@@ -563,6 +588,7 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    #[cfg(any(desktop, test))]
     pub fn resolve_close_intent(&self) -> CloseIntent {
         if self.should_allow_exit() {
             return CloseIntent::AllowExit;
@@ -576,6 +602,7 @@ impl AppState {
         }
     }
 
+    #[cfg(any(desktop, test))]
     pub fn resolve_window_close_intent(&self) -> CloseIntent {
         {
             let mut s = self
@@ -611,6 +638,7 @@ impl AppState {
 
     pub fn begin_new_session(&self) -> RequestStamp {
         self.clear_pending_pdf_export();
+        self.clear_secondary_scope();
         let mut tracker = self
             .request_tracker
             .lock()
@@ -690,7 +718,69 @@ impl AppState {
             .active_scope
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        let snapshot = guard.as_ref()?;
+        Self::mdasset_scope_from_snapshot(guard.as_ref()?)
+    }
+
+    pub fn next_secondary_generation(&self) -> u64 {
+        self.secondary_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_secondary_generation(&self) -> u64 {
+        self.secondary_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn sync_secondary_scope(&self, snapshot: Option<ActiveScopeSnapshot>) {
+        let mut guard = self
+            .secondary_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = snapshot;
+    }
+
+    pub(crate) fn clear_secondary_scope(&self) {
+        self.next_secondary_generation();
+        self.sync_secondary_scope(None);
+    }
+
+    pub(crate) fn prune_secondary_scope(&self, workspaces: &[ActiveWorkspace]) {
+        let Some(sec_scope) = self.get_secondary_scope() else {
+            return;
+        };
+        let still_covered = workspaces.iter().any(|ws| match (&ws.scope, &sec_scope) {
+            (WorkspaceScope::Folder { root: r_ws }, WorkspaceScope::Folder { root: r_sec }) => {
+                path_is_within(r_sec, r_ws) && !path_has_ignored_dir_relative_to(r_sec, r_ws)
+            }
+            (WorkspaceScope::Folder { root: r_ws }, WorkspaceScope::SingleFile { file, .. }) => {
+                path_is_within(file, r_ws) && !path_has_ignored_dir_relative_to(file, r_ws)
+            }
+            (
+                WorkspaceScope::SingleFile { file: f_ws, .. },
+                WorkspaceScope::SingleFile { file: f_sec, .. },
+            ) => paths_equal(f_ws, f_sec),
+            _ => false,
+        });
+        if !still_covered {
+            self.clear_secondary_scope();
+        }
+    }
+
+    pub fn get_secondary_scope(&self) -> Option<WorkspaceScope> {
+        let guard = self
+            .secondary_scope
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.as_ref().map(|snapshot| snapshot.scope.clone())
+    }
+
+    pub fn get_secondary_mdasset_scope(&self) -> Option<WorkspaceScope> {
+        let guard = self
+            .secondary_scope
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        Self::mdasset_scope_from_snapshot(guard.as_ref()?)
+    }
+
+    fn mdasset_scope_from_snapshot(snapshot: &ActiveScopeSnapshot) -> Option<WorkspaceScope> {
         match &snapshot.scope {
             WorkspaceScope::Folder { .. } => Some(snapshot.scope.clone()),
             WorkspaceScope::SingleFile { asset_root, .. } => {
@@ -780,6 +870,7 @@ impl AppState {
                 guard.pending_relative_link = None;
                 guard.last_committed = stamp;
                 self.sync_active_scope(None);
+                self.clear_secondary_scope();
             }
         }
     }
@@ -819,6 +910,7 @@ pub fn resolve_samples_dir(app: &AppHandle) -> Option<PathBuf> {
 }
 
 /// Inspect CLI / single-instance arguments and return the first existing directory or supported document.
+#[cfg(any(desktop, test))]
 pub fn extract_launch_target(args: &[String], cwd: Option<&Path>) -> Option<PathBuf> {
     let base_dir = cwd
         .filter(|p| !p.as_os_str().is_empty())

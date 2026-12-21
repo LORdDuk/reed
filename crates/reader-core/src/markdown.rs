@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialect::{DialectInfo, MarkdownDialect};
 use crate::error::CoreError;
+use crate::extensions::DocumentHookPipeline;
 use crate::format::DocumentFormat;
 use crate::workspace::{
     contains_control_or_url_ws, has_url_scheme, is_disallowed_markdown_image_protocol,
@@ -39,6 +40,33 @@ pub struct DocumentSectionInfo {
     pub has_next: bool,
 }
 
+/// Arbitrary top-level key/value metadata entry extracted from YAML frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontMatterField {
+    pub key: String,
+    pub value: String,
+}
+
+/// Structured YAML frontmatter metadata extracted from the head of a Markdown document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFrontMatter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<FrontMatterField>,
+    pub raw: String,
+}
+
 /// Basic reading statistics computed alongside document parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +74,12 @@ pub struct DocumentStats {
     pub lines: usize,
     pub words: usize,
     pub chars: usize,
+    #[serde(default)]
+    pub cjk_chars: usize,
+    #[serde(default)]
+    pub latin_words: usize,
+    #[serde(default)]
+    pub reading_minutes: usize,
 }
 
 /// Authoritative parsed document output returned to Tauri and the WebView UI.
@@ -69,7 +103,13 @@ pub struct RenderedDocument {
     pub resource_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_matter: Option<DocumentFrontMatter>,
 }
+
+const MAX_FRONT_MATTER_RAW_BYTES: usize = 16 * 1024;
+const MAX_FRONT_MATTER_TAGS: usize = 32;
+const MAX_FRONT_MATTER_EXTRA_FIELDS: usize = 32;
 
 /// Parse Markdown into sanitized HTML, TOC items, title, and document stats using `comrak`
 /// as the single source of truth.
@@ -89,22 +129,37 @@ pub fn parse_markdown_with_scope(
     asset_root: Option<&Path>,
     dialect: &MarkdownDialect,
 ) -> Result<RenderedDocument, CoreError> {
+    let hooks = DocumentHookPipeline::with_default_hooks();
+    parse_markdown_with_hooks(source, path, asset_root, dialect, &hooks)
+}
+
+/// Parse Markdown with explicit post-parse `DocumentHookPipeline` execution.
+pub fn parse_markdown_with_hooks(
+    source: &str,
+    path: Option<&Path>,
+    asset_root: Option<&Path>,
+    dialect: &MarkdownDialect,
+    hooks: &DocumentHookPipeline,
+) -> Result<RenderedDocument, CoreError> {
     let clean_source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let options = dialect.to_comrak_options();
 
     let arena = Arena::new();
     let root = parse_document(&arena, clean_source, &options);
 
+    let (front_matter, body_for_stats) = extract_front_matter(root, clean_source);
     let toc = extract_toc(root, &dialect.header_id_prefix);
 
-    if let (Some(doc_path), Some(root_dir)) = (path, asset_root) {
-        rewrite_image_nodes(root, doc_path, root_dir);
-    }
+    let rewritten_asset_urls = if let (Some(doc_path), Some(root_dir)) = (path, asset_root) {
+        rewrite_image_nodes(root, doc_path, root_dir)
+    } else {
+        HashSet::new()
+    };
 
     let mut html = String::with_capacity(clean_source.len().saturating_mul(2));
     format_html(root, &options, &mut html).map_err(|err| CoreError::Render(err.to_string()))?;
 
-    html = sanitize_markdown_html(&html, path, asset_root);
+    html = sanitize_markdown_html(&html, path, asset_root, rewritten_asset_urls);
 
     let normalized_path = path.map(normalize_display_path);
     let file_name = path
@@ -121,9 +176,14 @@ pub fn parse_markdown_with_scope(
         })
         .unwrap_or_else(|| "Untitled".to_string());
 
-    let stats = compute_stats(clean_source);
+    let mut stats = compute_stats(body_for_stats);
+    stats.lines = if clean_source.is_empty() {
+        0
+    } else {
+        clean_source.lines().count()
+    };
 
-    Ok(RenderedDocument {
+    let mut doc = RenderedDocument {
         path: normalized_path,
         file_name,
         title,
@@ -136,26 +196,40 @@ pub fn parse_markdown_with_scope(
         section: None,
         resource_url: None,
         file_size_bytes: None,
-    })
+        front_matter,
+    };
+
+    hooks.run(&mut doc)?;
+    Ok(doc)
 }
 
-fn rewrite_image_nodes<'a>(root: &'a AstNode<'a>, doc_path: &Path, asset_root: &Path) {
+fn rewrite_image_nodes<'a>(
+    root: &'a AstNode<'a>,
+    doc_path: &Path,
+    asset_root: &Path,
+) -> HashSet<String> {
+    let mut rewritten = HashSet::new();
     for node in root.descendants() {
         let mut data = node.data.borrow_mut();
         if let NodeValue::Image(ref mut link) = data.value {
             match rewrite_relative_image(doc_path, &link.url, asset_root) {
                 ImageRewrite::Keep => {}
-                ImageRewrite::Rewritten(url) => link.url = url,
+                ImageRewrite::Rewritten(url) => {
+                    rewritten.insert(url.clone());
+                    link.url = url;
+                }
                 ImageRewrite::Blocked => link.url.clear(),
             }
         }
     }
+    rewritten
 }
 
 fn sanitize_markdown_html(
     raw_html: &str,
     doc_path: Option<&Path>,
     asset_root: Option<&Path>,
+    rewritten_asset_urls: HashSet<String>,
 ) -> String {
     let doc_path_owned: Option<PathBuf> = doc_path.map(Path::to_path_buf);
     let asset_root_owned: Option<PathBuf> = asset_root.map(Path::to_path_buf);
@@ -231,6 +305,18 @@ fn sanitize_markdown_html(
             ],
         )
         .add_allowed_classes("a", ["anchor", "footnote-backref"])
+        .add_allowed_classes(
+            "div",
+            [
+                "markdown-alert",
+                "markdown-alert-note",
+                "markdown-alert-tip",
+                "markdown-alert-important",
+                "markdown-alert-warning",
+                "markdown-alert-caution",
+            ],
+        )
+        .add_allowed_classes("p", ["markdown-alert-title"])
         .add_tag_attributes("section", ["data-footnotes"])
         .add_allowed_classes("section", ["footnotes"])
         .add_allowed_classes("sup", ["footnote-ref"])
@@ -311,6 +397,9 @@ fn sanitize_markdown_html(
                 if trimmed.is_empty() || is_protocol_relative_or_backslash_url(trimmed) {
                     return None;
                 }
+                if rewritten_asset_urls.contains(trimmed) {
+                    return Some(Cow::Borrowed(trimmed));
+                }
                 if let (Some(doc_p), Some(root_p)) =
                     (doc_path_owned.as_deref(), asset_root_owned.as_deref())
                 {
@@ -363,6 +452,445 @@ fn extract_toc<'a>(root: &'a AstNode<'a>, header_id_prefix: &str) -> Vec<TocItem
     toc
 }
 
+pub(crate) fn compute_reading_minutes(cjk_chars: usize, latin_words: usize) -> usize {
+    if cjk_chars == 0 && latin_words == 0 {
+        return 0;
+    }
+    let minutes = (cjk_chars as f64 / 400.0) + (latin_words as f64 / 220.0);
+    minutes.ceil().max(1.0) as usize
+}
+
+fn truncate_utf8_at_boundary(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn strip_front_matter_delimiters(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let without_open = if let Some(rest) = trimmed.strip_prefix("---") {
+        rest.strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    let mut end = without_open.len();
+    let trimmed_end = without_open.trim_end_matches([' ', '\t', '\r', '\n']);
+    if let Some(last_nl) = trimmed_end.rfind('\n') {
+        if trimmed_end[last_nl + 1..].trim() == "---" {
+            end = last_nl;
+        }
+    } else if trimmed_end.trim() == "---" {
+        end = 0;
+    }
+    without_open[..end].trim_matches(['\r', '\n'])
+}
+
+fn unquote_yaml_scalar(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[trimmed.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[trimmed.len() - 1] == b'\'')
+        {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if bytes[0] == b'"' {
+                return inner
+                    .replace(r#"\""#, r#"""#)
+                    .replace(r"\\", r"\")
+                    .trim()
+                    .to_string();
+            }
+            return inner.replace("''", "'").trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_inline_yaml_list(value: &str) -> Option<Vec<String>> {
+    let trimmed = value.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if let Some(q) = quote {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                current.push(ch);
+                continue;
+            }
+            if !escaped && ch == q {
+                quote = None;
+            }
+            escaped = false;
+            current.push(ch);
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            current.push(ch);
+        } else if ch == ',' {
+            let item = unquote_yaml_scalar(&current);
+            if !item.is_empty() {
+                items.push(item);
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let last = unquote_yaml_scalar(&current);
+    if !last.is_empty() {
+        items.push(last);
+    }
+    Some(items)
+}
+
+fn push_unique_tag(tags: &mut Vec<String>, raw_tag: &str) {
+    if tags.len() >= MAX_FRONT_MATTER_TAGS {
+        return;
+    }
+    let cleaned = raw_tag.trim().trim_start_matches('#').trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(cleaned)) {
+        tags.push(cleaned.to_string());
+    }
+}
+
+fn apply_front_matter_entry(
+    fm: &mut DocumentFrontMatter,
+    key: &str,
+    scalar: Option<String>,
+    list: Vec<String>,
+    has_explicit_date: &mut bool,
+) {
+    let key_trimmed = key.trim();
+    if key_trimmed.is_empty() {
+        return;
+    }
+    let lower = key_trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "title" => {
+            if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                fm.title = Some(v);
+            }
+        }
+        "author" | "authors" => {
+            if !list.is_empty() {
+                let joined = list.join(", ");
+                if !joined.is_empty() {
+                    fm.author = Some(joined);
+                }
+            } else if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                fm.author = Some(v);
+            }
+        }
+        "date" => {
+            if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                fm.date = Some(v);
+                *has_explicit_date = true;
+            }
+        }
+        "created" | "updated" => {
+            if !*has_explicit_date {
+                if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                    fm.date = Some(v);
+                }
+            }
+        }
+        "description" | "summary" | "subtitle" => {
+            if fm.description.is_none() {
+                if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                    fm.description = Some(v);
+                }
+            }
+        }
+        "tags" | "tag" | "keywords" | "categories" => {
+            if !list.is_empty() {
+                for item in list {
+                    push_unique_tag(&mut fm.tags, &item);
+                }
+            } else if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                for part in v.split(',') {
+                    push_unique_tag(&mut fm.tags, part);
+                }
+            }
+        }
+        _ => {
+            if fm.extra.len() >= MAX_FRONT_MATTER_EXTRA_FIELDS {
+                return;
+            }
+            let combined = if !list.is_empty() {
+                list.join(", ")
+            } else {
+                scalar.unwrap_or_default()
+            };
+            let val = combined.trim();
+            if !val.is_empty() {
+                fm.extra.push(FrontMatterField {
+                    key: key_trimmed.to_string(),
+                    value: val.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn strip_yaml_inline_comment(value: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ws = false;
+    for (idx, ch) in value.char_indices() {
+        if let Some(q) = quote {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
+                quote = None;
+            }
+            escaped = false;
+            prev_ws = false;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            prev_ws = false;
+        } else if ch == '#' && prev_ws {
+            return value[..idx].trim_end();
+        } else {
+            prev_ws = ch.is_whitespace();
+        }
+    }
+    value.trim_end()
+}
+
+fn is_yaml_block_scalar_indicator(val: &str) -> Option<bool> {
+    match val {
+        "|" | "|-" | "|+" => Some(true),  // literal: preserve newlines
+        ">" | ">-" | ">+" => Some(false), // folded: join lines with space
+        _ => None,
+    }
+}
+
+fn parse_front_matter_yaml(raw_fm: &str) -> Option<DocumentFrontMatter> {
+    let inner = strip_front_matter_delimiters(raw_fm);
+    if inner.trim().is_empty() {
+        return None;
+    }
+
+    const MAX_BLOCK_SCALAR_CHARS: usize = 1024;
+    let capped_raw = truncate_utf8_at_boundary(inner, MAX_FRONT_MATTER_RAW_BYTES).to_string();
+    let mut fm = DocumentFrontMatter {
+        raw: capped_raw.clone(),
+        ..DocumentFrontMatter::default()
+    };
+
+    let mut pending_key: Option<String> = None;
+    let mut pending_list: Vec<String> = Vec::new();
+    let mut pending_list_indent: Option<usize> = None;
+    let mut pending_is_nested_mapping = false;
+    let mut block_key: Option<(String, bool)> = None;
+    let mut block_lines: Vec<String> = Vec::new();
+    let mut has_explicit_date = false;
+
+    let flush_block = |fm: &mut DocumentFrontMatter,
+                       block_key: &mut Option<(String, bool)>,
+                       block_lines: &mut Vec<String>,
+                       has_explicit_date: &mut bool| {
+        if let Some((prev_key, literal)) = block_key.take() {
+            let joined = if literal {
+                block_lines.join("\n")
+            } else {
+                block_lines
+                    .iter()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            block_lines.clear();
+            let capped: String = joined.trim().chars().take(MAX_BLOCK_SCALAR_CHARS).collect();
+            if !capped.is_empty() {
+                apply_front_matter_entry(fm, &prev_key, Some(capped), Vec::new(), has_explicit_date);
+            }
+        }
+    };
+
+    for raw_line in capped_raw.lines() {
+        let indent = raw_line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let trimmed_start = &raw_line[indent..];
+        let is_indented = indent > 0;
+
+        if block_key.is_some() {
+            if is_indented {
+                if block_lines
+                    .iter()
+                    .map(|s| s.len() + 1)
+                    .sum::<usize>()
+                    < MAX_BLOCK_SCALAR_CHARS * 4
+                {
+                    block_lines.push(trimmed_start.trim_end().to_string());
+                }
+                continue;
+            } else if trimmed_start.is_empty() {
+                block_lines.push(String::new());
+                continue;
+            } else {
+                flush_block(&mut fm, &mut block_key, &mut block_lines, &mut has_explicit_date);
+            }
+        }
+
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+
+        if let Some(item_rest) = trimmed_start.strip_prefix("- ") {
+            if pending_key.is_some() && !pending_is_nested_mapping {
+                let allowed = match pending_list_indent {
+                    None => {
+                        pending_list_indent = Some(indent);
+                        true
+                    }
+                    Some(expected) => indent == expected,
+                };
+                if allowed {
+                    let cleaned = strip_yaml_inline_comment(item_rest);
+                    let item = unquote_yaml_scalar(cleaned);
+                    if !item.is_empty() {
+                        pending_list.push(item);
+                    }
+                }
+                continue;
+            }
+        } else if trimmed_start == "-" && pending_key.is_some() && !pending_is_nested_mapping {
+            continue;
+        }
+
+        if is_indented {
+            if pending_key.is_some() && !pending_is_nested_mapping && pending_list_indent.is_none() {
+                // Nested mapping under `pending_key` (e.g. `author:\n  name: Alice\n  links:\n    - url`).
+                pending_is_nested_mapping = true;
+            }
+            continue;
+        }
+
+        if let Some(prev_key) = pending_key.take() {
+            let list = std::mem::take(&mut pending_list);
+            pending_list_indent = None;
+            let was_nested = pending_is_nested_mapping;
+            pending_is_nested_mapping = false;
+            if !was_nested {
+                apply_front_matter_entry(&mut fm, &prev_key, None, list, &mut has_explicit_date);
+            }
+        }
+
+        let Some((key_raw, val_raw)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        if key.is_empty() || key.contains(' ') {
+            continue;
+        }
+        let val_no_comment = strip_yaml_inline_comment(val_raw.trim());
+        let val_trimmed = val_no_comment.trim();
+        if val_trimmed.is_empty() {
+            pending_key = Some(key.to_string());
+            pending_list_indent = None;
+            pending_is_nested_mapping = false;
+            continue;
+        }
+        if let Some(literal) = is_yaml_block_scalar_indicator(val_trimmed) {
+            block_key = Some((key.to_string(), literal));
+            block_lines.clear();
+            continue;
+        }
+        if let Some(inline_items) = parse_inline_yaml_list(val_trimmed) {
+            apply_front_matter_entry(&mut fm, key, None, inline_items, &mut has_explicit_date);
+        } else {
+            let scalar = unquote_yaml_scalar(val_trimmed);
+            apply_front_matter_entry(
+                &mut fm,
+                key,
+                Some(scalar),
+                Vec::new(),
+                &mut has_explicit_date,
+            );
+        }
+    }
+
+    flush_block(&mut fm, &mut block_key, &mut block_lines, &mut has_explicit_date);
+    if let Some(prev_key) = pending_key.take() {
+        if !pending_is_nested_mapping {
+            apply_front_matter_entry(
+                &mut fm,
+                &prev_key,
+                None,
+                pending_list,
+                &mut has_explicit_date,
+            );
+        }
+    }
+
+    Some(fm)
+}
+
+fn slice_after_line(source: &str, end_line_1based: usize) -> &str {
+    if end_line_1based == 0 {
+        return source;
+    }
+    let mut line_no = 1usize;
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if line_no == end_line_1based {
+                return &source[i + 1..];
+            }
+            line_no += 1;
+        }
+        i += 1;
+    }
+    ""
+}
+
+fn extract_front_matter<'a>(
+    root: &'a AstNode<'a>,
+    clean_source: &'a str,
+) -> (Option<DocumentFrontMatter>, &'a str) {
+    let Some(first) = root.first_child() else {
+        return (None, clean_source);
+    };
+    let data = first.data.borrow();
+    if let NodeValue::FrontMatter(ref raw_fm) = data.value {
+        let end_line = data.sourcepos.end.line;
+        let body = if end_line > 0 {
+            slice_after_line(clean_source, end_line)
+        } else {
+            clean_source
+                .strip_prefix(raw_fm.as_str())
+                .unwrap_or(clean_source)
+        };
+        let fm = parse_front_matter_yaml(raw_fm);
+        (fm, body)
+    } else {
+        (None, clean_source)
+    }
+}
+
 pub(crate) fn compute_stats(source: &str) -> DocumentStats {
     let lines = if source.is_empty() {
         0
@@ -370,7 +898,8 @@ pub(crate) fn compute_stats(source: &str) -> DocumentStats {
         source.lines().count()
     };
 
-    let mut words = 0usize;
+    let mut cjk_chars = 0usize;
+    let mut latin_words = 0usize;
     let mut in_latin_word = false;
     let mut chars = 0usize;
 
@@ -381,26 +910,32 @@ pub(crate) fn compute_stats(source: &str) -> DocumentStats {
 
         if is_cjk(ch) {
             if in_latin_word {
-                words += 1;
+                latin_words += 1;
                 in_latin_word = false;
             }
-            words += 1;
+            cjk_chars += 1;
         } else if ch.is_alphanumeric() || ch == '_' {
             in_latin_word = true;
         } else if in_latin_word {
-            words += 1;
+            latin_words += 1;
             in_latin_word = false;
         }
     }
 
     if in_latin_word {
-        words += 1;
+        latin_words += 1;
     }
+
+    let words = cjk_chars + latin_words;
+    let reading_minutes = compute_reading_minutes(cjk_chars, latin_words);
 
     DocumentStats {
         lines,
         words,
         chars,
+        cjk_chars,
+        latin_words,
+        reading_minutes,
     }
 }
 
@@ -636,5 +1171,108 @@ mod tests {
         assert!(!doc.html.contains("ftp://"));
         assert!(!doc.html.contains("evil.example"));
         assert!(doc.html.contains("href=\"https://example.com/ok\""));
+    }
+
+    #[test]
+    fn parses_front_matter_alerts_and_reading_time_excluding_yaml_words() {
+        let md = "---\n\
+title: \"Frontmatter Title\"\n\
+author: 留白\n\
+date: 2026-12-21\n\
+description: 示例摘要\n\
+tags:\n\
+  - \"#Rust\"\n\
+  - markdown\n\
+  - rust\n\
+custom_key: hello world\n\
+---\n\n\
+> [!NOTE]\n\
+> 这是一条提示。\n\n\
+> [!WARNING]\n\
+> 小心操作。\n\n\
+正文内容包含 English words。\n";
+
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse succeeds");
+        assert_eq!(doc.title, "Frontmatter Title");
+        assert!(doc.dialect.extensions.iter().any(|e| e == "front-matter"));
+        assert!(doc.dialect.extensions.iter().any(|e| e == "alerts"));
+
+        let fm = doc.front_matter.expect("front matter extracted");
+        assert_eq!(fm.title.as_deref(), Some("Frontmatter Title"));
+        assert_eq!(fm.author.as_deref(), Some("留白"));
+        assert_eq!(fm.date.as_deref(), Some("2026-12-21"));
+        assert_eq!(fm.description.as_deref(), Some("示例摘要"));
+        assert_eq!(fm.tags, vec!["Rust", "markdown"]);
+        assert_eq!(fm.extra.len(), 1);
+        assert_eq!(fm.extra[0].key, "custom_key");
+        assert_eq!(fm.extra[0].value, "hello world");
+
+        assert!(doc.html.contains("markdown-alert-note"));
+        assert!(doc.html.contains("markdown-alert-warning"));
+        assert!(doc.html.contains("markdown-alert-title"));
+        assert!(!doc.html.contains("custom_key"));
+
+        assert!(doc.stats.cjk_chars > 0);
+        assert!(doc.stats.latin_words >= 2);
+        assert_eq!(
+            doc.stats.words,
+            doc.stats.cjk_chars + doc.stats.latin_words
+        );
+        assert!(doc.stats.reading_minutes >= 1);
+        assert!(!doc.html.contains("Frontmatter Title"));
+    }
+
+    #[test]
+    fn h1_heading_takes_precedence_over_front_matter_title() {
+        let md = "---\ntitle: FM Title\n---\n\n# Real Heading\n\nBody.\n";
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse");
+        assert_eq!(doc.title, "Real Heading");
+        assert_eq!(
+            doc.front_matter.and_then(|fm| fm.title),
+            Some("FM Title".to_string())
+        );
+    }
+
+    #[test]
+    fn blocks_user_authored_mdasset_urls_even_with_scope_and_sanitized_html() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let doc_path = temp.path().join("note.md");
+        let img_path = temp.path().join("real.png");
+        std::fs::write(&img_path, b"\x89PNG").unwrap();
+        let md = "![](http://mdasset.localhost/secret.png?pane=secondary)\n\n\
+                  <img src=\"http://mdasset.localhost/secret.png?pane=secondary\" alt=\"x\">\n\n\
+                  ![ok](./real.png)\n";
+        let dialect = MarkdownDialect {
+            raw_html: RawHtmlPolicy::Sanitized,
+            ..MarkdownDialect::default()
+        };
+        let doc = parse_markdown_with_scope(md, Some(&doc_path), Some(temp.path()), &dialect)
+            .expect("parse scoped");
+        assert!(!doc.html.contains("pane=secondary"));
+        assert!(!doc.html.contains("secret.png"));
+        assert!(doc.html.contains("real.png"));
+    }
+
+    #[test]
+    fn front_matter_handles_block_scalars_inline_comments_and_nested_mappings() {
+        let md = concat!(
+            "---\n",
+            "title: \"Quoted Title\" # trailing comment\n",
+            "description: >\n",
+            "  First line\n",
+            "  second line\n",
+            "tags: [rust, markdown] # inline comment\n",
+            "author:\n",
+            "  name: Alice\n",
+            "  links:\n",
+            "    - https://example.com\n",
+            "---\n\nBody text.\n",
+        );
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse");
+        let fm = doc.front_matter.expect("fm");
+        assert_eq!(fm.title.as_deref(), Some("Quoted Title"));
+        assert_eq!(fm.description.as_deref(), Some("First line second line"));
+        assert_eq!(fm.tags, vec!["rust", "markdown"]);
+        assert_eq!(fm.author, None);
     }
 }

@@ -14,6 +14,7 @@ use zip::ZipArchive;
 
 use crate::dialect::{DialectInfo, RawHtmlPolicy};
 use crate::error::CoreError;
+use crate::extensions::DocumentHookPipeline;
 use crate::format::{is_epub_file, DocumentFormat};
 use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
 use crate::plaintext::{decode_text_bytes, escape_html};
@@ -685,7 +686,7 @@ pub fn parse_epub_file(
         None => "EPUB".to_string(),
     };
 
-    Ok(RenderedDocument {
+    let mut doc = RenderedDocument {
         path: Some(normalize_display_path(epub_path)),
         file_name: epub_path
             .file_name()
@@ -711,7 +712,10 @@ pub fn parse_epub_file(
         }),
         resource_url: None,
         file_size_bytes: None,
-    })
+        front_matter: None,
+    };
+    DocumentHookPipeline::with_default_hooks().run(&mut doc)?;
+    Ok(doc)
 }
 
 /// Serve a strictly scoped embedded image from inside an opened EPUB archive.

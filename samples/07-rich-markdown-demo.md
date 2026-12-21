@@ -1,6 +1,24 @@
-# 富文档渲染演示（v0.6.0）
+---
+title: 富文档渲染演示（v0.11.0）
+author: Reed 留白
+date: 2026-12-21
+description: 集中展示 YAML Frontmatter、GitHub Alerts 提示块、LaTeX 公式、Mermaid 图表（支持 SVG/PNG 导出）、代码高亮与安全内嵌 HTML。
+tags: [Markdown, LaTeX, Mermaid, 留白]
+version: 0.11.0
+---
 
-本示例集中展示 **留白 · Reed v0.6.0** 的渲染与交互能力，按需加载且保持轻量安静。
+# 富文档渲染演示（v0.11.0）
+
+本示例集中展示 **留白 · Reed v0.11.0** 的渲染与交互能力，按需加载且保持轻量安静。
+
+> [!NOTE]
+> 文档顶部现在支持 **YAML Frontmatter** 元信息卡片：自动提取作者、日期、描述与标签，其余字段可点击「更多信息」展开查看，且不计入正文字数统计。
+
+> [!TIP]
+> 点击右上角星标或按 `Ctrl+D` 可将常用文档收藏到侧栏；按 `Ctrl+E` 可在外部编辑器中打开当前文档，保存后会自动热重载。
+
+> [!WARNING]
+> 开启「安全内嵌 HTML」时，`<script>`、`<iframe>` 等危险标签仍会被 Rust 端 `ammonia` 白名单严格清除。
 
 ---
 

@@ -91,10 +91,14 @@ pub fn parse_pdf_metadata(
             lines: 0,
             words: 0,
             chars: 0,
+            cjk_chars: 0,
+            latin_words: 0,
+            reading_minutes: 0,
         },
         section: None,
         resource_url,
         file_size_bytes: Some(size_bytes),
+        front_matter: None,
     })
 }
 

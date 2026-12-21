@@ -2,6 +2,7 @@
   interface Props {
     samplesAvailable: boolean;
     disabled?: boolean;
+    mobileMode?: boolean;
     placement?: 'bottom-start' | 'bottom-end';
     onOpenFile: () => void;
     onOpenFolder: () => void;
@@ -12,6 +13,7 @@
   let {
     samplesAvailable,
     disabled = false,
+    mobileMode = false,
     placement = 'bottom-start',
     onOpenFile,
     onOpenFolder,
@@ -48,21 +50,23 @@
     <span class="shortcut">Ctrl+O</span>
   </button>
 
-  <button
-    type="button"
-    class="menu-item"
-    role="menuitem"
-    {disabled}
-    onclick={() => trigger(onOpenFolder)}
-  >
-    <span class="item-left">
-      <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.2 4.2h4.2l1.2 1.4h6.2v7.2H2.2z" />
-      </svg>
-      <span>打开文件夹</span>
-    </span>
-    <span class="shortcut">Ctrl+Shift+O</span>
-  </button>
+  {#if !mobileMode}
+    <button
+      type="button"
+      class="menu-item"
+      role="menuitem"
+      {disabled}
+      onclick={() => trigger(onOpenFolder)}
+    >
+      <span class="item-left">
+        <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.2 4.2h4.2l1.2 1.4h6.2v7.2H2.2z" />
+        </svg>
+        <span>打开文件夹</span>
+      </span>
+      <span class="shortcut">Ctrl+Shift+O</span>
+    </button>
+  {/if}
 
   {#if samplesAvailable}
     <div class="menu-divider" aria-hidden="true"></div>

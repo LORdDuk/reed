@@ -9,6 +9,7 @@
     activeTab?: 'toc' | 'annotations';
     documentPath?: string | null;
     documentFormat?: DocumentFormat;
+    currentPdfPage?: number;
     annotations?: Annotation[];
     activeAnnotationId?: string | null;
     orphanedAnnotationIds?: Set<string>;
@@ -20,6 +21,11 @@
     onJumpAnnotation?: (ann: Annotation) => void;
     onUpdateAnnotation?: (id: string, color: HighlightColor | null, note: string | null) => void;
     onDeleteAnnotation?: (id: string) => void;
+    onCreatePdfPageNote?: (
+      page: number,
+      color: HighlightColor,
+      note: string,
+    ) => Promise<boolean> | boolean;
     onCopyAnnotationsMarkdown?: () => void;
     onSaveAnnotationsMarkdown?: () => void;
   }
@@ -31,6 +37,7 @@
     activeTab = 'toc',
     documentPath = null,
     documentFormat = 'markdown',
+    currentPdfPage = 1,
     annotations = [],
     activeAnnotationId = null,
     orphanedAnnotationIds = new Set<string>(),
@@ -42,6 +49,7 @@
     onJumpAnnotation,
     onUpdateAnnotation,
     onDeleteAnnotation,
+    onCreatePdfPageNote,
     onCopyAnnotationsMarkdown,
     onSaveAnnotationsMarkdown,
   }: Props = $props();
@@ -99,6 +107,7 @@
     <AnnotationsPanel
       {documentPath}
       {documentFormat}
+      {currentPdfPage}
       {annotations}
       {activeAnnotationId}
       orphanedIds={orphanedAnnotationIds}
@@ -106,6 +115,7 @@
       onJump={(ann) => onJumpAnnotation?.(ann)}
       onUpdate={(id, color, note) => onUpdateAnnotation?.(id, color, note)}
       onDelete={(id) => onDeleteAnnotation?.(id)}
+      {onCreatePdfPageNote}
       onCopyMarkdown={() => onCopyAnnotationsMarkdown?.()}
       onSaveMarkdown={() => onSaveAnnotationsMarkdown?.()}
     />

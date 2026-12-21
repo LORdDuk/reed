@@ -17,7 +17,16 @@
     setHighlightRanges,
     wrapMatchIndex,
   } from '../findInDocument';
-  import type { ReadingPosition, RenderedDocument, TocItem } from '../types';
+  import { HIGHLIGHT_COLORS } from '../annotations';
+  import { isCenterTapZone } from '../platform';
+  import type {
+    Annotation,
+    AnnotationAnchor,
+    HighlightColor,
+    ReadingPosition,
+    RenderedDocument,
+    TocItem,
+  } from '../types';
 
   if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
     pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -33,11 +42,20 @@
     document: RenderedDocument;
     initialPosition: ReadingPosition | null;
     focusMode?: boolean;
+    mobileMode?: boolean;
+    isSecondary?: boolean;
     busy?: boolean;
+    onTapCenter?: () => void;
     onPositionChange: (path: string, position: ReadingPosition) => void;
     onActiveHeadingChange: (headingId: string | null) => void;
     onProgressChange: (ratio: number) => void;
     onOutlineLoaded: (items: TocItem[]) => void;
+    onCurrentPageChange?: (page: number) => void;
+    onCreateAnnotation?: (
+      anchor: AnnotationAnchor,
+      color: HighlightColor,
+      note: string,
+    ) => Promise<Annotation | null> | void;
     onDocumentReady?: () => void;
     onReaderContextMenu?: (
       event: MouseEvent,
@@ -68,11 +86,16 @@
     document: doc,
     initialPosition,
     focusMode = false,
+    mobileMode = false,
+    isSecondary = false,
     busy = false,
+    onTapCenter,
     onPositionChange,
     onActiveHeadingChange,
     onProgressChange,
     onOutlineLoaded,
+    onCurrentPageChange,
+    onCreateAnnotation,
     onDocumentReady,
     onReaderContextMenu,
   }: Props = $props();
@@ -140,6 +163,108 @@
   let invertPages = $state(false);
   let dualPage = $state(false);
   let pageMetas = $state<PageLayoutMeta[]>([]);
+  let pdfSelectionPill = $state<{
+    x: number;
+    y: number;
+    anchor: AnnotationAnchor;
+  } | null>(null);
+  let pdfMouseUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+  export function getCurrentPage(): number {
+    return currentPage;
+  }
+
+  export function extractSelectionPageAnchor(): AnnotationAnchor | null {
+    if (!viewportEl) return null;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const exact = sel.toString().replace(/\s+/g, ' ').trim();
+    if (!exact) return null;
+    const range = sel.getRangeAt(0);
+    const node = range.commonAncestorContainer;
+    const el = node instanceof Element ? node : node.parentElement;
+    if (!el || !viewportEl.contains(el)) return null;
+    const slot = el.closest('.pdf-page-slot[data-page]') as HTMLElement | null;
+    const rawPage = slot?.dataset.page;
+    const pageNum = rawPage ? Number.parseInt(rawPage, 10) : currentPage;
+    const safePage = Number.isFinite(pageNum) && pageNum >= 1 ? pageNum : Math.max(1, currentPage);
+    return {
+      exact: exact.slice(0, 4000),
+      prefix: '',
+      suffix: '',
+      sourceLine: safePage,
+      sectionIndex: safePage - 1,
+      headingId: `pdf-page-${safePage}`,
+      headingTitle: `第 ${safePage} 页`,
+    };
+  }
+
+  function handlePdfMouseUp(event: MouseEvent) {
+    if (event.button !== 0 || !viewportEl || !onCreateAnnotation) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('.pdf-sel-pill')) return;
+    if (pdfMouseUpTimer) clearTimeout(pdfMouseUpTimer);
+    pdfMouseUpTimer = setTimeout(() => {
+      pdfMouseUpTimer = null;
+      const anchor = extractSelectionPageAnchor();
+      const sel = window.getSelection();
+      if (!anchor || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+        pdfSelectionPill = null;
+        return;
+      }
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        pdfSelectionPill = null;
+        return;
+      }
+      const x = Math.min(Math.max(12, rect.left + rect.width / 2 - 84), window.innerWidth - 180);
+      const y =
+        rect.top > 52
+          ? Math.max(12, rect.top - 42)
+          : Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - 48));
+      pdfSelectionPill = { x, y, anchor };
+    }, 12);
+  }
+
+  function handleQuickPdfAnnotate(color: HighlightColor) {
+    const pending = pdfSelectionPill;
+    if (!pending || !onCreateAnnotation) return;
+    pdfSelectionPill = null;
+    window.getSelection()?.removeAllRanges();
+    void onCreateAnnotation(pending.anchor, color, '');
+  }
+
+  let pdfTouchStart: { x: number; y: number; time: number } | null = null;
+
+  function handlePdfTouchStart(event: TouchEvent) {
+    if (!mobileMode || event.touches.length !== 1) {
+      pdfTouchStart = null;
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('button, input, textarea, select, a, .pdf-sel-pill, .pdf-controls')) {
+      pdfTouchStart = null;
+      return;
+    }
+    const t = event.touches[0];
+    pdfTouchStart = { x: t.clientX, y: t.clientY, time: Date.now() };
+  }
+
+  function handlePdfTouchEnd(event: TouchEvent) {
+    const start = pdfTouchStart;
+    pdfTouchStart = null;
+    if (!mobileMode || !start || event.changedTouches.length !== 1) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    const t = event.changedTouches[0];
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && Date.now() - start.time < 300) {
+      if (isCenterTapZone(t.clientX, t.clientY, window.innerWidth, window.innerHeight)) {
+        onTapCenter?.();
+      }
+    }
+  }
 
   const effectiveDual = $derived(dualPage && viewportWidth >= 900 && totalPages >= 2);
 
@@ -353,6 +478,7 @@
       viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, slotTopInScroll(slot) + offsetPx));
       currentPage = clamped;
       pageInput = String(clamped);
+      onCurrentPageChange?.(clamped);
       syncScrollState(true);
       scheduleVisibleRenders();
     })();
@@ -563,7 +689,10 @@
     jumpEpoch += 1;
     clearSaveTimer();
     clearScrollRaf();
-    clearFind();
+    if (!isSecondary) {
+      clearFind();
+    }
+    pdfSelectionPill = null;
     pageTextCache.clear();
     visiblePages.clear();
     outlineTargets.clear();
@@ -999,6 +1128,7 @@
     if (bestPage !== currentPage) {
       currentPage = bestPage;
       pageInput = String(bestPage);
+      onCurrentPageChange?.(bestPage);
     }
     onActiveHeadingChange(activeId);
 
@@ -1035,6 +1165,7 @@
   }
 
   function handleScroll() {
+    if (pdfSelectionPill) pdfSelectionPill = null;
     if (Date.now() >= suppressScrollUntil) {
       pendingScrollToActiveMatch = false;
     }
@@ -1079,6 +1210,7 @@
     suppressScrollUntil = Date.now() + 220;
     currentPage = clamped;
     pageInput = String(clamped);
+    onCurrentPageChange?.(clamped);
     onActiveHeadingChange(activeId);
     viewportEl.scrollTop = targetTop;
 
@@ -1139,6 +1271,7 @@
     suppressScrollUntil = Date.now() + 220;
     currentPage = pageNum;
     pageInput = String(pageNum);
+    onCurrentPageChange?.(pageNum);
     onActiveHeadingChange(item.id);
     viewportEl.scrollTop = targetTop;
 
@@ -1168,6 +1301,7 @@
   }
 
   function applyZoomScale(nextScale: number) {
+    pdfSelectionPill = null;
     zoomMode = 'custom';
     customScale = Math.min(MAX_PDF_SCALE, Math.max(MIN_PDF_SCALE, Math.round(nextScale * 100) / 100));
     resetAllPageTasks();
@@ -1183,18 +1317,21 @@
   }
 
   function setFitWidth() {
+    pdfSelectionPill = null;
     zoomMode = 'fit-width';
     resetAllPageTasks();
     void tick().then(() => scheduleVisibleRenders());
   }
 
   function rotateClockwise() {
+    pdfSelectionPill = null;
     userRotation = ((userRotation + 90) % 360) as 0 | 90 | 180 | 270;
     resetAllPageTasks();
     void tick().then(() => scheduleVisibleRenders());
   }
 
   function toggleDualPage() {
+    pdfSelectionPill = null;
     const savedPage = currentPage;
     dualPage = !dualPage;
     resetAllPageTasks();
@@ -1245,7 +1382,23 @@
       viewportWidth = viewportEl.clientWidth || 760;
     }
 
+    const onDocMouseDown = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest('.pdf-sel-pill') && pdfSelectionPill) {
+        pdfSelectionPill = null;
+      }
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && pdfSelectionPill) {
+        if (document.querySelector('[role="dialog"][aria-modal="true"]') === null) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          pdfSelectionPill = null;
+          return;
+        }
+      }
+      if (event.defaultPrevented) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
       const target = event.target as HTMLElement | null;
       const isEditing =
@@ -1286,7 +1439,10 @@
         setFitWidth();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onDocMouseDown);
+    if (!isSecondary) {
+      window.addEventListener('keydown', onKeyDown);
+    }
 
     return () => {
       loadEpoch += 1;
@@ -1296,7 +1452,10 @@
         resizeTimer = null;
       }
       resizeObserver.disconnect();
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onDocMouseDown);
+      if (!isSecondary) {
+        window.removeEventListener('keydown', onKeyDown);
+      }
       void cleanupDocument();
     };
   });
@@ -1327,7 +1486,9 @@
     (async () => {
       await cleanupDocument();
       pageTextCache.clear();
-      clearFind();
+      if (!isSecondary) {
+        clearFind();
+      }
       if (myEpoch !== loadEpoch) return;
 
       try {
@@ -1492,8 +1653,10 @@
         }
 
         suppressScrollUntil = Date.now() + 260;
+        pdfSelectionPill = null;
         currentPage = targetPage;
         pageInput = String(targetPage);
+        onCurrentPageChange?.(targetPage);
 
         const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
         const targetSlot = slotEls.get(targetPage);
@@ -1524,6 +1687,11 @@
 
     return () => {
       loadEpoch += 1;
+      if (pdfMouseUpTimer) {
+        clearTimeout(pdfMouseUpTimer);
+        pdfMouseUpTimer = null;
+      }
+      pdfSelectionPill = null;
       void cleanupDocument();
     };
   });
@@ -1666,6 +1834,16 @@
     class="pdf-scroll"
     bind:this={viewportEl}
     onscroll={handleScroll}
+    onmouseup={handlePdfMouseUp}
+    ontouchstart={handlePdfTouchStart}
+    ontouchend={handlePdfTouchEnd}
+    ontouchcancel={() => (pdfTouchStart = null)}
+    onmousedown={(event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest('.pdf-sel-pill') && pdfSelectionPill) {
+        pdfSelectionPill = null;
+      }
+    }}
     oncontextmenu={(event) => {
       if (!onReaderContextMenu) return;
       const target = event.target as HTMLElement | null;
@@ -1706,6 +1884,35 @@
       </div>
     {/if}
   </div>
+
+  {#if pdfSelectionPill}
+    <div
+      class="pdf-sel-pill"
+      style={`left:${pdfSelectionPill.x}px;top:${pdfSelectionPill.y}px`}
+      role="toolbar"
+      aria-label="PDF 文本摘录批注"
+    >
+      {#each HIGHLIGHT_COLORS as col (col.id)}
+        <button
+          type="button"
+          class={`pdf-sel-dot dot-${col.id}`}
+          title={`摘录为${col.label}批注`}
+          aria-label={`摘录为${col.label}批注`}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => handleQuickPdfAnnotate(col.id)}
+        ></button>
+      {/each}
+      <button
+        type="button"
+        class="pdf-sel-close"
+        aria-label="关闭摘录条"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => (pdfSelectionPill = null)}
+      >
+        ×
+      </button>
+    </div>
+  {/if}
 </main>
 
 <style>
@@ -1893,5 +2100,61 @@
 
   :global(.textLayer ::selection) {
     background: rgba(47, 94, 158, 0.28);
+  }
+
+  .pdf-sel-pill {
+    position: fixed;
+    z-index: 110;
+    height: 32px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-popover);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .pdf-sel-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .pdf-sel-dot.dot-yellow {
+    background: #e5c66c;
+  }
+  .pdf-sel-dot.dot-green {
+    background: #88be96;
+  }
+  .pdf-sel-dot.dot-blue {
+    background: #7ea8dc;
+  }
+  .pdf-sel-dot.dot-pink {
+    background: #de92a4;
+  }
+
+  .pdf-sel-close {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 14px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pdf-sel-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 </style>

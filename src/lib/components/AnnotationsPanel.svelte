@@ -5,6 +5,7 @@
   interface Props {
     documentPath?: string | null;
     documentFormat: DocumentFormat;
+    currentPdfPage?: number;
     annotations: Annotation[];
     activeAnnotationId: string | null;
     orphanedIds: Set<string>;
@@ -12,6 +13,11 @@
     onJump: (ann: Annotation) => void;
     onUpdate: (id: string, color: HighlightColor | null, note: string | null) => void;
     onDelete: (id: string) => void;
+    onCreatePdfPageNote?: (
+      page: number,
+      color: HighlightColor,
+      note: string,
+    ) => Promise<boolean> | boolean;
     onCopyMarkdown: () => void;
     onSaveMarkdown: () => void;
   }
@@ -19,6 +25,7 @@
   let {
     documentPath = null,
     documentFormat,
+    currentPdfPage = 1,
     annotations,
     activeAnnotationId,
     orphanedIds,
@@ -26,6 +33,7 @@
     onJump,
     onUpdate,
     onDelete,
+    onCreatePdfPageNote,
     onCopyMarkdown,
     onSaveMarkdown,
   }: Props = $props();
@@ -33,6 +41,10 @@
   let colorFilter = $state<HighlightColor | null>(null);
   let editingId = $state<string | null>(null);
   let draftNote = $state('');
+  let pdfComposerOpen = $state(false);
+  let pdfDraftColor = $state<HighlightColor>('yellow');
+  let pdfDraftNote = $state('');
+  let pdfSaving = $state(false);
   let prevDocKey = '';
 
   $effect(() => {
@@ -42,8 +54,27 @@
       colorFilter = null;
       editingId = null;
       draftNote = '';
+      pdfComposerOpen = false;
+      pdfDraftNote = '';
     }
   });
+
+  async function submitPdfPageNote() {
+    if (!onCreatePdfPageNote || pdfSaving) return;
+    const note = pdfDraftNote.trim();
+    if (!note) return;
+    const page = Math.max(1, currentPdfPage);
+    pdfSaving = true;
+    try {
+      const ok = await onCreatePdfPageNote(page, pdfDraftColor, note);
+      if (ok) {
+        pdfDraftNote = '';
+        pdfComposerOpen = false;
+      }
+    } finally {
+      pdfSaving = false;
+    }
+  }
 
   $effect(() => {
     if (editingId && !annotations.some((item) => item.id === editingId)) {
@@ -84,6 +115,9 @@
   }
 
   function formatMeta(ann: Annotation): string {
+    if (documentFormat === 'pdf') {
+      return ann.anchor.headingTitle || `第 ${Math.max(1, ann.anchor.sourceLine)} 页`;
+    }
     const parts: string[] = [];
     if (ann.anchor.headingTitle) {
       parts.push(ann.anchor.headingTitle);
@@ -99,67 +133,129 @@
 </script>
 
 <div class="ann-panel">
-  {#if documentFormat === 'pdf'}
-    <div class="ann-empty">PDF 暂不支持非侵入式批注高亮，可在 Markdown、TXT 或 EPUB 文档中使用。</div>
-  {:else}
-    <div class="ann-toolbar">
-      <div class="filter-dots" role="group" aria-label="按颜色筛选批注">
+  <div class="ann-toolbar">
+    <div class="filter-dots" role="group" aria-label="按颜色筛选批注">
+      <button
+        type="button"
+        class="dot-all"
+        class:active={colorFilter === null}
+        onclick={() => (colorFilter = null)}
+        title="全部颜色"
+      >
+        全部
+      </button>
+      {#each HIGHLIGHT_COLORS as col (col.id)}
         <button
           type="button"
-          class="dot-all"
-          class:active={colorFilter === null}
-          onclick={() => (colorFilter = null)}
-          title="全部颜色"
-        >
-          全部
-        </button>
-        {#each HIGHLIGHT_COLORS as col (col.id)}
-          <button
-            type="button"
-            class="color-dot dot-{col.id}"
-            class:active={colorFilter === col.id}
-            onclick={() => (colorFilter = colorFilter === col.id ? null : col.id)}
-            title={col.label}
-            aria-label={`筛选${col.label}批注`}
-          ></button>
-        {/each}
-      </div>
-
-      <div class="export-actions">
-        <button
-          type="button"
-          class="mini-btn"
-          disabled={annotations.length === 0 || exportBusy}
-          onclick={onCopyMarkdown}
-          title="复制全部批注为 Markdown"
-        >
-          复制
-        </button>
-        <button
-          type="button"
-          class="mini-btn primary"
-          disabled={annotations.length === 0 || exportBusy}
-          onclick={onSaveMarkdown}
-          title="导出批注为 .md 文件"
-        >
-          导出 .md
-        </button>
-      </div>
+          class="color-dot dot-{col.id}"
+          class:active={colorFilter === col.id}
+          onclick={() => (colorFilter = colorFilter === col.id ? null : col.id)}
+          title={col.label}
+          aria-label={`筛选${col.label}批注`}
+        ></button>
+      {/each}
     </div>
 
-    <div class="ann-scroll">
-      {#if filtered.length === 0}
-        <div class="ann-empty">
-          {#if annotations.length === 0}
-            选中正文任意文字即可高亮或添加批注，不会修改原文件。
-          {:else}
-            当前筛选条件下没有批注。
-          {/if}
-        </div>
+    <div class="export-actions">
+      <button
+        type="button"
+        class="mini-btn"
+        disabled={annotations.length === 0 || exportBusy}
+        onclick={onCopyMarkdown}
+        title="复制全部批注为 Markdown"
+      >
+        复制
+      </button>
+      <button
+        type="button"
+        class="mini-btn primary"
+        disabled={annotations.length === 0 || exportBusy}
+        onclick={onSaveMarkdown}
+        title="导出批注为 .md 文件"
+      >
+        导出 .md
+      </button>
+    </div>
+  </div>
+
+  {#if documentFormat === 'pdf' && onCreatePdfPageNote}
+    <div class="pdf-note-bar">
+      {#if !pdfComposerOpen}
+        <button
+          type="button"
+          class="pdf-add-note-btn"
+          onclick={() => (pdfComposerOpen = true)}
+        >
+          + 记第 {Math.max(1, currentPdfPage)} 页笔记
+        </button>
       {:else}
-        <ul class="ann-list">
-          {#each filtered as ann (ann.id)}
-            {@const isOrphaned = orphanedIds.has(ann.id)}
+        <div class="ann-edit-box pdf-composer">
+          <div class="pdf-composer-head">
+            <span>第 {Math.max(1, currentPdfPage)} 页笔记</span>
+            <div class="mini-colors">
+              {#each HIGHLIGHT_COLORS as col (col.id)}
+                <button
+                  type="button"
+                  class="mini-dot dot-{col.id}"
+                  class:active={pdfDraftColor === col.id}
+                  onclick={() => (pdfDraftColor = col.id)}
+                  title={col.label}
+                  aria-label={`选择${col.label}`}
+                ></button>
+              {/each}
+            </div>
+          </div>
+          <textarea
+            rows="3"
+            bind:value={pdfDraftNote}
+            placeholder="记录本页要点或想法... (Ctrl+Enter 保存)"
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                pdfComposerOpen = false;
+              } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void submitPdfPageNote();
+              }
+            }}
+          ></textarea>
+          <div class="ann-edit-actions">
+            <button type="button" class="mini-btn" disabled={pdfSaving} onclick={() => (pdfComposerOpen = false)}>
+              取消
+            </button>
+            <button
+              type="button"
+              class="mini-btn primary"
+              disabled={!pdfDraftNote.trim() || pdfSaving}
+              onclick={() => void submitPdfPageNote()}
+            >
+              {pdfSaving ? '保存中...' : '保存'}
+            </button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="ann-scroll">
+    {#if filtered.length === 0}
+      <div class="ann-empty">
+        {#if annotations.length === 0}
+          {#if documentFormat === 'pdf'}
+            选中 PDF 文本即可摘录批注，或点击上方按钮记录当前页笔记。
+          {:else}
+            选中正文任意文字即可高亮或添加批注，不会修改原文件。
+          {/if}
+        {:else}
+          当前筛选条件下没有批注。
+        {/if}
+      </div>
+    {:else}
+      <ul class="ann-list">
+        {#each filtered as ann (ann.id)}
+          {@const isOrphaned = documentFormat !== 'pdf' && orphanedIds.has(ann.id)}
             <li
               class="ann-card color-bar-{ann.color}"
               class:active={activeAnnotationId === ann.id}
@@ -240,13 +336,46 @@
               </div>
             </li>
           {/each}
-        </ul>
-      {/if}
-    </div>
-  {/if}
+      </ul>
+    {/if}
+  </div>
 </div>
 
 <style>
+  .pdf-note-bar {
+    padding: 8px 10px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
+    flex-shrink: 0;
+  }
+
+  .pdf-add-note-btn {
+    width: 100%;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px dashed var(--border-strong);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .pdf-add-note-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .pdf-composer {
+    margin-top: 0;
+  }
+
+  .pdf-composer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
   .ann-panel {
     flex: 1;
     min-height: 0;

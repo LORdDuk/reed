@@ -121,12 +121,138 @@ function cleanupMermaidOrphans(renderId: string) {
   }
 }
 
+function resolvePaperBg(theme: ThemeMode): string {
+  const palette = resolvePaletteTheme(theme);
+  if (palette === 'dark') return '#1B1C1F';
+  if (palette === 'sepia') return '#F7F1E3';
+  return '#FCFBF8';
+}
+
+function normalizeSvgForExport(svgHtml: string, theme: ThemeMode): { svgString: string; width: number; height: number } {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(svgHtml, 'image/svg+xml');
+  let svgEl = parsed.querySelector('parsererror') === null ? parsed.querySelector('svg') : null;
+  if (!svgEl) {
+    const htmlDoc = parser.parseFromString(svgHtml, 'text/html');
+    svgEl = htmlDoc.querySelector('svg');
+  }
+  if (!svgEl) {
+    throw new Error('无效的 Mermaid SVG 内容');
+  }
+  svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  svgEl.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+
+  let width = 800;
+  let height = 500;
+  let vbX = 0;
+  let vbY = 0;
+  const viewBox = svgEl.getAttribute('viewBox');
+  if (viewBox) {
+    const parts = viewBox.trim().split(/[\s,]+/).map(Number);
+    if (
+      parts.length === 4 &&
+      Number.isFinite(parts[0]) &&
+      Number.isFinite(parts[1]) &&
+      Number.isFinite(parts[2]) &&
+      Number.isFinite(parts[3]) &&
+      parts[2] > 0 &&
+      parts[3] > 0
+    ) {
+      vbX = parts[0];
+      vbY = parts[1];
+      width = Math.ceil(parts[2]);
+      height = Math.ceil(parts[3]);
+    }
+  } else {
+    const attrW = Number.parseFloat(svgEl.getAttribute('width') ?? '');
+    const attrH = Number.parseFloat(svgEl.getAttribute('height') ?? '');
+    if (Number.isFinite(attrW) && attrW > 0) width = Math.ceil(attrW);
+    if (Number.isFinite(attrH) && attrH > 0) height = Math.ceil(attrH);
+  }
+
+  svgEl.setAttribute('width', String(width));
+  svgEl.setAttribute('height', String(height));
+  svgEl.removeAttribute('style');
+
+  const bgRect = svgEl.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'rect');
+  bgRect.setAttribute('x', String(vbX));
+  bgRect.setAttribute('y', String(vbY));
+  bgRect.setAttribute('width', String(width));
+  bgRect.setAttribute('height', String(height));
+  bgRect.setAttribute('fill', resolvePaperBg(theme));
+  svgEl.insertBefore(bgRect, svgEl.firstChild);
+
+  const serializer = new XMLSerializer();
+  return { svgString: serializer.serializeToString(svgEl), width, height };
+}
+
+export function exportSvgDocument(svgHtml: string, theme: ThemeMode): string {
+  const { svgString } = normalizeSvgForExport(svgHtml, theme);
+  return `<?xml version="1.0" encoding="UTF-8"?>\n${svgString}`;
+}
+
+export function computePngExportScale(width: number, height: number, scale = 2, maxDim = 4096): number {
+  return Math.max(0.05, Math.min(scale, maxDim / Math.max(1, Math.max(width, height))));
+}
+
+function rasterizeSvgToPngBase64(svgString: string, width: number, height: number, theme: ThemeMode): Promise<string> {
+  const clampedScale = computePngExportScale(width, height);
+  const outW = Math.max(1, Math.round(width * clampedScale));
+  const outH = Math.max(1, Math.round(height * clampedScale));
+
+  return new Promise<string>((resolve, reject) => {
+    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('无法创建 2D 画布上下文');
+        }
+        ctx.fillStyle = resolvePaperBg(theme);
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, outW, outH);
+        const dataUrl = canvas.toDataURL('image/png');
+        const prefix = 'data:image/png;base64,';
+        if (!dataUrl.startsWith(prefix)) {
+          throw new Error('PNG 编码失败');
+        }
+        resolve(dataUrl.slice(prefix.length));
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('SVG 图像加载失败，无法导出 PNG'));
+    };
+    img.src = url;
+  });
+}
+
+export async function exportMermaidToPngBase64(
+  svgHtml: string,
+  _source: string | null | undefined,
+  theme: ThemeMode,
+): Promise<string> {
+  // Mermaid 13 renders pure SVG (no <foreignObject>), so direct rasterization is safe and untainted.
+  const normalized = normalizeSvgForExport(svgHtml, theme);
+  return rasterizeSvgToPngBase64(normalized.svgString, normalized.width, normalized.height, theme);
+}
+
 function createRenderedDiagramBlock(
   renderId: string,
   source: string,
   svg: string,
   sourcepos: string | null,
-  onInspectMedia?: (media: LightboxMedia) => void,
+  onInspectMedia?: (media: LightboxMedia, element?: Element | null) => void,
+  onExportMermaid?: (format: 'svg' | 'png', svgHtml: string, source: string) => void,
 ): HTMLDivElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'reed-mermaid-block';
@@ -142,21 +268,50 @@ function createRenderedDiagramBlock(
   label.className = 'reed-mermaid-label';
   label.textContent = 'Mermaid';
 
+  const actions = document.createElement('div');
+  actions.className = 'reed-mermaid-actions';
+
+  const lightboxSvg = svg.replaceAll(renderId, `${renderId}-lb`);
+
+  if (onExportMermaid) {
+    const svgBtn = document.createElement('button');
+    svgBtn.type = 'button';
+    svgBtn.className = 'reed-mermaid-zoom-btn';
+    svgBtn.textContent = '导出 SVG';
+    svgBtn.setAttribute('aria-label', '导出 Mermaid 图表为 SVG');
+    svgBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onExportMermaid('svg', lightboxSvg, source);
+    });
+
+    const pngBtn = document.createElement('button');
+    pngBtn.type = 'button';
+    pngBtn.className = 'reed-mermaid-zoom-btn';
+    pngBtn.textContent = '导出 PNG';
+    pngBtn.setAttribute('aria-label', '导出 Mermaid 图表为 PNG');
+    pngBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onExportMermaid('png', lightboxSvg, source);
+    });
+
+    actions.append(svgBtn, pngBtn);
+  }
+
   const inspectBtn = document.createElement('button');
   inspectBtn.type = 'button';
   inspectBtn.className = 'reed-mermaid-zoom-btn';
   inspectBtn.textContent = '放大查看';
   inspectBtn.setAttribute('aria-label', '放大查看 Mermaid 图表');
 
-  toolbar.append(label, inspectBtn);
+  actions.append(inspectBtn);
+  toolbar.append(label, actions);
 
   const canvas = document.createElement('div');
   canvas.className = 'reed-mermaid-canvas';
   canvas.innerHTML = svg;
 
-  const lightboxSvg = svg.replaceAll(renderId, `${renderId}-lb`);
   const triggerInspect = () => {
-    onInspectMedia?.({ kind: 'svg', svgHtml: lightboxSvg, title: 'Mermaid 图表' });
+    onInspectMedia?.({ kind: 'svg', svgHtml: lightboxSvg, title: 'Mermaid 图表', source }, wrapper);
   };
   inspectBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -176,7 +331,8 @@ export async function rerenderMermaidForTheme(
   container: HTMLElement,
   theme: ThemeMode,
   isCancelled: () => boolean,
-  onInspectMedia?: (media: LightboxMedia) => void,
+  onInspectMedia?: (media: LightboxMedia, element?: Element | null) => void,
+  onExportMermaid?: (format: 'svg' | 'png', svgHtml: string, source: string) => void,
 ): Promise<void> {
   return enqueueMermaidTask(async () => {
     if (isCancelled()) return;
@@ -209,6 +365,7 @@ export async function rerenderMermaidForTheme(
           svg,
           sourcepos,
           onInspectMedia,
+          onExportMermaid,
         );
         block.replaceWith(nextBlock);
       } catch {
@@ -257,6 +414,7 @@ export const mermaidEnhancer: RenderEnhancer = {
             svg,
             sourcepos,
             ctx.onInspectMedia,
+            ctx.onExportMermaid,
           );
           preEl.replaceWith(renderedBlock);
         } catch (err) {

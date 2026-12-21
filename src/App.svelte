@@ -5,17 +5,22 @@
     bootstrapSession,
     cancelGracefulExit,
     checkForUpdates,
+    clearSecondaryDocument,
     closeWorkspaceRoot,
     confirmRelativeMarkdown,
     createAnnotation,
     deleteAnnotation,
     exportAnnotationsMarkdown,
     exportAuthorizedPdf,
+    exportSyncBackup,
     finalizeExit,
     hideToTray,
+    importSyncBackup,
     installAvailableUpdate,
     listAnnotations,
     openAuthorizedTarget,
+    openFavoriteFile,
+    openInExternalEditor,
     openRecentFile,
     openRelativeMarkdown,
     openSampleWorkspace,
@@ -25,6 +30,7 @@
     pickWorkspaceFolder,
     readDocumentSection,
     readMarkdownFile,
+    readSecondaryDocument,
     refreshActiveDocument,
     refreshActiveWorkspace,
     removeRecentFile,
@@ -32,22 +38,27 @@
     resetUpdateExitGuard,
     revealInExplorer,
     saveAnnotationsMarkdown,
+    saveExportedMedia,
     saveReadingPosition,
+    setAnnotationStorage,
     setAutoCheckUpdates,
     setCloseBehavior,
     setRawHtmlPolicy,
     setReaderPreferences,
     setTheme,
     showMainWindow,
+    toggleFavoriteFile,
     trashScopedFile,
     updateAnnotation,
   } from './lib/api';
+  import AppearancePopover from './lib/components/AppearancePopover.svelte';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
   import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
   import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
   import FindBar from './lib/components/FindBar.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
+  import MobileChrome, { type MobileSheetKind } from './lib/components/MobileChrome.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
   import RenameDialog from './lib/components/RenameDialog.svelte';
   import ShortcutsDialog from './lib/components/ShortcutsDialog.svelte';
@@ -56,6 +67,8 @@
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
   import WorkspaceSearchModal from './lib/components/WorkspaceSearchModal.svelte';
   import { copyTextToClipboard } from './lib/clipboard';
+  import { exportMermaidToPngBase64, exportSvgDocument } from './lib/enhancers/mermaid';
+  import { detectMobileMode } from './lib/platform';
   import { buildReaderFontStack, DEFAULT_READER_PREFERENCES } from './lib/typography';
   import { extractExternalUrlLabel } from './lib/urlSafety';
   import {
@@ -80,7 +93,9 @@
   import type {
     Annotation,
     AnnotationAnchor,
+    AnnotationStorageMode,
     CloseBehavior,
+    FavoriteEntry,
     FileMutationResponse,
     HighlightColor,
     InstallKind,
@@ -102,6 +117,40 @@
 
   const TOC_BREAKPOINT = 1120;
   const FILES_BREAKPOINT = 920;
+  const SIDEBAR_WIDTH_KEY = 'reed:sidebar-width';
+  const DEFAULT_SIDEBAR_WIDTH = 244;
+  const MIN_SIDEBAR_WIDTH = 196;
+  const MAX_SIDEBAR_WIDTH = 420;
+  const SPLIT_RATIO_KEY = 'reed:split-ratio';
+  const SPLIT_BREAKPOINT = 900;
+
+  function loadInitialSplitRatio(): number {
+    try {
+      const raw = window.localStorage.getItem(SPLIT_RATIO_KEY);
+      if (!raw) return 0.5;
+      const parsed = Number.parseFloat(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.min(0.7, Math.max(0.3, parsed));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 0.5;
+  }
+
+  function loadInitialSidebarWidth(): number {
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_KEY);
+      if (!raw) return DEFAULT_SIDEBAR_WIDTH;
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed)) {
+        return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, parsed));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return DEFAULT_SIDEBAR_WIDTH;
+  }
 
   let loading = $state(true);
   let busyLabel = $state<string | null>(null);
@@ -115,9 +164,14 @@
   let printingPdf = $state(false);
   let closeBehavior = $state<CloseBehavior>('ask');
   let rawHtmlPolicy = $state<RawHtmlPolicy>('omit');
+  let annotationStorage = $state<AnnotationStorageMode>('app-data');
+  let backupBusy = $state(false);
   let autoCheckUpdates = $state(true);
   let appVersion = $state('0.0.0');
   let installKind = $state<InstallKind>('dev');
+  let hostIsMobile = $state(false);
+  let mobileChromeVisible = $state(true);
+  let mobileSheet = $state<MobileSheetKind>(null);
   let updateDialogOpen = $state(false);
   let updateDialogPhase = $state<UpdateDialogPhase>('idle');
   let availableUpdate = $state<UpdateAvailableInfo | null>(null);
@@ -141,6 +195,21 @@
   let annotationDocSeq = 0;
   let loadedAnnotationKey: string | null = null;
   let annotationOpChain: Promise<void> = Promise.resolve();
+  let pdfCurrentPage = $state(1);
+  let splitOpen = $state(false);
+  let secondaryDocument = $state<RenderedDocument | null>(null);
+  let secondaryLoading = $state(false);
+  let secondaryPendingPath: string | null = null;
+  let splitRatio = $state(loadInitialSplitRatio());
+  let resizingSplit = $state(false);
+  let splitResizeStartX = 0;
+  let splitResizeStartRatio = 0.5;
+  let splitRequestSeq = 0;
+  let splitCanvasBodyEl = $state<HTMLDivElement | null>(null);
+  let splitViewRef = $state<MarkdownView | null>(null);
+  let mobileSentinelActive = false;
+  let ignoringNextPopState = false;
+  let lastMobileLayerCount = 0;
   let pendingSearchJump = $state<{
     path: string;
     line: number;
@@ -188,8 +257,19 @@
   let workspaces = $state<WorkspaceSnapshot[]>([]);
   let activeDocument = $state<RenderedDocument | null>(null);
   let initialPosition = $state<ReadingPosition | null>(null);
+  let favoriteFiles = $state<FavoriteEntry[]>([]);
   let recentFiles = $state<RecentEntry[]>([]);
+  let sidebarWidth = $state(loadInitialSidebarWidth());
+  let resizingSidebar = $state(false);
+  let sidebarResizeStartX = 0;
+  let sidebarResizeStartW = DEFAULT_SIDEBAR_WIDTH;
   let samplesAvailable = $state(false);
+
+  const activeIsFavorite = $derived(
+    activeDocument?.path
+      ? favoriteFiles.some((item) => samePathCI(item.path, activeDocument?.path))
+      : false,
+  );
 
   let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   let showFiles = $state(typeof window !== 'undefined' ? window.innerWidth >= FILES_BREAKPOINT : true);
@@ -205,6 +285,8 @@
   type PdfViewComponent = typeof import('./lib/components/PdfView.svelte').default;
   type PdfViewHandle = {
     captureCurrentPosition: () => ReadingPosition | null;
+    getCurrentPage: () => number;
+    extractSelectionPageAnchor: () => AnnotationAnchor | null;
     jumpToPage: (pageNumber: number) => void;
     jumpToCheckpoint: (pageNumber: number, pageOffsetRatio: number | null) => void;
     jumpToOutline: (item: TocItem) => void;
@@ -232,6 +314,9 @@
   let closeBehaviorSaveChain: Promise<void> = Promise.resolve();
   let rawHtmlSeq = 0;
   let rawHtmlSaveChain: Promise<void> = Promise.resolve();
+  let annotationStorageSeq = 0;
+  let annotationStorageSaveChain: Promise<void> = Promise.resolve();
+  let lastCommittedAnnotationStorage: AnnotationStorageMode = 'app-data';
   let autoCheckSeq = 0;
   let autoCheckSaveChain: Promise<void> = Promise.resolve();
   let lastCommittedRawHtmlPolicy: RawHtmlPolicy = 'omit';
@@ -242,6 +327,7 @@
 
   const filesOverlayMode = $derived(viewportWidth < FILES_BREAKPOINT);
   const tocOverlayMode = $derived(viewportWidth < TOC_BREAKPOINT);
+  const mobileMode = $derived(detectMobileMode(hostIsMobile, viewportWidth));
   const hasActiveDrawer = $derived(
     (showFiles && filesOverlayMode) || (showToc && tocOverlayMode && !!activeDocument),
   );
@@ -270,9 +356,14 @@
     const isPdf = activeDocument?.format === 'pdf';
     if (!isPdf) {
       pdfToc = null;
+    }
+    const needsPdf = isPdf || (splitOpen && secondaryDocument?.format === 'pdf');
+    if (!needsPdf) {
       return;
     }
-    pdfToc = null;
+    if (isPdf) {
+      pdfToc = null;
+    }
     if (PdfViewComp || pdfLoadFailed) return;
     void import('./lib/components/PdfView.svelte')
       .then((mod) => {
@@ -293,6 +384,7 @@
           prefsSaveChain,
           closeBehaviorSaveChain,
           rawHtmlSaveChain,
+          annotationStorageSaveChain,
           autoCheckSaveChain,
         ]),
         new Promise<void>((resolve) => {
@@ -341,6 +433,9 @@
         showFiles = true;
       }
 
+      if (resizingSplit) resizingSplit = false;
+      if (resizingSidebar) resizingSidebar = false;
+
       prevWidth = nextWidth;
     };
 
@@ -364,7 +459,7 @@
         if (lower === 'o') {
           event.preventDefault();
           if (event.shiftKey) {
-            void handleOpenFolder();
+            if (!mobileMode) void handleOpenFolder();
           } else {
             void handleOpenFile();
           }
@@ -390,6 +485,20 @@
           handleToggleAnnotationsTab();
           return;
         }
+        if (lower === 'd' && !event.shiftKey) {
+          event.preventDefault();
+          if (activeDocument?.path) {
+            void handleToggleFavorite(activeDocument.path, activeDocument.title);
+          }
+          return;
+        }
+        if (lower === 'e' && !event.shiftKey) {
+          event.preventDefault();
+          if (activeDocument?.path) {
+            void handleOpenExternalEditor(activeDocument.path);
+          }
+          return;
+        }
         if (lower === 'p' && !event.shiftKey) {
           event.preventDefault();
           contextMenu = null;
@@ -398,7 +507,12 @@
         }
         if (lower === 'p' && event.shiftKey) {
           event.preventDefault();
-          handleOpenExportPdf();
+          if (!mobileMode) handleOpenExportPdf();
+          return;
+        }
+        if ((event.code === 'Backslash' || event.key === '\\') && !event.shiftKey) {
+          event.preventDefault();
+          if (!mobileMode) void handleToggleSplit();
           return;
         }
         if ((event.key === '/' || event.key === '?') && !event.shiftKey) {
@@ -465,6 +579,36 @@
       void flushCurrentPosition();
     };
 
+    const onPopState = () => {
+      if (ignoringNextPopState) {
+        ignoringNextPopState = false;
+        return;
+      }
+      if (!mobileMode) {
+        mobileSentinelActive = false;
+        return;
+      }
+      if (mobileSheet !== null) {
+        mobileSheet = null;
+      } else if (findOpen) {
+        handleCloseFindBar();
+      } else if (mobileChromeVisible && activeDocument) {
+        mobileChromeVisible = false;
+      }
+      const remainingLayers = (mobileSheet !== null ? 1 : 0) + (findOpen ? 1 : 0);
+      if (remainingLayers > 0) {
+        try {
+          window.history.pushState({ reedMobileLayer: true }, '');
+          mobileSentinelActive = true;
+        } catch {
+          mobileSentinelActive = false;
+        }
+      } else {
+        mobileSentinelActive = false;
+      }
+      lastMobileLayerCount = remainingLayers;
+    };
+
     let unlistenWindowResize: (() => void) | null = null;
     let unlistenCloseRequested: (() => void) | null = null;
     let unlistenExitFlush: (() => void) | null = null;
@@ -489,6 +633,7 @@
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('mouseup', onMouseUp);
     window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('popstate', onPopState);
 
     (async () => {
       try {
@@ -582,15 +727,19 @@
         preferences = payload.preferences;
         closeBehavior = payload.closeBehavior;
         rawHtmlPolicy = payload.rawHtmlPolicy;
+        annotationStorage = payload.annotationStorage ?? 'app-data';
+        lastCommittedAnnotationStorage = annotationStorage;
         autoCheckUpdates = payload.autoCheckUpdates;
         appVersion = payload.appVersion;
         installKind = payload.installKind;
+        hostIsMobile = payload.isMobile === true;
         lastCommittedRawHtmlPolicy = payload.rawHtmlPolicy;
         trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
         workspaces = payload.workspaces;
         activeDocument = payload.activeDocument;
         initialPosition = payload.activePosition;
+        favoriteFiles = payload.favoriteFiles ?? [];
         recentFiles = payload.recentFiles;
         samplesAvailable = payload.samplesAvailable;
         consumedLaunchToken = payload.consumedLaunchToken ?? null;
@@ -656,6 +805,7 @@
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('popstate', onPopState);
     };
   });
 
@@ -676,7 +826,8 @@
     documentAnnotations = [];
     activeAnnotationId = null;
     orphanedAnnotationIds = new Set();
-    if (!docPath || isPdf) {
+    pdfCurrentPage = 1;
+    if (!docPath) {
       return;
     }
     annotationOpChain = annotationOpChain.then(async () => {
@@ -1004,7 +1155,7 @@
     note: string,
   ): Promise<Annotation | null> {
     const docPath = activeDocument?.path;
-    if (!docPath || activeDocument?.format === 'pdf') return Promise.resolve(null);
+    if (!docPath) return Promise.resolve(null);
     const myDocSeq = annotationDocSeq;
     const opPromise = annotationOpChain.then(async (): Promise<Annotation | null> => {
       try {
@@ -1027,6 +1178,54 @@
     });
     annotationOpChain = opPromise.then(() => undefined, () => undefined);
     return opPromise;
+  }
+
+  $effect(() => {
+    const layerCount = mobileMode ? (mobileSheet !== null ? 1 : 0) + (findOpen ? 1 : 0) : 0;
+    if (mobileMode) {
+      if (layerCount > 0 && !mobileSentinelActive) {
+        try {
+          window.history.pushState({ reedMobileLayer: true }, '');
+          mobileSentinelActive = true;
+        } catch {
+          mobileSentinelActive = false;
+        }
+      } else if (layerCount === 0 && lastMobileLayerCount > 0 && mobileSentinelActive) {
+        mobileSentinelActive = false;
+        ignoringNextPopState = true;
+        try {
+          window.history.back();
+        } catch {
+          ignoringNextPopState = false;
+        }
+      }
+    } else if (mobileSheet !== null) {
+      mobileSheet = null;
+    }
+    if (!activeDocument && (mobileSheet === 'toc' || mobileSheet === 'annotations')) {
+      mobileSheet = null;
+    }
+    lastMobileLayerCount = layerCount;
+  });
+
+  async function handleCreatePdfPageNote(
+    page: number,
+    color: HighlightColor,
+    note: string,
+  ): Promise<boolean> {
+    if (!activeDocument?.path || activeDocument.format !== 'pdf') return false;
+    const clampedPage = Math.max(1, Math.round(page));
+    const anchor: AnnotationAnchor = {
+      exact: `第 ${clampedPage} 页`,
+      prefix: '',
+      suffix: '',
+      sourceLine: clampedPage,
+      sectionIndex: clampedPage - 1,
+      headingId: `pdf-page-${clampedPage}`,
+      headingTitle: `第 ${clampedPage} 页`,
+    };
+    const created = await handleCreateAnnotation(anchor, color, note);
+    return created !== null;
   }
 
   async function handleUpdateAnnotation(
@@ -1079,6 +1278,14 @@
     if (!activeDocument?.path) return;
     clearPendingJumps();
     activeAnnotationId = ann.id;
+    if (activeDocument.format === 'pdf') {
+      const page = Math.max(1, ann.anchor.sourceLine || (ann.anchor.sectionIndex ?? 0) + 1);
+      pdfView?.jumpToPage(page);
+      if (tocOverlayMode) {
+        showToc = false;
+      }
+      return;
+    }
     if (
       activeDocument.section &&
       ann.anchor.sectionIndex != null &&
@@ -1297,6 +1504,51 @@
       } catch {
         // Ignore transient watcher refresh errors
       }
+    }
+    const secMatchesActive = Boolean(
+      ev.activeDocumentChanged &&
+        secondaryDocument?.path &&
+        samePathCI(activeDocument?.path, secondaryDocument.path),
+    );
+    if (
+      (ev.treeChanged || secMatchesActive) &&
+      splitOpen &&
+      secondaryDocument?.path &&
+      secondaryDocument.format !== 'pdf' &&
+      !secondaryLoading &&
+      !printingPdf
+    ) {
+      const secPath = secondaryDocument.path;
+      const secSection = secondaryDocument.section?.index ?? null;
+      const savedSecPos = splitViewRef?.captureCurrentPosition() ?? null;
+      const mySplitSeq = ++splitRequestSeq;
+      void readSecondaryDocument(secPath, secSection)
+        .then((refreshedSec) => {
+          if (
+            epochAtStart === sessionEpoch &&
+            mySplitSeq === splitRequestSeq &&
+            splitOpen &&
+            samePathCI(secondaryDocument?.path, secPath)
+          ) {
+            secondaryDocument = refreshedSec;
+            if (savedSecPos) {
+              requestAnimationFrame(() => {
+                splitViewRef?.jumpToHeading(savedSecPos.activeHeadingId ?? '', false);
+              });
+            }
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (
+            epochAtStart === sessionEpoch &&
+            mySplitSeq === splitRequestSeq &&
+            (msg.includes('不存在') || msg.includes('NotFound'))
+          ) {
+            handleCloseSplit();
+            showToast('右侧分屏文档已移走或删除，已自动关闭分屏');
+          }
+        });
     }
     if (!ev.activeDocumentChanged || !activeDocument?.path) return;
     if (busyLabel || printingPdf) return;
@@ -1663,6 +1915,130 @@
     }
   }
 
+  async function handleSelectFavorite(path: string) {
+    if (loading || printingPdf) return;
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
+      if (filesOverlayMode) showFiles = false;
+      return;
+    }
+    recordCurrentCheckpoint();
+    pendingJumpTarget = null;
+    clearPendingJumps();
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
+    const seq = ++requestSeq;
+    busyLabel = '正在打开收藏文档...';
+    try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) return;
+      const res = await openFavoriteFile(path, sessionEpoch, seq);
+      if (seq !== requestSeq) return;
+      workspace = res.workspace;
+      workspaces = res.workspaces;
+      activeDocument = res.document;
+      initialPosition = res.position;
+      recentFiles = res.recentFiles;
+      if (filesOverlayMode) showFiles = false;
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+    }
+  }
+
+  async function handleToggleFavorite(path: string, title?: string) {
+    try {
+      const res = await toggleFavoriteFile(path, title ?? null);
+      favoriteFiles = res.favoriteFiles;
+      showToast(res.isFavorite ? '已添加到收藏' : '已取消收藏');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleOpenExternalEditor(path: string) {
+    try {
+      await openInExternalEditor(path);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleExportMermaid(format: 'svg' | 'png', svgHtml: string, source: string) {
+    if (dialogPending) return;
+    dialogPending = true;
+    try {
+      const baseTitle = activeDocument?.title ?? 'mermaid-diagram';
+      const defaultName = `${baseTitle}-diagram.${format}`;
+      const payload =
+        format === 'svg'
+          ? exportSvgDocument(svgHtml, theme)
+          : await exportMermaidToPngBase64(svgHtml, source, theme);
+      const saved = await saveExportedMedia(format, payload, defaultName);
+      if (saved) {
+        showToast(`已导出 ${format.toUpperCase()} 图表`);
+      }
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      dialogPending = false;
+    }
+  }
+
+  function persistSidebarWidth(width: number) {
+    try {
+      window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function handleSidebarResizeStart(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    resizingSidebar = true;
+    sidebarResizeStartX = event.clientX;
+    sidebarResizeStartW = sidebarWidth;
+    (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+  }
+
+  function handleSidebarResizeMove(event: PointerEvent) {
+    if (!resizingSidebar) return;
+    const next = Math.round(sidebarResizeStartW + (event.clientX - sidebarResizeStartX));
+    sidebarWidth = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, next));
+  }
+
+  function handleSidebarResizeEnd(event: PointerEvent) {
+    if (!resizingSidebar) return;
+    resizingSidebar = false;
+    (event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(event.pointerId);
+    persistSidebarWidth(sidebarWidth);
+  }
+
+  function handleSidebarResizeKeyDown(event: KeyboardEvent) {
+    const step = event.shiftKey ? 24 : 12;
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      sidebarWidth = Math.max(MIN_SIDEBAR_WIDTH, sidebarWidth - step);
+      persistSidebarWidth(sidebarWidth);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      sidebarWidth = Math.min(MAX_SIDEBAR_WIDTH, sidebarWidth + step);
+      persistSidebarWidth(sidebarWidth);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      sidebarWidth = MIN_SIDEBAR_WIDTH;
+      persistSidebarWidth(sidebarWidth);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      sidebarWidth = MAX_SIDEBAR_WIDTH;
+      persistSidebarWidth(sidebarWidth);
+    }
+  }
+
   function showToast(message: string) {
     toastNotice = message;
     if (toastTimer) {
@@ -1677,6 +2053,7 @@
   function applyFileMutation(res: FileMutationResponse, allowActiveSwap = true) {
     workspaces = res.workspaces;
     recentFiles = res.recentFiles;
+    favoriteFiles = res.favoriteFiles ?? favoriteFiles;
     if (allowActiveSwap) {
       workspace = res.workspace;
       if (res.activeChanged) {
@@ -1725,6 +2102,14 @@
       );
       navHistory.removeUnderRoot(rootPath);
       syncHistoryFlags();
+      const secTargetPath = secondaryDocument?.path ?? secondaryPendingPath;
+      if (secTargetPath) {
+        const normRoot = rootPath.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+        const normSec = secTargetPath.replace(/\\/g, '/').toLowerCase();
+        if (normSec === normRoot || normSec.startsWith(`${normRoot}/`)) {
+          handleCloseSplit();
+        }
+      }
       applyFileMutation(res, seq === requestSeq);
       showToast('已从侧栏移除（原文件未删除）');
     } catch (err) {
@@ -1769,6 +2154,29 @@
       if (nextPath) {
         navHistory.renamePath(target.path, nextPath);
         syncHistoryFlags();
+        if (
+          samePathCI(target.path, secondaryDocument?.path) ||
+          samePathCI(target.path, secondaryPendingPath)
+        ) {
+          const secIdx = secondaryDocument?.section?.index ?? null;
+          if (viewportWidth >= SPLIT_BREAKPOINT && splitOpen) {
+            void handleOpenInSplit(nextPath, secIdx);
+          } else {
+            secondaryPendingPath = null;
+            if (splitOpen) {
+              const secSeq = ++splitRequestSeq;
+              void readSecondaryDocument(nextPath, secIdx)
+                .then((doc) => {
+                  if (secSeq === splitRequestSeq && splitOpen) {
+                    secondaryDocument = doc;
+                  }
+                })
+                .catch(() => {
+                  if (secSeq === splitRequestSeq) handleCloseSplit();
+                });
+            }
+          }
+        }
       }
       // Always apply completed disk mutations & close the rename dialog!
       applyFileMutation(res, seq === requestSeq);
@@ -1796,6 +2204,12 @@
       if (!res) return;
       navHistory.removePath(path);
       syncHistoryFlags();
+      if (
+        splitOpen &&
+        (samePathCI(path, secondaryDocument?.path) || samePathCI(path, secondaryPendingPath))
+      ) {
+        handleCloseSplit();
+      }
       applyFileMutation(res, seq === requestSeq);
       showToast('已移入系统回收站');
     } catch (err) {
@@ -1872,6 +2286,7 @@
     if (target.kind === 'folder-file') {
       const { node } = target;
       const isCurrent = samePathCI(node.path, activeDocument?.path);
+      const isFav = favoriteFiles.some((item) => samePathCI(item.path, node.path));
       if (!isCurrent) {
         items.push({
           type: 'action',
@@ -1881,6 +2296,24 @@
         });
       }
       items.push(
+        {
+          type: 'action',
+          id: 'open-split',
+          label: '在右侧分屏打开',
+          onSelect: () => void handleOpenInSplit(node.path),
+        },
+        {
+          type: 'action',
+          id: 'toggle-fav',
+          label: isFav ? '取消收藏' : '收藏文档',
+          onSelect: () => void handleToggleFavorite(node.path),
+        },
+        {
+          type: 'action',
+          id: 'open-external-editor',
+          label: '在外部编辑器中打开',
+          onSelect: () => void handleOpenExternalEditor(node.path),
+        },
         {
           type: 'action',
           id: 'reveal',
@@ -1918,6 +2351,7 @@
     } else if (target.kind === 'workspace-file') {
       const { workspace: ws, name } = target;
       const isCurrent = samePathCI(ws.rootPath, activeDocument?.path);
+      const isFav = favoriteFiles.some((item) => samePathCI(item.path, ws.rootPath));
       if (!isCurrent) {
         items.push({
           type: 'action',
@@ -1927,6 +2361,24 @@
         });
       }
       items.push(
+        {
+          type: 'action',
+          id: 'open-split',
+          label: '在右侧分屏打开',
+          onSelect: () => void handleOpenInSplit(ws.rootPath),
+        },
+        {
+          type: 'action',
+          id: 'toggle-fav',
+          label: isFav ? '取消收藏' : '收藏文档',
+          onSelect: () => void handleToggleFavorite(ws.rootPath, name),
+        },
+        {
+          type: 'action',
+          id: 'open-external-editor',
+          label: '在外部编辑器中打开',
+          onSelect: () => void handleOpenExternalEditor(ws.rootPath),
+        },
         {
           type: 'action',
           id: 'reveal',
@@ -2038,14 +2490,69 @@
           onSelect: () => void handleCopyText(node.path, '已复制文件夹路径'),
         },
       );
-    } else if (target.kind === 'recent') {
+    } else if (target.kind === 'favorite') {
       const { entry } = target;
       items.push(
         {
           type: 'action',
           id: 'open',
           label: '打开阅读',
+          onSelect: () => void handleSelectFavorite(entry.path),
+        },
+        {
+          type: 'action',
+          id: 'open-external-editor',
+          label: '在外部编辑器中打开',
+          onSelect: () => void handleOpenExternalEditor(entry.path),
+        },
+        {
+          type: 'action',
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          onSelect: () => void handleRevealInExplorer(entry.path, false),
+        },
+        {
+          type: 'action',
+          id: 'copy-path',
+          label: '复制文件路径',
+          onSelect: () => void handleCopyText(entry.path, '已复制文件路径'),
+        },
+        { type: 'separator', id: 'sep-rm' },
+        {
+          type: 'action',
+          id: 'unfav',
+          label: '取消收藏',
+          onSelect: () => void handleToggleFavorite(entry.path),
+        },
+        {
+          type: 'action',
+          id: 'trash',
+          label: '移入回收站…',
+          danger: true,
+          onSelect: () => void handleTrashFile(entry.path),
+        },
+      );
+    } else if (target.kind === 'recent') {
+      const { entry } = target;
+      const isFav = favoriteFiles.some((item) => samePathCI(item.path, entry.path));
+      items.push(
+        {
+          type: 'action',
+          id: 'open',
+          label: '打开阅读',
           onSelect: () => void handleSelectRecent(entry.path),
+        },
+        {
+          type: 'action',
+          id: 'toggle-fav',
+          label: isFav ? '取消收藏' : '收藏文档',
+          onSelect: () => void handleToggleFavorite(entry.path, entry.title),
+        },
+        {
+          type: 'action',
+          id: 'open-external-editor',
+          label: '在外部编辑器中打开',
+          onSelect: () => void handleOpenExternalEditor(entry.path),
         },
         {
           type: 'action',
@@ -2115,7 +2622,17 @@
     const items: ContextMenuItem[] = [];
 
     if (info.selectionText) {
-      if (activeDocument?.format !== 'pdf' && activeDocument?.path) {
+      if (activeDocument?.format === 'pdf' && activeDocument?.path) {
+        const preCapturedAnchor = pdfView?.extractSelectionPageAnchor() ?? null;
+        if (preCapturedAnchor) {
+          items.push({
+            type: 'action',
+            id: 'pdf-highlight-selection',
+            label: '摘录选中文本为批注',
+            onSelect: () => void handleCreateAnnotation(preCapturedAnchor, 'yellow', ''),
+          });
+        }
+      } else if (activeDocument?.path) {
         const preCapturedAnchor = markdownView?.extractCurrentSelectionAnchor() ?? null;
         const sel = window.getSelection();
         const preCapturedRect =
@@ -2211,6 +2728,25 @@
       );
     }
 
+    if (activeDocument?.format === 'pdf' && activeDocument?.path) {
+      const targetPage = pdfCurrentPage;
+      items.push({
+        type: 'action',
+        id: 'pdf-page-note',
+        label: `为第 ${targetPage} 页添加批注…`,
+        onSelect: () => {
+          if (mobileMode) {
+            mobileSheet = 'annotations';
+          } else {
+            if (focusMode) focusMode = false;
+            rightTab = 'annotations';
+            showToc = true;
+            if (filesOverlayMode) showFiles = false;
+          }
+        },
+      });
+    }
+
     items.push(
       {
         type: 'action',
@@ -2246,6 +2782,20 @@
       const name = activeDocument?.fileName ?? fileBaseName(docPath);
       items.push(
         { type: 'separator', id: 'sep-file' },
+        {
+          type: 'action',
+          id: 'toggle-fav',
+          label: activeIsFavorite ? '取消收藏当前文档' : '收藏当前文档',
+          shortcut: 'Ctrl+D',
+          onSelect: () => void handleToggleFavorite(docPath, activeDocument?.title),
+        },
+        {
+          type: 'action',
+          id: 'open-external-editor',
+          label: '在外部编辑器中打开',
+          shortcut: 'Ctrl+E',
+          onSelect: () => void handleOpenExternalEditor(docPath),
+        },
         {
           type: 'action',
           id: 'reveal',
@@ -2379,6 +2929,26 @@
             if (navSeq === requestSeq && myDocSeq === docRefreshSeq) busyLabel = null;
           }
         }
+        if (
+          splitOpen &&
+          secondaryDocument?.format === 'markdown' &&
+          secondaryDocument.path &&
+          secondaryDocument.dialect.rawHtmlPolicy !== saved
+        ) {
+          const secPath = secondaryDocument.path;
+          const secSeq = ++splitRequestSeq;
+          secondaryLoading = true;
+          try {
+            const refreshedSec = await readSecondaryDocument(secPath, null);
+            if (secSeq === splitRequestSeq && splitOpen && samePathCI(secondaryDocument?.path, secPath)) {
+              secondaryDocument = refreshedSec;
+            }
+          } catch {
+            // Leave existing secondary doc on transient error
+          } finally {
+            if (secSeq === splitRequestSeq) secondaryLoading = false;
+          }
+        }
       } catch (err) {
         if (seq === rawHtmlSeq) {
           rawHtmlPolicy = lastCommittedRawHtmlPolicy;
@@ -2386,6 +2956,310 @@
         }
       }
     });
+  }
+
+  function handleChangeAnnotationStorage(nextMode: AnnotationStorageMode) {
+    if (loading || backupBusy) return;
+    annotationStorage = nextMode;
+    const seq = ++annotationStorageSeq;
+    annotationStorageSaveChain = annotationStorageSaveChain.then(async () => {
+      if (seq !== annotationStorageSeq) return;
+      try {
+        const saved = await setAnnotationStorage(nextMode);
+        lastCommittedAnnotationStorage = saved;
+        if (seq !== annotationStorageSeq) return;
+        annotationStorage = saved;
+        showToast(
+          saved === 'workspace-portable'
+            ? '已切换为工作区 .reed/annotations/ 便携存储'
+            : '已切换为应用目录批注存储',
+        );
+        // Reload current document annotations serially via annotationOpChain
+        const docPath = activeDocument?.path;
+        if (docPath) {
+          const reload = annotationOpChain.then(async () => {
+            const myDocSeq = ++annotationDocSeq;
+            loadedAnnotationKey = `${docPath.replace(/\\/g, '/').toLowerCase()}|${activeDocument?.format === 'pdf' ? 'pdf' : 'doc'}`;
+            try {
+              const items = await listAnnotations(docPath);
+              if (myDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
+                documentAnnotations = items;
+                activeAnnotationId = null;
+                orphanedAnnotationIds = new Set();
+              }
+            } catch (err) {
+              if (myDocSeq === annotationDocSeq) {
+                errorMessage = `重新加载批注失败：${err instanceof Error ? err.message : String(err)}`;
+              }
+            }
+          });
+          annotationOpChain = reload.then(() => undefined, () => undefined);
+          await reload;
+        }
+      } catch (err) {
+        if (seq === annotationStorageSeq) {
+          annotationStorage = lastCommittedAnnotationStorage;
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  async function handleExportBackup() {
+    if (loading || backupBusy || dialogPending) return;
+    errorMessage = null;
+    backupBusy = true;
+    dialogPending = true;
+    try {
+      await flushPendingPreferenceSaves();
+      await annotationStorageSaveChain;
+      await annotationOpChain;
+      const summary = await exportSyncBackup();
+      if (summary) {
+        showToast(
+          `已导出备份：${summary.documentCount} 篇文档 · ${summary.annotationCount} 条批注`,
+        );
+      }
+    } catch (err) {
+      errorMessage = `导出备份失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      backupBusy = false;
+      dialogPending = false;
+    }
+  }
+
+  async function handleImportBackup() {
+    if (loading || backupBusy || dialogPending) return;
+    errorMessage = null;
+    backupBusy = true;
+    dialogPending = true;
+    try {
+      await flushPendingPreferenceSaves();
+      await annotationStorageSaveChain;
+      await annotationOpChain;
+      const summary = await importSyncBackup();
+      if (!summary) return;
+      themeSeq += 1;
+      prefsSeq += 1;
+      theme = summary.theme;
+      preferences = summary.preferences;
+      const unmatchedNote =
+        summary.unmatchedDocuments > 0
+          ? `（${summary.unmatchedDocuments} 篇未在当前工作区匹配）`
+          : '';
+      showToast(
+        `已导入备份：恢复 ${summary.restoredDocuments} 篇文档，新增 ${summary.mergedAnnotations} 条批注${unmatchedNote}`,
+      );
+      const docPath = activeDocument?.path;
+      if (docPath) {
+        const reload = annotationOpChain.then(async () => {
+          const myDocSeq = ++annotationDocSeq;
+          try {
+            const items = await listAnnotations(docPath);
+            if (myDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
+              documentAnnotations = items;
+              activeAnnotationId = null;
+              orphanedAnnotationIds = new Set();
+            }
+          } catch (err) {
+            if (myDocSeq === annotationDocSeq) {
+              errorMessage = `刷新批注失败：${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
+        });
+        annotationOpChain = reload.then(() => undefined, () => undefined);
+        await reload;
+      }
+    } catch (err) {
+      errorMessage = `导入备份失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      backupBusy = false;
+      dialogPending = false;
+    }
+  }
+
+  function persistSplitRatio(ratio: number) {
+    try {
+      window.localStorage.setItem(SPLIT_RATIO_KEY, ratio.toFixed(4));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function handleSplitResizeStart(event: PointerEvent) {
+    if (event.button !== 0 || !splitCanvasBodyEl) return;
+    event.preventDefault();
+    resizingSplit = true;
+    splitResizeStartX = event.clientX;
+    splitResizeStartRatio = splitRatio;
+    (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+  }
+
+  function handleSplitResizeMove(event: PointerEvent) {
+    if (!resizingSplit || !splitCanvasBodyEl) return;
+    const totalW = splitCanvasBodyEl.getBoundingClientRect().width;
+    const dockedTocW =
+      !mobileMode && showToc && !tocOverlayMode && activeDocument ? 224 : 0;
+    const width = Math.max(120, totalW - dockedTocW);
+    if (width <= 120) return;
+    const deltaRatio = (event.clientX - splitResizeStartX) / width;
+    splitRatio = Math.min(0.7, Math.max(0.3, splitResizeStartRatio + deltaRatio));
+  }
+
+  function handleSplitResizeEnd(event: PointerEvent) {
+    if (!resizingSplit) return;
+    resizingSplit = false;
+    (event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(event.pointerId);
+    persistSplitRatio(splitRatio);
+  }
+
+  function handleSplitResizeKeyDown(event: KeyboardEvent) {
+    const step = event.shiftKey ? 0.08 : 0.04;
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      splitRatio = Math.max(0.3, splitRatio - step);
+      persistSplitRatio(splitRatio);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      splitRatio = Math.min(0.7, splitRatio + step);
+      persistSplitRatio(splitRatio);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      splitRatio = 0.3;
+      persistSplitRatio(splitRatio);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      splitRatio = 0.7;
+      persistSplitRatio(splitRatio);
+    }
+  }
+
+  async function handleOpenInSplit(path: string, sectionIndex?: number | null) {
+    if (loading || printingPdf) return;
+    if (viewportWidth < SPLIT_BREAKPOINT) {
+      showToast('当前窗口较窄（< 900px），请拉宽窗口后使用分屏对照');
+      return;
+    }
+    const seq = ++splitRequestSeq;
+    splitOpen = true;
+    secondaryLoading = true;
+    secondaryPendingPath = path;
+    try {
+      const doc = await readSecondaryDocument(path, sectionIndex ?? null);
+      if (seq !== splitRequestSeq) return;
+      secondaryDocument = doc;
+      if (tocOverlayMode) showToc = false;
+    } catch (err) {
+      if (seq !== splitRequestSeq) return;
+      errorMessage = `打开分屏文档失败：${err instanceof Error ? err.message : String(err)}`;
+      if (!secondaryDocument) {
+        splitOpen = false;
+      }
+    } finally {
+      if (seq === splitRequestSeq) {
+        secondaryLoading = false;
+        secondaryPendingPath = null;
+      }
+    }
+  }
+
+  async function handleToggleSplit() {
+    if (loading || printingPdf) return;
+    if (splitOpen) {
+      handleCloseSplit();
+      return;
+    }
+    if (!activeDocument?.path) {
+      showToast('请先打开一篇文档后再开启分屏对照');
+      return;
+    }
+    await handleOpenInSplit(activeDocument.path, activeDocument.section?.index ?? null);
+  }
+
+  async function handleSecondarySelectSection(sectionIndex: number) {
+    if (!secondaryDocument?.path || secondaryLoading) return;
+    await handleOpenInSplit(secondaryDocument.path, sectionIndex);
+  }
+
+  async function handleSwapSplitPanes() {
+    if (
+      !activeDocument?.path ||
+      !secondaryDocument?.path ||
+      loading ||
+      secondaryLoading ||
+      printingPdf
+    ) {
+      return;
+    }
+    const oldPrimaryPath = activeDocument.path;
+    const oldPrimarySection = activeDocument.section?.index ?? null;
+    const oldSecondaryPath = secondaryDocument.path;
+    const oldSecondarySection = secondaryDocument.section?.index ?? null;
+    if (samePathCI(oldPrimaryPath, oldSecondaryPath) && oldPrimarySection === oldSecondarySection) {
+      return;
+    }
+    recordCurrentCheckpoint();
+    clearFindStateOnly();
+    clearPendingJumps();
+    pendingJumpTarget = null;
+    pendingRelativePrompt = null;
+    pdfExternallyChanged = false;
+    const seq = ++requestSeq;
+    const secSeq = ++splitRequestSeq;
+    busyLabel = '正在交换分屏...';
+    secondaryLoading = true;
+    secondaryPendingPath = oldPrimaryPath;
+    try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq || secSeq !== splitRequestSeq || !splitOpen) return;
+      const primaryRes = await readMarkdownFile(oldSecondaryPath, sessionEpoch, seq);
+      if (seq !== requestSeq || secSeq !== splitRequestSeq || !splitOpen) return;
+      if (
+        primaryRes.document.section &&
+        oldSecondarySection != null &&
+        primaryRes.document.section.index !== oldSecondarySection
+      ) {
+        const secRes = await readDocumentSection(
+          primaryRes.document.path ?? oldSecondaryPath,
+          oldSecondarySection,
+          sessionEpoch,
+          seq,
+        );
+        if (seq !== requestSeq || secSeq !== splitRequestSeq || !splitOpen) return;
+        workspace = secRes.workspace;
+        activeDocument = secRes.document;
+        initialPosition = secRes.position;
+        recentFiles = secRes.recentFiles;
+      } else {
+        workspace = primaryRes.workspace;
+        activeDocument = primaryRes.document;
+        initialPosition = primaryRes.position;
+        recentFiles = primaryRes.recentFiles;
+      }
+      const nextSecondary = await readSecondaryDocument(oldPrimaryPath, oldPrimarySection);
+      if (secSeq !== splitRequestSeq || !splitOpen) return;
+      secondaryDocument = nextSecondary;
+    } catch (err) {
+      if (seq === requestSeq || secSeq === splitRequestSeq) {
+        errorMessage = `交换分屏失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
+      if (secSeq === splitRequestSeq) {
+        secondaryLoading = false;
+        secondaryPendingPath = null;
+      }
+    }
+  }
+
+  function handleCloseSplit() {
+    splitRequestSeq += 1;
+    splitOpen = false;
+    secondaryDocument = null;
+    secondaryLoading = false;
+    secondaryPendingPath = null;
+    resizingSplit = false;
+    void clearSecondaryDocument().catch(() => {});
   }
 
   function handleChangeAutoCheckUpdates(nextEnabled: boolean) {
@@ -2507,7 +3381,13 @@
     try {
       await openExternalUrl(url);
     } catch (err) {
-      errorMessage = `无法打开外部链接：${err instanceof Error ? err.message : String(err)}`;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('移动端')) {
+        const copied = await copyTextToClipboard(url);
+        showToast(copied ? '移动端暂不支持直跳，已复制链接地址' : msg);
+      } else {
+        errorMessage = `无法打开外部链接：${msg}`;
+      }
     }
   }
 
@@ -2780,10 +3660,17 @@
   }
 </script>
 
-<div class="app-shell" class:maximized={isMaximized}>
+<div
+  class="app-shell"
+  class:maximized={isMaximized || mobileMode}
+  class:mobile-shell={mobileMode}
+  class:is-resizing-sidebar={resizingSidebar || resizingSplit}
+>
+  {#if !mobileMode}
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
+    isFavorite={activeIsFavorite}
     activeDocumentIsPdf={activeDocument?.format === 'pdf'}
     hasWorkspaces={workspaces.length > 0}
     annotationCount={documentAnnotations.length}
@@ -2793,6 +3680,8 @@
     {preferences}
     {closeBehavior}
     {rawHtmlPolicy}
+    {annotationStorage}
+    {backupBusy}
     {autoCheckUpdates}
     {appVersion}
     updateAvailableVersion={availableUpdate?.latestVersion ?? null}
@@ -2803,6 +3692,7 @@
     showCompactOpen={!showFiles || filesOverlayMode}
     {canGoBack}
     {canGoForward}
+    splitOpen={!mobileMode && splitOpen && viewportWidth >= SPLIT_BREAKPOINT}
     {focusMode}
     {samplesAvailable}
     {busyLabel}
@@ -2814,6 +3704,7 @@
     onOpenSamples={handleOpenSamples}
     onToggleFiles={handleToggleFiles}
     onToggleToc={handleToggleToc}
+    onToggleSplit={() => void handleToggleSplit()}
     onToggleFocusMode={toggleFocusMode}
     onGoBack={() => void navigateHistory('back')}
     onGoForward={() => void navigateHistory('forward')}
@@ -2821,20 +3712,34 @@
     onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
     onToggleAnnotations={handleToggleAnnotationsTab}
     onOpenExportPdf={handleOpenExportPdf}
+    onToggleFavorite={() => {
+      if (activeDocument?.path) {
+        void handleToggleFavorite(activeDocument.path, activeDocument.title);
+      }
+    }}
+    onOpenExternalEditor={() => {
+      if (activeDocument?.path) {
+        void handleOpenExternalEditor(activeDocument.path);
+      }
+    }}
     onOpenShortcuts={() => (shortcutsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
     onChangeCloseBehavior={handleChangeCloseBehavior}
     onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+    onChangeAnnotationStorage={handleChangeAnnotationStorage}
+    onExportBackup={() => void handleExportBackup()}
+    onImportBackup={() => void handleImportBackup()}
     onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
     onCheckUpdates={() => handleOpenUpdateDialog(true)}
     onMinimize={() => void minimizeWindow()}
     onToggleMaximize={() => void handleToggleMaximize()}
     onCloseWindow={handleRequestClose}
   />
+  {/if}
 
   <div class="workspace-body">
-    {#if showFiles && filesOverlayMode}
+    {#if !mobileMode && showFiles && filesOverlayMode}
       <button
         type="button"
         class="drawer-backdrop files-backdrop"
@@ -2843,18 +3748,22 @@
       ></button>
     {/if}
 
-    {#if showFiles}
+    {#if !mobileMode && showFiles}
       <FileTree
         bind:this={fileTreeRef}
         {workspaces}
         activeWorkspaceRoot={workspace?.rootPath ?? null}
         activeFilePath={activeDocument?.path ?? null}
+        {favoriteFiles}
         {recentFiles}
+        width={sidebarWidth}
         {samplesAvailable}
         {theme}
         {preferences}
         {closeBehavior}
         {rawHtmlPolicy}
+        {annotationStorage}
+        {backupBusy}
         {autoCheckUpdates}
         {appVersion}
         updateAvailableVersion={availableUpdate?.latestVersion ?? null}
@@ -2865,6 +3774,7 @@
         overlay={filesOverlayMode}
         onClose={() => (showFiles = false)}
         onSelectFile={handleSelectFile}
+        onSelectFavorite={handleSelectFavorite}
         onSelectRecent={handleSelectRecent}
         onCloseWorkspaceRoot={(rootPath) => void handleCloseWorkspaceRoot(rootPath)}
         onNodeContextMenu={handleSidebarContextMenu}
@@ -2875,16 +3785,47 @@
         onChangePreferences={handleChangePreferences}
         onChangeCloseBehavior={handleChangeCloseBehavior}
         onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+        onChangeAnnotationStorage={handleChangeAnnotationStorage}
+        onExportBackup={() => void handleExportBackup()}
+        onImportBackup={() => void handleImportBackup()}
         onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
         onCheckUpdates={() => handleOpenUpdateDialog(true)}
         onOpenShortcuts={() => (shortcutsOpen = true)}
       />
+      {#if !filesOverlayMode}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div
+          class="sidebar-resizer"
+          class:dragging={resizingSidebar}
+          role="separator"
+          tabindex="0"
+          aria-orientation="vertical"
+          aria-label="调整左侧文件栏宽度"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={MAX_SIDEBAR_WIDTH}
+          aria-valuenow={sidebarWidth}
+          title="拖动调整宽度，双击恢复默认"
+          onpointerdown={handleSidebarResizeStart}
+          onpointermove={handleSidebarResizeMove}
+          onpointerup={handleSidebarResizeEnd}
+          onpointercancel={handleSidebarResizeEnd}
+          onlostpointercapture={handleSidebarResizeEnd}
+          ondblclick={() => {
+            sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
+            persistSidebarWidth(sidebarWidth);
+          }}
+          onkeydown={handleSidebarResizeKeyDown}
+        ></div>
+      {/if}
     {/if}
 
     <div
       class="reading-canvas"
-      class:no-left-rail={!showFiles || filesOverlayMode}
+      class:no-left-rail={mobileMode || !showFiles || filesOverlayMode}
       class:focus-mode={focusMode}
+      class:mobile-mode={mobileMode}
+      class:mobile-chrome-visible={mobileMode && (mobileChromeVisible || !activeDocument)}
     >
       {#if dragActive}
         <div class="drop-overlay" aria-live="polite">
@@ -2997,8 +3938,9 @@
       {#if loading}
         <div class="loading-pane">正在加载文档...</div>
       {:else}
-        <div class="canvas-body">
-          {#if showToc && tocOverlayMode && activeDocument}
+        {@const splitVisible = !mobileMode && splitOpen && viewportWidth >= SPLIT_BREAKPOINT}
+        <div class="canvas-body" bind:this={splitCanvasBodyEl}>
+          {#if !mobileMode && showToc && tocOverlayMode && activeDocument}
             <button
               type="button"
               class="drawer-backdrop toc-backdrop"
@@ -3007,94 +3949,279 @@
             ></button>
           {/if}
 
-          {#if activeDocument?.format === 'pdf'}
-            {#if PdfViewComp}
-              <PdfViewComp
-                bind:this={pdfView}
+          <div
+            class="primary-pane-wrap"
+            style={splitVisible ? `flex: ${splitRatio} 1 0%;` : undefined}
+          >
+            {#if activeDocument?.format === 'pdf'}
+              {#if PdfViewComp}
+                <PdfViewComp
+                  bind:this={pdfView}
+                  document={activeDocument}
+                  {initialPosition}
+                  {focusMode}
+                  {mobileMode}
+                  busy={busyLabel !== null}
+                  onTapCenter={() => {
+                    if (mobileMode) mobileChromeVisible = !mobileChromeVisible;
+                  }}
+                  onPositionChange={handlePositionChange}
+                  onActiveHeadingChange={(id) => (activeHeadingId = id)}
+                  onProgressChange={(ratio) => (progress = ratio)}
+                  onOutlineLoaded={(items) => (pdfToc = items)}
+                  onCurrentPageChange={(page) => (pdfCurrentPage = page)}
+                  onCreateAnnotation={handleCreateAnnotation}
+                  onDocumentReady={() => {
+                    if (findOpen && findQuery) {
+                      void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
+                    }
+                  }}
+                  onReaderContextMenu={handleReaderContextMenu}
+                />
+              {:else if pdfLoadFailed}
+                <div class="loading-pane pdf-engine-error" role="alert">
+                  <span>PDF 渲染引擎加载失败，请检查内置资源后重试。</span>
+                  <button
+                    type="button"
+                    class="retry-engine-btn"
+                    onclick={() => {
+                      pdfLoadFailed = false;
+                      errorMessage = null;
+                    }}
+                  >
+                    重试加载
+                  </button>
+                </div>
+              {:else}
+                <div class="loading-pane">正在加载 PDF 引擎...</div>
+              {/if}
+            {:else}
+              <MarkdownView
+                bind:this={markdownView}
                 document={activeDocument}
                 {initialPosition}
+                {pendingJumpTarget}
+                annotations={documentAnnotations}
+                {activeAnnotationId}
+                {theme}
+                readingLayout={preferences.readingLayout ?? 'scroll'}
+                contentWidth={preferences.contentWidth}
+                {typographyKey}
+                printing={printingPdf}
                 {focusMode}
+                {mobileMode}
                 busy={busyLabel !== null}
+                onTapCenter={() => {
+                  if (mobileMode) {
+                    mobileChromeVisible = !mobileChromeVisible;
+                  }
+                }}
+                onPendingJumpHandled={(token) => {
+                  if (pendingJumpTarget?.token === token) {
+                    pendingJumpTarget = null;
+                  }
+                }}
                 onPositionChange={handlePositionChange}
                 onActiveHeadingChange={(id) => (activeHeadingId = id)}
                 onProgressChange={(ratio) => (progress = ratio)}
-                onOutlineLoaded={(items) => (pdfToc = items)}
-                onDocumentReady={() => {
-                  if (findOpen && findQuery) {
+                onOpenFile={handleOpenFile}
+                onOpenFolder={handleOpenFolder}
+                onOpenRelativeFile={handleOpenRelativeFile}
+                onOpenExternalUrl={handleOpenExternalUrl}
+                onExportMermaidDiagram={handleExportMermaid}
+                onSelectSection={(idx, headingId, edge) =>
+                  void handleSelectSection(idx, headingId, true, false, edge ?? 'start')}
+                onCreateAnnotation={handleCreateAnnotation}
+                onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
+                onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+                onSelectAnnotation={(id) => {
+                  activeAnnotationId = id;
+                }}
+                onOrphanedAnnotationsChange={(set) => {
+                  orphanedAnnotationIds = set;
+                }}
+                onRenderReady={() => {
+                  if (pendingSearchJump) {
+                    applyPendingSearchJumpIfReady();
+                  } else if (pendingAnnotationJump) {
+                    applyPendingAnnotationJumpIfReady();
+                  } else if (findOpen && findQuery) {
                     void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
                   }
                 }}
                 onReaderContextMenu={handleReaderContextMenu}
               />
-            {:else if pdfLoadFailed}
-              <div class="loading-pane pdf-engine-error" role="alert">
-                <span>PDF 渲染引擎加载失败，请检查内置资源后重试。</span>
-                <button
-                  type="button"
-                  class="retry-engine-btn"
-                  onclick={() => {
-                    pdfLoadFailed = false;
-                    errorMessage = null;
-                  }}
-                >
-                  重试加载
-                </button>
-              </div>
-            {:else}
-              <div class="loading-pane">正在加载 PDF 引擎...</div>
             {/if}
-          {:else}
-            <MarkdownView
-              bind:this={markdownView}
-              document={activeDocument}
-              {initialPosition}
-              {pendingJumpTarget}
-              annotations={documentAnnotations}
-              {activeAnnotationId}
-              {theme}
-              readingLayout={preferences.readingLayout ?? 'scroll'}
-              contentWidth={preferences.contentWidth}
-              {typographyKey}
-              printing={printingPdf}
-              {focusMode}
-              busy={busyLabel !== null}
-              onPendingJumpHandled={(token) => {
-                if (pendingJumpTarget?.token === token) {
-                  pendingJumpTarget = null;
-                }
+          </div>
+
+          {#if splitVisible}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div
+              class="split-resizer"
+              class:dragging={resizingSplit}
+              role="separator"
+              tabindex="0"
+              aria-orientation="vertical"
+              aria-label="调整分屏比例"
+              aria-valuemin={30}
+              aria-valuemax={70}
+              aria-valuenow={Math.round(splitRatio * 100)}
+              title="拖动调整分屏比例，双击均分"
+              onpointerdown={handleSplitResizeStart}
+              onpointermove={handleSplitResizeMove}
+              onpointerup={handleSplitResizeEnd}
+              onpointercancel={handleSplitResizeEnd}
+              onlostpointercapture={handleSplitResizeEnd}
+              ondblclick={() => {
+                splitRatio = 0.5;
+                persistSplitRatio(splitRatio);
               }}
-              onPositionChange={handlePositionChange}
-              onActiveHeadingChange={(id) => (activeHeadingId = id)}
-              onProgressChange={(ratio) => (progress = ratio)}
-              onOpenFile={handleOpenFile}
-              onOpenFolder={handleOpenFolder}
-              onOpenRelativeFile={handleOpenRelativeFile}
-              onOpenExternalUrl={handleOpenExternalUrl}
-              onSelectSection={(idx, headingId, edge) =>
-                void handleSelectSection(idx, headingId, true, false, edge ?? 'start')}
-              onCreateAnnotation={handleCreateAnnotation}
-              onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
-              onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
-              onSelectAnnotation={(id) => {
-                activeAnnotationId = id;
-              }}
-              onOrphanedAnnotationsChange={(set) => {
-                orphanedAnnotationIds = set;
-              }}
-              onRenderReady={() => {
-                if (pendingSearchJump) {
-                  applyPendingSearchJumpIfReady();
-                } else if (pendingAnnotationJump) {
-                  applyPendingAnnotationJumpIfReady();
-                } else if (findOpen && findQuery) {
-                  void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
-                }
-              }}
-              onReaderContextMenu={handleReaderContextMenu}
-            />
+              onkeydown={handleSplitResizeKeyDown}
+            ></div>
+
+            <section
+              class="split-pane"
+              style={`flex: ${1 - splitRatio} 1 0%;`}
+              aria-label="右侧分屏文档"
+            >
+              <div class="split-pane-header">
+                <div class="split-header-title-wrap">
+                  <span class="split-doc-title" title={secondaryDocument?.path ?? ''}>
+                    {secondaryDocument?.title ?? '分屏对照'}
+                  </span>
+                  {#if secondaryDocument}
+                    <span class="split-format-badge">
+                      {secondaryDocument.format === 'markdown'
+                        ? 'MD'
+                        : secondaryDocument.format === 'plain-text'
+                          ? 'TXT'
+                          : secondaryDocument.format === 'epub'
+                            ? 'EPUB'
+                            : 'PDF'}
+                    </span>
+                  {/if}
+                </div>
+                <div class="split-header-actions">
+                  {#if secondaryDocument?.section && secondaryDocument.section.total > 1}
+                    <button
+                      type="button"
+                      class="split-ctrl-btn"
+                      disabled={secondaryLoading || !secondaryDocument.section.hasPrev}
+                      title="上一章"
+                      aria-label="分屏上一章"
+                      onclick={() =>
+                        secondaryDocument?.section &&
+                        void handleSecondarySelectSection(secondaryDocument.section.index - 1)}
+                    >
+                      ‹
+                    </button>
+                    <span class="split-section-pos">
+                      {secondaryDocument.section.index + 1}/{secondaryDocument.section.total}
+                    </span>
+                    <button
+                      type="button"
+                      class="split-ctrl-btn"
+                      disabled={secondaryLoading || !secondaryDocument.section.hasNext}
+                      title="下一章"
+                      aria-label="分屏下一章"
+                      onclick={() =>
+                        secondaryDocument?.section &&
+                        void handleSecondarySelectSection(secondaryDocument.section.index + 1)}
+                    >
+                      ›
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="split-ctrl-btn"
+                    disabled={!secondaryDocument || secondaryLoading}
+                    title="交换左右文档"
+                    aria-label="交换左右分屏文档"
+                    onclick={() => void handleSwapSplitPanes()}
+                  >
+                    ⇄
+                  </button>
+                  <button
+                    type="button"
+                    class="split-ctrl-btn"
+                    title="关闭分屏 (Ctrl+\)"
+                    aria-label="关闭分屏"
+                    onclick={handleCloseSplit}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div class="split-pane-body">
+                {#if secondaryLoading && !secondaryDocument}
+                  <div class="loading-pane">正在加载分屏文档...</div>
+                {:else if secondaryDocument?.format === 'pdf'}
+                  {#if PdfViewComp}
+                    <PdfViewComp
+                      document={secondaryDocument}
+                      initialPosition={null}
+                      {focusMode}
+                      isSecondary={true}
+                      busy={secondaryLoading}
+                      onPositionChange={() => {}}
+                      onActiveHeadingChange={() => {}}
+                      onProgressChange={() => {}}
+                      onOutlineLoaded={() => {}}
+                    />
+                  {:else if pdfLoadFailed}
+                    <div class="loading-pane pdf-engine-error" role="alert">
+                      <span>PDF 渲染引擎加载失败，请检查内置资源后重试。</span>
+                      <button
+                        type="button"
+                        class="retry-engine-btn"
+                        onclick={() => {
+                          pdfLoadFailed = false;
+                          errorMessage = null;
+                        }}
+                      >
+                        重试加载
+                      </button>
+                    </div>
+                  {:else}
+                    <div class="loading-pane">正在加载 PDF 引擎...</div>
+                  {/if}
+                {:else if secondaryDocument}
+                  <MarkdownView
+                    bind:this={splitViewRef}
+                    document={secondaryDocument}
+                    initialPosition={null}
+                    pendingJumpTarget={null}
+                    annotations={[]}
+                    activeAnnotationId={null}
+                    {theme}
+                    readingLayout={preferences.readingLayout ?? 'scroll'}
+                    contentWidth={preferences.contentWidth}
+                    {typographyKey}
+                    printing={false}
+                    {focusMode}
+                    isSecondary={true}
+                    busy={secondaryLoading}
+                    onPendingJumpHandled={() => {}}
+                    onPositionChange={() => {}}
+                    onActiveHeadingChange={() => {}}
+                    onProgressChange={() => {}}
+                    onOpenFile={handleOpenFile}
+                    onOpenFolder={handleOpenFolder}
+                    onOpenRelativeFile={() => showToast('请在主视图中打开文档以跳转文内相对链接')}
+                    onOpenExternalUrl={handleOpenExternalUrl}
+                    onExportMermaidDiagram={handleExportMermaid}
+                    onSelectSection={(idx) => void handleSecondarySelectSection(idx)}
+                  />
+                {:else}
+                  <div class="loading-pane">从左侧文件树右键选择“在右侧分屏打开”</div>
+                {/if}
+              </div>
+            </section>
           {/if}
 
-          {#if showToc && activeDocument}
+          {#if !mobileMode && showToc && activeDocument}
             <TocSidebar
               toc={activeDocument.format === 'pdf' ? (pdfToc ?? []) : activeDocument.toc}
               {activeHeadingId}
@@ -3104,6 +4231,7 @@
               activeTab={rightTab}
               documentPath={activeDocument.path}
               documentFormat={activeDocument.format}
+              currentPdfPage={pdfCurrentPage}
               annotations={documentAnnotations}
               {activeAnnotationId}
               {orphanedAnnotationIds}
@@ -3115,6 +4243,7 @@
               onJumpAnnotation={(ann) => void handleJumpToAnnotation(ann)}
               onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
               onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+              onCreatePdfPageNote={handleCreatePdfPageNote}
               onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
               onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
             />
@@ -3170,9 +4299,11 @@
   <QuickSwitcher
     open={quickSwitcherOpen}
     {workspaces}
+    {favoriteFiles}
     {recentFiles}
     activeFilePath={activeDocument?.path ?? null}
     onSelectWorkspaceFile={(path) => void handleSelectFile(path)}
+    onSelectFavorite={(path) => void handleSelectFavorite(path)}
     onSelectRecent={(path) => void handleSelectRecent(path)}
     onClose={() => (quickSwitcherOpen = false)}
   />
@@ -3226,6 +4357,205 @@
     onClose={() => (contextMenu = null)}
   />
 
+  {#if mobileMode}
+    <MobileChrome
+      title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
+      hasDocument={activeDocument !== null}
+      isFavorite={activeIsFavorite}
+      {progress}
+      annotationCount={documentAnnotations.length}
+      readingLayout={preferences.readingLayout ?? 'scroll'}
+      visible={mobileChromeVisible}
+      activeSheet={mobileSheet}
+      {busyLabel}
+      onOpenSheet={(sheet) => {
+        mobileSheet = sheet;
+        if (sheet !== null) {
+          mobileChromeVisible = true;
+        }
+      }}
+      onOpenFind={() => {
+        mobileSheet = null;
+        mobileChromeVisible = true;
+        handleOpenFindBar();
+      }}
+      onToggleFavorite={() => {
+        if (activeDocument?.path) {
+          void handleToggleFavorite(activeDocument.path, activeDocument.title);
+        }
+      }}
+      onToggleReadingLayout={() => {
+        const nextLayout = (preferences.readingLayout ?? 'scroll') === 'scroll' ? 'paged' : 'scroll';
+        handleChangePreferences({ ...preferences, readingLayout: nextLayout });
+      }}
+    >
+      {#snippet librarySheet()}
+        <FileTree
+          bind:this={fileTreeRef}
+          {workspaces}
+          activeWorkspaceRoot={workspace?.rootPath ?? null}
+          activeFilePath={activeDocument?.path ?? null}
+          {favoriteFiles}
+          {recentFiles}
+          {samplesAvailable}
+          {theme}
+          {preferences}
+          {closeBehavior}
+          {rawHtmlPolicy}
+          {annotationStorage}
+          {backupBusy}
+          {autoCheckUpdates}
+          {appVersion}
+          updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+          {checkingUpdate}
+          {trayAvailable}
+          {dialogPending}
+          disabled={loading || printingPdf}
+          overlay={false}
+          mobileMode={true}
+          onClose={() => (mobileSheet = null)}
+          onSelectFile={(path) => {
+            mobileSheet = null;
+            void handleSelectFile(path);
+          }}
+          onSelectFavorite={(path) => {
+            mobileSheet = null;
+            void handleSelectFavorite(path);
+          }}
+          onSelectRecent={(path) => {
+            mobileSheet = null;
+            void handleSelectRecent(path);
+          }}
+          onCloseWorkspaceRoot={(rootPath) => void handleCloseWorkspaceRoot(rootPath)}
+          onNodeContextMenu={handleSidebarContextMenu}
+          onOpenFile={() => {
+            mobileSheet = null;
+            void handleOpenFile();
+          }}
+          onOpenFolder={() => {
+            mobileSheet = null;
+            void handleOpenFolder();
+          }}
+          onOpenSamples={() => {
+            mobileSheet = null;
+            void handleOpenSamples();
+          }}
+          onChangeTheme={handleChangeTheme}
+          onChangePreferences={handleChangePreferences}
+          onChangeCloseBehavior={handleChangeCloseBehavior}
+          onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+          onChangeAnnotationStorage={handleChangeAnnotationStorage}
+          onExportBackup={() => void handleExportBackup()}
+          onImportBackup={() => void handleImportBackup()}
+          onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
+          onCheckUpdates={() => handleOpenUpdateDialog(true)}
+          onOpenShortcuts={() => (shortcutsOpen = true)}
+        />
+      {/snippet}
+
+      {#snippet tocSheet()}
+        {#if activeDocument}
+          <TocSidebar
+            toc={activeDocument.format === 'pdf' ? (pdfToc ?? []) : activeDocument.toc}
+            {activeHeadingId}
+            activeSectionIndex={activeDocument.format === 'pdf'
+              ? null
+              : (activeDocument.section?.index ?? null)}
+            activeTab="toc"
+            documentPath={activeDocument.path}
+            documentFormat={activeDocument.format}
+            currentPdfPage={pdfCurrentPage}
+            annotations={documentAnnotations}
+            {activeAnnotationId}
+            {orphanedAnnotationIds}
+            exportBusy={annotationExportBusy}
+            overlay={false}
+            onChangeTab={(tab) => (mobileSheet = tab === 'annotations' ? 'annotations' : 'toc')}
+            onJump={(item) => {
+              mobileSheet = null;
+              handleJumpHeading(item);
+            }}
+            onJumpAnnotation={(ann) => {
+              mobileSheet = null;
+              void handleJumpToAnnotation(ann);
+            }}
+            onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
+            onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+            onCreatePdfPageNote={handleCreatePdfPageNote}
+            onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
+            onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
+          />
+        {/if}
+      {/snippet}
+
+      {#snippet annotationsSheet()}
+        {#if activeDocument}
+          <TocSidebar
+            toc={activeDocument.format === 'pdf' ? (pdfToc ?? []) : activeDocument.toc}
+            {activeHeadingId}
+            activeSectionIndex={activeDocument.format === 'pdf'
+              ? null
+              : (activeDocument.section?.index ?? null)}
+            activeTab="annotations"
+            documentPath={activeDocument.path}
+            documentFormat={activeDocument.format}
+            currentPdfPage={pdfCurrentPage}
+            annotations={documentAnnotations}
+            {activeAnnotationId}
+            {orphanedAnnotationIds}
+            exportBusy={annotationExportBusy}
+            overlay={false}
+            onChangeTab={(tab) => (mobileSheet = tab === 'annotations' ? 'annotations' : 'toc')}
+            onJump={(item) => {
+              mobileSheet = null;
+              handleJumpHeading(item);
+            }}
+            onJumpAnnotation={(ann) => {
+              mobileSheet = null;
+              void handleJumpToAnnotation(ann);
+            }}
+            onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
+            onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+            onCreatePdfPageNote={handleCreatePdfPageNote}
+            onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
+            onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
+          />
+        {/if}
+      {/snippet}
+
+      {#snippet appearanceSheet()}
+        <AppearancePopover
+          {theme}
+          {preferences}
+          {closeBehavior}
+          {rawHtmlPolicy}
+          {annotationStorage}
+          {backupBusy}
+          {autoCheckUpdates}
+          {appVersion}
+          updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+          {checkingUpdate}
+          {trayAvailable}
+          mobileMode={true}
+          disabled={loading || printingPdf}
+          onChangeTheme={handleChangeTheme}
+          onChangePreferences={handleChangePreferences}
+          onChangeCloseBehavior={handleChangeCloseBehavior}
+          onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+          onChangeAnnotationStorage={handleChangeAnnotationStorage}
+          onExportBackup={() => void handleExportBackup()}
+          onImportBackup={() => void handleImportBackup()}
+          onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
+          onCheckUpdates={() => handleOpenUpdateDialog(true)}
+          onOpenShortcuts={() => {
+            mobileSheet = null;
+            shortcutsOpen = true;
+          }}
+        />
+      {/snippet}
+    </MobileChrome>
+  {/if}
+
   {#if toastNotice}
     <div class="toast-notice" role="status" aria-live="polite">{toastNotice}</div>
   {/if}
@@ -3233,8 +4563,9 @@
 
 <style>
   .app-shell {
-    height: 100vh;
-    width: 100vw;
+    height: 100%;
+    height: 100dvh;
+    width: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -3244,6 +4575,39 @@
 
   .app-shell.maximized {
     border: none;
+  }
+
+  .app-shell.is-resizing-sidebar {
+    user-select: none;
+    cursor: col-resize;
+  }
+
+  .sidebar-resizer {
+    width: 6px;
+    margin: 0 -2px 8px -2px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    position: relative;
+    z-index: 12;
+    outline: none;
+  }
+
+  .sidebar-resizer::after {
+    content: '';
+    position: absolute;
+    top: 12px;
+    bottom: 12px;
+    left: 2px;
+    width: 2px;
+    border-radius: 2px;
+    background: transparent;
+    transition: background-color 0.14s ease;
+  }
+
+  .sidebar-resizer:hover::after,
+  .sidebar-resizer.dragging::after,
+  .sidebar-resizer:focus-visible::after {
+    background: color-mix(in srgb, var(--text-accent) 45%, var(--border-strong));
   }
 
   .workspace-body {
@@ -3279,6 +4643,136 @@
   }
 
   .canvas-body {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    position: relative;
+  }
+
+  .primary-pane-wrap {
+    flex: 1 1 0%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    position: relative;
+  }
+
+  .split-resizer {
+    width: 6px;
+    margin: 0 -2px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    position: relative;
+    z-index: 14;
+    outline: none;
+  }
+
+  .split-resizer::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 2.5px;
+    width: 1px;
+    background: var(--border-subtle);
+    transition: width 0.12s ease, background-color 0.12s ease, left 0.12s ease;
+  }
+
+  .split-resizer:hover::after,
+  .split-resizer.dragging::after,
+  .split-resizer:focus-visible::after {
+    left: 2px;
+    width: 2px;
+    background: color-mix(in srgb, var(--text-accent) 55%, var(--border-strong));
+  }
+
+  .split-pane {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-paper);
+  }
+
+  .split-pane-header {
+    height: 32px;
+    padding: 0 8px 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-sidebar) 55%, var(--bg-paper));
+  }
+
+  .split-header-title-wrap {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .split-doc-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .split-format-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .split-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .split-section-pos {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    padding: 0 3px;
+  }
+
+  .split-ctrl-btn {
+    width: 24px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .split-ctrl-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .split-ctrl-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .split-pane-body {
     flex: 1;
     min-width: 0;
     min-height: 0;

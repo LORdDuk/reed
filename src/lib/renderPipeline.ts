@@ -10,7 +10,8 @@ export interface EnhanceContext {
   annotations?: Annotation[];
   activeAnnotationId?: string | null;
   onAnnotationsResolved?: (res: { rangeMap: Map<string, Range>; orphanedIds: Set<string> }) => void;
-  onInspectMedia?: (media: LightboxMedia) => void;
+  onInspectMedia?: (media: LightboxMedia, element?: Element | null) => void;
+  onExportMermaid?: (format: 'svg' | 'png', svgHtml: string, source: string) => void;
   onCleanup?: (fn: () => void) => void;
 }
 

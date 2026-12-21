@@ -13,7 +13,9 @@ pub mod workspace;
 
 pub use annotations::{
     export_annotations_markdown, Annotation, DocumentAnnotations, FileAnnotationStore,
-    HighlightColor, ANNOTATION_SCHEMA_VERSION, MAX_ANNOTATIONS_PER_DOC,
+    HighlightColor, PortableBackupBundle, PortableDocumentBackup, ANNOTATION_SCHEMA_VERSION,
+    BACKUP_SCHEMA_VERSION, MAX_ANNOTATIONS_PER_DOC, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS,
+    MAX_SIDECAR_BYTES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use epub::{
@@ -22,16 +24,17 @@ pub use epub::{
 };
 pub use error::CoreError;
 pub use extensions::{
-    AnnotationAnchor, AnnotationStore, PageOrientation, PaperSize, PdfExportOptions, PdfExporter,
-    SearchEngine, SearchHit,
+    AnnotationAnchor, AnnotationStore, DocumentHook, DocumentHookPipeline, FrontMatterTitleHook,
+    PageOrientation, PaperSize, PdfExportOptions, PdfExporter, ReadingTimeHook, SearchEngine,
+    SearchHit,
 };
 pub use format::{
     is_epub_file, is_markdown_file, is_pdf_file, is_supported_document_file, is_txt_file,
     DocumentFormat, EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, PDF_EXTENSIONS, TXT_EXTENSIONS,
 };
 pub use markdown::{
-    parse_markdown, parse_markdown_with_scope, DocumentSectionInfo, DocumentStats,
-    RenderedDocument, TocItem,
+    parse_markdown, parse_markdown_with_hooks, parse_markdown_with_scope, DocumentFrontMatter,
+    DocumentSectionInfo, DocumentStats, FrontMatterField, RenderedDocument, TocItem,
 };
 pub use pdf::{
     parse_http_range_header, parse_pdf_metadata, pdf_doc_url, read_scoped_pdf_slice,
@@ -44,20 +47,20 @@ pub use plaintext::{
 };
 pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, WorkspaceSearchResponse};
 pub use state::{
-    sanitize_custom_font_family, CloseBehavior, FontFamilyPreset, PersistedState,
-    ReaderPreferences, ReadingLayout, ReadingPosition, RecentEntry, StateStore, ThemeMode,
-    WorkspaceTarget, MAX_OPENED_WORKSPACES,
+    sanitize_custom_font_family, AnnotationStorageMode, CloseBehavior, FavoriteEntry,
+    FontFamilyPreset, PersistedState, ReaderPreferences, ReadingLayout, ReadingPosition,
+    RecentEntry, StateStore, ThemeMode, WorkspaceTarget, MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES,
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, canonicalize_local_path, contains_file,
-    image_mime_for_path, inspect_relative_markdown, is_unc_path, normalize_display_path,
-    open_target, open_target_with_limit, open_target_with_limits,
+    decode_base64_standard, image_mime_for_path, inspect_relative_markdown, is_unc_path,
+    normalize_display_path, open_target, open_target_with_limit, open_target_with_limits,
     path_has_ignored_dir_relative_to, path_is_within, paths_equal, percent_decode_str,
     percent_encode_path_segments, read_document, read_document_in_scope,
     read_document_in_scope_at_section, read_document_in_scope_with_limit, read_scoped_asset,
     read_scoped_asset_with_limit, resolve_relative_markdown, rewrite_relative_image,
-    should_ignore_dir, strip_prefix_components, ImageRewrite, RelativeMarkdownResolution,
-    ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
-    ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
-    MAX_SCAN_FILES,
+    should_ignore_dir, strip_prefix_components, write_safe_export_file, ImageRewrite,
+    RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode,
+    WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_EXPORT_MEDIA_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
 };

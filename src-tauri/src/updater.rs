@@ -1,42 +1,69 @@
+#[cfg(desktop)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
+#[cfg(desktop)]
+use tauri::{Emitter, Manager};
+#[cfg(desktop)]
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(desktop)]
+use std::sync::{Arc, Mutex};
+#[cfg(desktop)]
+use std::time::{Duration, Instant};
+
+#[cfg(desktop)]
 use crate::state::AppState;
 
+#[cfg(desktop)]
 const RELEASES_LATEST_URL: &str = "https://github.com/LORdDuk/reed/releases/latest";
+#[cfg(desktop)]
 const RELEASES_TAG_PREFIX: &str = "https://github.com/LORdDuk/reed/releases/tag/";
+#[cfg(desktop)]
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(desktop)]
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(desktop)]
 const PROGRESS_THROTTLE_BYTES: u64 = 64 * 1024;
+#[cfg(desktop)]
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(desktop)]
 const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
 
 /// Distribution type of the currently running executable.
+#[cfg_attr(mobile, allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallKind {
     Nsis,
     Portable,
     Dev,
+    #[cfg_attr(not(mobile), allow(dead_code))]
+    Mobile,
 }
 
 pub fn detect_install_kind() -> InstallKind {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    match exe_dir {
-        Some(dir) => detect_install_kind_in_dir(&dir, cfg!(debug_assertions)),
-        None if cfg!(debug_assertions) => InstallKind::Dev,
-        None => InstallKind::Portable,
+    #[cfg(mobile)]
+    {
+        return InstallKind::Mobile;
+    }
+    #[cfg(desktop)]
+    {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        match exe_dir {
+            Some(dir) => detect_install_kind_in_dir(&dir, cfg!(debug_assertions)),
+            None if cfg!(debug_assertions) => InstallKind::Dev,
+            None => InstallKind::Portable,
+        }
     }
 }
 
+#[cfg(desktop)]
 fn detect_install_kind_in_dir(exe_dir: &Path, is_debug: bool) -> InstallKind {
     if is_debug {
         return InstallKind::Dev;
@@ -48,6 +75,7 @@ fn detect_install_kind_in_dir(exe_dir: &Path, is_debug: bool) -> InstallKind {
     }
 }
 
+#[cfg_attr(mobile, allow(dead_code))]
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum UpdateCheckResponse {
@@ -69,6 +97,7 @@ pub enum UpdateCheckResponse {
     },
 }
 
+#[cfg(desktop)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateProgressEvent {
@@ -78,11 +107,13 @@ struct UpdateProgressEvent {
     total_bytes: Option<u64>,
 }
 
+#[cfg(desktop)]
 struct PendingUpdate {
     token: u64,
     update: Update,
 }
 
+#[cfg(desktop)]
 #[derive(Default)]
 pub struct UpdaterState {
     next_token: AtomicU64,
@@ -90,8 +121,14 @@ pub struct UpdaterState {
     installing: Arc<AtomicBool>,
 }
 
+#[cfg(mobile)]
+#[derive(Default)]
+pub struct UpdaterState;
+
+#[cfg(desktop)]
 struct InstallingGuard(Arc<AtomicBool>);
 
+#[cfg(desktop)]
 impl InstallingGuard {
     fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -100,12 +137,14 @@ impl InstallingGuard {
     }
 }
 
+#[cfg(desktop)]
 impl Drop for InstallingGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
+#[cfg(desktop)]
 fn build_release_url(version: &str) -> String {
     let trimmed = version.trim();
     let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
@@ -120,6 +159,7 @@ fn build_release_url(version: &str) -> String {
     format!("{RELEASES_TAG_PREFIX}v{bare}")
 }
 
+#[cfg(desktop)]
 fn emit_progress(
     app: &AppHandle,
     token: u64,
@@ -140,6 +180,7 @@ fn emit_progress(
     }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, String> {
     let updater_state = app.state::<UpdaterState>();
@@ -216,6 +257,17 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
     })
 }
 
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, String> {
+    let current_version = app.package_info().version.to_string();
+    Ok(UpdateCheckResponse::UpToDate {
+        current_version,
+        install_kind: InstallKind::Mobile,
+    })
+}
+
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), String> {
     if detect_install_kind() != InstallKind::Nsis {
@@ -327,12 +379,23 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
     Ok(())
 }
 
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn install_available_update(_token: u64, _app: AppHandle) -> Result<(), String> {
+    Err("移动端暂不支持应用内自动更新，请通过发布页下载新版 APK。".to_string())
+}
+
+#[cfg(desktop)]
 #[tauri::command]
 pub fn reset_update_exit_guard(state: tauri::State<'_, AppState>) {
     state.reset_allow_exit();
 }
 
-#[cfg(test)]
+#[cfg(mobile)]
+#[tauri::command]
+pub fn reset_update_exit_guard() {}
+
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
     use std::fs;

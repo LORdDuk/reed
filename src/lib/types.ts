@@ -3,7 +3,22 @@ export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
 export type WorkspaceKind = 'single-file' | 'folder';
 export type DocumentFormat = 'markdown' | 'plain-text' | 'epub' | 'pdf';
 export type RawHtmlPolicy = 'omit' | 'sanitized';
-export type InstallKind = 'nsis' | 'portable' | 'dev';
+export type AnnotationStorageMode = 'app-data' | 'workspace-portable';
+export type InstallKind = 'nsis' | 'portable' | 'dev' | 'mobile';
+
+export interface BackupExportSummary {
+  path: string;
+  documentCount: number;
+  annotationCount: number;
+}
+
+export interface BackupImportSummary {
+  theme: ThemeMode;
+  preferences: ReaderPreferences;
+  restoredDocuments: number;
+  mergedAnnotations: number;
+  unmatchedDocuments: number;
+}
 
 export interface UpdateAvailableInfo {
   token: number;
@@ -38,7 +53,9 @@ export interface WorkspaceChangedEvent {
 
 export type LightboxMedia =
   | { kind: 'image'; src: string; alt: string }
-  | { kind: 'svg'; svgHtml: string; title: string };
+  | { kind: 'svg'; svgHtml: string; title: string; source?: string };
+
+export type TreeSortMode = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-asc';
 
 export type FontFamilyPreset = 'system' | 'serif' | 'sans' | 'kai' | 'mono';
 export type ReadingLayout = 'scroll' | 'paged' | 'dual';
@@ -79,10 +96,28 @@ export interface DocumentSectionInfo {
   hasNext: boolean;
 }
 
+export interface FrontMatterField {
+  key: string;
+  value: string;
+}
+
+export interface DocumentFrontMatter {
+  title?: string | null;
+  author?: string | null;
+  date?: string | null;
+  description?: string | null;
+  tags?: string[];
+  extra?: FrontMatterField[];
+  raw: string;
+}
+
 export interface DocumentStats {
   lines: number;
   words: number;
   chars: number;
+  cjkChars?: number;
+  latinWords?: number;
+  readingMinutes?: number;
 }
 
 export interface RenderedDocument {
@@ -98,6 +133,7 @@ export interface RenderedDocument {
   section?: DocumentSectionInfo | null;
   resourceUrl?: string | null;
   fileSizeBytes?: number | null;
+  frontMatter?: DocumentFrontMatter | null;
 }
 
 export interface WorkspaceNode {
@@ -105,6 +141,7 @@ export interface WorkspaceNode {
   path: string;
   isDir: boolean;
   format?: DocumentFormat;
+  modifiedAt?: number | null;
   children: WorkspaceNode[];
 }
 
@@ -127,6 +164,20 @@ export interface RecentEntry {
   workspaceRoot?: string | null;
 }
 
+export interface FavoriteEntry {
+  path: string;
+  title: string;
+  fileName: string;
+  pinnedAt: number;
+  workspaceKind?: WorkspaceKind | null;
+  workspaceRoot?: string | null;
+}
+
+export interface ToggleFavoriteResponse {
+  isFavorite: boolean;
+  favoriteFiles: FavoriteEntry[];
+}
+
 export interface ReadingPosition {
   scrollTop: number;
   scrollRatio: number;
@@ -142,11 +193,15 @@ export interface BootstrapPayload {
   preferences: ReaderPreferences;
   closeBehavior: CloseBehavior;
   rawHtmlPolicy: RawHtmlPolicy;
+  annotationStorage: AnnotationStorageMode;
   autoCheckUpdates: boolean;
   appVersion: string;
   installKind: InstallKind;
+  platform?: string;
+  isMobile?: boolean;
   trayAvailable: boolean;
   recentFiles: RecentEntry[];
+  favoriteFiles: FavoriteEntry[];
   workspace: WorkspaceSnapshot | null;
   workspaces: WorkspaceSnapshot[];
   activeDocument: RenderedDocument | null;
@@ -180,6 +235,7 @@ export interface FileMutationResponse {
   workspace: WorkspaceSnapshot | null;
   workspaces: WorkspaceSnapshot[];
   recentFiles: RecentEntry[];
+  favoriteFiles: FavoriteEntry[];
   activeChanged: boolean;
   document: RenderedDocument | null;
   position: ReadingPosition | null;

@@ -5,10 +5,18 @@ on:
     branches:
       - main
     tags:
-      - 'v*'
+      - 'v*.0.0'
+    paths:
+      - 'crates/reader-core/**'
+      - 'src-tauri/**'
+      - '.github/workflows/android.yml'
   pull_request:
     branches:
       - main
+    paths:
+      - 'crates/reader-core/**'
+      - 'src-tauri/**'
+      - '.github/workflows/android.yml'
   workflow_dispatch:
 
 permissions:
@@ -101,6 +109,15 @@ jobs:
         run: |
           node scripts/prepare-android-cargo.mjs
           npx tauri android init --ci --skip-targets-install
+
+      - name: Sync Reed Android launcher icons
+        run: |
+          set -euo pipefail
+          RES_DIR="src-tauri/gen/android/app/src/main/res"
+          find "$RES_DIR" -type f \( -name 'ic_launcher*.png' -o -name 'ic_launcher*.webp' -o -name 'ic_launcher*.xml' \) -delete
+          cp -R src-tauri/icons/android/. "$RES_DIR/"
+          echo "Synced Android launcher icons:"
+          find "$RES_DIR" -type f -name 'ic_launcher*' | sort
 
       - name: Build Android APK (aarch64 release split-per-abi)
         run: npx tauri android build --apk --split-per-abi --target aarch64 --ci

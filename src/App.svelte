@@ -29,6 +29,7 @@
     refreshActiveWorkspace,
     removeRecentFile,
     renameScopedFile,
+    resetUpdateExitGuard,
     revealInExplorer,
     saveAnnotationsMarkdown,
     saveReadingPosition,
@@ -124,6 +125,9 @@
   let updateErrorMessage = $state<string | null>(null);
   let updateBannerDismissed = $state(false);
   let checkingUpdate = $state(false);
+  let activeUpdateInstallToken: number | null = null;
+  let updateInstallerLaunched = $state(false);
+  let updateUnlockTimer: ReturnType<typeof setTimeout> | null = null;
   let quickSwitcherOpen = $state(false);
   let shortcutsOpen = $state(false);
   let workspaceSearchOpen = $state(false);
@@ -134,7 +138,7 @@
   let activeAnnotationId = $state<string | null>(null);
   let orphanedAnnotationIds = $state<Set<string>>(new Set());
   let annotationExportBusy = $state(false);
-  let annotationLoadSeq = 0;
+  let annotationDocSeq = 0;
   let loadedAnnotationKey: string | null = null;
   let annotationOpChain: Promise<void> = Promise.resolve();
   let pendingSearchJump = $state<{
@@ -158,6 +162,8 @@
   let findActiveIndex = $state(-1);
   let findSearching = $state(false);
   let findRunToken = 0;
+  let findStepToken = 0;
+  let historyNavPending = false;
   let findDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingFindScroll = true;
   let syncPillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -502,6 +508,7 @@
           subscribeCloseRequested(() => {
             void ackCloseEvent().catch(() => {});
             if (!active || closePending || closeDialogOpen) return;
+            contextMenu = null;
             closeSaveError = null;
             closeDialogOpen = true;
           }),
@@ -535,7 +542,8 @@
             }
           }),
           subscribeUpdateProgress((ev) => {
-            if (!active) return;
+            if (!active || activeUpdateInstallToken === null) return;
+            if (ev.token !== undefined && ev.token !== activeUpdateInstallToken) return;
             updateProgress = ev;
             updateDialogPhase = ev.phase;
           }),
@@ -640,6 +648,10 @@
         clearTimeout(toastTimer);
         toastTimer = null;
       }
+      if (updateUnlockTimer) {
+        clearTimeout(updateUnlockTimer);
+        updateUnlockTimer = null;
+      }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('mouseup', onMouseUp);
@@ -660,22 +672,24 @@
       return;
     }
     loadedAnnotationKey = nextKey;
-    const mySeq = ++annotationLoadSeq;
+    const myDocSeq = ++annotationDocSeq;
     documentAnnotations = [];
     activeAnnotationId = null;
     orphanedAnnotationIds = new Set();
     if (!docPath || isPdf) {
       return;
     }
-    void listAnnotations(docPath)
-      .then((items) => {
-        if (mySeq !== annotationLoadSeq) return;
+    annotationOpChain = annotationOpChain.then(async () => {
+      if (myDocSeq !== annotationDocSeq) return;
+      try {
+        const items = await listAnnotations(docPath);
+        if (myDocSeq !== annotationDocSeq) return;
         documentAnnotations = items;
-      })
-      .catch(() => {
-        if (mySeq !== annotationLoadSeq) return;
+      } catch {
+        if (myDocSeq !== annotationDocSeq) return;
         documentAnnotations = [];
-      });
+      }
+    });
   });
 
   function handleOpenExportPdf() {
@@ -701,12 +715,18 @@
       dialogPending = true;
       token = await pickPdfExportTarget(docTitle);
     } catch (err) {
+      exportPdfOpen = false;
       errorMessage = err instanceof Error ? err.message : String(err);
       return;
     } finally {
       dialogPending = false;
     }
     if (token === null) return;
+    if (activeDocument !== exportDoc) {
+      exportPdfOpen = false;
+      errorMessage = '当前文档已变更，请重新选择导出位置。';
+      return;
+    }
 
     exportPdfOpen = false;
     printingPdf = true;
@@ -985,11 +1005,11 @@
   ): Promise<Annotation | null> {
     const docPath = activeDocument?.path;
     if (!docPath || activeDocument?.format === 'pdf') return Promise.resolve(null);
+    const myDocSeq = annotationDocSeq;
     const opPromise = annotationOpChain.then(async (): Promise<Annotation | null> => {
-      const myLoadSeq = ++annotationLoadSeq;
       try {
         const created = await createAnnotation(docPath, anchor, color, note);
-        if (samePathCI(activeDocument?.path, docPath) && myLoadSeq === annotationLoadSeq) {
+        if (samePathCI(activeDocument?.path, docPath) && myDocSeq === annotationDocSeq) {
           documentAnnotations = [...documentAnnotations, created].sort(
             (a, b) =>
               (a.anchor.sectionIndex ?? 0) - (b.anchor.sectionIndex ?? 0) ||
@@ -1016,11 +1036,11 @@
   ) {
     const docPath = activeDocument?.path;
     if (!docPath) return;
+    const myDocSeq = annotationDocSeq;
     const opPromise = annotationOpChain.then(async () => {
-      const myLoadSeq = ++annotationLoadSeq;
       try {
         const updated = await updateAnnotation(docPath, id, color, note);
-        if (samePathCI(activeDocument?.path, docPath) && myLoadSeq === annotationLoadSeq) {
+        if (samePathCI(activeDocument?.path, docPath) && myDocSeq === annotationDocSeq) {
           documentAnnotations = documentAnnotations.map((item) =>
             item.id === id ? updated : item,
           );
@@ -1036,11 +1056,11 @@
   async function handleDeleteAnnotation(id: string) {
     const docPath = activeDocument?.path;
     if (!docPath) return;
+    const myDocSeq = annotationDocSeq;
     const opPromise = annotationOpChain.then(async () => {
-      const myLoadSeq = ++annotationLoadSeq;
       try {
         await deleteAnnotation(docPath, id);
-        if (samePathCI(activeDocument?.path, docPath) && myLoadSeq === annotationLoadSeq) {
+        if (samePathCI(activeDocument?.path, docPath) && myDocSeq === annotationDocSeq) {
           documentAnnotations = documentAnnotations.filter((item) => item.id !== id);
           if (activeAnnotationId === id) {
             activeAnnotationId = null;
@@ -1145,6 +1165,7 @@
 
   function clearFindStateOnly() {
     findRunToken += 1;
+    findStepToken += 1;
     if (findDebounceTimer) {
       clearTimeout(findDebounceTimer);
       findDebounceTimer = null;
@@ -1175,6 +1196,7 @@
 
   async function executeFind(query: string, caseSensitive: boolean, shouldScroll = true) {
     const token = ++findRunToken;
+    findStepToken += 1;
     pendingFindScroll = shouldScroll;
     if (!activeDocument || !query) {
       findMatchCount = 0;
@@ -1237,15 +1259,16 @@
       return;
     }
     const token = findRunToken;
+    const myStep = ++findStepToken;
     if (activeDocument.format === 'pdf') {
       if (!pdfView) return;
       const res = await pdfView.stepFind(delta);
-      if (token !== findRunToken) return;
+      if (token !== findRunToken || myStep !== findStepToken) return;
       findMatchCount = res.total;
       findActiveIndex = res.current;
     } else if (markdownView) {
       const res = markdownView.stepFind(delta);
-      if (token !== findRunToken) return;
+      if (token !== findRunToken || myStep !== findStepToken) return;
       findMatchCount = res.total;
       findActiveIndex = res.current;
     }
@@ -1276,7 +1299,7 @@
       }
     }
     if (!ev.activeDocumentChanged || !activeDocument?.path) return;
-    if (busyLabel) return;
+    if (busyLabel || printingPdf) return;
 
     if (activeDocument.format === 'pdf') {
       pdfExternallyChanged = true;
@@ -1318,7 +1341,7 @@
   }
 
   async function handleReloadPdf() {
-    if (loading || !activeDocument?.path || activeDocument.format !== 'pdf') return;
+    if (loading || printingPdf || !activeDocument?.path || activeDocument.format !== 'pdf') return;
     errorMessage = null;
     const curPath = activeDocument.path;
     const savedPos = pdfView?.captureCurrentPosition() ?? null;
@@ -1340,7 +1363,7 @@
   }
 
   async function navigateHistory(direction: 'back' | 'forward') {
-    if (loading) return;
+    if (loading || printingPdf || historyNavPending) return;
     const prevHistory = navHistory.snapshot();
     const current = captureHistoryCheckpoint();
     const target =
@@ -1357,6 +1380,8 @@
     const targetPos = checkpointToReadingPosition(target);
     if (activeDocument?.path && samePathCI(activeDocument.path, target.path)) {
       if (activeDocument.format === 'pdf') {
+        requestSeq += 1;
+        busyLabel = null;
         if (target.sectionIndex != null) {
           pdfView?.jumpToCheckpoint(target.sectionIndex + 1, target.pageOffsetRatio ?? null);
         }
@@ -1367,16 +1392,34 @@
         target.sectionIndex == null ||
         target.sectionIndex === activeDocument.section.index;
       if (sameSection) {
+        requestSeq += 1;
+        busyLabel = null;
         markdownView?.restoreScrollToCheckpoint(targetPos);
         return;
       }
       if (target.sectionIndex != null) {
-        await handleSelectSection(target.sectionIndex, target.headingId, false);
-        initialPosition = targetPos;
+        historyNavPending = true;
+        try {
+          const ok = await handleSelectSection(
+            target.sectionIndex,
+            target.headingId,
+            false,
+            false,
+            'start',
+            targetPos,
+          );
+          if (!ok) {
+            navHistory.restore(prevHistory);
+            syncHistoryFlags();
+          }
+        } finally {
+          historyNavPending = false;
+        }
       }
       return;
     }
 
+    historyNavPending = true;
     const seq = ++requestSeq;
     busyLabel = '正在返回历史位置...';
     try {
@@ -1413,6 +1456,7 @@
       syncHistoryFlags();
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
+      historyNavPending = false;
       if (seq === requestSeq) busyLabel = null;
     }
   }
@@ -1465,7 +1509,7 @@
   }
 
   async function handleOpenFile() {
-    if (loading || dialogPending) return;
+    if (loading || printingPdf || dialogPending) return;
     errorMessage = null;
     dialogPending = true;
     try {
@@ -1480,7 +1524,7 @@
   }
 
   async function handleOpenFolder() {
-    if (loading || dialogPending) return;
+    if (loading || printingPdf || dialogPending) return;
     errorMessage = null;
     dialogPending = true;
     try {
@@ -1523,7 +1567,7 @@
   }
 
   async function handleOpenSamples() {
-    if (loading) return;
+    if (loading || printingPdf) return;
     recordCurrentCheckpoint();
     errorMessage = null;
     pendingRelativePrompt = null;
@@ -1553,7 +1597,7 @@
   }
 
   async function handleSelectFile(path: string) {
-    if (loading) return;
+    if (loading || printingPdf) return;
     errorMessage = null;
     pendingRelativePrompt = null;
     if (activeDocument?.path && activeDocument.path === path) {
@@ -1586,7 +1630,7 @@
   }
 
   async function handleSelectRecent(path: string) {
-    if (loading) return;
+    if (loading || printingPdf) return;
     errorMessage = null;
     pendingRelativePrompt = null;
     if (activeDocument?.path && activeDocument.path === path) {
@@ -1668,7 +1712,7 @@
   }
 
   async function handleCloseWorkspaceRoot(rootPath: string) {
-    if (loading) return;
+    if (loading || printingPdf) return;
     errorMessage = null;
     const seq = ++requestSeq;
     try {
@@ -1721,8 +1765,9 @@
         sessionEpoch,
         seq,
       );
-      if (res.document?.path) {
-        navHistory.renamePath(target.path, res.document.path);
+      const nextPath = res.renamedPath ?? res.document?.path ?? null;
+      if (nextPath) {
+        navHistory.renamePath(target.path, nextPath);
         syncHistoryFlags();
       }
       // Always apply completed disk mutations & close the rename dialog!
@@ -1783,7 +1828,7 @@
   }
 
   async function handleReloadActiveDocument() {
-    if (loading || !activeDocument?.path) return;
+    if (loading || renameBusy || printingPdf || !activeDocument?.path) return;
     errorMessage = null;
     const curPath = activeDocument.path;
     const curSection = activeDocument.section?.index ?? null;
@@ -2234,7 +2279,7 @@
   }
 
   function handleChangeTheme(nextTheme: ThemeMode) {
-    if (loading) return;
+    if (loading || printingPdf) return;
     theme = nextTheme;
     const seq = ++themeSeq;
     themeSaveChain = themeSaveChain.then(async () => {
@@ -2253,7 +2298,7 @@
   }
 
   function handleChangePreferences(nextPreferences: ReaderPreferences) {
-    if (loading) return;
+    if (loading || printingPdf) return;
     preferences = nextPreferences;
     const seq = ++prefsSeq;
     prefsSaveChain = prefsSaveChain.then(async () => {
@@ -2362,8 +2407,12 @@
     });
   }
 
+  function isUpdateTransferring(): boolean {
+    return updateDialogPhase === 'downloading' || updateDialogPhase === 'installing';
+  }
+
   async function runUpdateCheck(silent: boolean) {
-    if (updateDialogPhase === 'downloading' || updateDialogPhase === 'installing') {
+    if (isUpdateTransferring()) {
       return;
     }
     if (checkingUpdate) return;
@@ -2376,6 +2425,9 @@
     }
     try {
       const res = await checkForUpdates();
+      if (isUpdateTransferring()) {
+        return;
+      }
       if (res.status === 'available') {
         const { status: _status, ...info } = res;
         availableUpdate = info;
@@ -2390,6 +2442,9 @@
         }
       }
     } catch (err) {
+      if (isUpdateTransferring()) {
+        return;
+      }
       if (!silent || updateDialogOpen) {
         updateErrorMessage = err instanceof Error ? err.message : String(err);
         updateDialogPhase = 'error';
@@ -2418,17 +2473,33 @@
     if (!availableUpdate || !availableUpdate.canAutoInstall) return;
     if (updateDialogPhase === 'downloading' || updateDialogPhase === 'installing') return;
     const token = availableUpdate.token;
+    activeUpdateInstallToken = token;
+    updateInstallerLaunched = false;
+    if (updateUnlockTimer) {
+      clearTimeout(updateUnlockTimer);
+      updateUnlockTimer = null;
+    }
     updateErrorMessage = null;
-    updateProgress = { phase: 'downloading', downloadedBytes: 0, totalBytes: null };
+    updateProgress = { token, phase: 'downloading', downloadedBytes: 0, totalBytes: null };
     updateDialogPhase = 'downloading';
     try {
       await flushPendingPreferenceSaves();
       await flushCurrentPosition();
       await installAvailableUpdate(token);
+      updateUnlockTimer = setTimeout(() => {
+        updateUnlockTimer = null;
+        if (activeUpdateInstallToken === token && updateDialogPhase === 'installing') {
+          updateInstallerLaunched = true;
+        }
+      }, 2000);
     } catch (err) {
-      updateErrorMessage = err instanceof Error ? err.message : String(err);
-      updateDialogPhase = 'error';
-      updateProgress = null;
+      if (activeUpdateInstallToken === token) {
+        activeUpdateInstallToken = null;
+        updateInstallerLaunched = false;
+        updateErrorMessage = err instanceof Error ? err.message : String(err);
+        updateDialogPhase = 'error';
+        updateProgress = null;
+      }
     }
   }
 
@@ -2442,6 +2513,7 @@
 
   function handleRequestClose() {
     if (closePending || closeDialogOpen) return;
+    contextMenu = null;
     closeSaveError = null;
     if (closeBehavior === 'minimize-to-tray' && trayAvailable) {
       void performHideToTray(false);
@@ -2635,8 +2707,9 @@
     recordHistory = true,
     preservePendingJump = false,
     edge: 'start' | 'end' = 'start',
-  ) {
-    if (loading || !activeDocument?.path) return;
+    overridePosition: ReadingPosition | null = null,
+  ): Promise<boolean> {
+    if (loading || printingPdf || !activeDocument?.path) return false;
     if (recordHistory) {
       recordCurrentCheckpoint();
     }
@@ -2652,33 +2725,38 @@
     busyLabel = '正在加载章节...';
     try {
       const res = await readDocumentSection(docPath, sectionIndex, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       pendingJumpTarget = targetHeadingId
         ? { id: targetHeadingId, token: ++pendingJumpSeq }
         : null;
       workspace = res.workspace;
       activeDocument = res.document;
       initialPosition =
-        !targetHeadingId && edge === 'end'
-          ? {
-              scrollTop: 0,
-              scrollRatio: 1,
-              activeHeadingId: null,
-              sectionIndex: res.document.section?.index ?? sectionIndex,
-              updatedAt: Math.floor(Date.now() / 1000),
-            }
-          : res.position;
+        overridePosition !== null
+          ? overridePosition
+          : !targetHeadingId && edge === 'end'
+            ? {
+                scrollTop: 0,
+                scrollRatio: 1,
+                activeHeadingId: null,
+                sectionIndex: res.document.section?.index ?? sectionIndex,
+                updatedAt: Math.floor(Date.now() / 1000),
+              }
+            : res.position;
       recentFiles = res.recentFiles;
+      return true;
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       clearPendingJumps();
       errorMessage = err instanceof Error ? err.message : String(err);
+      return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
   }
 
   function handleJumpHeading(item: TocItem) {
+    if (loading || printingPdf) return;
     clearPendingJumps();
     recordCurrentCheckpoint();
     if (activeDocument?.format === 'pdf') {
@@ -2729,7 +2807,7 @@
     {samplesAvailable}
     {busyLabel}
     {dialogPending}
-    disabled={loading}
+    disabled={loading || printingPdf}
     {isMaximized}
     onOpenFile={handleOpenFile}
     onOpenFolder={handleOpenFolder}
@@ -2783,7 +2861,7 @@
         {checkingUpdate}
         {trayAvailable}
         {dialogPending}
-        disabled={loading}
+        disabled={loading || printingPdf}
         overlay={filesOverlayMode}
         onClose={() => (showFiles = false)}
         onSelectFile={handleSelectFile}
@@ -3068,11 +3146,22 @@
     {availableUpdate}
     progress={updateProgress}
     errorMessage={updateErrorMessage}
+    allowCloseWhileInstalling={updateInstallerLaunched}
     onRecheck={() => void runUpdateCheck(false)}
     onInstall={() => void handleInstallUpdate()}
     onOpenRelease={(url) => void handleOpenExternalUrl(url)}
     onClose={() => {
-      if (updateDialogPhase !== 'downloading' && updateDialogPhase !== 'installing') {
+      if (
+        updateDialogPhase !== 'downloading' &&
+        (updateDialogPhase !== 'installing' || updateInstallerLaunched)
+      ) {
+        if (updateInstallerLaunched) {
+          activeUpdateInstallToken = null;
+          updateInstallerLaunched = false;
+          updateDialogPhase = 'available';
+          updateProgress = null;
+          void resetUpdateExitGuard().catch(() => {});
+        }
         updateDialogOpen = false;
       }
     }}

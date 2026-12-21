@@ -87,10 +87,31 @@
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[data-modal-layer="close-confirm"]') !== null) {
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();
         closeWithRestore(true);
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        (event.key === '=' || event.key === '+' || event.key === '-' || event.key === '0')
+      ) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (
+        event.key === 'ArrowLeft' ||
+        event.key === 'ArrowRight' ||
+        event.key === 'PageUp' ||
+        event.key === 'PageDown'
+      ) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
         return;
       }
       if (actionIndices.length === 0) return;
@@ -236,9 +257,11 @@
 <style>
   .context-menu {
     position: fixed;
-    z-index: 260;
+    z-index: 220;
     min-width: 184px;
     max-width: 300px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 5px;
     border-radius: 10px;
     background: var(--bg-paper);

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use notify::event::ModifyKind;
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use reader_core::{
     is_supported_document_file, path_is_within, paths_equal, should_ignore_dir,
@@ -15,7 +15,6 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(1);
-const MAX_PENDING_EVENTS: usize = 256;
 const WORKSPACE_CHANGED_EVENT: &str = "reed://workspace-changed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,14 +186,44 @@ impl WorkspaceWatcherState {
         let active_file_thread = Arc::clone(&active_file_shared);
 
         thread::spawn(move || {
-            let mut pending: Vec<WatchEvent> = Vec::new();
+            let mut pending_active = false;
+            let mut pending_tree = false;
             let mut first_event_at: Option<Instant> = None;
             let mut deadline: Option<Instant> = None;
+
+            let flush_if_due = |active: &mut bool,
+                                tree: &mut bool,
+                                first_at: &mut Option<Instant>,
+                                dl: &mut Option<Instant>| {
+                if let Some(target_dl) = *dl {
+                    if Instant::now() >= target_dl && (*active || *tree) {
+                        let payload = WorkspaceChangePayload {
+                            active_document_changed: *active,
+                            tree_changed: *tree,
+                        };
+                        *active = false;
+                        *tree = false;
+                        *first_at = None;
+                        *dl = None;
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.emit(WORKSPACE_CHANGED_EVENT, payload);
+                        }
+                    }
+                }
+            };
 
             loop {
                 if is_stopped(&stop_rx) {
                     break;
                 }
+                // Always flush overdue changes BEFORE recv_timeout so continuous filesystem noise
+                // cannot starve the debounce timer indefinitely.
+                flush_if_due(
+                    &mut pending_active,
+                    &mut pending_tree,
+                    &mut first_event_at,
+                    &mut deadline,
+                );
                 let timeout = match deadline {
                     Some(dl) => dl.saturating_duration_since(Instant::now()),
                     None => Duration::from_millis(500),
@@ -208,52 +237,35 @@ impl WorkspaceWatcherState {
                             .lock()
                             .ok()
                             .and_then(|slot| slot.clone());
-                        // Pre-filter irrelevant events (e.g. .git / target / node_modules noise)
-                        // so background builds cannot starve active document reloads.
-                        if classify_watch_events(
+                        if let Some(classified) = classify_watch_events(
                             &watched_roots,
                             current_active.as_deref(),
                             std::slice::from_ref(&ev),
-                        )
-                        .is_none()
-                        {
-                            continue;
+                        ) {
+                            pending_active |= classified.active_document_changed;
+                            pending_tree |= classified.tree_changed;
+                            let now = Instant::now();
+                            let burst_start = *first_event_at.get_or_insert(now);
+                            let cap_deadline = burst_start + MAX_DEBOUNCE_WAIT;
+                            deadline = Some((now + DEBOUNCE_WINDOW).min(cap_deadline));
                         }
-                        if pending.len() < MAX_PENDING_EVENTS {
-                            pending.push(ev);
-                        }
-                        let now = Instant::now();
-                        let burst_start = *first_event_at.get_or_insert(now);
-                        let cap_deadline = burst_start + MAX_DEBOUNCE_WAIT;
-                        deadline = Some((now + DEBOUNCE_WINDOW).min(cap_deadline));
+                        flush_if_due(
+                            &mut pending_active,
+                            &mut pending_tree,
+                            &mut first_event_at,
+                            &mut deadline,
+                        );
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if is_stopped(&stop_rx) {
                             break;
                         }
-                        if let Some(dl) = deadline {
-                            if Instant::now() >= dl && !pending.is_empty() {
-                                let batch = std::mem::take(&mut pending);
-                                first_event_at = None;
-                                deadline = None;
-                                let current_active = active_file_thread
-                                    .lock()
-                                    .ok()
-                                    .and_then(|slot| slot.clone());
-                                if let Some(payload) = classify_watch_events(
-                                    &watched_roots,
-                                    current_active.as_deref(),
-                                    &batch,
-                                ) {
-                                    if is_stopped(&stop_rx) {
-                                        break;
-                                    }
-                                    if let Some(window) = app_handle.get_webview_window("main") {
-                                        let _ = window.emit(WORKSPACE_CHANGED_EVENT, payload);
-                                    }
-                                }
-                            }
-                        }
+                        flush_if_due(
+                            &mut pending_active,
+                            &mut pending_tree,
+                            &mut first_event_at,
+                            &mut deadline,
+                        );
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -273,7 +285,12 @@ fn should_ignore_path(root: &Path, path: &Path) -> bool {
     let Some(rel) = strip_prefix_components(path, root) else {
         return true;
     };
-    for comp in rel.components() {
+    let check_target = if is_supported_document_file(path) {
+        rel.parent().unwrap_or_else(|| Path::new(""))
+    } else {
+        &rel
+    };
+    for comp in check_target.components() {
         if let Component::Normal(part) = comp {
             let text = part.to_string_lossy();
             if should_ignore_dir(&text) {
@@ -282,6 +299,23 @@ fn should_ignore_path(root: &Path, path: &Path) -> bool {
         }
     }
     false
+}
+
+fn is_transient_temp_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.ends_with('~') {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("tmp" | "swp" | "swo" | "bak" | "part" | "crdownload" | "download")
+    )
 }
 
 fn is_structural_event(kind: EventKind) -> bool {
@@ -340,10 +374,18 @@ fn classify_watch_events(
                         if active_file.is_some_and(|a| paths_equal(path, a)) {
                             active_document_changed = true;
                         }
+                        let maybe_removed_or_moved_dir = matches!(
+                            ev.kind,
+                            EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
+                                | EventKind::Modify(ModifyKind::Name(
+                                    RenameMode::From | RenameMode::Any
+                                ))
+                        ) && !is_transient_temp_path(path);
                         if structural
                             && (is_supported_document_file(path)
                                 || path.extension().is_none()
-                                || path.is_dir())
+                                || path.is_dir()
+                                || maybe_removed_or_moved_dir)
                         {
                             tree_changed = true;
                         }
@@ -366,7 +408,7 @@ fn classify_watch_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+    use notify::event::{CreateKind, DataChange};
 
     #[test]
     fn single_file_watcher_triggers_only_for_target_file() {
@@ -567,6 +609,47 @@ mod tests {
                 }]
             ),
             None
+        );
+    }
+
+    #[test]
+    fn dot_prefixed_document_and_deleted_dot_folder_trigger_events() {
+        let root = PathBuf::from(r"C:\Docs");
+        let dot_doc = root.join(".notes.md");
+        let deleted_dot_dir = root.join("v1.0");
+        let roots = vec![WatchRoot {
+            kind: WorkspaceKind::Folder,
+            root_path: root.clone(),
+        }];
+
+        assert_eq!(
+            classify_watch_events(
+                &roots,
+                Some(&dot_doc),
+                &[WatchEvent {
+                    kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                    paths: vec![dot_doc.clone()],
+                }]
+            ),
+            Some(WorkspaceChangePayload {
+                active_document_changed: true,
+                tree_changed: false,
+            })
+        );
+
+        assert_eq!(
+            classify_watch_events(
+                &roots,
+                None,
+                &[WatchEvent {
+                    kind: EventKind::Remove(RemoveKind::Folder),
+                    paths: vec![deleted_dot_dir],
+                }]
+            ),
+            Some(WorkspaceChangePayload {
+                active_document_changed: false,
+                tree_changed: true,
+            })
         );
     }
 }

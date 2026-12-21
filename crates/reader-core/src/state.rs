@@ -10,8 +10,8 @@ use tempfile::NamedTempFile;
 use crate::dialect::RawHtmlPolicy;
 use crate::error::CoreError;
 use crate::workspace::{
-    canonical_display_path, is_unc_path, normalize_display_path, path_compare_key, path_is_within,
-    WorkspaceKind,
+    canonical_display_path, is_unc_path, normalize_display_path, path_compare_key,
+    path_has_ignored_dir_relative_to, path_is_within, WorkspaceKind,
 };
 
 const STATE_SCHEMA_VERSION: u32 = 1;
@@ -299,18 +299,29 @@ impl PersistedState {
         match target.kind {
             WorkspaceKind::SingleFile => {
                 let target_path = Path::new(&target.path);
-                let covering_folder = self.opened_targets.iter().find_map(|existing| {
-                    if existing.kind == WorkspaceKind::Folder {
+                let covering_folder = self
+                    .opened_targets
+                    .iter()
+                    .filter(|existing| existing.kind == WorkspaceKind::Folder)
+                    .filter_map(|existing| {
                         let norm_root = normalize_persisted_path(&existing.path);
-                        if path_is_within(target_path, Path::new(&norm_root)) {
-                            return Some(WorkspaceTarget {
-                                kind: WorkspaceKind::Folder,
-                                path: norm_root,
-                            });
+                        let root_path = Path::new(&norm_root);
+                        if path_is_within(target_path, root_path)
+                            && !path_has_ignored_dir_relative_to(target_path, root_path)
+                        {
+                            Some((
+                                root_path.components().count(),
+                                WorkspaceTarget {
+                                    kind: WorkspaceKind::Folder,
+                                    path: norm_root,
+                                },
+                            ))
+                        } else {
+                            None
                         }
-                    }
-                    None
-                });
+                    })
+                    .max_by_key(|(depth, _)| *depth)
+                    .map(|(_, ws)| ws);
                 if let Some(folder) = covering_folder {
                     self.last_target = Some(folder);
                     return;
@@ -329,7 +340,9 @@ impl PersistedState {
                 self.opened_targets.retain(|existing| {
                     if existing.kind == WorkspaceKind::SingleFile {
                         let norm_file = normalize_persisted_path(&existing.path);
-                        !path_is_within(Path::new(&norm_file), folder_path)
+                        let file_path = Path::new(&norm_file);
+                        !(path_is_within(file_path, folder_path)
+                            && !path_has_ignored_dir_relative_to(file_path, folder_path))
                     } else {
                         true
                     }
@@ -347,7 +360,8 @@ impl PersistedState {
             // Prefer evicting non-existent/stale targets first, and never evict the newly added target.
             let dead_idx = self.opened_targets.iter().position(|t| {
                 let key = path_compare_key(&t.path);
-                key != target_key && !Path::new(&t.path).exists()
+                let p = Path::new(&t.path);
+                key != target_key && !is_unc_path(p) && !p.exists()
             });
             let evict_idx = dead_idx.or_else(|| {
                 self.opened_targets
@@ -767,10 +781,32 @@ fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
 fn normalize_persisted_path(raw: &str) -> String {
     let stripped = normalize_display_path(Path::new(raw));
     let candidate = Path::new(&stripped);
-    if !is_unc_path(candidate) && candidate.exists() {
-        normalize_display_path(&canonical_display_path(candidate))
-    } else {
-        stripped
+    if is_unc_path(candidate) {
+        return stripped;
+    }
+    if candidate.exists() {
+        return normalize_display_path(&canonical_display_path(candidate));
+    }
+    // File may have been deleted or renamed: canonicalize the nearest existing ancestor
+    // and re-append the non-existent tail so symlinks/junctions/8.3 paths still match.
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = candidate;
+    loop {
+        if cur.exists() {
+            let mut resolved = canonical_display_path(cur);
+            for part in missing_tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return normalize_display_path(&resolved);
+        }
+        let Some(name) = cur.file_name() else {
+            return stripped;
+        };
+        missing_tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != cur => cur = parent,
+            _ => return stripped,
+        }
     }
 }
 

@@ -25,6 +25,7 @@ export type UpdateCheckResponse =
     };
 
 export interface UpdateProgressEvent {
+  token?: number;
   phase: 'downloading' | 'installing';
   downloadedBytes: number;
   totalBytes: number | null;
@@ -182,6 +183,7 @@ export interface FileMutationResponse {
   activeChanged: boolean;
   document: RenderedDocument | null;
   position: ReadingPosition | null;
+  renamedPath?: string | null;
 }
 
 export interface PendingRelativePrompt {

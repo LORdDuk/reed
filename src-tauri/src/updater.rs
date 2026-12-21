@@ -12,6 +12,7 @@ use crate::state::AppState;
 const RELEASES_LATEST_URL: &str = "https://github.com/LORdDuk/reed/releases/latest";
 const RELEASES_TAG_PREFIX: &str = "https://github.com/LORdDuk/reed/releases/tag/";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const PROGRESS_THROTTLE_BYTES: u64 = 64 * 1024;
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
 const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
@@ -71,6 +72,7 @@ pub enum UpdateCheckResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateProgressEvent {
+    token: u64,
     phase: &'static str,
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
@@ -120,6 +122,7 @@ fn build_release_url(version: &str) -> String {
 
 fn emit_progress(
     app: &AppHandle,
+    token: u64,
     phase: &'static str,
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
@@ -128,6 +131,7 @@ fn emit_progress(
         let _ = window.emit(
             UPDATE_PROGRESS_EVENT,
             UpdateProgressEvent {
+                token,
                 phase,
                 downloaded_bytes,
                 total_bytes,
@@ -138,21 +142,27 @@ fn emit_progress(
 
 #[tauri::command]
 pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, String> {
+    let updater_state = app.state::<UpdaterState>();
+    if updater_state.installing.load(Ordering::Acquire) {
+        return Err("正在下载或安装更新，请稍候。".to_string());
+    }
     let install_kind = detect_install_kind();
     let current_version = app.package_info().version.to_string();
 
     let updater = app
         .updater_builder()
-        .timeout(CHECK_TIMEOUT)
+        .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|err| format!("Failed to initialize updater: {err}"))?;
 
-    let maybe_update = updater
-        .check()
+    let maybe_update = tokio::time::timeout(CHECK_TIMEOUT, updater.check())
         .await
+        .map_err(|_| "检查更新超时，请检查网络连接后重试。".to_string())?
         .map_err(|err| format!("Failed to check for updates: {err}"))?;
 
-    let updater_state = app.state::<UpdaterState>();
+    if updater_state.installing.load(Ordering::Acquire) {
+        return Err("正在下载或安装更新，请稍候。".to_string());
+    }
 
     let Some(update) = maybe_update else {
         if let Ok(mut slot) = updater_state.pending.lock() {
@@ -244,7 +254,7 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
     let finish_bytes = Arc::clone(&downloaded);
     let finish_total = Arc::clone(&total_seen);
 
-    let bytes = pending
+    let dl_res = pending
         .update
         .download(
             move |chunk_len, content_length| {
@@ -275,24 +285,36 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
                     _ => false,
                 };
                 if should_emit {
-                    emit_progress(&progress_app, "downloading", current, content_length);
+                    emit_progress(&progress_app, token, "downloading", current, content_length);
                 }
             },
             move || {
                 let final_bytes = finish_bytes.load(Ordering::Relaxed);
                 let final_total = finish_total.lock().ok().and_then(|g| *g);
-                emit_progress(&finish_app, "downloading", final_bytes, final_total);
+                emit_progress(&finish_app, token, "downloading", final_bytes, final_total);
             },
         )
-        .await
-        .map_err(|err| format!("下载或校验更新包失败：{err}"))?;
+        .await;
+
+    let bytes = match dl_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            // Keep pending update retryable if a newer check has not replaced it.
+            if let Ok(mut slot) = updater_state.pending.lock() {
+                if slot.is_none() {
+                    *slot = Some(pending);
+                }
+            }
+            return Err(format!("下载或校验更新包失败：{err}"));
+        }
+    };
 
     let total_len = total_seen
         .lock()
         .ok()
         .and_then(|g| *g)
         .unwrap_or(bytes.len() as u64);
-    emit_progress(&app, "installing", bytes.len() as u64, Some(total_len));
+    emit_progress(&app, token, "installing", bytes.len() as u64, Some(total_len));
 
     let app_state = app.state::<AppState>();
     app_state.allow_immediate_exit();
@@ -303,6 +325,11 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub fn reset_update_exit_guard(state: tauri::State<'_, AppState>) {
+    state.reset_allow_exit();
 }
 
 #[cfg(test)]

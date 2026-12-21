@@ -197,7 +197,39 @@ export function collectTextRanges(
 
   if (segments.length === 0) return [];
 
-  const haystack = caseSensitive ? fullText : fullText.toLowerCase();
+  const isAscii = !/[^\x00-\x7f]/.test(fullText);
+  let haystack: string;
+  let lowerToOrigStart: number[] | null = null;
+  let lowerToOrigEnd: number[] | null = null;
+
+  if (caseSensitive) {
+    haystack = fullText;
+  } else if (isAscii) {
+    haystack = fullText.toLowerCase();
+  } else {
+    // Map folded UTF-16 indices back to original UTF-16 code-unit spans so
+    // length-expanding characters (e.g. İ -> i\u0307) never throw IndexSizeError.
+    const parts: string[] = [];
+    const starts: number[] = [];
+    const ends: number[] = [];
+    let i = 0;
+    while (i < fullText.length) {
+      const cp = fullText.codePointAt(i)!;
+      const charLen = cp > 0xffff ? 2 : 1;
+      const origCh = fullText.slice(i, i + charLen);
+      const lowered = origCh.toLowerCase();
+      parts.push(lowered);
+      for (let k = 0; k < lowered.length; k += 1) {
+        starts.push(i);
+        ends.push(i + charLen);
+      }
+      i += charLen;
+    }
+    haystack = parts.join('');
+    lowerToOrigStart = starts;
+    lowerToOrigEnd = ends;
+  }
+
   const ranges: Range[] = [];
   let fromIndex = 0;
 
@@ -205,14 +237,29 @@ export function collectTextRanges(
     const found = haystack.indexOf(needle, fromIndex);
     if (found === -1) break;
     const matchEnd = found + needle.length;
-    const startSegIdx = findSegmentIndex(segments, found);
-    const endSegIdx = findSegmentIndex(segments, matchEnd - 1);
+    let origStart = found;
+    let origEnd = matchEnd;
+    if (lowerToOrigStart && lowerToOrigEnd) {
+      const startsInsideExpansion =
+        found > 0 && lowerToOrigStart[found] === lowerToOrigStart[found - 1];
+      const endsInsideExpansion =
+        matchEnd < lowerToOrigEnd.length &&
+        lowerToOrigEnd[matchEnd - 1] === lowerToOrigEnd[matchEnd];
+      if (startsInsideExpansion || endsInsideExpansion) {
+        fromIndex = found + 1;
+        continue;
+      }
+      origStart = lowerToOrigStart[found];
+      origEnd = lowerToOrigEnd[matchEnd - 1];
+    }
+    const startSegIdx = findSegmentIndex(segments, origStart);
+    const endSegIdx = findSegmentIndex(segments, origEnd - 1);
     if (startSegIdx !== -1 && endSegIdx !== -1) {
       const startSeg = segments[startSegIdx];
       const endSeg = segments[endSegIdx];
       const range = document.createRange();
-      range.setStart(startSeg.node, found - startSeg.start);
-      range.setEnd(endSeg.node, matchEnd - endSeg.start);
+      range.setStart(startSeg.node, origStart - startSeg.start);
+      range.setEnd(endSeg.node, origEnd - endSeg.start);
       ranges.push(range);
     }
     fromIndex = found + Math.max(1, needle.length);
@@ -221,7 +268,7 @@ export function collectTextRanges(
   return ranges;
 }
 
-function openAncestorDetails(node: Node): void {
+export function openAncestorDetails(node: Node): void {
   let el: HTMLElement | null = node instanceof HTMLElement ? node : node.parentElement;
   while (el) {
     if (el.tagName === 'DETAILS' && !(el as HTMLDetailsElement).open) {

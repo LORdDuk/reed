@@ -83,7 +83,10 @@
             'button:not([disabled]), input:not([disabled]), select:not([disabled])',
           ),
         );
-        if (focusables.length === 0) return;
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
         const active = document.activeElement;

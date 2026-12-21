@@ -15,6 +15,7 @@
   import {
     clearDocumentFind,
     collectTextRanges,
+    openAncestorDetails,
     scrollRangeIntoCenter,
     setHighlightRanges,
     wrapMatchIndex,
@@ -165,8 +166,10 @@
   let annotationRanges = new Map<string, Range>();
   let renderReadyForDoc = $state<RenderedDocument | null>(null);
   let mouseUpTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastAppliedArticleEl: HTMLElement | null = null;
   let lastAppliedAnnotationsRef: Annotation[] | null = null;
   let lastAppliedActiveId: string | null = null;
+  let pagedMeasureToken = 0;
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -220,8 +223,8 @@
     );
   }
 
-  function updatePagedViewportSize() {
-    if (!viewportEl || printing) return;
+  function updatePagedViewportSize(): boolean {
+    if (!viewportEl || printing) return false;
     const style = getComputedStyle(viewportEl);
     const padX =
       (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
@@ -232,7 +235,23 @@
     if (Math.abs(nextW - pagedViewportW) > 1 || Math.abs(nextH - pagedViewportH) > 1) {
       pagedViewportW = nextW;
       pagedViewportH = nextH;
+      return true;
     }
+    return false;
+  }
+
+  async function syncPagedLayoutAndMeasure(preserveRatio = true): Promise<boolean> {
+    if (!isPaginated || printing) return false;
+    const token = ++pagedMeasureToken;
+    const resized = updatePagedViewportSize();
+    if (resized) {
+      await tick();
+      if (token !== pagedMeasureToken || !isPaginated || printing || !trackEl) {
+        return false;
+      }
+    }
+    measureSpreadCount(preserveRatio);
+    return true;
   }
 
   function measureSpreadCount(preserveRatio = true) {
@@ -324,6 +343,7 @@
 
   function scrollTargetToView(rangeOrEl: Range | Element) {
     if (!viewportEl) return;
+    openAncestorDetails(rangeOrEl instanceof Range ? rangeOrEl.startContainer : rangeOrEl);
     if (isPaginated && trackEl) {
       measureSpreadCount(false);
       const trackRect = trackEl.getBoundingClientRect();
@@ -343,8 +363,12 @@
   function handlePagedScrollReset(event: Event) {
     if (!isPaginated) return;
     const el = event.currentTarget as HTMLElement | null;
-    if (el && el.scrollLeft !== 0) {
+    if (!el) return;
+    if (el.scrollLeft !== 0) {
       el.scrollLeft = 0;
+    }
+    if (el.scrollTop !== 0) {
+      el.scrollTop = 0;
     }
   }
 
@@ -737,13 +761,16 @@
 
     clearPendingTimers();
     if (isPaginated && trackEl) {
-      updatePagedViewportSize();
-      measureSpreadCount(false);
-      const trackRect = trackEl.getBoundingClientRect();
-      const relLeft = headingEl.getBoundingClientRect().left - trackRect.left;
-      const spreadIdx = Math.floor(Math.max(0, relLeft + 2) / Math.max(1, pageStride));
-      goToSpread(spreadIdx, true);
-      onActiveHeadingChange(id);
+      void (async () => {
+        openAncestorDetails(headingEl);
+        const ok = await syncPagedLayoutAndMeasure(false);
+        if (!ok || !trackEl || !isPaginated) return;
+        const trackRect = trackEl.getBoundingClientRect();
+        const relLeft = headingEl.getBoundingClientRect().left - trackRect.left;
+        const spreadIdx = Math.floor(Math.max(0, relLeft + 2) / Math.max(1, pageStride));
+        goToSpread(spreadIdx, true);
+        onActiveHeadingChange(id);
+      })();
       return;
     }
 
@@ -796,36 +823,22 @@
       pos.sectionIndex === doc.section.index;
 
     if (isPaginated && trackEl) {
-      updatePagedViewportSize();
-      measureSpreadCount(false);
-      if (pos && sameSection) {
-        if (pos.scrollRatio > 0 && totalSpreads > 1) {
+      void (async () => {
+        const ok = await syncPagedLayoutAndMeasure(false);
+        if (!ok || !trackEl || !isPaginated || !doc) return;
+        if (pos && sameSection && pos.scrollRatio > 0 && totalSpreads > 1) {
           currentSpreadIndex = Math.min(
             totalSpreads - 1,
             Math.max(0, Math.round(pos.scrollRatio * (totalSpreads - 1))),
           );
-        } else if (pos.activeHeadingId) {
-          const headingEl = resolveHeadingElement(pos.activeHeadingId);
-          if (headingEl) {
-            const trackRect = trackEl.getBoundingClientRect();
-            const relLeft = headingEl.getBoundingClientRect().left - trackRect.left;
-            currentSpreadIndex = Math.min(
-              totalSpreads - 1,
-              Math.max(0, Math.floor(Math.max(0, relLeft + 2) / Math.max(1, pageStride))),
-            );
-          } else {
-            currentSpreadIndex = 0;
-          }
         } else {
           currentSpreadIndex = 0;
         }
-      } else {
-        currentSpreadIndex = 0;
-      }
-      lastRatioBeforeLayout = totalSpreads > 1 ? currentSpreadIndex / (totalSpreads - 1) : 0;
-      const current = computeCurrentState();
-      onProgressChange(current.scrollRatio);
-      onActiveHeadingChange(pos?.activeHeadingId ?? current.activeHeadingId);
+        lastRatioBeforeLayout = totalSpreads > 1 ? currentSpreadIndex / (totalSpreads - 1) : 0;
+        const current = computeCurrentState();
+        onProgressChange(current.scrollRatio);
+        onActiveHeadingChange(pos?.activeHeadingId ?? current.activeHeadingId);
+      })();
       return;
     }
 
@@ -836,9 +849,6 @@
         viewportEl.scrollTop = pos.scrollRatio * maxScroll;
       } else if (pos.scrollTop > 0) {
         viewportEl.scrollTop = Math.min(pos.scrollTop, maxScroll);
-      } else if (pos.activeHeadingId) {
-        const headingEl = resolveHeadingElement(pos.activeHeadingId);
-        headingEl?.scrollIntoView({ behavior: 'auto', block: 'start' });
       } else {
         viewportEl.scrollTop = 0;
       }
@@ -862,6 +872,7 @@
     closeAnnotationOverlays();
     annotationRanges = new Map();
     renderReadyForDoc = null;
+    lastAppliedArticleEl = null;
     lastAppliedAnnotationsRef = null;
     lastAppliedActiveId = null;
     if (externalTimer) {
@@ -893,6 +904,7 @@
         onAnnotationsResolved: (res) => {
           if (cancelled) return;
           annotationRanges = res.rangeMap;
+          lastAppliedArticleEl = articleEl;
           lastAppliedAnnotationsRef = untrack(() => annotations);
           lastAppliedActiveId = untrack(() => activeAnnotationId);
           onOrphanedAnnotationsChange?.(res.orphanedIds);
@@ -974,16 +986,22 @@
     const currentDoc = doc;
     const list = annotations;
     const activeId = activeAnnotationId;
-    if (!currentDoc || renderReadyForDoc !== currentDoc || !articleEl) return;
-    if (list === lastAppliedAnnotationsRef && activeId === lastAppliedActiveId) {
+    const el = articleEl;
+    if (!currentDoc || renderReadyForDoc !== currentDoc || !el) return;
+    if (
+      el === lastAppliedArticleEl &&
+      list === lastAppliedAnnotationsRef &&
+      activeId === lastAppliedActiveId
+    ) {
       return;
     }
     const res = applyAnnotationHighlights(
-      articleEl,
+      el,
       list,
       currentDoc.section?.index ?? null,
       activeId,
     );
+    lastAppliedArticleEl = el;
     lastAppliedAnnotationsRef = list;
     lastAppliedActiveId = activeId;
     annotationRanges = res.rangeMap;
@@ -1049,10 +1067,13 @@
       });
     } else {
       if (annotationPopover) annotationPopover = null;
-      void tick().then(() => {
+      void tick().then(async () => {
         if (printing) return;
-        updatePagedViewportSize();
-        scheduleMeasureSpreads(true);
+        const ok = await syncPagedLayoutAndMeasure(true);
+        if (!ok || printing) return;
+        const cur = computeCurrentState();
+        onProgressChange(cur.scrollRatio);
+        onActiveHeadingChange(cur.activeHeadingId);
       });
     }
   });
@@ -1068,14 +1089,12 @@
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = null;
         if (printing || !isPaginated) return;
-        updatePagedViewportSize();
-        scheduleMeasureSpreads(true);
+        void syncPagedLayoutAndMeasure(true);
       });
     });
     resizeObserver.observe(el);
     if (isPaginated && !printing) {
-      updatePagedViewportSize();
-      scheduleMeasureSpreads(true);
+      void syncPagedLayoutAndMeasure(true);
     }
     return () => {
       if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
@@ -1117,7 +1136,11 @@
       ) {
         return;
       }
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+      if (
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], [role="menu"], [data-popover-layer]',
+        ) !== null
+      ) {
         return;
       }
       const target = event.target instanceof HTMLElement ? event.target : null;
@@ -1428,9 +1451,14 @@
       const mermaidBlock = target?.closest('.reed-mermaid-block') as HTMLElement | null;
       const svgEl = mermaidBlock?.querySelector('svg');
       if (svgEl) {
+        let svgHtml = svgEl.outerHTML;
+        const origId = svgEl.getAttribute('id');
+        if (origId) {
+          svgHtml = svgHtml.replaceAll(origId, `${origId}-lb`);
+        }
         imageMedia = {
           kind: 'svg',
-          svgHtml: svgEl.outerHTML,
+          svgHtml,
           title: 'Mermaid 图表预览',
         };
       }
@@ -1488,49 +1516,20 @@
       onmouseup={handleArticleMouseUp}
       oncontextmenu={handlePaneContextMenu}
     >
-      {#if isPaginated}
+      <div
+        class={isPaginated ? 'paged-stage' : 'reader-container'}
+        style={isPaginated ? `width: ${stageWidth}px; height: ${stageHeight}px;` : undefined}
+        onscroll={handlePagedScrollReset}
+      >
         <div
-          class="paged-stage"
-          style={`width: ${stageWidth}px; height: ${stageHeight}px;`}
-          onscroll={handlePagedScrollReset}
+          class={isPaginated ? 'paged-track' : 'scroll-track'}
+          class:is-dual={isPaginated && effectiveColumns === 2}
+          bind:this={trackEl}
+          style={isPaginated
+            ? `--paged-stage-height: ${stageHeight}px; width: ${stageWidth}px; height: ${stageHeight}px; column-width: ${colWidth}px; column-gap: ${colGap}px; transform: translateX(${-currentSpreadIndex * pageStride}px);`
+            : undefined}
         >
-          <div
-            class="paged-track"
-            class:is-dual={effectiveColumns === 2}
-            bind:this={trackEl}
-            style={`width: ${stageWidth}px; height: ${stageHeight}px; column-width: ${colWidth}px; column-gap: ${colGap}px; transform: translateX(${-currentSpreadIndex * pageStride}px);`}
-          >
-            <div class="doc-meta paged-meta">
-              <span class="meta-name" title={doc.path ?? ''}>{doc.fileName ?? doc.title}</span>
-              <span class="meta-right">
-                <span class="meta-dialect" title={`格式: ${doc.dialect.id}`}>
-                  {doc.dialect.name}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{doc.stats.lines} 行 · {doc.stats.words} 词</span>
-              </span>
-            </div>
-
-            {#key doc}
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-              <article
-                class="md-prose"
-                class:is-txt={doc.format === 'plain-text'}
-                class:is-epub={doc.format === 'epub'}
-                bind:this={articleEl}
-                onclick={handleArticleClick}
-                onauxclick={handleArticleAuxClick}
-              >
-                {@html doc.html}
-              </article>
-            {/key}
-            <span class="paged-end-sentinel" bind:this={sentinelEl} aria-hidden="true"></span>
-          </div>
-        </div>
-      {:else}
-        <div class="reader-container">
-          <div class="doc-meta">
+          <div class="doc-meta" class:paged-meta={isPaginated}>
             <span class="meta-name" title={doc.path ?? ''}>{doc.fileName ?? doc.title}</span>
             <span class="meta-right">
               <span class="meta-dialect" title={`格式: ${doc.dialect.id}`}>
@@ -1556,7 +1555,9 @@
             </article>
           {/key}
 
-          {#if doc.section}
+          {#if isPaginated}
+            <span class="paged-end-sentinel" bind:this={sentinelEl} aria-hidden="true"></span>
+          {:else if doc.section}
             {@const sec = doc.section}
             {@const unitLabel = doc.format === 'epub' ? '章' : '节'}
             <nav class="section-pager" aria-label="章节翻页">
@@ -1582,7 +1583,7 @@
             </nav>
           {/if}
         </div>
-      {/if}
+      </div>
     </div>
 
     {#if isPaginated}
@@ -1905,7 +1906,7 @@
 
   .ann-float-pill {
     position: absolute;
-    z-index: 55;
+    z-index: 28;
     display: flex;
     align-items: center;
     gap: 5px;
@@ -1967,7 +1968,7 @@
 
   .ann-popover {
     position: absolute;
-    z-index: 55;
+    z-index: 28;
     width: 286px;
     padding: 10px 11px;
     border-radius: 10px;
@@ -2166,6 +2167,18 @@
   .paged-meta {
     margin-bottom: 16px;
     padding-bottom: 8px;
+  }
+
+  .paged-track :global(pre),
+  .paged-track :global(table),
+  .paged-track :global(.reed-mermaid-canvas) {
+    max-height: calc(var(--paged-stage-height, 560px) - 24px);
+    overflow: auto;
+  }
+
+  .paged-track :global(img) {
+    max-height: calc(var(--paged-stage-height, 560px) - 24px);
+    object-fit: contain;
   }
 
   .paged-track :global(pre),

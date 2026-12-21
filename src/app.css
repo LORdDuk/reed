@@ -1065,10 +1065,16 @@ a:focus-visible {
     opacity: 1 !important;
     transform: none !important;
     columns: auto !important;
-    column-count: 1 !important;
+    column-count: auto !important;
     column-width: auto !important;
     column-gap: 0 !important;
     column-rule: none !important;
+  }
+
+  .paged-track pre,
+  .paged-track .reed-code-block {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
   }
 
   .doc-meta {
@@ -1130,17 +1136,24 @@ a:focus-visible {
   .md-prose table {
     display: table !important;
     width: 100% !important;
+    max-height: none !important;
     overflow: visible !important;
   }
 
   .md-prose img,
-  .md-prose svg {
+  .md-prose svg:not(.katex svg) {
     max-width: 100% !important;
     max-height: none !important;
     height: auto !important;
   }
 
+  .md-prose .katex svg {
+    max-width: none !important;
+    height: inherit !important;
+  }
+
   .md-prose .reed-mermaid-canvas {
+    max-height: none !important;
     overflow: visible !important;
     padding: 10pt !important;
   }

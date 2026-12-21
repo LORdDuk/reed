@@ -235,20 +235,20 @@ impl FileAnnotationStore {
         if is_unc_path(dest) {
             return Err(CoreError::OutOfScope(normalize_display_path(dest)));
         }
-
-        if let Ok(meta) = fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() || meta.is_dir() {
-                return Err(CoreError::InvalidPath(
-                    "Refusing to overwrite a symbolic link or directory".to_string(),
-                ));
-            }
+        if dest
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(CoreError::OutOfScope(normalize_display_path(dest)));
         }
 
         let file_name_os = dest
             .file_name()
             .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(dest)))?;
-        let file_name = file_name_os.to_string_lossy();
-        validate_export_file_name(&file_name)?;
+        let file_name = file_name_os
+            .to_str()
+            .ok_or_else(|| CoreError::InvalidPath("Export file name is not valid UTF-8".to_string()))?;
+        validate_export_file_name(file_name)?;
 
         let raw_parent = match dest.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -258,17 +258,23 @@ impl FileAnnotationStore {
             return Err(CoreError::OutOfScope(normalize_display_path(raw_parent)));
         }
 
-        // Reject any existing symlink along ancestor prefixes before canonicalizing.
+        // Reject any existing symlink along ancestor prefixes BEFORE probing `dest` or canonicalizing.
         let mut prefix = PathBuf::new();
         for comp in raw_parent.components() {
             prefix.push(comp);
             if matches!(comp, Component::Prefix(_) | Component::RootDir) {
                 continue;
             }
-            if let Ok(meta) = fs::symlink_metadata(&prefix) {
-                if meta.file_type().is_symlink() {
-                    return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
+            match fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
+                    }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::NotFound(normalize_display_path(&prefix)));
+                }
+                Err(err) => return Err(CoreError::Io(err)),
             }
         }
 
@@ -277,7 +283,7 @@ impl FileAnnotationStore {
             return Err(CoreError::InvalidPath(normalize_display_path(&canon_parent)));
         }
 
-        let safe_dest = canon_parent.join(file_name_os);
+        let safe_dest = canon_parent.join(file_name);
         if let Ok(meta) = fs::symlink_metadata(&safe_dest) {
             if meta.file_type().is_symlink() || meta.is_dir() {
                 return Err(CoreError::InvalidPath(
@@ -500,6 +506,8 @@ impl FileAnnotationStore {
             if raw_old_sidecar.exists() {
                 old_sidecar = raw_old_sidecar;
             } else {
+                // Remove any orphaned destination sidecar so previously deleted notes cannot resurrect.
+                remove_file_ignore_not_found(&new_sidecar)?;
                 return Ok(());
             }
         }
@@ -538,7 +546,10 @@ fn remove_file_ignore_not_found(path: &Path) -> Result<(), CoreError> {
 fn is_windows_reserved_name(stem: &str) -> bool {
     let cleaned = stem.trim_end_matches([' ', '.']);
     let upper = cleaned.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
         return true;
     }
     if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
@@ -551,13 +562,13 @@ fn is_windows_reserved_name(stem: &str) -> bool {
 }
 
 fn validate_export_file_name(file_name: &str) -> Result<(), CoreError> {
-    let trimmed = file_name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.ends_with('.')
-        || trimmed.ends_with(' ')
-        || trimmed.chars().any(|ch| {
+    if file_name.is_empty()
+        || file_name.trim() != file_name
+        || file_name == "."
+        || file_name == ".."
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.chars().any(|ch| {
             ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
     {
@@ -565,13 +576,13 @@ fn validate_export_file_name(file_name: &str) -> Result<(), CoreError> {
             "Invalid export file name: {file_name}"
         )));
     }
-    let stem = trimmed.split_once('.').map(|(s, _)| s).unwrap_or(trimmed);
+    let stem = file_name.split_once('.').map(|(s, _)| s).unwrap_or(file_name);
     if stem.is_empty() || is_windows_reserved_name(stem) {
         return Err(CoreError::InvalidPath(format!(
             "Reserved export file name: {file_name}"
         )));
     }
-    if !is_markdown_file(Path::new(trimmed)) {
+    if !is_markdown_file(Path::new(file_name)) {
         return Err(CoreError::InvalidPath(format!(
             "Export file must use a Markdown extension (.md/.markdown/.mdown/.mkd): {file_name}"
         )));
@@ -691,7 +702,8 @@ pub fn export_annotations_markdown(
         }
 
         if !ann.anchor.exact.is_empty() {
-            for line in ann.anchor.exact.lines() {
+            let normalized_exact = ann.anchor.exact.replace("\r\n", "\n").replace('\r', "\n");
+            for line in normalized_exact.split('\n') {
                 if line.is_empty() {
                     let _ = writeln!(out, ">");
                 } else {
@@ -1012,5 +1024,71 @@ mod tests {
         assert!(md.contains("## 核心 观点"));
         assert!(md.contains("## 未分组"));
         assert_eq!(md.matches("## 核心 观点").count(), 2);
+    }
+
+    #[test]
+    fn rename_clears_orphaned_dest_and_export_validates_raw_names_and_cr() {
+        let temp = TempDir::new().unwrap();
+        let store = FileAnnotationStore::new(temp.path().join("ann"));
+        let src = temp.path().join("empty-src.md");
+        let dst = temp.path().join("stale-dst.md");
+        fs::write(&src, "# src").unwrap();
+        fs::write(&dst, "# dst").unwrap();
+
+        store
+            .create(
+                &dst,
+                AnnotationAnchor {
+                    exact: "ghost".to_string(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    source_line: 1,
+                    section_index: None,
+                    heading_id: None,
+                    heading_title: None,
+                },
+                HighlightColor::Yellow,
+                "stale".to_string(),
+            )
+            .unwrap();
+        assert_eq!(store.list(&dst).unwrap().len(), 1);
+
+        // Source has 0 annotations -> destination orphan must be removed.
+        store.rename_document(&src, &dst).unwrap();
+        assert!(store.list(&dst).unwrap().is_empty());
+
+        // Reject trailing space / control char / Windows reserved names / parent traversal.
+        assert!(validate_export_file_name("notes.md ").is_err());
+        assert!(validate_export_file_name(" notes.md").is_err());
+        assert!(validate_export_file_name("notes.md\n").is_err());
+        assert!(validate_export_file_name("CONIN$.md").is_err());
+        assert!(validate_export_file_name("CONOUT$.md").is_err());
+        assert!(validate_export_file_name("CLOCK$.md").is_err());
+        assert!(FileAnnotationStore::write_markdown_export(
+            &temp.path().join("sub").join("..").join("out.md"),
+            "# x"
+        )
+        .is_err());
+
+        // Standalone CR must not break out of blockquote.
+        let cr_ann = vec![Annotation {
+            id: "ann-cr".to_string(),
+            anchor: AnnotationAnchor {
+                exact: "line1\r# injected".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                source_line: 1,
+                section_index: None,
+                heading_id: None,
+                heading_title: None,
+            },
+            color: HighlightColor::Yellow,
+            note: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let exported = export_annotations_markdown("doc", r"C:\doc.md", &cr_ann);
+        assert!(exported.contains("> line1\n> # injected\n"));
+        assert!(!exported.contains('\r'));
     }
 }

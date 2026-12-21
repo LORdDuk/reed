@@ -7,7 +7,7 @@ use comrak::nodes::{AstNode, NodeValue};
 use comrak::{format_html, parse_document, Anchorizer, Arena};
 use serde::{Deserialize, Serialize};
 
-use crate::dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy};
+use crate::dialect::{DialectInfo, MarkdownDialect};
 use crate::error::CoreError;
 use crate::format::DocumentFormat;
 use crate::workspace::{
@@ -104,9 +104,7 @@ pub fn parse_markdown_with_scope(
     let mut html = String::with_capacity(clean_source.len().saturating_mul(2));
     format_html(root, &options, &mut html).map_err(|err| CoreError::Render(err.to_string()))?;
 
-    if matches!(dialect.raw_html, RawHtmlPolicy::Sanitized) {
-        html = sanitize_markdown_html(&html, path, asset_root);
-    }
+    html = sanitize_markdown_html(&html, path, asset_root);
 
     let normalized_path = path.map(normalize_display_path);
     let file_name = path
@@ -227,6 +225,7 @@ fn sanitize_markdown_html(
             [
                 "href",
                 "aria-hidden",
+                "aria-describedby",
                 "data-footnote-ref",
                 "data-footnote-backref",
             ],
@@ -322,7 +321,8 @@ fn sanitize_markdown_html(
                     };
                 }
                 if let Ok(parsed) = ammonia::Url::parse(trimmed) {
-                    if matches!(parsed.scheme(), "http" | "https" | "mdasset")
+                    if matches!(parsed.scheme(), "http" | "https")
+                        && !is_internal_protocol_url(trimmed)
                         && !is_disallowed_markdown_image_protocol(trimmed)
                     {
                         return Some(Cow::Borrowed(trimmed));
@@ -615,5 +615,26 @@ mod tests {
         assert!(!doc.html.contains("pdfdoc"));
         assert!(!doc.html.contains("mdasset"));
         assert!(!doc.html.contains("evil.example"));
+    }
+
+    #[test]
+    fn omit_policy_still_sanitizes_markdown_links_images_and_reserved_ids() {
+        let md = "# app\n\n\
+                  ## reed-mmd-1\n\n\
+                  [internal](http://mdasset.localhost/pic.png)\n\
+                  [dot](http://mdasset.localhost./pic.png)\n\
+                  [ftp](ftp://files.example/a)\n\
+                  [proto-rel](//evil.example/a)\n\
+                  [safe](https://example.com/ok)\n\n\
+                  ![](http://mdasset.localhost/secret.png)\n";
+
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse omit policy");
+        assert_eq!(doc.dialect.raw_html_policy, RawHtmlPolicy::Omit);
+        assert!(!doc.html.contains("id=\"app\""));
+        assert!(!doc.html.contains("id=\"reed-mmd-1\""));
+        assert!(!doc.html.contains("mdasset.localhost"));
+        assert!(!doc.html.contains("ftp://"));
+        assert!(!doc.html.contains("evil.example"));
+        assert!(doc.html.contains("href=\"https://example.com/ok\""));
     }
 }

@@ -13,7 +13,7 @@ export function validateSafeExternalUrl(rawHref: string): string | null {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      const host = parsed.hostname.toLowerCase();
+      const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
       if (!host || INTERNAL_HOSTS.has(host)) return null;
       return trimmed;
     }

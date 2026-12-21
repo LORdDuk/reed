@@ -186,7 +186,7 @@ pub fn normalize_display_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     {
-        if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+        if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\unc\")) {
             return format!(r"\\{}", &raw[8..]);
         }
         if let Some(stripped) = raw.strip_prefix(r"\\?\") {
@@ -441,6 +441,9 @@ pub fn read_document(
     path: &Path,
     dialect: &MarkdownDialect,
 ) -> Result<RenderedDocument, CoreError> {
+    if is_unc_path(path) {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
     if !path.exists() {
         return Err(CoreError::NotFound(normalize_display_path(path)));
     }
@@ -640,17 +643,63 @@ pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path)
     let Some(doc_dir) = doc_path.parent() else {
         return ImageRewrite::Blocked;
     };
+    if is_unc_path(doc_dir) || is_unc_path(asset_root) {
+        return ImageRewrite::Blocked;
+    }
 
     let Ok(canonical_root) = fs::canonicalize(asset_root) else {
         return ImageRewrite::Blocked;
     };
     let canonical_root = PathBuf::from(normalize_display_path(&canonical_root));
+    if is_unc_path(&canonical_root) {
+        return ImageRewrite::Blocked;
+    }
 
-    let candidate = doc_dir.join(rel);
+    let Ok(canonical_doc_dir) = fs::canonicalize(doc_dir) else {
+        return ImageRewrite::Blocked;
+    };
+    let canonical_doc_dir = PathBuf::from(normalize_display_path(&canonical_doc_dir));
+    if is_unc_path(&canonical_doc_dir) || !path_is_within(&canonical_doc_dir, &canonical_root) {
+        return ImageRewrite::Blocked;
+    }
+
+    // Resolve `rel` lexically relative to `canonical_doc_dir` so `../assets/pic.png` works
+    // within `asset_root` while rejecting symlinks before calling `canonicalize` (prevents UNC/SMB).
+    let mut lexical_target = canonical_doc_dir.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                lexical_target.push(part);
+                if fs::symlink_metadata(&lexical_target)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return ImageRewrite::Blocked;
+                }
+            }
+            Component::ParentDir => {
+                if !lexical_target.pop() || !path_is_within(&lexical_target, &canonical_root) {
+                    return ImageRewrite::Blocked;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return ImageRewrite::Blocked,
+        }
+    }
+    let Some(rel_under_root) = strip_prefix_components(&lexical_target, &canonical_root) else {
+        return ImageRewrite::Blocked;
+    };
+    if reject_symlink_components_under(&canonical_root, &rel_under_root).is_err() {
+        return ImageRewrite::Blocked;
+    }
+
+    let candidate = canonical_root.join(&rel_under_root);
     let Ok(canonical_asset) = fs::canonicalize(&candidate) else {
         return ImageRewrite::Blocked;
     };
     let canonical_asset = PathBuf::from(normalize_display_path(&canonical_asset));
+    if is_unc_path(&canonical_asset) {
+        return ImageRewrite::Blocked;
+    }
 
     if !canonical_asset.is_file()
         || !path_is_within(&canonical_asset, &canonical_root)
@@ -710,6 +759,8 @@ pub fn read_scoped_asset_with_limit(
     let canonical_root = fs::canonicalize(asset_root)
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(|_| CoreError::NotFound(normalize_display_path(asset_root)))?;
+
+    reject_symlink_components_under(&canonical_root, rel_path)?;
 
     let candidate = canonical_root.join(rel_path);
     if !candidate.exists() {
@@ -900,7 +951,38 @@ fn preprocess_whatwg_url(value: &str) -> String {
         .collect()
 }
 
+pub(crate) fn reject_symlink_components_under(
+    canonical_root: &Path,
+    rel_path: &Path,
+) -> Result<(), CoreError> {
+    let mut cur = canonical_root.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(CoreError::OutOfScope(normalize_display_path(&cur)));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(CoreError::NotFound(normalize_display_path(&cur)));
+                    }
+                    Err(err) => return Err(CoreError::Io(err)),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::OutOfScope(normalize_display_path(rel_path)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_internal_protocol_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
     host.eq_ignore_ascii_case("mdasset.localhost")
         || host.eq_ignore_ascii_case("bookasset.localhost")
         || host.eq_ignore_ascii_case("pdfdoc.localhost")
@@ -913,6 +995,7 @@ fn has_localhost_host_prefix(lower: &str, host: &str) -> bool {
     let Some(rest) = lower[2..].strip_prefix(host) else {
         return false;
     };
+    let rest = rest.trim_start_matches('.');
     rest.is_empty()
         || matches!(
             rest.as_bytes().first(),
@@ -1067,7 +1150,7 @@ pub(crate) fn path_compare_key(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     #[cfg(windows)]
     {
-        if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//?/unc/") {
+        if normalized.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/")) {
             normalized = format!("//{}", &normalized[8..]);
         } else if let Some(stripped) = normalized.strip_prefix("//?/") {
             normalized = stripped.to_string();
@@ -1694,5 +1777,45 @@ mod tests {
             canonicalize_local_path(Path::new(r"\\attacker\share\doc.md")),
             Err(CoreError::OutOfScope(_))
         ));
+    }
+
+    #[test]
+    fn non_ascii_windows_paths_do_not_panic_in_normalize_or_compare_key() {
+        let verbatim_disk = Path::new(r"\\?\D:\文档\a.md");
+        let plain_disk = Path::new(r"D:\文档\a.md");
+        let verbatim_unc = Path::new(r"\\?\UNC\srv\文档\a.md");
+        let lower_unc = Path::new(r"\\?\unc\srv\文档\a.md");
+
+        let _ = normalize_display_path(verbatim_disk);
+        let _ = normalize_display_path(plain_disk);
+        let _ = normalize_display_path(verbatim_unc);
+        let _ = normalize_display_path(lower_unc);
+
+        let _ = path_compare_key(r"\\?\D:\文档\a.md");
+        let _ = path_compare_key(r"D:\文档\a.md");
+        let _ = path_compare_key(r"//?/unc/srv/文档/a.md");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_display_path(verbatim_disk), r"D:\文档\a.md");
+            assert_eq!(normalize_display_path(plain_disk), r"D:\文档\a.md");
+            assert_eq!(normalize_display_path(verbatim_unc), r"\\srv\文档\a.md");
+            assert_eq!(
+                path_compare_key(r"\\?\D:\文档\a.md"),
+                path_compare_key(r"D:\文档\a.md")
+            );
+            assert_eq!(
+                path_compare_key(r"//?/unc/srv/文档/a.md"),
+                path_compare_key(r"//srv/文档/a.md")
+            );
+        }
+    }
+
+    #[test]
+    fn internal_protocol_url_blocks_trailing_dot_hosts() {
+        assert!(is_internal_protocol_url("http://mdasset.localhost./pic.png"));
+        assert!(is_internal_protocol_url("https://bookasset.localhost../a/b.png"));
+        assert!(is_internal_protocol_url("//pdfdoc.localhost./doc.pdf"));
+        assert!(!is_internal_protocol_url("https://example.com/pic.png"));
     }
 }

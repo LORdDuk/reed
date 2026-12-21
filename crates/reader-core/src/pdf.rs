@@ -201,6 +201,8 @@ pub(crate) fn read_scoped_pdf_slice_with_full_limit(
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(|_| CoreError::NotFound(normalize_display_path(scope.asset_root())))?;
 
+    crate::workspace::reject_symlink_components_under(&canonical_root, rel_path)?;
+
     let candidate = canonical_root.join(rel_path);
     if !candidate.exists() {
         return Err(CoreError::NotFound(normalize_display_path(&candidate)));
@@ -420,6 +422,12 @@ pub fn validate_pdf_export_path(dest: &Path) -> Result<PathBuf, CoreError> {
     if is_unc_path(raw_parent) {
         return Err(CoreError::OutOfScope(normalize_display_path(raw_parent)));
     }
+    if dest
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::OutOfScope(normalize_display_path(dest)));
+    }
 
     // Reject any existing symlink along ancestor prefixes before touching the destination or canonicalizing.
     let mut prefix = PathBuf::new();
@@ -434,7 +442,9 @@ pub fn validate_pdf_export_path(dest: &Path) -> Result<PathBuf, CoreError> {
                     return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoreError::NotFound(normalize_display_path(&prefix)));
+            }
             Err(err) => return Err(CoreError::Io(err)),
         }
     }
@@ -551,12 +561,62 @@ impl PdfExportStage {
 
 #[cfg(unix)]
 const fn libc_o_nofollow() -> i32 {
-    // O_NOFOLLOW value on Linux/Android/macOS (avoid extra `libc` dependency).
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // Architecture-specific O_NOFOLLOW constants on Unix/Android (avoid extra `libc` dependency).
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
     {
         0x0100
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        any(target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
     {
         0x20000
     }
@@ -810,6 +870,16 @@ mod tests {
 
         let missing_parent = temp.path().join("does-not-exist").join("out.pdf");
         assert!(validate_pdf_export_path(&missing_parent).is_err());
+
+        let parent_dir_traversal = temp
+            .path()
+            .join("does-not-exist")
+            .join("..")
+            .join("out.pdf");
+        assert!(matches!(
+            validate_pdf_export_path(&parent_dir_traversal),
+            Err(CoreError::OutOfScope(_))
+        ));
     }
 
     #[test]

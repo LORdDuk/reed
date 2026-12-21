@@ -18,6 +18,7 @@
     availableUpdate: UpdateAvailableInfo | null;
     progress: UpdateProgressEvent | null;
     errorMessage: string | null;
+    allowCloseWhileInstalling?: boolean;
     onRecheck: () => void;
     onInstall: () => void;
     onOpenRelease: (url: string) => void;
@@ -33,6 +34,7 @@
     availableUpdate,
     progress,
     errorMessage,
+    allowCloseWhileInstalling = false,
     onRecheck,
     onInstall,
     onOpenRelease,
@@ -43,7 +45,10 @@
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
 
-  const isBusy = $derived(phase === 'downloading' || phase === 'installing');
+  const isBusy = $derived(
+    phase === 'downloading' || (phase === 'installing' && !allowCloseWhileInstalling),
+  );
+  const isActiveTransfer = $derived(phase === 'downloading' || phase === 'installing');
   const progressPercent = $derived.by(() => {
     if (!progress || !progress.totalBytes || progress.totalBytes <= 0) return null;
     return Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100));
@@ -159,7 +164,7 @@
               正在向 GitHub Releases 检查最新版本...
             {:else if phase === 'up-to-date'}
               当前已是最新版本 v{currentVersion}
-            {:else if (phase === 'available' || isBusy) && availableUpdate}
+            {:else if (phase === 'available' || isActiveTransfer) && availableUpdate}
               发现新版本 v{availableUpdate.currentVersion} → v{availableUpdate.latestVersion}
               {#if availableUpdate.pubDate}
                 <span class="pub-date"> · {availableUpdate.pubDate}</span>
@@ -182,7 +187,7 @@
         <div class="state-box ok-box">
           未检测到高于 <strong>v{currentVersion}</strong> 的正式发布版本。
         </div>
-      {:else if (phase === 'available' || isBusy) && availableUpdate}
+      {:else if (phase === 'available' || isActiveTransfer) && availableUpdate}
         {#if availableUpdate.notes}
           <div class="notes-box" aria-label="更新说明">
             <pre class="notes-text">{availableUpdate.notes}</pre>
@@ -199,11 +204,15 @@
           </div>
         {/if}
 
-        {#if isBusy}
+        {#if isActiveTransfer}
           <div class="progress-wrap" role="status">
             <div class="progress-meta">
               <span>
-                {phase === 'installing' ? '校验通过，正在启动安装器并重启...' : '正在下载更新包并准备签名校验...'}
+                {phase === 'installing'
+                  ? allowCloseWhileInstalling
+                    ? '安装器已启动，若已取消系统授权可关闭此窗口。'
+                    : '校验通过，正在启动安装器并重启...'
+                  : '正在下载更新包并准备签名校验...'}
               </span>
               {#if progress}
                 <span class="progress-num">

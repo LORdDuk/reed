@@ -257,6 +257,10 @@ export function installAvailableUpdate(token: number): Promise<void> {
   return invoke<void>('install_available_update', { token });
 }
 
+export function resetUpdateExitGuard(): Promise<void> {
+  return invoke<void>('reset_update_exit_guard');
+}
+
 export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>('open_external_url', { url });
 }

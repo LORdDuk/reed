@@ -161,6 +161,7 @@
     indexInPage: number;
   }
 
+  let jumpEpoch = 0;
   let pdfStepEpoch = 0;
   let pendingScrollToActiveMatch = false;
   let activeFindQuery = '';
@@ -191,6 +192,10 @@
     setHighlightRanges(allRanges, activeRange);
   }
 
+  function spreadStartPage(pageNum: number): number {
+    return pageNum - ((pageNum - 1) % 2);
+  }
+
   async function focusActivePdfMatch(shouldScroll = true): Promise<void> {
     if (activePdfFindIndex < 0 || !pdfFindMatches[activePdfFindIndex]) return;
     const match = pdfFindMatches[activePdfFindIndex];
@@ -198,9 +203,10 @@
     const myStep = ++pdfStepEpoch;
     pendingScrollToActiveMatch = shouldScroll;
 
-    const isAlreadyInView =
-      currentPage === match.pageNum ||
-      (effectiveDual && match.pageNum === currentPage + 1);
+    const spreadStart = spreadStartPage(currentPage);
+    const isAlreadyInView = effectiveDual
+      ? match.pageNum >= spreadStart && match.pageNum <= spreadStart + 1
+      : currentPage === match.pageNum;
     if (!isAlreadyInView) {
       await jumpToPageAsync(match.pageNum);
       if (mySearch !== pdfSearchEpoch || myStep !== pdfStepEpoch) return;
@@ -269,6 +275,9 @@
             .join('');
           pageTextCache.set(pageNum, text);
         } catch {
+          if (mySearch !== pdfSearchEpoch || pdfDoc !== docProxy) {
+            return { total: 0, current: -1 };
+          }
           // Do not permanently cache empty string on transient errors.
           text = '';
         } finally {
@@ -293,7 +302,7 @@
       }
     }
 
-    if (mySearch !== pdfSearchEpoch) {
+    if (mySearch !== pdfSearchEpoch || pdfDoc !== docProxy) {
       return { total: 0, current: -1 };
     }
     pdfFindMatches = found;
@@ -324,8 +333,12 @@
 
   export function jumpToCheckpoint(pageNumber: number, pageOffsetRatio: number | null): void {
     const clamped = Math.min(Math.max(1, pageNumber), totalPages || 1);
-    void ensurePageMeta(clamped).then(() => {
-      if (!viewportEl) return;
+    const epochAtStart = loadEpoch;
+    const myJump = ++jumpEpoch;
+    void (async () => {
+      await ensurePageMeta(clamped);
+      await tick();
+      if (myJump !== jumpEpoch || epochAtStart !== loadEpoch || !viewportEl) return;
       const slot = slotEls.get(clamped);
       if (!slot) {
         jumpToPage(clamped);
@@ -342,7 +355,7 @@
       pageInput = String(clamped);
       syncScrollState(true);
       scheduleVisibleRenders();
-    });
+    })();
   }
 
   const slotEls = new Map<number, HTMLDivElement>();
@@ -352,7 +365,7 @@
   const activeRenderTasks = new Map<number, RenderTask>();
   const activeTextLayers = new Map<number, InstanceType<typeof pdfjsLib.TextLayer>>();
   const renderedKeys = new Map<number, string>();
-  const queuedPages = new Set<number>();
+  const queuedPages = new Map<number, number>();
   const visiblePages = new Set<number>();
   const outlineTargets = new Map<string, PdfOutlineTarget>();
   let outlineOrder: PdfOutlineTarget[] = [];
@@ -547,8 +560,11 @@
   }
 
   function cleanupDocument(): Promise<void> {
+    jumpEpoch += 1;
     clearSaveTimer();
     clearScrollRaf();
+    clearFind();
+    pageTextCache.clear();
     visiblePages.clear();
     outlineTargets.clear();
     outlineOrder = [];
@@ -652,13 +668,16 @@
 
   function evictDistantPages(keepSet: Set<number>) {
     const cap = effectiveDual ? 14 : MAX_RENDERED_PAGES;
-    if (renderedKeys.size <= cap) return;
-    const candidates = Array.from(renderedKeys.keys())
-      .filter((p) => !keepSet.has(p))
+    const allPages = new Set<number>([...renderedKeys.keys(), ...pageProxies.keys()]);
+    if (allPages.size <= cap) return;
+    const candidates = Array.from(allPages)
+      .filter((p) => !keepSet.has(p) && !activeRenderTasks.has(p))
       .sort((a, b) => Math.abs(b - currentPage) - Math.abs(a - currentPage));
+    let remaining = allPages.size;
     for (const p of candidates) {
-      if (renderedKeys.size <= cap) break;
+      if (remaining <= cap) break;
       evictPage(p);
+      remaining -= 1;
     }
   }
 
@@ -682,11 +701,11 @@
     const { scale } = pageDisplaySize(pageNum);
     const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2.5);
     const renderKey = `${scale.toFixed(4)}|${userRotation}|${dpr.toFixed(2)}`;
-    if (renderedKeys.get(pageNum) === renderKey || queuedPages.has(pageNum)) {
+    if (renderedKeys.get(pageNum) === renderKey || queuedPages.get(pageNum) === epoch) {
       return;
     }
 
-    queuedPages.add(pageNum);
+    queuedPages.set(pageNum, epoch);
     cancelPageRender(pageNum);
 
     let myTask: RenderTask | null = null;
@@ -785,7 +804,9 @@
       if (myTextLayer && activeTextLayers.get(pageNum) === myTextLayer) {
         activeTextLayers.delete(pageNum);
       }
-      queuedPages.delete(pageNum);
+      if (queuedPages.get(pageNum) === epoch) {
+        queuedPages.delete(pageNum);
+      }
     }
   }
 
@@ -834,17 +855,21 @@
     return Math.min(0.99, Math.max(0, rel / slot.offsetHeight));
   }
 
-  async function extractOutlineItems(documentProxy: PDFDocumentProxy): Promise<TocItem[]> {
+  async function extractOutlineItems(
+    documentProxy: PDFDocumentProxy,
+    expectedEpoch: number,
+  ): Promise<TocItem[]> {
     const rawOutline = await documentProxy.getOutline();
-    if (!rawOutline || rawOutline.length === 0) return [];
+    if (!rawOutline || rawOutline.length === 0 || expectedEpoch !== loadEpoch) return [];
 
-    outlineTargets.clear();
-    outlineOrder = [];
+    const localTargets = new Map<string, PdfOutlineTarget>();
+    const localOrder: PdfOutlineTarget[] = [];
     const out: TocItem[] = [];
     let outlineCounter = 0;
 
     const walk = async (nodes: typeof rawOutline, level: number) => {
       for (const node of nodes) {
+        if (expectedEpoch !== loadEpoch) return;
         let pageIndex: number | null = null;
         let topPt: number | null = null;
 
@@ -855,8 +880,12 @@
           } else if (Array.isArray(node.dest)) {
             destArray = node.dest;
           }
-          if (destArray && destArray[0]) {
-            pageIndex = await documentProxy.getPageIndex(destArray[0] as never);
+          if (destArray && destArray[0] !== undefined && destArray[0] !== null) {
+            if (typeof destArray[0] === 'number' && Number.isInteger(destArray[0])) {
+              pageIndex = destArray[0];
+            } else {
+              pageIndex = await documentProxy.getPageIndex(destArray[0] as never);
+            }
             const modeName = (destArray[1] as { name?: string } | null)?.name ?? '';
             if (modeName === 'XYZ' && typeof destArray[3] === 'number') {
               topPt = destArray[3];
@@ -879,8 +908,8 @@
             pageNum,
             topPt: topPt !== null && Number.isFinite(topPt) ? topPt : null,
           };
-          outlineTargets.set(id, target);
-          outlineOrder.push(target);
+          localTargets.set(id, target);
+          localOrder.push(target);
 
           out.push({
             id,
@@ -898,6 +927,12 @@
     };
 
     await walk(rawOutline, 1);
+    if (expectedEpoch !== loadEpoch) return [];
+    outlineTargets.clear();
+    outlineOrder = localOrder;
+    for (const [k, v] of localTargets) {
+      outlineTargets.set(k, v);
+    }
     return out;
   }
 
@@ -1000,6 +1035,9 @@
   }
 
   function handleScroll() {
+    if (Date.now() >= suppressScrollUntil) {
+      pendingScrollToActiveMatch = false;
+    }
     if (scrollRafId !== null) return;
     scrollRafId = requestAnimationFrame(() => {
       scrollRafId = null;
@@ -1026,9 +1064,10 @@
     if (totalPages === 0 || !viewportEl) return;
     const clamped = Math.min(totalPages, Math.max(1, Math.round(pageNumber)));
     const epochAtStart = loadEpoch;
+    const myJump = ++jumpEpoch;
     await ensurePageMeta(clamped);
     await tick();
-    if (epochAtStart !== loadEpoch || !viewportEl) return;
+    if (myJump !== jumpEpoch || epochAtStart !== loadEpoch || !viewportEl) return;
 
     const slot = slotEls.get(clamped);
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
@@ -1081,9 +1120,10 @@
       Math.max(1, target?.pageNum ?? (item.sectionIndex ?? Math.max(0, item.line - 1)) + 1),
     );
     const epochAtStart = loadEpoch;
+    const myJump = ++jumpEpoch;
     await ensurePageMeta(pageNum);
     await tick();
-    if (epochAtStart !== loadEpoch || !viewportEl) return;
+    if (myJump !== jumpEpoch || epochAtStart !== loadEpoch || !viewportEl) return;
 
     const slot = slotEls.get(pageNum);
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
@@ -1211,22 +1251,25 @@
       const isEditing =
         target !== null &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (document.querySelector('[role="menu"], [role="dialog"][aria-modal="true"]') !== null) {
+        return;
+      }
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !isEditing && totalPages > 0) {
-        const step = effectiveDual ? 2 : 1;
+        const curSpread = effectiveDual ? spreadStartPage(currentPage) : currentPage;
         if (event.key === 'ArrowRight' || event.key === 'PageDown') {
           event.preventDefault();
           const atLastSpread = effectiveDual
-            ? currentPage + 1 >= totalPages
+            ? curSpread + 1 >= totalPages
             : currentPage >= totalPages;
           if (!atLastSpread) {
-            jumpToPage(currentPage + step);
+            jumpToPage(effectiveDual ? Math.min(totalPages, curSpread + 2) : currentPage + 1);
           }
           return;
         }
         if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
           event.preventDefault();
           if (currentPage > 1) {
-            jumpToPage(currentPage - step);
+            jumpToPage(effectiveDual ? Math.max(1, curSpread - 2) : currentPage - 1);
           }
           return;
         }
@@ -1388,7 +1431,7 @@
           if (myEpoch !== loadEpoch) return;
         }
 
-        const outline = await extractOutlineItems(loadedDoc);
+        const outline = await extractOutlineItems(loadedDoc, myEpoch);
         if (myEpoch !== loadEpoch) return;
         if (outline.length > 0) {
           onOutlineLoaded(outline);
@@ -1493,7 +1536,10 @@
         type="button"
         class="ctrl-btn"
         disabled={pdfLoading || currentPage <= 1}
-        onclick={() => jumpToPage(currentPage - (effectiveDual ? 2 : 1))}
+        onclick={() =>
+          jumpToPage(
+            effectiveDual ? Math.max(1, spreadStartPage(currentPage) - 2) : currentPage - 1,
+          )}
         title="上一页"
         aria-label="上一页"
       >
@@ -1533,8 +1579,14 @@
       <button
         type="button"
         class="ctrl-btn"
-        disabled={pdfLoading || (effectiveDual ? currentPage + 1 >= totalPages : currentPage >= totalPages)}
-        onclick={() => jumpToPage(currentPage + (effectiveDual ? 2 : 1))}
+        disabled={pdfLoading ||
+          (effectiveDual ? spreadStartPage(currentPage) + 1 >= totalPages : currentPage >= totalPages)}
+        onclick={() =>
+          jumpToPage(
+            effectiveDual
+              ? Math.min(totalPages, spreadStartPage(currentPage) + 2)
+              : currentPage + 1,
+          )}
         title="下一页"
         aria-label="下一页"
       >

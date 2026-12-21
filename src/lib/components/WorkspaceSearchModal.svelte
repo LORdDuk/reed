@@ -114,7 +114,10 @@
     }
   }
 
+  let isComposing = false;
+
   function scheduleSearch() {
+    if (isComposing) return;
     clearDebounce();
     if (!query.trim()) {
       void runSearch('');
@@ -127,6 +130,7 @@
   }
 
   function chooseHit(hit: SearchHit) {
+    if (searching || debounceTimer !== null) return;
     const q = response?.query || query.trim();
     onClose();
     onSelectHit(hit, q, caseSensitive);
@@ -227,6 +231,9 @@
           void runSearch(query);
           return;
         }
+        if (searching) {
+          return;
+        }
         const chosen = flatHits[selectedIndex];
         if (chosen) {
           chooseHit(chosen);
@@ -305,6 +312,13 @@
           class="ws-input"
           bind:value={query}
           oninput={scheduleSearch}
+          oncompositionstart={() => {
+            isComposing = true;
+          }}
+          oncompositionend={() => {
+            isComposing = false;
+            scheduleSearch();
+          }}
           placeholder="在已打开工作区中全文搜索..."
           aria-label="工作区搜索关键字"
           spellcheck="false"

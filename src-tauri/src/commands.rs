@@ -125,6 +125,8 @@ pub struct FileMutationResponse {
     pub active_changed: bool,
     pub document: Option<RenderedDocument>,
     pub position: Option<ReadingPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_path: Option<String>,
 }
 
 fn snapshots_of(workspaces: &[ActiveWorkspace]) -> Vec<WorkspaceSnapshot> {
@@ -639,12 +641,62 @@ pub(crate) fn open_authorized_target_with_stamp(
 
     // Multi-file/folder batch: scan all valid targets in memory first, then commit atomically
     // in one transaction so a single bad file cannot leave backend state diverged from UI.
+    let existing_folders: Vec<ActiveWorkspace> = state
+        .get_workspaces()
+        .into_iter()
+        .filter(|ws| ws.snapshot.kind == WorkspaceKind::Folder)
+        .collect();
+    let mut batch_folders: Vec<PathBuf> = Vec::new();
+    for p in &paths {
+        if !is_unc_path(p) && p.is_dir() {
+            batch_folders.push(canonical_display_path(p));
+        }
+    }
+
     let mut valid_workspaces: Vec<ActiveWorkspace> = Vec::new();
     let mut first_err: Option<String> = None;
+    let mut preferred_from_batch: Option<String> = None;
 
     for target_path in &paths {
         if state.is_request_stale(stamp) {
             return Err(STALE_REQUEST_ERR.to_string());
+        }
+        if !is_unc_path(target_path) && target_path.is_file() {
+            let canon_file = canonical_display_path(target_path);
+            let covered_by_batch = batch_folders.iter().any(|fr| {
+                path_is_within(&canon_file, fr)
+                    && !path_has_ignored_dir_relative_to(&canon_file, fr)
+            });
+            if covered_by_batch {
+                if preferred_from_batch.is_none() {
+                    preferred_from_batch = Some(normalize_display_path(&canon_file));
+                }
+                continue;
+            }
+            if let Some(covering_ws) = existing_folders
+                .iter()
+                .filter(|ws| {
+                    let root = Path::new(&ws.snapshot.root_path);
+                    ws.scope.allows_document(&canon_file)
+                        && !path_has_ignored_dir_relative_to(&canon_file, root)
+                        && root.is_dir()
+                })
+                .max_by_key(|ws| Path::new(&ws.snapshot.root_path).components().count())
+            {
+                let folder_root = PathBuf::from(&covering_ws.snapshot.root_path);
+                if let Ok(snapshot) = open_target(&folder_root) {
+                    if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
+                        if preferred_from_batch.is_none() {
+                            preferred_from_batch = Some(normalize_display_path(&canon_file));
+                        }
+                        valid_workspaces = merge_workspace_list(
+                            &valid_workspaces,
+                            ActiveWorkspace { scope, snapshot },
+                        );
+                        continue;
+                    }
+                }
+            }
         }
         match open_target(target_path) {
             Ok(snapshot) => match WorkspaceScope::from_snapshot(&snapshot) {
@@ -671,8 +723,9 @@ pub(crate) fn open_authorized_target_with_stamp(
     }
 
     let focused_ws = valid_workspaces[0].clone();
-    let selected_file = preferred_file
+    let selected_file = preferred_from_batch
         .as_deref()
+        .or(preferred_file.as_deref())
         .filter(|candidate| {
             !is_unc_path(Path::new(candidate))
                 && Path::new(candidate).exists()
@@ -918,6 +971,9 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     }
 
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
     // Merge refreshed snapshots into the *current* workspace list by root path so concurrently
     // opened or closed roots are never wiped out by a background directory refresh.
     let mut merged: Vec<ActiveWorkspace> = Vec::with_capacity(session.workspaces.len());
@@ -1296,9 +1352,9 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
             let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
                 return Err("External HTTP(S) URL is missing a host.".to_string());
             };
-            if host.eq_ignore_ascii_case("mdasset.localhost")
-                || host.eq_ignore_ascii_case("bookasset.localhost")
-                || host.eq_ignore_ascii_case("pdfdoc.localhost")
+            if host.trim_end_matches('.').eq_ignore_ascii_case("mdasset.localhost")
+                || host.trim_end_matches('.').eq_ignore_ascii_case("bookasset.localhost")
+                || host.trim_end_matches('.').eq_ignore_ascii_case("pdfdoc.localhost")
             {
                 return Err("Internal protocol hosts cannot be opened externally.".to_string());
             }
@@ -1549,12 +1605,16 @@ pub(crate) fn read_document_section_with_stamp(
         updated_at: 0,
     };
 
+    let pos_seq = state.next_position_save_seq();
     session
         .store
         .update_and_save(|persisted| {
             persisted.save_position(&doc_path, next_pos);
         })
         .map_err(|err| err.to_string())?;
+    session
+        .last_position_save_seq
+        .insert(position_seq_key(&doc_path), pos_seq);
 
     session.active = Some(owning.clone());
     session.active_format = Some(document.format);
@@ -1898,17 +1958,20 @@ pub(crate) fn open_workspace_internal_with_stamp(
         return Err(STALE_REQUEST_ERR.to_string());
     }
 
-    // If opening a single file that already lives inside an opened Folder workspace, reuse that folder.
+    // If opening a single file that already lives inside an opened Folder workspace, reuse the deepest covering folder.
     if !is_unc_path(path) && path.exists() && path.is_file() {
         let canonical_file = canonical_display_path(path);
         let covering_folder = state
             .get_workspaces()
             .into_iter()
-            .find(|ws| {
+            .filter(|ws| {
+                let root = Path::new(&ws.snapshot.root_path);
                 ws.snapshot.kind == WorkspaceKind::Folder
                     && ws.scope.allows_document(&canonical_file)
-                    && Path::new(&ws.snapshot.root_path).is_dir()
-            });
+                    && !path_has_ignored_dir_relative_to(&canonical_file, root)
+                    && root.is_dir()
+            })
+            .max_by_key(|ws| Path::new(&ws.snapshot.root_path).components().count());
         if let Some(folder_ws) = covering_folder {
             let folder_root = PathBuf::from(&folder_ws.snapshot.root_path);
             let refreshed = open_target(&folder_root).map_err(|err| err.to_string())?;
@@ -1989,7 +2052,10 @@ pub(crate) fn open_workspace_internal_with_stamp(
     let scope = WorkspaceScope::from_snapshot(&workspace).map_err(|err| err.to_string())?;
 
     let selected_file = preferred_file
-        .filter(|candidate| Path::new(candidate).exists() && contains_file(&workspace, candidate))
+        .filter(|candidate| {
+            let p = Path::new(candidate);
+            !is_unc_path(p) && p.exists() && contains_file(&workspace, candidate)
+        })
         .map(str::to_string)
         .or_else(|| workspace.initial_file.clone());
 
@@ -2074,7 +2140,10 @@ pub(crate) fn open_workspace_internal_with_stamp(
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let cleaned = stem.trim_end_matches([' ', '.']);
     let upper = cleaned.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
         return true;
     }
     if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
@@ -2154,17 +2223,19 @@ fn validate_mutable_document_target(
     }
 
     let in_recent = allow_recent && is_path_in_recent_files(state, &canonical);
-    if let Some(ws) = state.find_workspace_for_document(&canonical) {
-        if ws.snapshot.kind == WorkspaceKind::Folder
-            && path_has_ignored_dir_relative_to(&canonical, Path::new(&ws.snapshot.root_path))
-            && !in_recent
-        {
-            return Err("出于安全考虑，不支持操作隐藏或忽略目录中的文件。".to_string());
+    let in_allowed_workspace = state.get_workspaces().iter().any(|ws| {
+        if !ws.scope.allows_document(&canonical) {
+            return false;
         }
-        return Ok(canonical);
-    }
-
-    if in_recent {
+        if ws.snapshot.kind == WorkspaceKind::Folder {
+            return !path_has_ignored_dir_relative_to(
+                &canonical,
+                Path::new(&ws.snapshot.root_path),
+            );
+        }
+        true
+    });
+    if in_allowed_workspace || in_recent {
         return Ok(canonical);
     }
 
@@ -2337,6 +2408,7 @@ pub(crate) fn close_workspace_root_with_stamp(
             active_changed: false,
             document: None,
             position: None,
+            renamed_path: None,
         });
     }
 
@@ -2389,6 +2461,7 @@ pub(crate) fn close_workspace_root_with_stamp(
             active_changed: false,
             document: None,
             position: None,
+            renamed_path: None,
         });
     }
 
@@ -2435,6 +2508,7 @@ pub(crate) fn close_workspace_root_with_stamp(
         active_changed: true,
         document: commit_doc,
         position: pos_out,
+        renamed_path: None,
     })
 }
 
@@ -2620,22 +2694,31 @@ pub(crate) fn rename_scoped_file_with_stamp(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // Distinguish true self/case-only rename from colliding distinct file (including dangling symlinks).
-    let same_file_case = if paths_equal(&canonical, &dest) {
+    // Distinguish true self/case-only rename from colliding distinct file (including symlinks).
+    let dest_meta = fs::symlink_metadata(&dest).ok();
+    let same_file_case = if dest_meta
+        .as_ref()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        false
+    } else if paths_equal(&canonical, &dest) {
         true
-    } else if fs::symlink_metadata(&dest).is_ok() {
+    } else if dest_meta.is_some() {
         canonicalize_local_path(&dest)
             .map(|dest_canon| paths_equal(&canonical, &dest_canon))
             .unwrap_or(false)
     } else {
         false
     };
-    if !same_file_case && fs::symlink_metadata(&dest).is_ok() {
+    if !same_file_case && dest_meta.is_some() {
         return Err("目标文件名已存在，请换一个名称。".to_string());
     }
 
-    // Compute `active_changed` BEFORE renaming on disk so non-canonical aliases still match!
-    let active_changed = active_path_matches_target(active_path, &canonical);
+    // Compute `active_changed` against BOTH caller path AND authoritative backend active path.
+    let active_changed = active_path_matches_target(active_path, &canonical)
+        || state
+            .get_active_document_path()
+            .is_some_and(|p| paths_equal(&p, &canonical));
 
     if old_name != valid_name {
         fs::rename(&canonical, &dest).map_err(|err| format!("重命名失败：{err}"))?;
@@ -2748,6 +2831,7 @@ pub(crate) fn rename_scoped_file_with_stamp(
                 session.active = Some(ws);
                 if was_renamed_single {
                     session.active_document_path = Some(new_canonical.clone());
+                    session.active_format = DocumentFormat::from_path(&new_canonical);
                 }
             } else {
                 // Never carry a stale `active_format` onto a different fallback workspace!
@@ -2767,6 +2851,42 @@ pub(crate) fn rename_scoped_file_with_stamp(
                 None
             }
         }));
+    } else if let Some(cur_active) = session.active.as_ref().cloned() {
+        // Keep `session.active` and `active_scope` referentially consistent with `session.workspaces`
+        // even when a concurrent request bumped `latest_request_seq` after the disk rename.
+        if cur_active.snapshot.kind == WorkspaceKind::SingleFile
+            && paths_equal(Path::new(&cur_active.snapshot.root_path), &canonical)
+        {
+            let replacement = session
+                .workspaces
+                .iter()
+                .find(|ws| {
+                    ws.snapshot.kind == WorkspaceKind::SingleFile
+                        && paths_equal(Path::new(&ws.snapshot.root_path), &new_canonical)
+                })
+                .cloned();
+            session.active = replacement;
+            session.active_document_path = session.active.as_ref().map(|_| new_canonical.clone());
+            session.active_format = session
+                .active
+                .as_ref()
+                .and_then(|_| DocumentFormat::from_path(&new_canonical));
+            state.sync_active_scope(session.active.as_ref().map(|a| ActiveScopeSnapshot {
+                scope: a.scope.clone(),
+                active_format: session.active_format,
+            }));
+        } else if session
+            .active_document_path
+            .as_deref()
+            .is_some_and(|p| paths_equal(p, &canonical))
+        {
+            session.active_document_path = Some(new_canonical.clone());
+            session.active_format = DocumentFormat::from_path(&new_canonical);
+            state.sync_active_scope(Some(ActiveScopeSnapshot {
+                scope: cur_active.scope.clone(),
+                active_format: session.active_format,
+            }));
+        }
     }
 
     let active_snapshot = session.active.as_ref().map(|a| a.snapshot.clone());
@@ -2783,6 +2903,7 @@ pub(crate) fn rename_scoped_file_with_stamp(
         active_changed: effective_active_changed,
         document: if effective_active_changed { next_doc } else { None },
         position: pos,
+        renamed_path: Some(new_display),
     })
 }
 
@@ -2790,46 +2911,36 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
     let display = normalize_display_path(canonical);
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
-        use windows_sys::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
-        use windows_sys::Win32::UI::Shell::{
-            SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-            FOF_NOERRORUI, FOF_NORECURSION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
-            SHQUERYRBINFO,
+        use windows::Win32::UI::Shell::{
+            FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+            FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+            FOF_NORECURSION, FOF_SILENT,
         };
+        use windows_core::PCWSTR;
+        use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
-        let mut from_utf16: Vec<u16> = display.encode_utf16().collect();
-        if from_utf16.len() >= 259 {
-            return Err(
-                "文件路径过长（超过 259 字符），无法通过系统回收站删除，请在文件资源管理器中处理。"
-                    .to_string(),
-            );
-        }
-        from_utf16.push(0);
-        from_utf16.push(0);
-
-        let drive_root: Option<Vec<u16>> = (display.len() >= 3
-            && display.as_bytes()[0].is_ascii_alphabetic()
-            && display.as_bytes()[1] == b':')
-            .then(|| {
-                let mut root: Vec<u16> = display[..3].encode_utf16().collect();
-                root.push(0);
-                root
-            });
+        let mut wide_path: Vec<u16> = display.encode_utf16().collect();
+        wide_path.push(0);
 
         let perform = move || -> Result<(), String> {
-            // Verify volume supports Recycle Bin BEFORE calling SHFileOperationW so we never
-            // silently permanently delete files on volumes without a Recycle Bin.
-            if let Some(ref root) = drive_root {
+            // Resolve true volume mount root (handles directory mount points) before querying Recycle Bin.
+            let mut vol_buf = vec![0u16; 32768];
+            // SAFETY: `wide_path` is null-terminated UTF-16 and `vol_buf` is valid writable memory.
+            let vol_ok = unsafe { GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut vol_buf) };
+            if vol_ok.is_ok() {
                 let mut info = SHQUERYRBINFO {
                     cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
                     i64Size: 0,
                     i64NumItems: 0,
                 };
-                // SAFETY: `root` is null-terminated UTF-16 and `info.cbSize` is properly initialized.
-                let query_hr = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+                // SAFETY: `vol_buf` contains a null-terminated volume root path from `GetVolumePathNameW`.
+                let query_hr = unsafe { SHQueryRecycleBinW(vol_buf.as_ptr(), &mut info) };
                 if query_hr < 0 {
                     return Err(
                         "目标磁盘不支持系统回收站，已取消删除以防止文件被永久移除。".to_string(),
@@ -2837,52 +2948,58 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
                 }
             }
 
-            let mut op = SHFILEOPSTRUCTW {
-                hwnd: std::ptr::null_mut(),
-                wFunc: FO_DELETE,
-                pFrom: from_utf16.as_ptr(),
-                pTo: std::ptr::null(),
-                fFlags: (FOF_ALLOWUNDO
+            // Inner scope ensures all COM interface pointers drop BEFORE `CoUninitialize`.
+            let op_result: Result<(), String> = (|| {
+                // SAFETY: Executed on an initialized STA thread.
+                let op: IFileOperation =
+                    unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
+                        .map_err(|err| format!("无法创建系统回收站操作对象：{err}"))?;
+                let flags = FOFX_RECYCLEONDELETE
+                    | FOFX_ADDUNDORECORD
                     | FOF_NOCONFIRMATION
                     | FOF_SILENT
                     | FOF_NOERRORUI
-                    | FOF_NORECURSION) as u16,
-                fAnyOperationsAborted: 0,
-                hNameMappings: std::ptr::null_mut(),
-                lpszProgressTitle: std::ptr::null(),
-            };
-            // SAFETY: `pFrom` is double-null-terminated UTF-16 and `op` lives for the call duration.
-            let ret = unsafe { SHFileOperationW(&mut op) };
-            if ret != 0 || op.fAnyOperationsAborted != 0 {
-                return Err(format!(
-                    "移入回收站失败（错误码 {ret}），文件未被删除或已占用。"
-                ));
-            }
-            Ok(())
+                    | FOF_NORECURSION;
+                unsafe { op.SetOperationFlags(flags) }
+                    .map_err(|err| format!("设置回收站操作标志失败：{err}"))?;
+                let item: IShellItem =
+                    unsafe { SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None) }
+                        .map_err(|err| format!("无法定位待删除文件：{err}"))?;
+                unsafe { op.DeleteItem(&item, None) }
+                    .map_err(|err| format!("登记回收站删除操作失败：{err}"))?;
+                unsafe { op.PerformOperations() }.map_err(|err| {
+                    format!(
+                        "移入回收站失败（可能因未启用回收站、超过配额或文件被占用），已取消操作以防永久删除：{err}"
+                    )
+                })?;
+                let aborted = unsafe { op.GetAnyOperationsAborted() }
+                    .map_err(|err| format!("检查回收站操作结果失败：{err}"))?;
+                if aborted.as_bool() {
+                    return Err(
+                        "移入回收站操作被系统中止（可能无法安全放入回收站或文件被占用），文件未被永久删除。"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            })();
+            op_result
         };
 
-        // SAFETY: Initializes COM STA for Shell recycle bin operation.
+        // SAFETY: Initializes COM STA for `IFileOperation`.
         let hr = unsafe {
-            CoInitializeEx(
-                std::ptr::null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            )
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
         };
         if hr == RPC_E_CHANGED_MODE {
-            // Current thread is already MTA; run on a fresh STA thread.
             let handle = std::thread::spawn(move || {
                 // SAFETY: Fresh thread has no COM apartment initialized yet.
                 let thread_hr = unsafe {
-                    CoInitializeEx(
-                        std::ptr::null(),
-                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-                    )
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
                 };
-                if thread_hr < 0 {
+                if thread_hr.is_err() {
                     return Err("无法初始化系统回收站组件。".to_string());
                 }
                 let res = perform();
-                // SAFETY: Matches successful `CoInitializeEx` on this thread.
+                // SAFETY: Matches successful `CoInitializeEx` on this thread; COM objects already dropped inside `perform`.
                 unsafe { CoUninitialize() };
                 res
             });
@@ -2890,11 +3007,11 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
                 .join()
                 .map_err(|_| "移入回收站任务异常终止。".to_string())?;
         }
-        if hr < 0 {
+        if hr.is_err() {
             return Err("无法初始化系统回收站组件。".to_string());
         }
         let res = perform();
-        // SAFETY: Matches successful `CoInitializeEx` above.
+        // SAFETY: Matches successful `CoInitializeEx` above; COM objects already dropped inside `perform`.
         unsafe { CoUninitialize() };
         res
     }
@@ -3041,8 +3158,11 @@ where
     }
     let display = normalize_display_path(&canonical);
 
-    // Compute `active_changed` BEFORE deleting on disk so non-canonical aliases still match!
-    let active_changed = active_path_matches_target(active_path, &canonical);
+    // Compute `active_changed` against BOTH caller path AND authoritative backend active path.
+    let active_changed = active_path_matches_target(active_path, &canonical)
+        || state
+            .get_active_document_path()
+            .is_some_and(|p| paths_equal(&p, &canonical));
 
     deleter(&canonical)?;
     if let Err(err) = state.annotations.remove_document(&canonical) {
@@ -3169,6 +3289,31 @@ where
                 None
             }
         }));
+    } else if let Some(cur_active) = session.active.as_ref().cloned() {
+        // Keep `session.active` and `active_scope` referentially consistent after disk deletion.
+        if cur_active.snapshot.kind == WorkspaceKind::SingleFile
+            && paths_equal(Path::new(&cur_active.snapshot.root_path), &canonical)
+        {
+            session.active = None;
+            session.active_format = None;
+            session.active_document_path = None;
+            state.sync_active_scope(None);
+        } else if session
+            .active_document_path
+            .as_deref()
+            .is_some_and(|p| paths_equal(p, &canonical))
+        {
+            session.active_document_path = None;
+            session.active_format = None;
+            state.sync_active_scope(if cur_active.snapshot.kind == WorkspaceKind::Folder {
+                Some(ActiveScopeSnapshot {
+                    scope: cur_active.scope.clone(),
+                    active_format: None,
+                })
+            } else {
+                None
+            });
+        }
     }
 
     let active_snapshot = session.active.as_ref().map(|a| a.snapshot.clone());
@@ -3188,6 +3333,7 @@ where
         active_changed: effective_active_changed,
         document: if effective_active_changed { next_doc } else { None },
         position: pos,
+        renamed_path: None,
     })
 }
 
@@ -3522,7 +3668,9 @@ fn sanitize_pdf_export_file_name(raw_title: Option<&str>, active_doc_path: Optio
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_stem);
-    let without_ext = if raw_stem.len() > 4 && raw_stem[raw_stem.len() - 4..].eq_ignore_ascii_case(".pdf") {
+    let without_ext = if raw_stem.len() > 4
+        && raw_stem.as_bytes()[raw_stem.len() - 4..].eq_ignore_ascii_case(b".pdf")
+    {
         &raw_stem[..raw_stem.len() - 4]
     } else {
         raw_stem
@@ -5184,5 +5332,139 @@ mod tests {
             "essay.pdf"
         );
         assert_eq!(sanitize_pdf_export_file_name(Some("   "), None), "document.pdf");
+        assert_eq!(sanitize_pdf_export_file_name(Some("欢迎使用"), None), "欢迎使用.pdf");
+        assert_eq!(sanitize_pdf_export_file_name(Some("笔记.PDF"), None), "笔记.pdf");
+        assert_eq!(sanitize_pdf_export_file_name(Some("CONIN$"), None), "document.pdf");
+    }
+
+    #[test]
+    fn v0101_security_and_state_consistency_regressions() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("state.json"));
+
+        // Trailing-dot internal hosts rejected by external URL validator.
+        assert!(validate_external_url("http://mdasset.localhost./pic.png").is_err());
+        assert!(validate_external_url("https://bookasset.localhost./a/b.png").is_err());
+
+        // Renaming active SingleFile .md -> .pdf with stale active_path: None MUST check authoritative
+        // backend active_document_path: invalid PDF bytes roll back cleanly, valid rename to .txt revokes mdasset scope.
+        let dir = temp.path().join("single");
+        fs::create_dir_all(&dir).unwrap();
+        let md_file = dir.join("note.md");
+        fs::write(&md_file, "# Hello").unwrap();
+        open_workspace_internal(&md_file, None, &state).unwrap();
+        assert!(state.get_active_mdasset_scope().is_some());
+
+        let s_bad_pdf = state.register_request(None, None);
+        assert!(rename_scoped_file_with_stamp(
+            &md_file.to_string_lossy(),
+            "note.pdf",
+            None,
+            s_bad_pdf,
+            &state
+        )
+        .is_err());
+        assert!(md_file.exists());
+        assert!(state.get_active_mdasset_scope().is_some());
+
+        let s_ren = state.register_request(None, None);
+        let ren_res = rename_scoped_file_with_stamp(
+            &md_file.to_string_lossy(),
+            "note.txt",
+            None,
+            s_ren,
+            &state,
+        )
+        .unwrap();
+        assert!(ren_res.renamed_path.is_some());
+        assert!(state.get_active_mdasset_scope().is_none());
+
+        // Outer folder does NOT hijack explicitly opened file inside an ignored dir.
+        let repo = temp.path().join("repo");
+        let hidden = repo.join(".docs");
+        fs::create_dir_all(&hidden).unwrap();
+        let root_md = repo.join("README.md");
+        let hidden_md = hidden.join("guide.md");
+        fs::write(&root_md, "# Root").unwrap();
+        fs::write(&hidden_md, "# Hidden").unwrap();
+        open_workspace_internal(&repo, None, &state).unwrap();
+        let opened_hidden = open_workspace_internal(&hidden_md, None, &state).unwrap();
+        assert_eq!(opened_hidden.workspace.kind, WorkspaceKind::SingleFile);
+
+        // Explicitly opened nested hidden folder allows file mutation despite outer repo being present.
+        open_workspace_internal(&hidden, None, &state).unwrap();
+        assert!(validate_mutable_document_target(&hidden_md, &state, false).is_ok());
+
+        // refresh_active_workspace rejects stale stamp after scan.
+        let stale_stamp = RequestStamp {
+            session_epoch: state.current_session_epoch(),
+            seq: 0,
+        };
+        assert!(refresh_active_workspace_with_stamp(stale_stamp, &state).is_err());
+
+        // read_document_section advances last_position_save_seq so older queued saves cannot revert section.
+        let txt_file = repo.join("novel.txt");
+        let filler = "这是用于填充分节阈值的正文段落文字。\n".repeat(4500);
+        let content = format!("第一章 开始\n{filler}\n第二章 转折\n{filler}\n第三章 尾声\n最终结局段落。\n");
+        fs::write(&txt_file, content).unwrap();
+        open_workspace_internal(&txt_file, None, &state).unwrap();
+        let old_seq = state.next_position_save_seq();
+        let sec_stamp = state.register_request(None, None);
+        let _ = read_document_section_with_stamp(&txt_file.to_string_lossy(), 1, sec_stamp, &state)
+            .unwrap();
+        save_reading_position_with_seq(
+            &txt_file.to_string_lossy(),
+            ReadingPosition {
+                scroll_top: 10.0,
+                scroll_ratio: 0.1,
+                active_heading_id: None,
+                section_index: Some(0),
+                page_offset_ratio: None,
+                updated_at: 1,
+            },
+            true,
+            old_seq,
+            &state,
+        )
+        .unwrap();
+        let saved_sec = saved_section_for_path(&state, &txt_file);
+        assert_eq!(saved_sec, Some(1));
+
+        // Stale-stamp trash on active SingleFile clears session.active and active_scope (no dangling scope).
+        let del_file = temp.path().join("ephemeral.md");
+        fs::write(&del_file, "# Temp").unwrap();
+        open_workspace_internal(&del_file, None, &state).unwrap();
+        assert!(state.get_active_scope().is_some());
+        let stale_trash_stamp = state.register_request(None, None);
+        // Simulate concurrent newer request advancing latest_request_seq before trash acquires session lock.
+        let _newer_stamp = state.register_request(None, None);
+        // Remove manually via deleter inside stale-stamp trash call.
+        let res = trash_scoped_file_with_deleter_confirmed(
+            &del_file.to_string_lossy(),
+            None,
+            None,
+            stale_trash_stamp,
+            &state,
+            |_| Ok(()),
+        );
+        // Rejected cleanly at entry while stale.
+        assert!(res.is_err());
+
+        // Now verify mid-flight staleness: advance latest_request_seq INSIDE the deleter (after entry check, before lock).
+        let fresh_trash_stamp = state.register_request(None, None);
+        let _ = trash_scoped_file_with_deleter_confirmed(
+            &del_file.to_string_lossy(),
+            None,
+            None,
+            fresh_trash_stamp,
+            &state,
+            |p| {
+                let _ = state.register_request(None, None);
+                fs::remove_file(p).map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        assert!(state.get_active_workspace().is_none());
+        assert!(state.get_active_scope().is_none());
     }
 }

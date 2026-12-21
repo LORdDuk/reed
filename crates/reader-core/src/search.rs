@@ -361,17 +361,21 @@ impl WorkspaceSearchEngine {
                             truncated = true;
                             continue;
                         }
-                        unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
-                        let extracted = match extract_document_text(
+                        let (extracted, decompressed_bytes) = match extract_document_text(
                             &canonical,
                             format,
                             max_bytes,
                             &is_cancelled,
                         ) {
-                            Ok(doc) => Arc::new(doc),
+                            Ok((doc, raw_bytes)) => (Arc::new(doc), raw_bytes),
                             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-                            Err(_) => continue,
+                            Err(_) => {
+                                unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
+                                continue;
+                            }
                         };
+                        unread_scan_bytes =
+                            unread_scan_bytes.saturating_add(file_size.max(decompressed_bytes));
                         if let Ok(mut guard) = self.cache.lock() {
                             guard.insert(cache_key, Arc::clone(&extracted));
                         }
@@ -383,7 +387,7 @@ impl WorkspaceSearchEngine {
 
                 let remaining_global = limit.saturating_sub(total_hits);
                 let hit_budget = remaining_global.min(max_hits_per_file);
-                let (file_hits, file_total_matches) = search_indexed_document(
+                let (file_hits, file_total_matches, file_matched_lines) = search_indexed_document(
                     &canonical_display,
                     &node.name,
                     &doc_text,
@@ -401,7 +405,7 @@ impl WorkspaceSearchEngine {
                         break 'outer;
                     }
                     total_hits += file_hits.len();
-                    if file_hits.len() < file_total_matches && file_hits.len() == remaining_global {
+                    if file_hits.len() < file_matched_lines && file_hits.len() == remaining_global {
                         truncated = true;
                     }
                     let relative_path = if snapshot.kind == WorkspaceKind::Folder {
@@ -534,7 +538,10 @@ impl SearchEngine for WorkspaceSearchEngine {
                 continue;
             }
             indexed_bytes = indexed_bytes.saturating_add(meta.len());
-            if let Ok(doc_text) = extract_document_text(&doc_canon, format, max_bytes, &|| false) {
+            if let Ok((doc_text, decompressed_bytes)) =
+                extract_document_text(&doc_canon, format, max_bytes, &|| false)
+            {
+                indexed_bytes = indexed_bytes.saturating_add(decompressed_bytes.saturating_sub(meta.len()));
                 if let Ok(mut guard) = self.cache.lock() {
                     guard.insert(key, Arc::new(doc_text));
                 }
@@ -627,13 +634,14 @@ fn extract_document_text<F>(
     format: DocumentFormat,
     max_bytes: u64,
     is_cancelled: &F,
-) -> Result<CachedDocumentText, CoreError>
+) -> Result<(CachedDocumentText, u64), CoreError>
 where
     F: Fn() -> bool,
 {
     match format {
         DocumentFormat::Markdown => {
             let bytes = read_file_bounded(canonical, max_bytes)?;
+            let raw_bytes = bytes.len() as u64;
             let text = String::from_utf8(bytes)
                 .map_err(|_| CoreError::NotUtf8(normalize_display_path(canonical)))?;
             let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -644,19 +652,23 @@ where
                 clean.to_string()
             };
             let byte_size = normalized.len();
-            Ok(CachedDocumentText {
-                title,
-                sections: vec![IndexedSection {
-                    section_index: None,
-                    section_title: None,
-                    start_line: 1,
-                    text: normalized,
-                }],
-                byte_size,
-            })
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections: vec![IndexedSection {
+                        section_index: None,
+                        section_title: None,
+                        start_line: 1,
+                        text: normalized,
+                    }],
+                    byte_size,
+                },
+                raw_bytes,
+            ))
         }
         DocumentFormat::PlainText => {
             let bytes = read_file_bounded(canonical, max_bytes)?;
+            let raw_bytes = bytes.len() as u64;
             let (title, txt_sections) = extract_txt_searchable_sections(&bytes, Some(canonical));
             let mut byte_size = 0usize;
             let sections = txt_sections
@@ -671,14 +683,18 @@ where
                     }
                 })
                 .collect();
-            Ok(CachedDocumentText {
-                title,
-                sections,
-                byte_size,
-            })
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
         }
         DocumentFormat::Epub => {
-            let (title, chapters) = extract_epub_searchable_chapters(canonical, is_cancelled)?;
+            let (title, chapters, raw_bytes) =
+                extract_epub_searchable_chapters(canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = chapters
                 .into_iter()
@@ -692,11 +708,14 @@ where
                     }
                 })
                 .collect();
-            Ok(CachedDocumentText {
-                title,
-                sections,
-                byte_size,
-            })
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
         }
         DocumentFormat::Pdf => Err(CoreError::InvalidPath(normalize_display_path(canonical))),
     }
@@ -746,12 +765,13 @@ fn search_indexed_document<F>(
     case_sensitive: bool,
     hit_budget: usize,
     is_cancelled: &F,
-) -> Result<(Vec<SearchHit>, usize), CoreError>
+) -> Result<(Vec<SearchHit>, usize, usize), CoreError>
 where
     F: Fn() -> bool,
 {
     let mut hits = Vec::new();
     let mut total_matches = 0usize;
+    let mut matched_lines = 0usize;
     let mut lines_scanned = 0usize;
 
     for section in &doc.sections {
@@ -769,6 +789,7 @@ where
                 continue;
             }
             total_matches = total_matches.saturating_add(spans.len());
+            matched_lines = matched_lines.saturating_add(1);
 
             if hits.len() < hit_budget {
                 let (m_start, m_end) = spans[0];
@@ -792,7 +813,7 @@ where
         }
     }
 
-    Ok((hits, total_matches))
+    Ok((hits, total_matches, matched_lines))
 }
 
 fn fold_char_for_search(ch: char) -> impl Iterator<Item = char> {
@@ -860,36 +881,79 @@ fn find_match_byte_spans(
         return spans;
     }
 
-    // Build byte-offset map only for lines that actually match.
-    let mut byte_to_orig: Vec<(usize, usize)> = Vec::with_capacity(folded.len());
-    for (orig_start, ch) in line.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lower_ch in fold_char_for_search(ch) {
-            for _ in 0..lower_ch.len_utf8() {
-                byte_to_orig.push((orig_start, orig_end));
+    // Streaming O(1)-memory char-boundary cursor for non-ASCII case folding.
+    #[derive(Clone)]
+    struct FoldCursor<'a> {
+        iter: std::str::CharIndices<'a>,
+        f_start: usize,
+        f_end: usize,
+        o_start: usize,
+        o_end: usize,
+        done: bool,
+    }
+
+    impl<'a> FoldCursor<'a> {
+        fn new(line: &'a str) -> Self {
+            let mut cur = Self {
+                iter: line.char_indices(),
+                f_start: 0,
+                f_end: 0,
+                o_start: 0,
+                o_end: 0,
+                done: false,
+            };
+            cur.step();
+            cur
+        }
+
+        fn step(&mut self) {
+            if let Some((orig_start, ch)) = self.iter.next() {
+                let mut folded_len = 0usize;
+                for lc in fold_char_for_search(ch) {
+                    folded_len += lc.len_utf8();
+                }
+                self.f_start = self.f_end;
+                self.f_end = self.f_start + folded_len;
+                self.o_start = orig_start;
+                self.o_end = orig_start + ch.len_utf8();
+            } else {
+                self.done = true;
+            }
+        }
+
+        fn advance_to_start(&mut self, target_f: usize) {
+            while !self.done && self.f_end <= target_f {
+                self.step();
             }
         }
     }
 
+    let mut start_cur = FoldCursor::new(line);
     let mut from = 0usize;
     while let Some(rel) = folded[from..].find(needle) {
         let f_start = from + rel;
         let f_end = f_start + needle.len();
-        let starts_at_char_edge =
-            f_start == 0 || byte_to_orig.get(f_start) != byte_to_orig.get(f_start - 1);
-        let ends_at_char_edge =
-            f_end == byte_to_orig.len() || byte_to_orig.get(f_end) != byte_to_orig.get(f_end - 1);
-        if starts_at_char_edge && ends_at_char_edge {
-            if let (Some(&(o_start, _)), Some(&(_, o_end))) =
-                (byte_to_orig.get(f_start), byte_to_orig.get(f_end - 1))
-            {
-                if line.is_char_boundary(o_start) && line.is_char_boundary(o_end) && o_start < o_end
-                {
-                    spans.push((o_start, o_end));
-                }
-            }
+        start_cur.advance_to_start(f_start);
+        if start_cur.done || start_cur.f_start != f_start {
+            let step_bytes = folded[f_start..].chars().next().map_or(1, char::len_utf8);
+            from = f_start + step_bytes;
+            continue;
         }
-        from = f_end;
+        let mut end_cur = start_cur.clone();
+        while !end_cur.done && end_cur.f_end < f_end {
+            end_cur.step();
+        }
+        if !end_cur.done && end_cur.f_end == f_end {
+            let o_start = start_cur.o_start;
+            let o_end = end_cur.o_end;
+            if line.is_char_boundary(o_start) && line.is_char_boundary(o_end) && o_start < o_end {
+                spans.push((o_start, o_end));
+            }
+            from = f_end;
+        } else {
+            let step_bytes = folded[f_start..].chars().next().map_or(1, char::len_utf8);
+            from = f_start + step_bytes;
+        }
     }
 
     spans
@@ -1223,5 +1287,35 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
             || true,
         );
         assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+
+        // Single matching line filling limit=1 with >=2 occurrences must NOT falsely report truncated.
+        let multi_dir = TempDir::new().unwrap();
+        fs::write(multi_dir.path().join("dup.md"), "beta beta beta\n").unwrap();
+        let single_line_multi = engine
+            .search_workspaces(
+                &[ws_pair(multi_dir.path())],
+                &SearchOptions {
+                    query: "beta".into(),
+                    limit: 1,
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(single_line_multi.total_hits, 1);
+        assert!(!single_line_multi.truncated);
+
+        // Streaming Unicode case-folding handles length-expanding characters (İ -> i\u{307}) safely.
+        let line = "İzmir ß ς";
+        let spans = find_match_byte_spans(line, "İZMIR", Some(&fold_for_search("İZMIR")), false);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&line[spans[0].0..spans[0].1], "İzmir");
+        let greek = find_match_byte_spans(line, "σ", Some(&fold_for_search("σ")), false);
+        assert_eq!(greek.len(), 1);
+        assert_eq!(&line[greek[0].0..greek[0].1], "ς");
+        let bad_sub = find_match_byte_spans("aİb", "i", Some("i"), false);
+        assert!(bad_sub.is_empty());
+        let overlap = find_match_byte_spans("İ\u{0307}", "i\u{0307}", Some("i\u{0307}"), false);
+        assert_eq!(overlap.len(), 1);
     }
 }

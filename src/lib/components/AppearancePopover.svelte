@@ -171,6 +171,7 @@
 <div
   class="appearance-popover"
   class:top-start={placement === 'top-start'}
+  data-popover-layer="appearance"
   role="dialog"
   aria-label="外观与排版设置"
 >

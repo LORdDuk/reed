@@ -33,7 +33,8 @@ function isSameCheckpoint(a: HistoryCheckpoint, b: HistoryCheckpoint): boolean {
     normalizePathKey(a.path) === normalizePathKey(b.path) &&
     (a.sectionIndex ?? null) === (b.sectionIndex ?? null) &&
     (a.headingId ?? null) === (b.headingId ?? null) &&
-    Math.abs(a.scrollTop - b.scrollTop) <= SCROLL_TOLERANCE_PX
+    Math.abs(a.scrollTop - b.scrollTop) <= SCROLL_TOLERANCE_PX &&
+    Math.abs(a.scrollRatio - b.scrollRatio) <= 0.005
   );
 }
 

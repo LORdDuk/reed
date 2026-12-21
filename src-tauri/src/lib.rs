@@ -204,6 +204,7 @@ pub fn run() {
             commands::open_external_url,
             updater::check_for_updates,
             updater::install_available_update,
+            updater::reset_update_exit_guard,
             commands::hide_to_tray,
             commands::ack_close_event,
             commands::finalize_exit,

@@ -2807,7 +2807,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "reader-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ammonia",
  "chardetng",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "reed"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "notify",
  "png",
@@ -2855,7 +2855,9 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tempfile",
+ "tokio",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
  "zip 2.6.1",

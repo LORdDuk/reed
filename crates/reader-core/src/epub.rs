@@ -382,7 +382,7 @@ fn load_epub_structure(epub_path: &Path, max_bytes: u64) -> Result<LoadedEpubStr
 pub(crate) fn extract_epub_searchable_chapters<F>(
     epub_path: &Path,
     is_cancelled: F,
-) -> Result<(String, Vec<EpubSearchChapter>), CoreError>
+) -> Result<(String, Vec<EpubSearchChapter>, u64), CoreError>
 where
     F: Fn() -> bool,
 {
@@ -445,15 +445,16 @@ where
         }
         let chapter_limit =
             MAX_EPUB_CHAPTER_BYTES.min(MAX_EPUB_SEARCH_RAW_BYTES.saturating_sub(raw_bytes_read));
-        let Ok(chapter_bytes) = read_zip_entry_bounded(
+        let (chapter_res, decompressed_bytes) = read_zip_entry_counted(
             &mut loaded.archive,
             &loaded.entry_index,
             chapter_path,
             chapter_limit,
-        ) else {
+        );
+        raw_bytes_read = raw_bytes_read.saturating_add(decompressed_bytes);
+        let Ok(chapter_bytes) = chapter_res else {
             continue;
         };
-        raw_bytes_read = raw_bytes_read.saturating_add(chapter_bytes.len() as u64);
         let (raw_html, _) = decode_text_bytes(&chapter_bytes);
         let body = extract_html_body_inner(&raw_html);
         let expanded = expand_xhtml_self_closing_tags(body);
@@ -481,7 +482,7 @@ where
         });
     }
 
-    Ok((loaded.book_title, chapters))
+    Ok((loaded.book_title, chapters, raw_bytes_read))
 }
 
 fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> String {
@@ -754,6 +755,8 @@ pub fn read_scoped_epub_asset_with_limit(
         .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
         .map_err(|_| CoreError::NotFound(normalize_display_path(scope.asset_root())))?;
 
+    crate::workspace::reject_symlink_components_under(&canonical_root, rel_path)?;
+
     let candidate = canonical_root.join(rel_path);
     if !candidate.exists() {
         return Err(CoreError::NotFound(normalize_display_path(&candidate)));
@@ -834,35 +837,89 @@ pub fn read_scoped_epub_asset_with_limit(
     Ok(ScopedAsset { bytes, mime_type })
 }
 
+fn read_zip_file_counted<R: std::io::Read>(
+    entry: zip::read::ZipFile<'_, R>,
+    display_path: &str,
+    max_bytes: u64,
+) -> (Result<Vec<u8>, CoreError>, u64) {
+    let declared_size = entry.size();
+    if declared_size > max_bytes {
+        return (
+            Err(CoreError::FileTooLarge {
+                path: display_path.to_string(),
+                size_bytes: declared_size,
+                limit_bytes: max_bytes,
+            }),
+            0,
+        );
+    }
+
+    let prealloc = usize::try_from(declared_size.min(1024 * 1024)).unwrap_or(4096);
+    let mut buf = Vec::with_capacity(prealloc);
+    if let Err(err) = entry.take(max_bytes.saturating_add(1)).read_to_end(&mut buf) {
+        let read_bytes = buf.len() as u64;
+        return (Err(CoreError::Io(err)), read_bytes);
+    }
+
+    let read_bytes = buf.len() as u64;
+    if read_bytes > max_bytes {
+        return (
+            Err(CoreError::FileTooLarge {
+                path: display_path.to_string(),
+                size_bytes: read_bytes,
+                limit_bytes: max_bytes,
+            }),
+            read_bytes,
+        );
+    }
+
+    (Ok(buf), read_bytes)
+}
+
 fn read_zip_file_bounded<R: std::io::Read>(
     entry: zip::read::ZipFile<'_, R>,
     display_path: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, CoreError> {
-    let declared_size = entry.size();
-    if declared_size > max_bytes {
-        return Err(CoreError::FileTooLarge {
-            path: display_path.to_string(),
-            size_bytes: declared_size,
-            limit_bytes: max_bytes,
-        });
-    }
+    read_zip_file_counted(entry, display_path, max_bytes).0
+}
 
-    let prealloc = usize::try_from(declared_size.min(1024 * 1024)).unwrap_or(4096);
-    let mut buf = Vec::with_capacity(prealloc);
-    entry
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)?;
+fn read_zip_entry_counted<R: std::io::Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_index: &ArchiveEntryIndex,
+    candidate_path: &str,
+    max_bytes: u64,
+) -> (Result<Vec<u8>, CoreError>, u64) {
+    let Some((resolved, raw_name)) = entry_index.resolve_entry(candidate_path) else {
+        return (
+            Err(CoreError::NotFound(format!(
+                "EPUB entry not found: {candidate_path}"
+            ))),
+            0,
+        );
+    };
 
-    if (buf.len() as u64) > max_bytes {
-        return Err(CoreError::FileTooLarge {
-            path: display_path.to_string(),
-            size_bytes: buf.len() as u64,
-            limit_bytes: max_bytes,
-        });
-    }
+    let entry = match archive.by_name(&raw_name) {
+        Ok(entry) => entry,
+        Err(ZipError::FileNotFound) => {
+            return (
+                Err(CoreError::NotFound(format!(
+                    "EPUB entry not found: {resolved}"
+                ))),
+                0,
+            );
+        }
+        Err(err) => {
+            return (
+                Err(CoreError::Render(format!(
+                    "Failed to read EPUB entry `{resolved}`: {err}"
+                ))),
+                0,
+            );
+        }
+    };
 
-    Ok(buf)
+    read_zip_file_counted(entry, &resolved, max_bytes)
 }
 
 fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
@@ -871,25 +928,7 @@ fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
     candidate_path: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, CoreError> {
-    let (resolved, raw_name) = entry_index
-        .resolve_entry(candidate_path)
-        .ok_or_else(|| CoreError::NotFound(format!("EPUB entry not found: {candidate_path}")))?;
-
-    let entry = match archive.by_name(&raw_name) {
-        Ok(entry) => entry,
-        Err(ZipError::FileNotFound) => {
-            return Err(CoreError::NotFound(format!(
-                "EPUB entry not found: {resolved}"
-            )));
-        }
-        Err(err) => {
-            return Err(CoreError::Render(format!(
-                "Failed to read EPUB entry `{resolved}`: {err}"
-            )));
-        }
-    };
-
-    read_zip_file_bounded(entry, &resolved, max_bytes)
+    read_zip_entry_counted(archive, entry_index, candidate_path, max_bytes).0
 }
 
 fn parse_xml_doc<'a>(input: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
@@ -2521,5 +2560,57 @@ mod tests {
         let unclosed_flood = format!("<svg>{}", "<svg ".repeat(20_000));
         let flooded_out = replace_cover_svg_images(&unclosed_flood);
         assert_eq!(flooded_out.len(), unclosed_flood.len());
+    }
+
+    #[test]
+    fn read_zip_file_counted_reports_decompressed_bytes_past_limit_and_epub_search_accounts_for_it() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let epub_path = temp.path().join("counted.epub");
+        let chapter_html = format!("<html><body><p>{}</p></body></html>", "A".repeat(4096));
+
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )
+            .unwrap();
+            zip.start_file("content.opf", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Counted Book</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#,
+            )
+            .unwrap();
+            zip.start_file("ch1.xhtml", opts).unwrap();
+            zip.write_all(chapter_html.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+
+        // Verify counted extraction returns actual decompressed byte count > compressed file size.
+        let file = fs::File::open(&epub_path).unwrap();
+        let file_len = file.metadata().unwrap().len();
+        let (_title, _chapters, raw_bytes_read) =
+            extract_epub_searchable_chapters(&epub_path, || false).unwrap();
+        assert!(raw_bytes_read >= chapter_html.len() as u64);
+        assert!(raw_bytes_read > file_len);
+
+        // Verify bounded read reports 0 bytes read when rejected by declared header size.
+        let mut archive = ZipArchive::new(file).unwrap();
+        let entry = archive.by_name("ch1.xhtml").unwrap();
+        let (res, counted) = read_zip_file_counted(entry, "ch1.xhtml", 64);
+        assert!(matches!(res, Err(CoreError::FileTooLarge { .. })));
+        assert_eq!(counted, 0);
+
+        // Verify when entry passes declared limit (exact match) we read bytes; small limit counts actual read.
+        let mut archive2 = ZipArchive::new(fs::File::open(&epub_path).unwrap()).unwrap();
+        let entry2 = archive2.by_name("ch1.xhtml").unwrap();
+        let (res2, counted2) = read_zip_file_counted(entry2, "ch1.xhtml", chapter_html.len() as u64);
+        assert!(res2.is_ok());
+        assert_eq!(counted2, chapter_html.len() as u64);
     }
 }

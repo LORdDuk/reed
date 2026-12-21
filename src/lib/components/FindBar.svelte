@@ -30,6 +30,7 @@
   }: Props = $props();
 
   let inputEl = $state<HTMLInputElement | null>(null);
+  let isComposing = false;
 
   export function focusInput(): void {
     void tick().then(() => {
@@ -81,7 +82,17 @@
       placeholder="查找文内内容..."
       aria-label="查找关键字"
       spellcheck="false"
-      oninput={(event) => onQueryChange((event.currentTarget as HTMLInputElement).value)}
+      oninput={(event) => {
+        if (isComposing) return;
+        onQueryChange((event.currentTarget as HTMLInputElement).value);
+      }}
+      oncompositionstart={() => {
+        isComposing = true;
+      }}
+      oncompositionend={(event) => {
+        isComposing = false;
+        onQueryChange((event.currentTarget as HTMLInputElement).value);
+      }}
       onkeydown={handleKeyDown}
     />
 
@@ -148,7 +159,7 @@
     position: absolute;
     top: 10px;
     right: 16px;
-    z-index: 65;
+    z-index: 30;
     display: flex;
     align-items: center;
     gap: 4px;

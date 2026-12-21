@@ -8,6 +8,7 @@ mod tray;
 mod updater;
 #[cfg(desktop)]
 mod watcher;
+mod window_mode;
 
 use tauri::Manager;
 #[cfg(desktop)]
@@ -61,6 +62,7 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let _ = window_mode::unlock_if_window_locked(app);
             tray::show_and_focus_main_window(app);
             if let Some(target) =
                 state::extract_launch_target(&args, Some(std::path::Path::new(&cwd)))
@@ -183,6 +185,11 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("reed"));
             let state_file = data_dir.join("reader-state.json");
             let app_state = AppState::new(state_file);
+            let initial_window_prefs = app_state
+                .session
+                .lock()
+                .map(|guard| guard.store.state().window_preferences.clone())
+                .unwrap_or_default();
             #[cfg(desktop)]
             {
                 let launch_args: Vec<String> = std::env::args().collect();
@@ -193,6 +200,9 @@ pub fn run() {
             #[cfg(mobile)]
             app_state.set_tray_available(false);
             app.manage(app_state);
+            app.manage(window_mode::WindowModeState::from_persisted(
+                initial_window_prefs,
+            ));
             app.manage(updater::UpdaterState::default());
             #[cfg(desktop)]
             app.manage(watcher::WorkspaceWatcherState::default());
@@ -207,10 +217,18 @@ pub fn run() {
             .inner_size(1280.0, 820.0)
             .min_inner_size(840.0, 560.0)
             .decorations(false)
+            .transparent(true)
             .shadow(true)
             .on_navigation(is_allowed_webview_navigation)
             .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
             .build()?;
+
+            #[cfg(desktop)]
+            {
+                window_mode::apply_initial_window_state(app.handle());
+                app.state::<window_mode::WindowModeState>()
+                    .start_global_hotkey(app.handle().clone());
+            }
 
             #[cfg(mobile)]
             tauri::WebviewWindowBuilder::new(
@@ -316,6 +334,9 @@ pub fn run() {
             commands::save_reading_position,
             commands::set_theme,
             commands::set_reader_preferences,
+            commands::set_window_mode,
+            commands::reset_window_mode,
+            commands::set_lock_overlay_interactive,
             commands::set_close_behavior,
             commands::set_raw_html_policy,
             commands::set_annotation_storage,

@@ -92,6 +92,7 @@ fn is_system_taskbar_light(window: Option<&WebviewWindow>) -> bool {
 }
 
 pub fn show_and_focus_main_window(app: &AppHandle) {
+    let _ = crate::window_mode::unlock_if_window_locked(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -157,11 +158,25 @@ pub fn begin_graceful_exit(app: &AppHandle) {
 pub fn setup_tray(app: &App) -> Result<(), String> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)
         .map_err(|err| err.to_string())?;
+    let unlock_item = MenuItem::with_id(
+        app,
+        "tray_unlock",
+        "解锁窗口 (Ctrl+Alt+L)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|err| err.to_string())?;
+    let reset_item =
+        MenuItem::with_id(app, "tray_reset_window", "恢复常规窗口", true, None::<&str>)
+            .map_err(|err| err.to_string())?;
     let separator = PredefinedMenuItem::separator(app).map_err(|err| err.to_string())?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "退出 留白 · Reed", true, None::<&str>)
         .map_err(|err| err.to_string())?;
-    let menu = Menu::with_items(app, &[&show_item, &separator, &quit_item])
-        .map_err(|err| err.to_string())?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &unlock_item, &reset_item, &separator, &quit_item],
+    )
+    .map_err(|err| err.to_string())?;
 
     let main_window = app.get_webview_window("main");
     let taskbar_is_light = is_system_taskbar_light(main_window.as_ref());
@@ -177,6 +192,8 @@ pub fn setup_tray(app: &App) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => show_and_focus_main_window(app),
+            "tray_unlock" => crate::window_mode::unlock_window_lock_and_focus(app),
+            "tray_reset_window" => crate::window_mode::reset_window_mode_from_system(app),
             "tray_quit" => begin_graceful_exit(app),
             _ => {}
         })

@@ -251,6 +251,74 @@ pub struct FavoriteEntry {
     pub workspace_root: Option<String>,
 }
 
+/// Window transparency rendering mode for desktop hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransparencyMode {
+    #[default]
+    Off,
+    Background,
+    Full,
+}
+
+fn default_background_opacity() -> u8 {
+    25
+}
+
+fn default_full_opacity() -> u8 {
+    65
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted desktop window appearance and lock preferences.
+/// Runtime-only states (`borderless`, `window_locked`) are intentionally excluded
+/// so relaunching the app never traps the user in click-through or borderless mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPreferences {
+    #[serde(default)]
+    pub transparency_mode: TransparencyMode,
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: u8,
+    #[serde(default = "default_full_opacity")]
+    pub full_opacity: u8,
+    #[serde(default = "default_true")]
+    pub text_halo: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub click_through_on_window_lock: bool,
+}
+
+impl Default for WindowPreferences {
+    fn default() -> Self {
+        Self {
+            transparency_mode: TransparencyMode::Off,
+            background_opacity: default_background_opacity(),
+            full_opacity: default_full_opacity(),
+            text_halo: true,
+            always_on_top: false,
+            click_through_on_window_lock: true,
+        }
+    }
+}
+
+impl WindowPreferences {
+    pub fn sanitized(self) -> Self {
+        Self {
+            transparency_mode: self.transparency_mode,
+            background_opacity: self.background_opacity.min(95),
+            full_opacity: self.full_opacity.clamp(15, 95),
+            text_halo: self.text_halo,
+            always_on_top: self.always_on_top,
+            click_through_on_window_lock: self.click_through_on_window_lock,
+        }
+    }
+}
+
 /// Full JSON-persisted reader state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -259,6 +327,8 @@ pub struct PersistedState {
     pub theme: ThemeMode,
     #[serde(default)]
     pub preferences: ReaderPreferences,
+    #[serde(default)]
+    pub window_preferences: WindowPreferences,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
     #[serde(default)]
@@ -283,6 +353,7 @@ impl Default for PersistedState {
             version: STATE_SCHEMA_VERSION,
             theme: ThemeMode::System,
             preferences: ReaderPreferences::default(),
+            window_preferences: WindowPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
             annotation_storage: AnnotationStorageMode::AppData,
@@ -304,6 +375,10 @@ impl PersistedState {
 
     pub fn set_preferences(&mut self, preferences: ReaderPreferences) {
         self.preferences = preferences.sanitized();
+    }
+
+    pub fn set_window_preferences(&mut self, preferences: WindowPreferences) {
+        self.window_preferences = preferences.sanitized();
     }
 
     pub fn set_close_behavior(&mut self, behavior: CloseBehavior) {
@@ -1010,6 +1085,7 @@ impl StateStore {
             Ok(raw) => serde_json::from_str::<PersistedState>(&raw).unwrap_or_default(),
             Err(_) => PersistedState::default(),
         };
+        state.window_preferences = state.window_preferences.clone().sanitized();
         state.migrate_and_deduplicate();
 
         Self { state_file, state }
@@ -1313,6 +1389,7 @@ mod tests {
             version: 1,
             theme: ThemeMode::Sepia,
             preferences: ReaderPreferences::default(),
+            window_preferences: WindowPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
             annotation_storage: AnnotationStorageMode::AppData,
@@ -1406,6 +1483,7 @@ mod tests {
             version: 1,
             theme: ThemeMode::System,
             preferences: ReaderPreferences::default(),
+            window_preferences: WindowPreferences::default(),
             close_behavior: CloseBehavior::Ask,
             raw_html_policy: RawHtmlPolicy::Omit,
             annotation_storage: AnnotationStorageMode::AppData,
@@ -2033,5 +2111,55 @@ mod tests {
         assert_eq!(state.favorite_files.len(), 1);
         assert_eq!(state.favorite_files[0].title, "Real Dest");
         assert_eq!(state.favorite_files[0].pinned_at, 100);
+    }
+
+    #[test]
+    fn window_preferences_sanitize_clamps_opacity_bounds() {
+        let clamped_high = WindowPreferences {
+            transparency_mode: TransparencyMode::Background,
+            background_opacity: 120,
+            full_opacity: 200,
+            text_halo: false,
+            always_on_top: true,
+            click_through_on_window_lock: false,
+        }
+        .sanitized();
+        assert_eq!(clamped_high.background_opacity, 95);
+        assert_eq!(clamped_high.full_opacity, 95);
+        assert!(!clamped_high.text_halo);
+        assert!(clamped_high.always_on_top);
+        assert!(!clamped_high.click_through_on_window_lock);
+
+        let clamped_low = WindowPreferences {
+            transparency_mode: TransparencyMode::Full,
+            background_opacity: 0,
+            full_opacity: 0,
+            ..WindowPreferences::default()
+        }
+        .sanitized();
+        assert_eq!(clamped_low.background_opacity, 0);
+        assert_eq!(clamped_low.full_opacity, 15);
+    }
+
+    #[test]
+    fn legacy_state_json_without_window_preferences_loads_defaults() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("legacy-no-winprefs.json");
+        let raw = r#"{
+            "version": 1,
+            "theme": "dark",
+            "lastTarget": null,
+            "lastActiveFile": null,
+            "recentFiles": [],
+            "positions": {}
+        }"#;
+        fs::write(&state_path, raw).unwrap();
+
+        let store = StateStore::load(state_path);
+        assert_eq!(store.state().theme, ThemeMode::Dark);
+        assert_eq!(
+            store.state().window_preferences,
+            WindowPreferences::default()
+        );
     }
 }

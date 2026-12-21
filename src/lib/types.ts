@@ -1,5 +1,20 @@
 export type ThemeMode = 'system' | 'light' | 'sepia' | 'dark';
+export type TransparencyMode = 'off' | 'background' | 'full';
 export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit';
+
+export interface WindowModeSnapshot {
+  borderless: boolean;
+  transparencyMode: TransparencyMode;
+  backgroundOpacity: number;
+  fullOpacity: number;
+  textHalo: boolean;
+  alwaysOnTop: boolean;
+  windowLocked: boolean;
+  clickThroughOnWindowLock: boolean;
+  globalHotkeyActive: boolean;
+}
+
+export type WindowModePatch = Partial<Omit<WindowModeSnapshot, 'globalHotkeyActive'>>;
 export type WorkspaceKind = 'single-file' | 'folder';
 export type DocumentFormat = 'markdown' | 'plain-text' | 'epub' | 'pdf';
 export type RawHtmlPolicy = 'omit' | 'sanitized';
@@ -191,6 +206,7 @@ export interface BootstrapPayload {
   sessionEpoch: number;
   theme: ThemeMode;
   preferences: ReaderPreferences;
+  windowMode?: WindowModeSnapshot;
   closeBehavior: CloseBehavior;
   rawHtmlPolicy: RawHtmlPolicy;
   annotationStorage: AnnotationStorageMode;

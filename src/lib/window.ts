@@ -1,7 +1,8 @@
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { UpdateProgressEvent, WorkspaceChangedEvent } from './types';
+import type { UpdateProgressEvent, WindowModeSnapshot, WorkspaceChangedEvent } from './types';
+import { sanitizeWindowModeSnapshot } from './windowMode';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -40,6 +41,15 @@ export async function closeWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
     await getCurrentWindow().close();
+  } catch {
+    // Ignore when unavailable outside Tauri desktop runtime
+  }
+}
+
+export async function startWindowDragging(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await getCurrentWindow().startDragging();
   } catch {
     // Ignore when unavailable outside Tauri desktop runtime
   }
@@ -163,6 +173,21 @@ export async function subscribeUpdateProgress(
         downloadedBytes: Math.max(0, downloadedBytes),
         totalBytes: validTotal,
       });
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeWindowModeChanged(
+  callback: (snapshot: WindowModeSnapshot) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    return await listen<unknown>('reed://window-mode-changed', (event) => {
+      callback(sanitizeWindowModeSnapshot(event.payload));
     });
   } catch {
     return () => {};

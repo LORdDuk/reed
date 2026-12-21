@@ -2057,6 +2057,18 @@
     padding: 12px 16px 56px;
   }
 
+  :global(.app-shell.borderless) .reader-scroll {
+    padding: 18px clamp(14px, 4vw, 32px) 52px;
+  }
+
+  :global(.app-shell.borderless) .reader-container {
+    padding: 4px 4px 28px;
+  }
+
+  :global(.app-shell.borderless) .doc-meta {
+    display: none;
+  }
+
   .doc-meta {
     display: flex;
     align-items: center;

@@ -1934,7 +1934,7 @@
     justify-content: space-between;
     gap: 10px;
     flex-shrink: 0;
-    background: color-mix(in srgb, var(--bg-paper) 82%, var(--bg-sidebar));
+    background: var(--surface-section-bar, color-mix(in srgb, var(--bg-paper) 82%, var(--bg-sidebar)));
   }
 
   .control-group {
@@ -2018,7 +2018,7 @@
     flex: 1;
     overflow: auto;
     padding: 20px 24px 56px;
-    background: color-mix(in srgb, var(--bg-app) 35%, var(--bg-paper));
+    background: var(--surface-paper-bg, color-mix(in srgb, var(--bg-app) 35%, var(--bg-paper)));
   }
 
   .pdf-pages {

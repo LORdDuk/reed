@@ -36,6 +36,7 @@
     removeRecentFile,
     renameScopedFile,
     resetUpdateExitGuard,
+    resetWindowMode,
     revealInExplorer,
     saveAnnotationsMarkdown,
     saveExportedMedia,
@@ -46,17 +47,20 @@
     setRawHtmlPolicy,
     setReaderPreferences,
     setTheme,
+    setWindowMode,
     showMainWindow,
     toggleFavoriteFile,
     trashScopedFile,
     updateAnnotation,
   } from './lib/api';
   import AppearancePopover from './lib/components/AppearancePopover.svelte';
+  import BorderlessHoverBar from './lib/components/BorderlessHoverBar.svelte';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
   import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
   import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
   import FindBar from './lib/components/FindBar.svelte';
+  import LockedDragHandle from './lib/components/LockedDragHandle.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
   import MobileChrome, { type MobileSheetKind } from './lib/components/MobileChrome.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
@@ -86,10 +90,19 @@
     subscribeHideToTray,
     subscribeOpenAuthorizedTarget,
     subscribeUpdateProgress,
+    subscribeWindowModeChanged,
     subscribeWindowResized,
     subscribeWorkspaceChanged,
     toggleMaximizeWindow,
   } from './lib/window';
+  import {
+    DEFAULT_WINDOW_MODE,
+    clampBackgroundOpacity,
+    clampFullOpacity,
+    resolveEffectiveMobileMode,
+    sanitizeWindowModeSnapshot,
+    shouldEnableLowBgTextHalo,
+  } from './lib/windowMode';
   import type {
     Annotation,
     AnnotationAnchor,
@@ -111,6 +124,8 @@
     TocItem,
     UpdateAvailableInfo,
     UpdateProgressEvent,
+    WindowModePatch,
+    WindowModeSnapshot,
     WorkspaceChangedEvent,
     WorkspaceSnapshot,
   } from './lib/types';
@@ -160,6 +175,11 @@
 
   let theme = $state<ThemeMode>('system');
   let preferences = $state<ReaderPreferences>({ ...DEFAULT_READER_PREFERENCES });
+  let windowMode = $state<WindowModeSnapshot>({ ...DEFAULT_WINDOW_MODE });
+  let windowLockBanner = $state<string | null>(null);
+  let windowLockBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  let windowModeSaveChain: Promise<void> = Promise.resolve();
+  let windowModeSeq = 0;
   let exportPdfOpen = $state(false);
   let printingPdf = $state(false);
   let closeBehavior = $state<CloseBehavior>('ask');
@@ -327,13 +347,43 @@
 
   const filesOverlayMode = $derived(viewportWidth < FILES_BREAKPOINT);
   const tocOverlayMode = $derived(viewportWidth < TOC_BREAKPOINT);
-  const mobileMode = $derived(detectMobileMode(hostIsMobile, viewportWidth));
+  const mobileMode = $derived(
+    resolveEffectiveMobileMode(
+      hostIsMobile,
+      windowMode.borderless,
+      detectMobileMode(false, viewportWidth),
+    ),
+  );
   const hasActiveDrawer = $derived(
-    (showFiles && filesOverlayMode) || (showToc && tocOverlayMode && !!activeDocument),
+    !windowMode.borderless &&
+      ((showFiles && filesOverlayMode) || (showToc && tocOverlayMode && !!activeDocument)),
   );
 
   $effect(() => {
     globalThis.document.documentElement.setAttribute('data-theme', theme);
+  });
+
+  $effect(() => {
+    const root = globalThis.document.documentElement;
+    const style = root.style;
+    if (mobileMode) {
+      root.setAttribute('data-transparency', 'off');
+      root.setAttribute('data-low-bg-opacity', 'false');
+      root.setAttribute('data-text-halo', 'false');
+      root.setAttribute('data-borderless', 'false');
+      root.setAttribute('data-window-locked', 'false');
+      return;
+    }
+    root.setAttribute('data-transparency', windowMode.transparencyMode);
+    style.setProperty('--reed-bg-opacity', `${windowMode.backgroundOpacity}%`);
+    style.setProperty('--reed-full-opacity', String(windowMode.fullOpacity / 100));
+    root.setAttribute(
+      'data-low-bg-opacity',
+      shouldEnableLowBgTextHalo(windowMode) ? 'true' : 'false',
+    );
+    root.setAttribute('data-text-halo', windowMode.textHalo ? 'true' : 'false');
+    root.setAttribute('data-borderless', windowMode.borderless ? 'true' : 'false');
+    root.setAttribute('data-window-locked', windowMode.windowLocked ? 'true' : 'false');
   });
 
   $effect(() => {
@@ -423,13 +473,23 @@
 
       if (prevWidth >= TOC_BREAKPOINT && nextWidth < TOC_BREAKPOINT) {
         showToc = false;
-      } else if (prevWidth < TOC_BREAKPOINT && nextWidth >= TOC_BREAKPOINT && !focusMode) {
+      } else if (
+        prevWidth < TOC_BREAKPOINT &&
+        nextWidth >= TOC_BREAKPOINT &&
+        !focusMode &&
+        !windowMode.borderless
+      ) {
         showToc = true;
       }
 
       if (prevWidth >= FILES_BREAKPOINT && nextWidth < FILES_BREAKPOINT) {
         showFiles = false;
-      } else if (prevWidth < FILES_BREAKPOINT && nextWidth >= FILES_BREAKPOINT && !focusMode) {
+      } else if (
+        prevWidth < FILES_BREAKPOINT &&
+        nextWidth >= FILES_BREAKPOINT &&
+        !focusMode &&
+        !windowMode.borderless
+      ) {
         showFiles = true;
       }
 
@@ -534,6 +594,45 @@
           void navigateHistory('forward');
           return;
         }
+        if (!mobileMode) {
+          const lower = event.key.toLowerCase();
+          if (lower === 'b' && !event.shiftKey) {
+            event.preventDefault();
+            if (!windowMode.windowLocked) {
+              handleCommitWindowMode({ borderless: !windowMode.borderless });
+            }
+            return;
+          }
+          if (lower === 't' && !event.shiftKey) {
+            event.preventDefault();
+            handleCommitWindowMode({ alwaysOnTop: !windowMode.alwaysOnTop });
+            return;
+          }
+        }
+      }
+
+      if (event.ctrlKey && event.altKey && !event.metaKey && !mobileMode) {
+        const lower = event.key.toLowerCase();
+        if (lower === 'l' && !windowMode.globalHotkeyActive) {
+          event.preventDefault();
+          handleCommitWindowMode({ windowLocked: !windowMode.windowLocked });
+          return;
+        }
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+          const delta = event.key === 'ArrowUp' ? 5 : -5;
+          if (windowMode.transparencyMode === 'background') {
+            event.preventDefault();
+            const next = clampBackgroundOpacity(windowMode.backgroundOpacity + delta);
+            handleCommitWindowMode({ backgroundOpacity: next }, true);
+            return;
+          }
+          if (windowMode.transparencyMode === 'full') {
+            event.preventDefault();
+            const next = clampFullOpacity(windowMode.fullOpacity + delta);
+            handleCommitWindowMode({ fullOpacity: next }, true);
+            return;
+          }
+        }
       }
 
       if (event.key === 'F3' && findOpen && findQuery) {
@@ -553,6 +652,10 @@
       }
       if (hasActiveDrawer) {
         closeAllDrawers();
+        return;
+      }
+      if (windowMode.borderless && !windowMode.windowLocked) {
+        handleCommitWindowMode({ borderless: false });
         return;
       }
       if (focusMode) {
@@ -616,6 +719,7 @@
     let unlistenOpenAuthorized: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
     let unlistenUpdateProgress: (() => void) | null = null;
+    let unlistenWindowModeChanged: (() => void) | null = null;
     let unlistenWorkspaceChanged: (() => void) | null = null;
     let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     let queuedAuthorizedToken: number | null = null;
@@ -645,6 +749,7 @@
           openAuthorizedUnlisten,
           dragDropUnlisten,
           updateProgressUnlisten,
+          windowModeChangedUnlisten,
           workspaceChangedUnlisten,
         ] = await Promise.all([
           subscribeWindowResized(() => {
@@ -692,6 +797,10 @@
             updateProgress = ev;
             updateDialogPhase = ev.phase;
           }),
+          subscribeWindowModeChanged((nextMode) => {
+            if (!active) return;
+            applyIncomingWindowMode(nextMode);
+          }),
           subscribeWorkspaceChanged((ev) => {
             if (!active) return;
             void handleWorkspaceChanged(ev);
@@ -706,6 +815,7 @@
           openAuthorizedUnlisten();
           dragDropUnlisten();
           updateProgressUnlisten();
+          windowModeChangedUnlisten();
           workspaceChangedUnlisten();
           return;
         }
@@ -717,6 +827,7 @@
         unlistenOpenAuthorized = openAuthorizedUnlisten;
         unlistenDragDrop = dragDropUnlisten;
         unlistenUpdateProgress = updateProgressUnlisten;
+        unlistenWindowModeChanged = windowModeChangedUnlisten;
         unlistenWorkspaceChanged = workspaceChangedUnlisten;
 
         const payload = await bootstrapSession();
@@ -725,6 +836,7 @@
         requestSeq = 1;
         theme = payload.theme;
         preferences = payload.preferences;
+        windowMode = sanitizeWindowModeSnapshot(payload.windowMode);
         closeBehavior = payload.closeBehavior;
         rawHtmlPolicy = payload.rawHtmlPolicy;
         annotationStorage = payload.annotationStorage ?? 'app-data';
@@ -780,7 +892,12 @@
       unlistenOpenAuthorized?.();
       unlistenDragDrop?.();
       unlistenUpdateProgress?.();
+      unlistenWindowModeChanged?.();
       unlistenWorkspaceChanged?.();
+      if (windowLockBannerTimer) {
+        clearTimeout(windowLockBannerTimer);
+        windowLockBannerTimer = null;
+      }
       if (autoUpdateTimer) {
         clearTimeout(autoUpdateTimer);
         autoUpdateTimer = null;
@@ -2768,6 +2885,52 @@
         label: focusMode ? '退出专注模式' : '进入专注模式',
         onSelect: () => toggleFocusMode(),
       },
+      ...(!mobileMode
+        ? [
+            { type: 'separator' as const, id: 'sep-winmode' },
+            {
+              type: 'action' as const,
+              id: 'toggle-borderless',
+              label: windowMode.borderless ? '退出无边框模式' : '进入无边框模式',
+              shortcut: 'Alt+B',
+              disabled: windowMode.windowLocked,
+              onSelect: () => handleCommitWindowMode({ borderless: !windowMode.borderless }),
+            },
+            {
+              type: 'action' as const,
+              id: 'cycle-transparency',
+              label:
+                windowMode.transparencyMode === 'off'
+                  ? '透明模式：切换为背景透明'
+                  : windowMode.transparencyMode === 'background'
+                    ? '透明模式：切换为全部透明'
+                    : '透明模式：关闭透明',
+              onSelect: () => {
+                const nextMode =
+                  windowMode.transparencyMode === 'off'
+                    ? 'background'
+                    : windowMode.transparencyMode === 'background'
+                      ? 'full'
+                      : 'off';
+                handleCommitWindowMode({ transparencyMode: nextMode });
+              },
+            },
+            {
+              type: 'action' as const,
+              id: 'toggle-topmost',
+              label: windowMode.alwaysOnTop ? '取消窗口置顶' : '窗口置顶',
+              shortcut: 'Alt+T',
+              onSelect: () => handleCommitWindowMode({ alwaysOnTop: !windowMode.alwaysOnTop }),
+            },
+            {
+              type: 'action' as const,
+              id: 'enter-window-lock',
+              label: '锁定窗口（无边框防误触）',
+              shortcut: 'Ctrl+Alt+L',
+              onSelect: () => handleCommitWindowMode({ windowLocked: true }),
+            },
+          ]
+        : []),
       {
         type: 'action',
         id: 'export-pdf',
@@ -3655,7 +3818,97 @@
     }
   }
 
+  function showWindowLockBanner(message: string) {
+    windowLockBanner = message;
+    if (windowLockBannerTimer) {
+      clearTimeout(windowLockBannerTimer);
+    }
+    windowLockBannerTimer = setTimeout(() => {
+      windowLockBannerTimer = null;
+      windowLockBanner = null;
+    }, 3400);
+  }
+
+  function applyIncomingWindowMode(nextMode: WindowModeSnapshot) {
+    const wasLocked = windowMode.windowLocked;
+    windowMode = nextMode;
+    if (!wasLocked && nextMode.windowLocked) {
+      showWindowLockBanner(
+        nextMode.globalHotkeyActive
+          ? '窗口已锁定 · 按 Ctrl+Alt+L 或右键托盘图标解锁'
+          : '窗口已锁定 · 请右键托盘图标选择「解锁窗口」',
+      );
+    } else if (wasLocked && !nextMode.windowLocked) {
+      windowLockBanner = null;
+      if (windowLockBannerTimer) {
+        clearTimeout(windowLockBannerTimer);
+        windowLockBannerTimer = null;
+      }
+      showToast('已解除窗口锁定');
+    }
+  }
+
+  function handlePreviewWindowMode(patch: WindowModePatch) {
+    windowMode = sanitizeWindowModeSnapshot({ ...windowMode, ...patch });
+  }
+
+  function handleCommitWindowMode(patch: WindowModePatch, persistRelaxed = false) {
+    if (mobileMode) return;
+    const prev = windowMode;
+    const optimistic = sanitizeWindowModeSnapshot({ ...prev, ...patch });
+    const enteringLock = !prev.windowLocked && optimistic.windowLocked;
+    const exitingLock = prev.windowLocked && !optimistic.windowLocked;
+    if (enteringLock) {
+      optimistic.borderless = true;
+    }
+    windowMode = optimistic;
+    if (enteringLock) {
+      showWindowLockBanner(
+        optimistic.globalHotkeyActive
+          ? '窗口已锁定 · 按 Ctrl+Alt+L 或右键托盘图标解锁'
+          : '窗口已锁定 · 请右键托盘图标选择「解锁窗口」',
+      );
+    } else if (exitingLock) {
+      windowLockBanner = null;
+      showToast('已解除窗口锁定');
+    }
+    const seq = ++windowModeSeq;
+    windowModeSaveChain = windowModeSaveChain.then(async () => {
+      try {
+        const committed = await setWindowMode(patch, persistRelaxed);
+        if (seq === windowModeSeq) {
+          windowMode = sanitizeWindowModeSnapshot(committed);
+        }
+      } catch (err) {
+        if (seq === windowModeSeq) {
+          windowMode = prev;
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
+  function handleResetWindowMode() {
+    if (mobileMode) return;
+    const seq = ++windowModeSeq;
+    windowModeSaveChain = windowModeSaveChain.then(async () => {
+      try {
+        const committed = await resetWindowMode();
+        if (seq === windowModeSeq) {
+          windowMode = sanitizeWindowModeSnapshot(committed);
+          windowLockBanner = null;
+          showToast('已恢复默认窗口状态');
+        }
+      } catch (err) {
+        if (seq === windowModeSeq) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
   async function handleToggleMaximize() {
+    if (windowMode.windowLocked) return;
     isMaximized = await toggleMaximizeWindow();
   }
 </script>
@@ -3663,10 +3916,11 @@
 <div
   class="app-shell"
   class:maximized={isMaximized || mobileMode}
+  class:borderless={!mobileMode && windowMode.borderless}
   class:mobile-shell={mobileMode}
   class:is-resizing-sidebar={resizingSidebar || resizingSplit}
 >
-  {#if !mobileMode}
+  {#if !mobileMode && !windowMode.borderless}
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
@@ -3678,6 +3932,7 @@
     {progress}
     {theme}
     {preferences}
+    {windowMode}
     {closeBehavior}
     {rawHtmlPolicy}
     {annotationStorage}
@@ -3725,6 +3980,9 @@
     onOpenShortcuts={() => (shortcutsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
+    onPreviewWindowMode={handlePreviewWindowMode}
+    onCommitWindowMode={handleCommitWindowMode}
+    onResetWindowMode={handleResetWindowMode}
     onChangeCloseBehavior={handleChangeCloseBehavior}
     onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
     onChangeAnnotationStorage={handleChangeAnnotationStorage}
@@ -3739,7 +3997,7 @@
   {/if}
 
   <div class="workspace-body">
-    {#if !mobileMode && showFiles && filesOverlayMode}
+    {#if !mobileMode && !windowMode.borderless && showFiles && filesOverlayMode}
       <button
         type="button"
         class="drawer-backdrop files-backdrop"
@@ -3748,7 +4006,7 @@
       ></button>
     {/if}
 
-    {#if !mobileMode && showFiles}
+    {#if !mobileMode && !windowMode.borderless && showFiles}
       <FileTree
         bind:this={fileTreeRef}
         {workspaces}
@@ -3822,7 +4080,7 @@
 
     <div
       class="reading-canvas"
-      class:no-left-rail={mobileMode || !showFiles || filesOverlayMode}
+      class:no-left-rail={mobileMode || windowMode.borderless || !showFiles || filesOverlayMode}
       class:focus-mode={focusMode}
       class:mobile-mode={mobileMode}
       class:mobile-chrome-visible={mobileMode && (mobileChromeVisible || !activeDocument)}
@@ -3940,15 +4198,6 @@
       {:else}
         {@const splitVisible = !mobileMode && splitOpen && viewportWidth >= SPLIT_BREAKPOINT}
         <div class="canvas-body" bind:this={splitCanvasBodyEl}>
-          {#if !mobileMode && showToc && tocOverlayMode && activeDocument}
-            <button
-              type="button"
-              class="drawer-backdrop toc-backdrop"
-              onclick={closeAllDrawers}
-              aria-label="关闭目录抽屉"
-            ></button>
-          {/if}
-
           <div
             class="primary-pane-wrap"
             style={splitVisible ? `flex: ${splitRatio} 1 0%;` : undefined}
@@ -4220,37 +4469,46 @@
               </div>
             </section>
           {/if}
-
-          {#if !mobileMode && showToc && activeDocument}
-            <TocSidebar
-              toc={activeDocument.format === 'pdf' ? (pdfToc ?? []) : activeDocument.toc}
-              {activeHeadingId}
-              activeSectionIndex={activeDocument.format === 'pdf'
-                ? null
-                : (activeDocument.section?.index ?? null)}
-              activeTab={rightTab}
-              documentPath={activeDocument.path}
-              documentFormat={activeDocument.format}
-              currentPdfPage={pdfCurrentPage}
-              annotations={documentAnnotations}
-              {activeAnnotationId}
-              {orphanedAnnotationIds}
-              exportBusy={annotationExportBusy}
-              overlay={tocOverlayMode}
-              onClose={() => (showToc = false)}
-              onChangeTab={(tab) => (rightTab = tab)}
-              onJump={handleJumpHeading}
-              onJumpAnnotation={(ann) => void handleJumpToAnnotation(ann)}
-              onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
-              onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
-              onCreatePdfPageNote={handleCreatePdfPageNote}
-              onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
-              onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
-            />
-          {/if}
         </div>
       {/if}
     </div>
+
+    {#if !mobileMode && !windowMode.borderless && showToc && tocOverlayMode && activeDocument}
+      <button
+        type="button"
+        class="drawer-backdrop toc-backdrop"
+        onclick={closeAllDrawers}
+        aria-label="关闭目录抽屉"
+      ></button>
+    {/if}
+
+    {#if !mobileMode && !windowMode.borderless && showToc && activeDocument}
+      <TocSidebar
+        toc={activeDocument.format === 'pdf' ? (pdfToc ?? []) : activeDocument.toc}
+        {activeHeadingId}
+        activeSectionIndex={activeDocument.format === 'pdf'
+          ? null
+          : (activeDocument.section?.index ?? null)}
+        activeTab={rightTab}
+        documentPath={activeDocument.path}
+        documentFormat={activeDocument.format}
+        currentPdfPage={pdfCurrentPage}
+        annotations={documentAnnotations}
+        {activeAnnotationId}
+        {orphanedAnnotationIds}
+        exportBusy={annotationExportBusy}
+        overlay={tocOverlayMode}
+        onClose={() => (showToc = false)}
+        onChangeTab={(tab) => (rightTab = tab)}
+        onJump={handleJumpHeading}
+        onJumpAnnotation={(ann) => void handleJumpToAnnotation(ann)}
+        onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
+        onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+        onCreatePdfPageNote={handleCreatePdfPageNote}
+        onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
+        onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
+      />
+    {/if}
   </div>
 
   <CloseConfirmDialog
@@ -4556,10 +4814,37 @@
     </MobileChrome>
   {/if}
 
-  {#if toastNotice}
-    <div class="toast-notice" role="status" aria-live="polite">{toastNotice}</div>
-  {/if}
 </div>
+
+{#if !mobileMode && windowMode.borderless && !windowMode.windowLocked}
+  <BorderlessHoverBar
+    title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
+    {progress}
+    hasDocument={activeDocument !== null}
+    {windowMode}
+    onPreviewPatch={handlePreviewWindowMode}
+    onCommitPatch={handleCommitWindowMode}
+    onResetWindowMode={handleResetWindowMode}
+  />
+{/if}
+
+{#if !mobileMode && windowMode.windowLocked}
+  <LockedDragHandle
+    {windowMode}
+    onPreviewPatch={handlePreviewWindowMode}
+    onCommitPatch={handleCommitWindowMode}
+    onResetWindowMode={handleResetWindowMode}
+    onUnlock={() => handleCommitWindowMode({ windowLocked: false })}
+  />
+{/if}
+
+{#if windowLockBanner}
+  <div class="window-lock-banner" role="status" aria-live="polite">{windowLockBanner}</div>
+{/if}
+
+{#if toastNotice}
+  <div class="toast-notice" role="status" aria-live="polite">{toastNotice}</div>
+{/if}
 
 <style>
   .app-shell {
@@ -4569,11 +4854,12 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: var(--bg-app);
+    background: var(--surface-shell-bg, var(--bg-app));
     border: 1px solid var(--border-window);
   }
 
-  .app-shell.maximized {
+  .app-shell.maximized,
+  .app-shell.borderless {
     border: none;
   }
 
@@ -4583,8 +4869,8 @@
   }
 
   .sidebar-resizer {
-    width: 6px;
-    margin: 0 -2px 8px -2px;
+    width: 8px;
+    margin: 0 0 8px 0;
     flex-shrink: 0;
     cursor: col-resize;
     position: relative;
@@ -4597,7 +4883,7 @@
     position: absolute;
     top: 12px;
     bottom: 12px;
-    left: 2px;
+    left: 3px;
     width: 2px;
     border-radius: 2px;
     background: transparent;
@@ -4625,7 +4911,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: var(--bg-paper);
+    background: var(--surface-paper-bg, var(--bg-paper));
     border: 1px solid var(--border-canvas);
     border-radius: var(--radius-canvas);
     margin: 0 8px 8px 0;
@@ -4637,9 +4923,17 @@
     margin-left: 8px;
   }
 
+  .app-shell.borderless .reading-canvas,
+  .app-shell.borderless .reading-canvas.no-left-rail {
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
   .app-shell.maximized .reading-canvas {
-    margin-bottom: 6px;
-    margin-right: 6px;
+    margin-bottom: 8px;
+    margin-right: 8px;
   }
 
   .canvas-body {
@@ -4692,7 +4986,7 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: var(--bg-paper);
+    background: var(--surface-paper-bg, var(--bg-paper));
   }
 
   .split-pane-header {
@@ -4950,6 +5244,24 @@
   .drop-sub {
     font-size: 12px;
     color: var(--text-muted);
+  }
+
+  .window-lock-banner {
+    position: fixed;
+    left: 50%;
+    top: 42px;
+    transform: translateX(-50%);
+    z-index: 260;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    border: 1px solid color-mix(in srgb, var(--brand-dot) 45%, var(--border-panel));
+    box-shadow: var(--shadow-popover);
+    font-size: 12.5px;
+    font-weight: 500;
+    pointer-events: none;
+    white-space: nowrap;
   }
 
   .toast-notice {

@@ -1,13 +1,17 @@
 <script lang="ts">
   import AppearancePopover from './AppearancePopover.svelte';
   import OpenMenu from './OpenMenu.svelte';
+  import WindowModePopover from './WindowModePopover.svelte';
   import type {
     AnnotationStorageMode,
     CloseBehavior,
     RawHtmlPolicy,
     ReaderPreferences,
     ThemeMode,
+    WindowModePatch,
+    WindowModeSnapshot,
   } from '../types';
+  import { hasActiveWindowMode } from '../windowMode';
 
   interface Props {
     title: string;
@@ -20,6 +24,7 @@
     progress: number;
     theme: ThemeMode;
     preferences: ReaderPreferences;
+    windowMode: WindowModeSnapshot;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
     annotationStorage?: AnnotationStorageMode;
@@ -59,6 +64,9 @@
     onOpenShortcuts: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
+    onPreviewWindowMode: (patch: WindowModePatch) => void;
+    onCommitWindowMode: (patch: WindowModePatch, persistRelaxed?: boolean) => void;
+    onResetWindowMode: () => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
     onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
     onChangeAnnotationStorage?: (mode: AnnotationStorageMode) => void;
@@ -82,6 +90,7 @@
     progress,
     theme,
     preferences,
+    windowMode,
     closeBehavior,
     rawHtmlPolicy,
     annotationStorage = 'app-data',
@@ -121,6 +130,9 @@
     onOpenShortcuts,
     onChangeTheme,
     onChangePreferences,
+    onPreviewWindowMode,
+    onCommitWindowMode,
+    onResetWindowMode,
     onChangeCloseBehavior,
     onChangeRawHtmlPolicy,
     onChangeAnnotationStorage,
@@ -135,15 +147,22 @@
 
   let appearanceOpen = $state(false);
   let openMenuOpen = $state(false);
+  let windowModeOpen = $state(false);
+  let moreMenuOpen = $state(false);
   let appearanceWrap = $state<HTMLDivElement | null>(null);
   let openMenuWrap = $state<HTMLDivElement | null>(null);
+  let windowModeWrap = $state<HTMLDivElement | null>(null);
+  let moreMenuWrap = $state<HTMLDivElement | null>(null);
 
   const progressPercent = $derived(Math.round(Math.min(1, Math.max(0, progress)) * 100));
+  const windowModeActive = $derived(hasActiveWindowMode(windowMode));
 
   $effect(() => {
     if (disabled || dialogPending) {
       appearanceOpen = false;
       openMenuOpen = false;
+      windowModeOpen = false;
+      moreMenuOpen = false;
     }
   });
 
@@ -154,7 +173,7 @@
   });
 
   $effect(() => {
-    if (!appearanceOpen && !openMenuOpen) return;
+    if (!appearanceOpen && !openMenuOpen && !windowModeOpen && !moreMenuOpen) return;
 
     const handleDocPointerDown = (event: MouseEvent) => {
       const target = event.target as Node;
@@ -163,6 +182,12 @@
       }
       if (openMenuOpen && openMenuWrap && !openMenuWrap.contains(target)) {
         openMenuOpen = false;
+      }
+      if (windowModeOpen && windowModeWrap && !windowModeWrap.contains(target)) {
+        windowModeOpen = false;
+      }
+      if (moreMenuOpen && moreMenuWrap && !moreMenuWrap.contains(target)) {
+        moreMenuOpen = false;
       }
     };
 
@@ -178,6 +203,8 @@
         event.stopImmediatePropagation();
         appearanceOpen = false;
         openMenuOpen = false;
+        windowModeOpen = false;
+        moreMenuOpen = false;
       }
     };
 
@@ -199,9 +226,13 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<header class="titlebar" data-tauri-drag-region ondblclick={handleHeaderDoubleClick}>
-  <div class="titlebar-left" data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region title="留白 · Reed">
+<header
+  class="titlebar"
+  data-tauri-drag-region=""
+  ondblclick={handleHeaderDoubleClick}
+>
+  <div class="titlebar-left" data-tauri-drag-region="">
+    <div class="brand" data-tauri-drag-region="" title="留白 · Reed">
       <svg class="brand-glyph" viewBox="0 0 1024 1024" aria-hidden="true">
         <path
           d="M 82 68 C 198 68, 304 94, 386 148 L 386 956 L 82 956 Z"
@@ -222,7 +253,8 @@
       class:active={showFiles}
       {disabled}
       onclick={onToggleFiles}
-      title="切换文件栏 (Ctrl+B)"
+      data-tip="切换文件栏 (Ctrl+B)"
+      data-tip-align="start"
       aria-label="切换文件栏"
     >
       <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -236,7 +268,7 @@
       class="icon-btn"
       disabled={disabled || !canGoBack}
       onclick={onGoBack}
-      title="后退 (Alt+←)"
+      data-tip="后退 (Alt+←)"
       aria-label="阅读历史后退"
     >
       <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -249,7 +281,7 @@
       class="icon-btn"
       disabled={disabled || !canGoForward}
       onclick={onGoForward}
-      title="前进 (Alt+→)"
+      data-tip="前进 (Alt+→)"
       aria-label="阅读历史前进"
     >
       <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -269,7 +301,8 @@
             openMenuOpen = !openMenuOpen;
           }}
           aria-expanded={openMenuOpen}
-          title="打开文件、文件夹或示例文档 (Ctrl+O)"
+          data-tip="打开文件、文件夹或示例文档 (Ctrl+O)"
+          data-tip-align="start"
           aria-label="打开文档或文件夹"
         >
           <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -293,7 +326,7 @@
     {/if}
   </div>
 
-  <div class="titlebar-center" data-tauri-drag-region>
+  <div class="titlebar-center" data-tauri-drag-region="">
     <span class="doc-title" {title}>{title || '留白 · Reed'}</span>
     {#if busyLabel}
       <span class="busy-pill" role="status">{busyLabel}</span>
@@ -302,8 +335,152 @@
     {/if}
   </div>
 
-  <div class="titlebar-right" data-tauri-drag-region>
+  <div class="titlebar-right" data-tauri-drag-region="">
     <div class="tool-icons">
+      <!-- 检索组 -->
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={disabled || !hasDocument}
+        onclick={onOpenFind}
+        data-tip="文内查找 (Ctrl+F)"
+        aria-label="文内查找"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.3" />
+          <path d="M10.4 10.4L13.5 13.5" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={disabled || !hasWorkspaces}
+        onclick={() => onOpenWorkspaceSearch?.()}
+        data-tip="工作区全文搜索 (Ctrl+Shift+F)"
+        aria-label="工作区全文搜索"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.2 3.5h6M2.2 6.8h4.5M2.2 10.1h3.5" />
+          <circle cx="10.4" cy="9.6" r="2.8" />
+          <path d="M12.5 11.7l1.8 1.8" />
+        </svg>
+      </button>
+
+      <span class="tool-sep" aria-hidden="true"></span>
+
+      <!-- 文档组 -->
+      <button
+        type="button"
+        class="icon-btn icon-btn-badged"
+        class:active={showToc && rightTab === 'annotations'}
+        disabled={disabled || !hasDocument}
+        onclick={() => onToggleAnnotations?.()}
+        data-tip={annotationCount > 0
+          ? `批注笔记（${annotationCount} 条 · Ctrl+Shift+A）`
+          : '批注笔记 (Ctrl+Shift+A)'}
+        aria-label="打开批注笔记"
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3 11.2l7.9-7.9 1.8 1.8L4.8 13H3v-1.8z" />
+          <path d="M2.5 13.8h11" />
+        </svg>
+        {#if annotationCount > 0}
+          <span class="update-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        class:active={isFavorite}
+        disabled={disabled || !hasDocument}
+        onclick={() => onToggleFavorite?.()}
+        data-tip={isFavorite ? '取消收藏 (Ctrl+D)' : '收藏当前文档 (Ctrl+D)'}
+        aria-label={isFavorite ? '取消收藏当前文档' : '收藏当前文档'}
+        aria-pressed={isFavorite}
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M8 2.4l1.7 3.45 3.8.55-2.75 2.68.65 3.78L8 11.08l-3.4 1.78.65-3.78L2.5 6.4l3.8-.55z"
+            fill={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'none'}
+            stroke={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'currentColor'}
+          />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        class:active={splitOpen}
+        disabled={disabled || !hasDocument}
+        onclick={() => onToggleSplit?.()}
+        data-tip={splitOpen ? '关闭分屏对照 (Ctrl+\\)' : '分屏对照阅读 (Ctrl+\\)'}
+        aria-label={splitOpen ? '关闭分屏对照' : '开启分屏对照'}
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2" />
+          <line x1="8" y1="2.5" x2="8" y2="13.5" />
+        </svg>
+      </button>
+
+      <div class="popover-wrap" bind:this={moreMenuWrap}>
+        <button
+          type="button"
+          class="icon-btn"
+          class:active={moreMenuOpen}
+          disabled={disabled || !hasDocument}
+          onclick={() => {
+            appearanceOpen = false;
+            windowModeOpen = false;
+            openMenuOpen = false;
+            moreMenuOpen = !moreMenuOpen;
+          }}
+          aria-expanded={moreMenuOpen}
+          data-tip="更多文档操作"
+          aria-label="更多文档操作"
+        >
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none" />
+            <circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none" />
+            <circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+
+        {#if moreMenuOpen}
+          <div class="more-menu" role="menu" aria-label="更多文档操作">
+            <button
+              type="button"
+              role="menuitem"
+              class="more-menu-item"
+              onclick={() => {
+                moreMenuOpen = false;
+                onOpenExternalEditor?.();
+              }}
+            >
+              <span>在外部编辑器打开</span>
+              <span class="menu-kbd">Ctrl+E</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="more-menu-item"
+              disabled={activeDocumentIsPdf}
+              onclick={() => {
+                moreMenuOpen = false;
+                onOpenExportPdf?.();
+              }}
+            >
+              <span>{activeDocumentIsPdf ? '导出为 PDF（暂不支持 PDF）' : '导出为 PDF / 打印'}</span>
+              <span class="menu-kbd">Ctrl+Shift+P</span>
+            </button>
+          </div>
+        {/if}
+      </div>
+
+      <span class="tool-sep" aria-hidden="true"></span>
+
+      <!-- 视图与窗口模式组 -->
       <div class="popover-wrap" bind:this={appearanceWrap}>
         <button
           type="button"
@@ -312,10 +489,12 @@
           {disabled}
           onclick={() => {
             openMenuOpen = false;
+            windowModeOpen = false;
+            moreMenuOpen = false;
             appearanceOpen = !appearanceOpen;
           }}
           aria-expanded={appearanceOpen}
-          title={updateAvailableVersion
+          data-tip={updateAvailableVersion
             ? `外观与排版设置（发现新版本 v${updateAvailableVersion}）`
             : '外观与排版设置'}
           aria-label="外观与排版设置"
@@ -372,117 +551,44 @@
         {/if}
       </div>
 
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={disabled || !hasDocument}
-        onclick={onOpenFind}
-        title="文内查找 (Ctrl+F)"
-        aria-label="文内查找"
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="7" cy="7" r="4.3" />
-          <path d="M10.4 10.4L13.5 13.5" />
-        </svg>
-      </button>
+      <div class="popover-wrap" bind:this={windowModeWrap}>
+        <button
+          type="button"
+          class="icon-btn icon-btn-badged"
+          class:active={windowModeOpen || windowModeActive}
+          {disabled}
+          onclick={() => {
+            openMenuOpen = false;
+            appearanceOpen = false;
+            moreMenuOpen = false;
+            windowModeOpen = !windowModeOpen;
+          }}
+          aria-expanded={windowModeOpen}
+          data-tip="窗口模式：无边框 / 透明 / 置顶 / 锁定"
+          data-tip-align="end"
+          aria-label="窗口模式设置"
+        >
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="2.2" y="2.8" width="8.4" height="8.4" rx="1.6" />
+            <path d="M5.4 13.2h6.8a1.6 1.6 0 0 0 1.6-1.6V4.8" />
+          </svg>
+          {#if windowModeActive}
+            <span class="update-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={disabled || !hasWorkspaces}
-        onclick={() => onOpenWorkspaceSearch?.()}
-        title="工作区全文搜索 (Ctrl+Shift+F)"
-        aria-label="工作区全文搜索"
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M2.2 3.5h6M2.2 6.8h4.5M2.2 10.1h3.5" />
-          <circle cx="10.4" cy="9.6" r="2.8" />
-          <path d="M12.5 11.7l1.8 1.8" />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        class="icon-btn icon-btn-badged"
-        class:active={showToc && rightTab === 'annotations'}
-        disabled={disabled || !hasDocument}
-        onclick={() => onToggleAnnotations?.()}
-        title={annotationCount > 0
-          ? `批注笔记（${annotationCount} 条 · Ctrl+Shift+A）`
-          : '批注笔记 (Ctrl+Shift+A)'}
-        aria-label="打开批注笔记"
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M3 11.2l7.9-7.9 1.8 1.8L4.8 13H3v-1.8z" />
-          <path d="M2.5 13.8h11" />
-        </svg>
-        {#if annotationCount > 0}
-          <span class="update-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        class="icon-btn"
-        class:active={isFavorite}
-        disabled={disabled || !hasDocument}
-        onclick={() => onToggleFavorite?.()}
-        title={isFavorite ? '取消收藏 (Ctrl+D)' : '收藏当前文档 (Ctrl+D)'}
-        aria-label={isFavorite ? '取消收藏当前文档' : '收藏当前文档'}
-        aria-pressed={isFavorite}
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <path
-            d="M8 2.4l1.7 3.45 3.8.55-2.75 2.68.65 3.78L8 11.08l-3.4 1.78.65-3.78L2.5 6.4l3.8-.55z"
-            fill={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'none'}
-            stroke={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'currentColor'}
+        {#if windowModeOpen}
+          <WindowModePopover
+            {windowMode}
+            placement="bottom-end"
+            {disabled}
+            onPreviewPatch={onPreviewWindowMode}
+            onCommitPatch={onCommitWindowMode}
+            onReset={onResetWindowMode}
+            onClose={() => (windowModeOpen = false)}
           />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={disabled || !hasDocument}
-        onclick={() => onOpenExternalEditor?.()}
-        title="在外部编辑器中打开 (Ctrl+E)"
-        aria-label="在外部编辑器中打开"
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M9.5 2.8h3.7v3.7M13.2 2.8L7.4 8.6" />
-          <path d="M12.2 9.4v2.7a1.2 1.2 0 0 1-1.2 1.2H3.9a1.2 1.2 0 0 1-1.2-1.2V5a1.2 1.2 0 0 1 1.2-1.2h2.7" />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={disabled || !hasDocument || activeDocumentIsPdf}
-        onclick={() => onOpenExportPdf?.()}
-        title={activeDocumentIsPdf ? 'PDF 文档暂不支持再次导出' : '导出为 PDF / 打印 (Ctrl+Shift+P)'}
-        aria-label="导出为 PDF 或打印"
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M4 6V2.5h8V6" />
-          <rect x="2.5" y="6" width="11" height="5.5" rx="1.4" />
-          <path d="M4.5 9.5h7v4h-7z" />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        class="icon-btn"
-        class:active={splitOpen}
-        disabled={disabled || !hasDocument}
-        onclick={() => onToggleSplit?.()}
-        title={splitOpen ? '关闭分屏对照 (Ctrl+\\)' : '分屏对照阅读 (Ctrl+\\)'}
-        aria-label={splitOpen ? '关闭分屏对照' : '开启分屏对照'}
-      >
-        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-          <rect x="2" y="2.5" width="12" height="11" rx="2" />
-          <line x1="8" y1="2.5" x2="8" y2="13.5" />
-        </svg>
-      </button>
+        {/if}
+      </div>
 
       <button
         type="button"
@@ -490,7 +596,8 @@
         class:active={focusMode}
         {disabled}
         onclick={onToggleFocusMode}
-        title={focusMode ? '退出专注阅读 (Esc)' : '进入专注阅读模式'}
+        data-tip={focusMode ? '退出专注阅读 (Esc)' : '进入专注阅读模式'}
+        data-tip-align="end"
         aria-label={focusMode ? '退出专注阅读模式' : '进入专注阅读模式'}
       >
         <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -504,7 +611,8 @@
         class:active={showToc && rightTab === 'toc'}
         {disabled}
         onclick={onToggleToc}
-        title="切换目录大纲"
+        data-tip="切换目录大纲"
+        data-tip-align="end"
         aria-label="切换目录大纲"
       >
         <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -521,7 +629,8 @@
         type="button"
         class="caption-btn"
         onclick={onMinimize}
-        title="最小化"
+        data-tip="最小化"
+        data-tip-align="end"
         aria-label="最小化窗口"
       >
         <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
@@ -533,7 +642,8 @@
         type="button"
         class="caption-btn"
         onclick={onToggleMaximize}
-        title={isMaximized ? '向下还原' : '最大化'}
+        data-tip={isMaximized ? '向下还原' : '最大化'}
+        data-tip-align="end"
         aria-label={isMaximized ? '向下还原窗口' : '最大化窗口'}
       >
         {#if isMaximized}
@@ -552,7 +662,8 @@
         type="button"
         class="caption-btn close-btn"
         onclick={onCloseWindow}
-        title="关闭"
+        data-tip="关闭"
+        data-tip-align="end"
         aria-label="关闭窗口"
       >
         <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
@@ -571,7 +682,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    background: var(--bg-app);
+    background: var(--surface-app-bg, var(--bg-app));
     flex-shrink: 0;
     position: relative;
     z-index: 60;
@@ -660,6 +771,57 @@
     display: flex;
     align-items: center;
     gap: 2px;
+  }
+
+  .tool-sep {
+    width: 1px;
+    height: 14px;
+    margin: 0 4px;
+    background: color-mix(in srgb, var(--border-strong) 70%, transparent);
+    flex-shrink: 0;
+  }
+
+  .more-menu {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    min-width: 218px;
+    padding: 5px;
+    border-radius: 9px;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-panel);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 92;
+  }
+
+  .more-menu-item {
+    height: 30px;
+    padding: 0 9px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: left;
+  }
+
+  .more-menu-item:not(:disabled):hover {
+    background: var(--bg-hover);
+  }
+
+  .menu-kbd {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    flex-shrink: 0;
   }
 
   .popover-wrap {

@@ -27,6 +27,8 @@ import type {
   ThemeMode,
   ToggleFavoriteResponse,
   UpdateCheckResponse,
+  WindowModePatch,
+  WindowModeSnapshot,
   WorkspaceSearchResponse,
 } from './types';
 
@@ -274,6 +276,21 @@ export function setTheme(theme: ThemeMode): Promise<ThemeMode> {
 
 export function setReaderPreferences(preferences: ReaderPreferences): Promise<ReaderPreferences> {
   return invoke<ReaderPreferences>('set_reader_preferences', { preferences });
+}
+
+export function setWindowMode(
+  patch: WindowModePatch,
+  persistRelaxed = false,
+): Promise<WindowModeSnapshot> {
+  return invoke<WindowModeSnapshot>('set_window_mode', { patch, persistRelaxed });
+}
+
+export function resetWindowMode(): Promise<WindowModeSnapshot> {
+  return invoke<WindowModeSnapshot>('reset_window_mode');
+}
+
+export function setLockOverlayInteractive(active: boolean): Promise<void> {
+  return invoke<void>('set_lock_overlay_interactive', { active });
 }
 
 export function setCloseBehavior(behavior: CloseBehavior): Promise<CloseBehavior> {

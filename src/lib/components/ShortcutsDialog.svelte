@@ -36,8 +36,17 @@
         { keys: 'Ctrl + Shift + P', desc: '导出为 PDF / 打印' },
         { keys: '← / → / PgUp / PgDn', desc: '翻页或双栏模式翻页' },
         { keys: 'Ctrl + B', desc: '展开或收起左侧文件栏' },
-        { keys: 'Esc', desc: '关闭浮层或退出专注阅读' },
+        { keys: 'Esc', desc: '关闭浮层或退出专注 / 无边框' },
         { keys: 'Ctrl + /', desc: '打开快捷键速查' },
+      ],
+    },
+    {
+      title: '窗口与沉浸模式',
+      items: [
+        { keys: 'Alt + B', desc: '进入 / 退出无边框沉浸模式' },
+        { keys: 'Alt + T', desc: '切换窗口置顶' },
+        { keys: 'Ctrl + Alt + L', desc: '全局切换 / 解除窗口锁定（穿透态可用）' },
+        { keys: 'Ctrl + Alt + ↑ / ↓', desc: '透明模式下微调不透明度 (±5%)' },
       ],
     },
   ];

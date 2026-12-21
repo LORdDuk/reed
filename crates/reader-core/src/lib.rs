@@ -49,7 +49,8 @@ pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, Workspac
 pub use state::{
     sanitize_custom_font_family, AnnotationStorageMode, CloseBehavior, FavoriteEntry,
     FontFamilyPreset, PersistedState, ReaderPreferences, ReadingLayout, ReadingPosition,
-    RecentEntry, StateStore, ThemeMode, WorkspaceTarget, MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES,
+    RecentEntry, StateStore, ThemeMode, TransparencyMode, WindowPreferences, WorkspaceTarget,
+    MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES,
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, canonicalize_local_path, contains_file,

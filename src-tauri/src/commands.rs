@@ -42,6 +42,7 @@ pub struct BootstrapPayload {
     pub session_epoch: u64,
     pub theme: ThemeMode,
     pub preferences: ReaderPreferences,
+    pub window_mode: crate::window_mode::WindowModeSnapshot,
     pub close_behavior: CloseBehavior,
     pub raw_html_policy: RawHtmlPolicy,
     pub annotation_storage: AnnotationStorageMode,
@@ -249,7 +250,10 @@ pub async fn bootstrap_session(
     let samples_dir = resolve_samples_dir(&app);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let payload = bootstrap_session_with_stamp(samples_dir, stamp, &state)?;
+        let mut payload = bootstrap_session_with_stamp(samples_dir, stamp, &state)?;
+        if let Some(wm_state) = app.try_state::<crate::window_mode::WindowModeState>() {
+            payload.window_mode = wm_state.snapshot();
+        }
         let active_path = payload
             .active_document
             .as_ref()
@@ -385,6 +389,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                     session_epoch: stamp.session_epoch,
                     theme,
                     preferences,
+                    window_mode: crate::window_mode::WindowModeSnapshot::default(),
                     close_behavior,
                     raw_html_policy,
                     annotation_storage,
@@ -420,6 +425,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                         session_epoch: stamp.session_epoch,
                         theme,
                         preferences,
+                        window_mode: crate::window_mode::WindowModeSnapshot::default(),
                         close_behavior,
                         raw_html_policy,
                         annotation_storage,
@@ -537,6 +543,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                 session_epoch: stamp.session_epoch,
                 theme,
                 preferences,
+                window_mode: crate::window_mode::WindowModeSnapshot::default(),
                 close_behavior,
                 raw_html_policy,
                 annotation_storage,
@@ -564,6 +571,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         session_epoch: stamp.session_epoch,
         theme,
         preferences,
+        window_mode: crate::window_mode::WindowModeSnapshot::default(),
         close_behavior,
         raw_html_policy,
         annotation_storage,
@@ -1319,6 +1327,82 @@ pub async fn set_reader_preferences(
     .await
 }
 
+#[tauri::command]
+pub async fn set_window_mode(
+    patch: crate::window_mode::WindowModePatch,
+    persist_relaxed: Option<bool>,
+    app: AppHandle,
+) -> Result<crate::window_mode::WindowModeSnapshot, String> {
+    let app_handle = app.clone();
+    run_blocking(move || {
+        let wm_state = app_handle.state::<crate::window_mode::WindowModeState>();
+        let (snapshot, outcome) = wm_state.apply_patch(patch);
+
+        if outcome.persisted_changed {
+            let app_state = app_handle.state::<AppState>();
+            let prefs = snapshot.to_preferences();
+            let mut session = app_state.session.lock().map_err(|e| e.to_string())?;
+            if persist_relaxed == Some(true) {
+                session
+                    .store
+                    .update_and_save_relaxed(|persisted| persisted.set_window_preferences(prefs))
+                    .map_err(|err| err.to_string())?;
+            } else {
+                session
+                    .store
+                    .update_and_save(|persisted| persisted.set_window_preferences(prefs))
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+
+        crate::window_mode::apply_native_window_state(
+            &app_handle,
+            &wm_state,
+            &snapshot,
+            outcome.entering_borderless,
+            outcome.exiting_borderless,
+        );
+        Ok(snapshot)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_window_mode(
+    app: AppHandle,
+) -> Result<crate::window_mode::WindowModeSnapshot, String> {
+    let app_handle = app.clone();
+    run_blocking(move || {
+        let wm_state = app_handle.state::<crate::window_mode::WindowModeState>();
+        let (snapshot, outcome) = wm_state.reset_all();
+        let app_state = app_handle.state::<AppState>();
+        let prefs = snapshot.to_preferences();
+        {
+            let mut session = app_state.session.lock().map_err(|e| e.to_string())?;
+            session
+                .store
+                .update_and_save(|persisted| persisted.set_window_preferences(prefs))
+                .map_err(|err| err.to_string())?;
+        }
+        crate::window_mode::apply_native_window_state(
+            &app_handle,
+            &wm_state,
+            &snapshot,
+            outcome.entering_borderless,
+            outcome.exiting_borderless,
+        );
+        Ok(snapshot)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn set_lock_overlay_interactive(active: bool, app: AppHandle) {
+    if let Some(wm_state) = app.try_state::<crate::window_mode::WindowModeState>() {
+        wm_state.set_lock_overlay_interactive(active);
+    }
+}
+
 pub(crate) fn set_reader_preferences_impl(
     preferences: ReaderPreferences,
     state: &AppState,
@@ -1551,6 +1635,9 @@ pub fn finalize_exit(
     state: State<'_, AppState>,
 ) -> bool {
     if state.try_finalize_exit(generation) {
+        if let Some(wm_state) = app.try_state::<crate::window_mode::WindowModeState>() {
+            wm_state.shutdown();
+        }
         app.exit(0);
         true
     } else {

@@ -324,6 +324,7 @@ pub fn run() {
             commands::export_authorized_pdf,
             commands::close_workspace_root,
             commands::remove_recent_file,
+            commands::prune_missing_recent_files,
             commands::reveal_in_explorer,
             commands::rename_scoped_file,
             commands::trash_scoped_file,

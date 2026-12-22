@@ -9,6 +9,7 @@
     disabled?: boolean;
     onOpen: (item: LibraryBookItem) => void;
     onToggleFavorite?: (item: LibraryBookItem) => void;
+    onRemoveRecent?: (item: LibraryBookItem) => void;
     onContextMenu?: (event: MouseEvent, item: LibraryBookItem) => void;
   }
 
@@ -19,6 +20,7 @@
     disabled = false,
     onOpen,
     onToggleFavorite,
+    onRemoveRecent,
     onContextMenu,
   }: Props = $props();
 
@@ -69,6 +71,13 @@
     event.stopPropagation();
     if (!disabled) {
       onToggleFavorite?.(item);
+    }
+  }
+
+  function handleRemoveRecentClick(event: MouseEvent) {
+    event.stopPropagation();
+    if (!disabled) {
+      onRemoveRecent?.(item);
     }
   }
 
@@ -158,6 +167,20 @@
         </div>
       {/if}
 
+      {#if onRemoveRecent}
+        <button
+          type="button"
+          class="cover-remove-btn"
+          title="从最近阅读移出"
+          aria-label={`从最近阅读移出 ${item.title}`}
+          onclick={handleRemoveRecentClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          </svg>
+        </button>
+      {/if}
+
       {#if onToggleFavorite}
         <button
           type="button"
@@ -241,6 +264,20 @@
         </div>
         <span class="list-progress" class:is-started={progressPercent > 0}>{progressLabel}</span>
       </div>
+
+      {#if onRemoveRecent}
+        <button
+          type="button"
+          class="list-remove-btn"
+          title="从最近阅读移出"
+          aria-label={`从最近阅读移出 ${item.title}`}
+          onclick={handleRemoveRecentClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          </svg>
+        </button>
+      {/if}
 
       {#if onToggleFavorite}
         <button
@@ -383,6 +420,41 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .cover-remove-btn {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 2;
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--bg-paper) 84%, transparent);
+    backdrop-filter: blur(8px);
+    opacity: 0;
+    transition: opacity 0.14s ease, transform 0.14s ease, color 0.14s ease;
+  }
+
+  .book-card-grid:hover .cover-remove-btn,
+  .cover-remove-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .cover-remove-btn:hover {
+    transform: scale(1.08);
+    color: var(--text-primary);
+  }
+
+  .cover-remove-btn svg {
+    width: 13px;
+    height: 13px;
   }
 
   .cover-fav-btn {
@@ -610,6 +682,36 @@
   .list-progress.is-started {
     color: var(--text-secondary);
     font-weight: 500;
+  }
+
+  .list-remove-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .book-card-list:hover .list-remove-btn,
+  .list-remove-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .list-remove-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .list-remove-btn svg {
+    width: 13px;
+    height: 13px;
   }
 
   .list-fav-btn {

@@ -17,6 +17,7 @@ import type {
   OpenTargetResponse,
   PageOrientation,
   PaperSize,
+  PruneRecentResponse,
   RawHtmlPolicy,
   ReadFileResponse,
   ReaderPreferences,
@@ -149,6 +150,10 @@ export function closeWorkspaceRoot(
 
 export function removeRecentFile(path: string): Promise<RecentEntry[]> {
   return invoke<RecentEntry[]>('remove_recent_file', { path });
+}
+
+export function pruneMissingRecentFiles(): Promise<PruneRecentResponse> {
+  return invoke<PruneRecentResponse>('prune_missing_recent_files');
 }
 
 export function revealInExplorer(path: string, openDir = false): Promise<void> {

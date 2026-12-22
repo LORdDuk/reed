@@ -70,6 +70,13 @@ pub struct BootstrapPayload {
     pub consumed_launch_token: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneRecentResponse {
+    pub recent_files: Vec<RecentEntry>,
+    pub removed_count: usize,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookCoverResponse {
@@ -126,6 +133,28 @@ fn expand_windows_short_path(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buf)))
 }
 
+enum ScopedPathStatus {
+    Present(PathBuf),
+    MissingInScope,
+}
+
+fn is_valid_recent_local_file(raw: &str) -> bool {
+    let p = Path::new(raw);
+    if is_unc_path(p) {
+        return false;
+    }
+    let Ok(sym) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return false;
+    }
+    let Ok(canon) = canonicalize_local_path(p) else {
+        return false;
+    };
+    !is_unc_path(&canon) && canon.is_file()
+}
+
 /// Resolve a user/IPC path strictly inside allowed scope WITHOUT probing the filesystem
 /// for out-of-scope paths (prevents existence/type oracles and symlink/UNC traversal).
 fn resolve_scoped_local_path(
@@ -133,6 +162,17 @@ fn resolve_scoped_local_path(
     state: &AppState,
     policy: ScopeCheckPolicy,
 ) -> Result<PathBuf, String> {
+    match resolve_scoped_local_path_status(raw_path, state, policy)? {
+        ScopedPathStatus::Present(path) => Ok(path),
+        ScopedPathStatus::MissingInScope => Err(policy.opaque_error.to_string()),
+    }
+}
+
+fn resolve_scoped_local_path_status(
+    raw_path: &Path,
+    state: &AppState,
+    policy: ScopeCheckPolicy,
+) -> Result<ScopedPathStatus, String> {
     if is_unc_path(raw_path)
         || raw_path
             .components()
@@ -231,15 +271,35 @@ fn resolve_scoped_local_path(
         return Err(policy.opaque_error.to_string());
     }
 
+    let mut missing_under_folder = false;
     for root in &matching_folder_roots {
-        if strip_prefix_components(effective_path, root)
-            .is_some_and(|rel| reject_symlink_components_under(root, &rel).is_err())
-        {
-            return Err(policy.opaque_error.to_string());
+        if let Some(rel) = strip_prefix_components(effective_path, root) {
+            match reject_symlink_components_under(root, &rel) {
+                Ok(()) => {}
+                Err(reader_core::CoreError::NotFound(_)) => {
+                    missing_under_folder = true;
+                }
+                Err(_) => return Err(policy.opaque_error.to_string()),
+            }
         }
     }
+    if missing_under_folder {
+        if policy.require_supported_doc && !is_supported_document_file(effective_path) {
+            return Err(policy.opaque_error.to_string());
+        }
+        return Ok(ScopedPathStatus::MissingInScope);
+    }
 
-    let meta = fs::symlink_metadata(effective_path).map_err(|_| policy.opaque_error.to_string())?;
+    let meta = match fs::symlink_metadata(effective_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if policy.require_supported_doc && !is_supported_document_file(effective_path) {
+                return Err(policy.opaque_error.to_string());
+            }
+            return Ok(ScopedPathStatus::MissingInScope);
+        }
+        Err(_) => return Err(policy.opaque_error.to_string()),
+    };
     if meta.file_type().is_symlink() {
         return Err(policy.opaque_error.to_string());
     }
@@ -282,7 +342,7 @@ fn resolve_scoped_local_path(
         return Err(policy.opaque_error.to_string());
     }
 
-    Ok(canonical)
+    Ok(ScopedPathStatus::Present(canonical))
 }
 
 static COVER_SEM: tokio::sync::Semaphore =
@@ -688,23 +748,6 @@ pub(crate) fn bootstrap_session_with_stamp(
             WorkspaceKind::SingleFile => canon.is_file() && is_supported_document_file(&canon),
         }
     };
-    let file_is_valid = |raw: &str| -> bool {
-        let p = Path::new(raw);
-        if is_unc_path(p) {
-            return false;
-        }
-        let Ok(sym) = fs::symlink_metadata(p) else {
-            return false;
-        };
-        if sym.file_type().is_symlink() || !sym.is_file() {
-            return false;
-        }
-        let Ok(canon) = canonicalize_local_path(p) else {
-            return false;
-        };
-        !is_unc_path(&canon) && canon.is_file()
-    };
-
     let removed_target_keys: HashSet<String> = raw_opened_targets
         .iter()
         .filter(|t| !target_is_valid(t))
@@ -712,7 +755,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         .collect();
     let removed_recent_keys: HashSet<String> = raw_recent_files
         .iter()
-        .filter(|r| !file_is_valid(&r.path))
+        .filter(|r| !is_valid_recent_local_file(&r.path))
         .map(|r| path_compare_key_local(&r.path))
         .collect();
     let prune_last_target = last_target
@@ -721,7 +764,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         .unwrap_or(false);
     let prune_last_active = last_active_file
         .as_deref()
-        .map(|f| !file_is_valid(f))
+        .map(|f| !is_valid_recent_local_file(f))
         .unwrap_or(false);
 
     let (opened_targets, recent_files, last_target, last_active_file) =
@@ -1737,7 +1780,7 @@ pub(crate) fn save_reading_position_with_seq(
     save_seq: u64,
     state: &AppState,
 ) -> Result<(), String> {
-    let canonical = resolve_scoped_local_path(
+    let canonical = match resolve_scoped_local_path_status(
         Path::new(path),
         state,
         ScopeCheckPolicy {
@@ -1747,7 +1790,11 @@ pub(crate) fn save_reading_position_with_seq(
             require_supported_doc: true,
             opaque_error: OPAQUE_SCOPE_ERR,
         },
-    )?;
+    )? {
+        ScopedPathStatus::Present(p) => p,
+        // Document was deleted externally while open; do not block hiding to tray or exiting.
+        ScopedPathStatus::MissingInScope => return Ok(()),
+    };
     let canonical_str = normalize_display_path(&canonical);
     let key = position_seq_key(&canonical_str);
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
@@ -3181,6 +3228,50 @@ pub(crate) fn remove_recent_file_impl(
         })
         .map_err(|err| err.to_string())?;
     Ok(session.store.state().recent_files.clone())
+}
+
+#[tauri::command]
+pub async fn prune_missing_recent_files(app: AppHandle) -> Result<PruneRecentResponse, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        prune_missing_recent_files_impl(&state)
+    })
+    .await
+}
+
+pub(crate) fn prune_missing_recent_files_impl(
+    state: &AppState,
+) -> Result<PruneRecentResponse, String> {
+    let snapshot: Vec<RecentEntry> = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        session.store.state().recent_files.clone()
+    };
+
+    let removed_keys: HashSet<String> = snapshot
+        .iter()
+        .filter(|r| !is_valid_recent_local_file(&r.path))
+        .map(|r| path_compare_key_local(&r.path))
+        .collect();
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let mut removed_count = 0usize;
+    if !removed_keys.is_empty() {
+        session
+            .store
+            .update_and_save(|persisted| {
+                let before = persisted.recent_files.len();
+                persisted
+                    .recent_files
+                    .retain(|r| !removed_keys.contains(&path_compare_key_local(&r.path)));
+                removed_count = before.saturating_sub(persisted.recent_files.len());
+            })
+            .map_err(|err| err.to_string())?;
+    }
+
+    Ok(PruneRecentResponse {
+        recent_files: session.store.state().recent_files.clone(),
+        removed_count,
+    })
 }
 
 #[tauri::command]
@@ -6785,6 +6876,60 @@ mod tests {
     }
 
     #[test]
+    fn save_reading_position_handles_deleted_in_scope_doc_without_blocking_and_rejects_outside() {
+        let temp = TempDir::new().unwrap();
+        let vault = temp.path().join("vault");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let doc = vault.join("a.md");
+        fs::write(&doc, "# A").unwrap();
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(&vault, None, &state).unwrap();
+
+        fs::remove_file(&doc).unwrap();
+        let pos = ReadingPosition {
+            scroll_top: 120.0,
+            scroll_ratio: 0.4,
+            active_heading_id: Some("sec-1".to_string()),
+            section_index: None,
+            page_offset_ratio: None,
+            updated_at: 300,
+        };
+        let seq = state.next_position_save_seq();
+        assert!(save_reading_position_with_seq(
+            &normalize_display_path(&doc),
+            pos.clone(),
+            true,
+            seq,
+            &state,
+        )
+        .is_ok());
+
+        let outside_missing = outside.join("gone.md");
+        let err_out = save_reading_position_with_seq(
+            &normalize_display_path(&outside_missing),
+            pos.clone(),
+            true,
+            state.next_position_save_seq(),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err_out, OPAQUE_SCOPE_ERR);
+
+        let inside_unsupported = vault.join("gone.exe");
+        let err_unsup = save_reading_position_with_seq(
+            &normalize_display_path(&inside_unsupported),
+            pos,
+            true,
+            state.next_position_save_seq(),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err_unsup, OPAQUE_SCOPE_ERR);
+    }
+
+    #[test]
     fn failed_authorized_open_clears_matching_pending_launch_target() {
         let temp = TempDir::new().unwrap();
         let state_file = temp.path().join("failed-launch-clear.json");
@@ -8161,6 +8306,54 @@ mod tests {
                 .map(|t| t.path.as_str())
         );
         assert!(session.store.state().last_active_file.is_none());
+    }
+
+    #[test]
+    fn prune_missing_recent_files_removes_deleted_entries_and_preserves_valid_ones() {
+        let temp = TempDir::new().unwrap();
+        let alive_doc = temp.path().join("alive.md");
+        let gone_doc = temp.path().join("gone.md");
+        fs::write(&alive_doc, "# Alive").unwrap();
+        let alive_str = normalize_display_path(&alive_doc);
+        let gone_str = normalize_display_path(&gone_doc);
+
+        let state_file = temp.path().join("prune-state.json");
+        let state = AppState::new(state_file.clone());
+        {
+            let mut session = state.session.lock().unwrap();
+            session
+                .store
+                .update_and_save(|s| {
+                    s.recent_files = vec![
+                        RecentEntry {
+                            path: alive_str.clone(),
+                            title: "Alive".to_string(),
+                            file_name: "alive.md".to_string(),
+                            last_opened_at: 200,
+                            workspace_kind: Some(WorkspaceKind::SingleFile),
+                            workspace_root: Some(alive_str.clone()),
+                        },
+                        RecentEntry {
+                            path: gone_str,
+                            title: "Gone".to_string(),
+                            file_name: "gone.md".to_string(),
+                            last_opened_at: 100,
+                            workspace_kind: Some(WorkspaceKind::SingleFile),
+                            workspace_root: None,
+                        },
+                    ];
+                })
+                .unwrap();
+        }
+
+        let res = prune_missing_recent_files_impl(&state).unwrap();
+        assert_eq!(res.removed_count, 1);
+        assert_eq!(res.recent_files.len(), 1);
+        assert_eq!(res.recent_files[0].file_name, "alive.md");
+
+        let res_again = prune_missing_recent_files_impl(&state).unwrap();
+        assert_eq!(res_again.removed_count, 0);
+        assert_eq!(res_again.recent_files.len(), 1);
     }
 
     #[test]

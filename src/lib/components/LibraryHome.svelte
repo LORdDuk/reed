@@ -42,9 +42,9 @@
     FavoriteEntry,
     LibraryBookItem,
     LibraryFilterTab,
+    LibrarySortMode,
     LibraryViewMode,
     RecentEntry,
-    TreeSortMode,
     WorkspaceNode,
     WorkspaceSnapshot,
   } from '../types';
@@ -70,6 +70,7 @@
     onBookContextMenu?: (event: MouseEvent, item: LibraryBookItem, inRecent: boolean) => void;
     onFolderContextMenu?: (event: MouseEvent, folder: { path: string; name: string }) => void;
     onRemoveRecent?: (path: string) => void;
+    onPruneMissingRecent?: () => void;
     onRevealInExplorer?: (path: string) => void;
     onOpenWorkspaceSearch: () => void;
     onOpenAppSettings: () => void;
@@ -99,6 +100,8 @@
     onToggleFavorite,
     onBookContextMenu,
     onFolderContextMenu,
+    onRemoveRecent,
+    onPruneMissingRecent,
     onOpenWorkspaceSearch,
     onOpenAppSettings,
     onResetWindowMode,
@@ -108,6 +111,15 @@
   }: Props = $props();
 
   const VIEW_MODE_STORAGE_KEY = 'reed:library-view-mode';
+  const SORT_MODE_STORAGE_KEY = 'reed:library-sort-mode';
+
+  const SORT_OPTIONS: Array<{ id: LibrarySortMode; label: string }> = [
+    { id: 'recent-desc', label: '最近阅读' },
+    { id: 'name-asc', label: '名称 A-Z' },
+    { id: 'name-desc', label: '名称 Z-A' },
+    { id: 'progress-desc', label: '阅读进度' },
+    { id: 'format-asc', label: '文档格式' },
+  ];
 
   function loadInitialViewMode(): LibraryViewMode {
     try {
@@ -119,12 +131,32 @@
     return 'list';
   }
 
+  function loadInitialSortMode(): LibrarySortMode {
+    try {
+      const saved = window.localStorage.getItem(SORT_MODE_STORAGE_KEY);
+      if (
+        saved === 'recent-desc' ||
+        saved === 'name-asc' ||
+        saved === 'name-desc' ||
+        saved === 'progress-desc' ||
+        saved === 'format-asc'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'recent-desc';
+  }
+
   let searchQuery = $state('');
   let filterTab = $state<LibraryFilterTab>('all');
   let viewMode = $state<LibraryViewMode>(loadInitialViewMode());
-  let sortMode = $state<TreeSortMode>('mtime-desc');
+  let sortMode = $state<LibrarySortMode>(loadInitialSortMode());
   let openMenuOpen = $state(false);
+  let sortMenuOpen = $state(false);
   let openMenuWrap = $state<HTMLDivElement | null>(null);
+  let sortMenuWrap = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
 
   // Local reactive cover map synced with bounded module LRU cache
@@ -365,7 +397,6 @@
     sorted.sort((a, b) => {
       if (sortMode === 'name-asc') return a.name.localeCompare(b.name, 'zh-CN');
       if (sortMode === 'name-desc') return b.name.localeCompare(a.name, 'zh-CN');
-      if (sortMode === 'mtime-asc') return a.modifiedAt - b.modifiedAt;
       return b.modifiedAt - a.modifiedAt;
     });
     return sorted;
@@ -403,10 +434,23 @@
     sorted.sort((a, b) => {
       if (sortMode === 'name-asc') return a.title.localeCompare(b.title, 'zh-CN');
       if (sortMode === 'name-desc') return b.title.localeCompare(a.title, 'zh-CN');
-      if (sortMode === 'mtime-asc') {
-        return (a.lastOpenedAt ?? a.modifiedAt ?? 0) - (b.lastOpenedAt ?? b.modifiedAt ?? 0);
+      if (sortMode === 'progress-desc') {
+        const diff = (b.progress || 0) - (a.progress || 0);
+        if (Math.abs(diff) > 1e-6) return diff;
+        const timeDiff = (b.lastOpenedAt ?? b.modifiedAt ?? 0) - (a.lastOpenedAt ?? a.modifiedAt ?? 0);
+        if (timeDiff !== 0) return timeDiff;
+        return a.title.localeCompare(b.title, 'zh-CN');
       }
-      return (b.lastOpenedAt ?? b.modifiedAt ?? 0) - (a.lastOpenedAt ?? a.modifiedAt ?? 0);
+      if (sortMode === 'format-asc') {
+        const fa = a.format ?? 'zzz';
+        const fb = b.format ?? 'zzz';
+        const diff = fa.localeCompare(fb);
+        if (diff !== 0) return diff;
+        return a.title.localeCompare(b.title, 'zh-CN');
+      }
+      const timeDiff = (b.lastOpenedAt ?? b.modifiedAt ?? 0) - (a.lastOpenedAt ?? a.modifiedAt ?? 0);
+      if (timeDiff !== 0) return timeDiff;
+      return a.title.localeCompare(b.title, 'zh-CN');
     });
     return sorted;
   });
@@ -422,24 +466,18 @@
     { id: 'folders', label: '文件夹', count: folderEntries.length },
   ]);
 
-  const sortLabel = $derived.by(() => {
-    switch (sortMode) {
-      case 'name-asc':
-        return '名称 A-Z';
-      case 'name-desc':
-        return '名称 Z-A';
-      case 'mtime-asc':
-        return '时间升序';
-      case 'mtime-desc':
-      default:
-        return '最近更新';
-    }
-  });
+  const sortLabel = $derived(
+    SORT_OPTIONS.find((opt) => opt.id === sortMode)?.label ?? '最近阅读',
+  );
 
-  function cycleSortMode() {
-    const order: TreeSortMode[] = ['mtime-desc', 'name-asc', 'name-desc', 'mtime-asc'];
-    const idx = order.indexOf(sortMode);
-    sortMode = order[(idx + 1) % order.length];
+  function selectSortMode(mode: LibrarySortMode) {
+    sortMode = mode;
+    sortMenuOpen = false;
+    try {
+      window.localStorage.setItem(SORT_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage access errors
+    }
   }
 
   // Lazy, concurrency-capped (4) cover fetching for EPUB / MOBI / AZW3 with bounded LRU cache
@@ -518,17 +556,21 @@
   $effect(() => {
     if (disabled) {
       openMenuOpen = false;
+      sortMenuOpen = false;
     }
   });
 
-  // Dismiss OpenMenu on outside click / Escape (yield to any open modal dialog)
+  // Dismiss OpenMenu / sort menu on outside click / Escape (yield to any open modal dialog)
   $effect(() => {
-    if (!openMenuOpen) return;
+    if (!openMenuOpen && !sortMenuOpen) return;
 
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node;
       if (openMenuOpen && openMenuWrap && !openMenuWrap.contains(target)) {
         openMenuOpen = false;
+      }
+      if (sortMenuOpen && sortMenuWrap && !sortMenuWrap.contains(target)) {
+        sortMenuOpen = false;
       }
     };
 
@@ -540,6 +582,7 @@
         event.preventDefault();
         event.stopImmediatePropagation();
         openMenuOpen = false;
+        sortMenuOpen = false;
       }
     };
 
@@ -560,6 +603,7 @@
   }
 
   function handleSearchKeyDown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape' && searchQuery) {
       event.preventDefault();
       event.stopPropagation();
@@ -639,7 +683,10 @@
             aria-label="打开文件或文件夹"
             aria-haspopup="menu"
             aria-expanded={openMenuOpen}
-            onclick={() => (openMenuOpen = !openMenuOpen)}
+            onclick={() => {
+              sortMenuOpen = false;
+              openMenuOpen = !openMenuOpen;
+            }}
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" />
@@ -727,25 +774,62 @@
         {/if}
       </button>
 
-      <button
-        type="button"
-        class="lib-icon-btn"
-        {disabled}
-        data-tip={`排序：${sortLabel}`}
-        aria-label={`切换排序方式，当前为${sortLabel}`}
-        onclick={cycleSortMode}
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path
-            d="M7 5v14M7 19l-3-3M7 19l3-3M14 8h6M14 12h4M14 16h2"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.7"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-      </button>
+      <div class="lib-sort-wrap" bind:this={sortMenuWrap}>
+        <button
+          type="button"
+          class="lib-icon-btn"
+          class:active={sortMenuOpen}
+          {disabled}
+          data-tip={`排序：${sortLabel}`}
+          aria-label={`切换排序方式，当前为${sortLabel}`}
+          aria-haspopup="menu"
+          aria-expanded={sortMenuOpen}
+          onclick={() => {
+            openMenuOpen = false;
+            sortMenuOpen = !sortMenuOpen;
+          }}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M7 5v14M7 19l-3-3M7 19l3-3M14 8h6M14 12h4M14 16h2"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        {#if sortMenuOpen}
+          <div class="lib-sort-menu" role="menu" aria-label="排序方式">
+            {#each SORT_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="menuitemradio"
+                class="lib-sort-option"
+                class:active={sortMode === opt.id}
+                aria-checked={sortMode === opt.id}
+                onclick={() => selectSortMode(opt.id)}
+              >
+                <span>{opt.label}</span>
+                {#if sortMode === opt.id}
+                  <svg class="sort-check" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M5 12.5l4.5 4.5L19 7.5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
 
       <button
         type="button"
@@ -849,6 +933,16 @@
 
       {#if busyLabel}
         <span class="lib-busy-pill" role="status">{busyLabel}</span>
+      {:else if filterTab === 'recent' && recentFiles.length > 0 && onPruneMissingRecent}
+        <button
+          type="button"
+          class="lib-prune-btn"
+          {disabled}
+          aria-label="清理失效的最近阅读记录"
+          onclick={onPruneMissingRecent}
+        >
+          清理失效记录
+        </button>
       {:else if filterTab === 'folders' && activeFolder}
         <nav class="folder-breadcrumb" aria-label="文件夹路径">
           <button type="button" class="crumb-btn" onclick={() => onSelectFolderPath?.(null)}>
@@ -973,6 +1067,9 @@
               {disabled}
               onOpen={onOpenBook}
               onToggleFavorite={onToggleFavorite}
+              onRemoveRecent={filterTab === 'recent' && onRemoveRecent
+                ? (book) => onRemoveRecent(book.path)
+                : undefined}
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
           {/each}
@@ -998,6 +1095,9 @@
               {disabled}
               onOpen={onOpenBook}
               onToggleFavorite={onToggleFavorite}
+              onRemoveRecent={filterTab === 'recent' && onRemoveRecent
+                ? (book) => onRemoveRecent(book.path)
+                : undefined}
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
           {/each}
@@ -1186,9 +1286,88 @@
     transition: background-color 0.12s ease, color 0.12s ease;
   }
 
-  .lib-icon-btn:hover:not(:disabled) {
+  .lib-sort-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .lib-icon-btn:hover:not(:disabled),
+  .lib-icon-btn.active {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .lib-sort-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 140px;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--bg-elevated, var(--bg-paper));
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+    z-index: 80;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .lib-sort-option {
+    width: 100%;
+    height: 30px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .lib-sort-option:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .lib-sort-option.active {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .sort-check {
+    width: 13px;
+    height: 13px;
+    color: var(--text-accent);
+    flex-shrink: 0;
+  }
+
+  .lib-prune-btn {
+    height: 26px;
+    padding: 0 11px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .lib-prune-btn:hover:not(:disabled) {
+    background: var(--bg-pill-hover);
+    color: var(--text-primary);
+  }
+
+  .lib-prune-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .lib-icon-btn:disabled {

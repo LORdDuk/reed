@@ -79,9 +79,20 @@ export type LightboxMedia =
   | { kind: 'svg'; svgHtml: string; title: string; source?: string };
 
 export type TreeSortMode = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-asc';
+export type LibrarySortMode =
+  | 'recent-desc'
+  | 'name-asc'
+  | 'name-desc'
+  | 'progress-desc'
+  | 'format-asc';
 export type ViewStage = 'library' | 'reader';
 export type LibraryFilterTab = 'all' | 'favorites' | 'recent' | 'folders';
 export type LibraryViewMode = 'grid' | 'list';
+
+export interface PruneRecentResponse {
+  recentFiles: RecentEntry[];
+  removedCount: number;
+}
 
 export interface BookCoverResponse {
   dataUrl: string | null;

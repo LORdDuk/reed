@@ -1749,6 +1749,131 @@ fn first_file_in_tree(nodes: &[WorkspaceNode]) -> Option<&str> {
     None
 }
 
+const ALLOWED_SVG_ELEMENTS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "use",
+    "title",
+    "desc",
+    "metadata",
+    "switch",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "textpath",
+    "style",
+    "marker",
+    "clippath",
+    "mask",
+    "pattern",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "filter",
+    "fegaussianblur",
+    "fedropshadow",
+    "feoffset",
+    "feblend",
+    "fecolormatrix",
+    "fecomponenttransfer",
+    "fefunca",
+    "fefuncr",
+    "fefuncg",
+    "fefuncb",
+    "fecomposite",
+    "feflood",
+    "femerge",
+    "femergenode",
+    "femorphology",
+    "a",
+    "image",
+];
+
+fn css_contains_unsafe_reference(css: &str) -> bool {
+    let mut stripped = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        stripped.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("*/") else {
+            return true;
+        };
+        rest = &after[end + 2..];
+    }
+    stripped.push_str(rest);
+
+    let collapsed: String = stripped
+        .chars()
+        .filter(|&c| c != '\\')
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if [
+        "@import",
+        "expression(",
+        "behavior:",
+        "-moz-binding",
+        "javascript:",
+        "vbscript:",
+        "image-set(",
+        "-webkit-image-set(",
+    ]
+    .iter()
+    .any(|needle| collapsed.contains(needle))
+    {
+        return true;
+    }
+
+    let check_urls = |haystack: &str| -> bool {
+        let mut cursor = haystack;
+        while let Some(idx) = cursor.find("url(") {
+            let after = &cursor[idx + 4..];
+            let Some(close_idx) = after.find(')') else {
+                return true;
+            };
+            let inner = after[..close_idx].trim();
+            let unquoted = if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+                || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+            {
+                inner[1..inner.len() - 1].trim()
+            } else {
+                inner
+            };
+            if unquoted.len() <= 1
+                || !unquoted.starts_with('#')
+                || unquoted
+                    .chars()
+                    .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+            {
+                return true;
+            }
+            cursor = &after[close_idx + 1..];
+        }
+        false
+    };
+
+    let stripped_lower: String = stripped.chars().flat_map(|c| c.to_lowercase()).collect();
+    check_urls(&collapsed) || check_urls(&stripped_lower)
+}
+
+fn is_allowed_svg_namespace(ns: Option<&str>) -> bool {
+    matches!(ns, None | Some("http://www.w3.org/2000/svg"))
+}
+
+fn is_allowed_svg_attr_namespace(ns: Option<&str>) -> bool {
+    matches!(
+        ns,
+        None | Some("http://www.w3.org/1999/xlink") | Some("http://www.w3.org/XML/1998/namespace")
+    )
+}
+
 /// Validate exported SVG markup strictly before persisting to disk.
 pub fn validate_exported_svg(raw: &str) -> Result<Vec<u8>, CoreError> {
     if raw.len() > MAX_EXPORT_MEDIA_BYTES {
@@ -1767,24 +1892,56 @@ pub fn validate_exported_svg(raw: &str) -> Result<Vec<u8>, CoreError> {
         },
     )
     .map_err(|err| CoreError::Render(format!("无效的 SVG XML 结构：{err}")))?;
+    if doc.descendants().any(|n| n.is_pi()) {
+        return Err(CoreError::Render(
+            "导出的 SVG 包含不允许的处理指令（PI）。".to_string(),
+        ));
+    }
     let root = doc.root_element();
-    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+    if !root.tag_name().name().eq_ignore_ascii_case("svg")
+        || !is_allowed_svg_namespace(root.tag_name().namespace())
+    {
         return Err(CoreError::Render("导出的 SVG 根节点必须是 <svg>。".to_string()));
     }
     for node in doc.descendants().filter(|n| n.is_element()) {
         let tag = node.tag_name().name();
-        if matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "script" | "foreignobject" | "iframe" | "object" | "embed" | "applet"
-        ) {
+        let tag_lower = tag.to_ascii_lowercase();
+        if !is_allowed_svg_namespace(node.tag_name().namespace()) {
+            return Err(CoreError::Render(format!(
+                "导出的 SVG 包含不允许的命名空间元素：<{tag}>。"
+            )));
+        }
+        if !ALLOWED_SVG_ELEMENTS.contains(&tag_lower.as_str()) {
             return Err(CoreError::Render(format!(
                 "导出的 SVG 包含不允许的元素：<{tag}>。"
             )));
         }
+        if tag_lower == "style" {
+            for text_node in node.children().filter(|c| c.is_text()) {
+                if let Some(text) = text_node.text() {
+                    if css_contains_unsafe_reference(text) {
+                        return Err(CoreError::Render(
+                            "导出的 SVG <style> 包含不安全的 CSS 引用。".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
         for attr in node.attributes() {
+            if !is_allowed_svg_attr_namespace(attr.namespace()) {
+                return Err(CoreError::Render(format!(
+                    "导出的 SVG 包含不允许的属性命名空间：{}。",
+                    attr.name()
+                )));
+            }
             let attr_name = attr.name();
             let attr_lower = attr_name.to_ascii_lowercase();
-            if attr_lower.starts_with("on") {
+            if attr_lower.starts_with("on")
+                || matches!(
+                    attr_lower.as_str(),
+                    "srcdoc" | "formaction" | "action" | "xlink:actuate" | "actuate"
+                )
+            {
                 return Err(CoreError::Render(format!(
                     "导出的 SVG 包含不允许的事件属性：{attr_name}。"
                 )));
@@ -1796,26 +1953,39 @@ pub fn validate_exported_svg(raw: &str) -> Result<Vec<u8>, CoreError> {
                     .filter(|c| !c.is_control() && !c.is_whitespace())
                     .collect();
                 let val_lower = val_compact.to_ascii_lowercase();
-                if val_lower.starts_with('#') {
+                if val_lower.starts_with('#')
+                    && val_lower.len() > 1
+                    && !val_trimmed.chars().any(|c| c.is_control())
+                {
                     continue;
                 }
-                let is_safe_raster_data = val_lower.starts_with("data:image/png;base64,")
-                    || val_lower.starts_with("data:image/jpeg;base64,")
-                    || val_lower.starts_with("data:image/gif;base64,")
-                    || val_lower.starts_with("data:image/webp;base64,");
-                let is_blocked = val_lower.starts_with("javascript:")
-                    || val_lower.starts_with("vbscript:")
-                    || val_lower.starts_with("data:text/html")
-                    || val_lower.starts_with("data:image/svg")
-                    || val_lower.starts_with("http:")
-                    || val_lower.starts_with("https:")
-                    || val_lower.starts_with("//")
-                    || (has_url_scheme(&val_compact) && !is_safe_raster_data);
-                if is_blocked {
+                let is_safe_raster_data = tag_lower == "image"
+                    && (val_lower.starts_with("data:image/png;base64,")
+                        || val_lower.starts_with("data:image/jpeg;base64,")
+                        || val_lower.starts_with("data:image/gif;base64,")
+                        || val_lower.starts_with("data:image/webp;base64,"));
+                if !is_safe_raster_data {
                     return Err(CoreError::Render(
                         "导出的 SVG 包含不安全或外部资源链接。".to_string(),
                     ));
                 }
+            } else if matches!(
+                attr_lower.as_str(),
+                "style"
+                    | "fill"
+                    | "stroke"
+                    | "filter"
+                    | "clip-path"
+                    | "mask"
+                    | "marker-start"
+                    | "marker-mid"
+                    | "marker-end"
+                    | "cursor"
+            ) && css_contains_unsafe_reference(attr.value())
+            {
+                return Err(CoreError::Render(format!(
+                    "导出的 SVG 属性 {attr_name} 包含不安全的 CSS 引用。"
+                )));
             }
         }
     }
@@ -2331,7 +2501,7 @@ mod tests {
 
     #[test]
     fn validate_exported_svg_accepts_safe_svg_and_rejects_active_content() {
-        let safe = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><marker id="a"/></defs><path d="M0 0 L10 10" marker-end="url(#a)"/><image href="data:image/png;base64,iVBORw0KGgo="/></svg>"##;
+        let safe = r##"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><defs><marker id="arr"><path d="M0 0 L5 5"/></marker></defs><style>#mmd-1{marker-end:url(#arr);}</style><path d="M0 0 L10 10" marker-end="url(#arr)"/><use xlink:href="#arr"/><image href="data:image/png;base64,iVBORw0KGgo="/></svg>"##;
         assert!(validate_exported_svg(safe).is_ok());
         assert!(validate_exported_svg("<div></div>").is_err());
         assert!(validate_exported_svg("<svg><script>alert(1)</script></svg>").is_err());
@@ -2341,5 +2511,23 @@ mod tests {
         assert!(validate_exported_svg(r#"<svg><image href="https://evil.example/x.png"/></svg>"#).is_err());
         assert!(validate_exported_svg(r#"<svg><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>"#).is_err());
         assert!(validate_exported_svg("<!DOCTYPE svg [<!ENTITY x 'y'>]><svg/>").is_err());
+        // XML processing instruction
+        assert!(validate_exported_svg(r#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg/>"#).is_err());
+        // SMIL & non-allowlisted elements
+        assert!(validate_exported_svg(r#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><set attributeName="onbegin" to="alert(1)"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><feImage href="https://evil.example/x.png"/></svg>"#).is_err());
+        // Embedded XHTML namespace
+        assert!(validate_exported_svg(r#"<svg xmlns="http://www.w3.org/2000/svg"><div xmlns="http://www.w3.org/1999/xhtml"/></svg>"#).is_err());
+        // Disallowed href forms
+        assert!(validate_exported_svg(r#"<svg><use href="data:image/png;base64,AAAA"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><a href="relative/file.html"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r##"<svg><a href="#"/></svg>"##).is_err());
+        // Unsafe CSS in <style> and attributes (including escape/comment obfuscation)
+        assert!(validate_exported_svg(r#"<svg><style>@import url("https://evil.example/a.css");</style></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><style>path{fill:url(https://evil.example/a.png)}</style></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><path style="filter:url(https://evil.example/f.svg#x)"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><style>path{fill:url(\68ttps://evil.example/a.png)}</style></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><style>path{/* unclosed comment</style></svg>"#).is_err());
     }
 }

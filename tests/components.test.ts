@@ -410,6 +410,87 @@ describe('LibraryHome.svelte', () => {
     await fireEvent.click(screen.getByRole('button', { name: '外观与应用设置' }));
     expect(onOpenAppSettings).toHaveBeenCalledTimes(1);
   });
+
+  it('guards search Escape during IME composition, supports persisted sort menu, and exposes recent cleanup actions', async () => {
+    window.localStorage.clear();
+    const ws = makeWorkspace();
+    const onRemoveRecent = vi.fn();
+    const onPruneMissingRecent = vi.fn();
+
+    render(LibraryHome, {
+      props: {
+        workspaces: [ws],
+        recentFiles: [
+          {
+            path: 'C:\\vault\\guide.md',
+            title: 'Guide Book',
+            fileName: 'guide.md',
+            lastOpenedAt: 500,
+          },
+          {
+            path: 'C:\\vault\\story.txt',
+            title: 'Story Notes',
+            fileName: 'story.txt',
+            lastOpenedAt: 400,
+          },
+        ],
+        favoriteFiles: [],
+        readingProgress: {
+          'C:\\vault\\paper.pdf': 0.9,
+          'C:\\vault\\story.txt': 0.4,
+          'C:\\vault\\guide.md': 0.1,
+          'C:\\vault\\novel.epub': 0.2,
+        },
+        samplesAvailable: true,
+        onOpenFile: vi.fn(),
+        onOpenFolder: vi.fn(),
+        onOpenSamples: vi.fn(),
+        onOpenBook: vi.fn(),
+        onToggleFavorite: vi.fn(),
+        onRemoveRecent,
+        onPruneMissingRecent,
+        onOpenWorkspaceSearch: vi.fn(),
+        onOpenAppSettings: vi.fn(),
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onCloseWindow: vi.fn(),
+      },
+    });
+
+    // IME composition Escape must NOT clear search input
+    const searchInput = screen.getByLabelText('搜索书架') as HTMLInputElement;
+    await fireEvent.input(searchInput, { target: { value: 'gu' } });
+    await fireEvent.keyDown(searchInput, { key: 'Escape', isComposing: true });
+    expect(searchInput.value).toBe('gu');
+    await fireEvent.keyDown(searchInput, { key: 'Escape', isComposing: false });
+    expect(searchInput.value).toBe('');
+
+    // Open sort dropdown and sort by progress descending (paper 90% first)
+    await fireEvent.click(screen.getByRole('button', { name: /切换排序方式/ }));
+    await fireEvent.click(screen.getByRole('menuitemradio', { name: '阅读进度' }));
+    expect(window.localStorage.getItem('reed:library-sort-mode')).toBe('progress-desc');
+    const buttonsByProgress = screen
+      .getAllByRole('button', { name: /^打开 / })
+      .map((el) => el.getAttribute('aria-label'));
+    expect(buttonsByProgress[0]).toBe('打开 paper');
+
+    // Switch sort to format ascending (epub < markdown < pdf < plain-text)
+    await fireEvent.click(screen.getByRole('button', { name: /切换排序方式/ }));
+    await fireEvent.click(screen.getByRole('menuitemradio', { name: '文档格式' }));
+    expect(window.localStorage.getItem('reed:library-sort-mode')).toBe('format-asc');
+    const buttonsByFormat = screen
+      .getAllByRole('button', { name: /^打开 / })
+      .map((el) => el.getAttribute('aria-label'));
+    expect(buttonsByFormat[0]).toBe('打开 novel');
+
+    // Switch to recent tab, click per-item remove and prune button
+    await fireEvent.click(screen.getByRole('tab', { name: /最近/ }));
+    await fireEvent.click(screen.getByRole('button', { name: '从最近阅读移出 Guide Book' }));
+    expect(onRemoveRecent).toHaveBeenCalledWith('C:\\vault\\guide.md');
+
+    await fireEvent.click(screen.getByRole('button', { name: '清理失效的最近阅读记录' }));
+    expect(onPruneMissingRecent).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('Toolbar.svelte', () => {

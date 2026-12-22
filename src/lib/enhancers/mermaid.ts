@@ -129,66 +129,206 @@ function resolvePaperBg(theme: ThemeMode): string {
 }
 
 const SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
-const FORBIDDEN_SVG_TAGS = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'applet']);
+const ALLOWED_SVG_TAGS = new Set([
+  'svg',
+  'g',
+  'defs',
+  'symbol',
+  'use',
+  'title',
+  'desc',
+  'metadata',
+  'switch',
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'text',
+  'tspan',
+  'textpath',
+  'style',
+  'marker',
+  'clippath',
+  'mask',
+  'pattern',
+  'lineargradient',
+  'radialgradient',
+  'stop',
+  'filter',
+  'fegaussianblur',
+  'fedropshadow',
+  'feoffset',
+  'feblend',
+  'fecolormatrix',
+  'fecomponenttransfer',
+  'fefunca',
+  'fefuncr',
+  'fefuncg',
+  'fefuncb',
+  'fecomposite',
+  'feflood',
+  'femerge',
+  'femergenode',
+  'femorphology',
+  'a',
+  'image',
+]);
+const BLOCKED_SVG_ATTRS = new Set(['srcdoc', 'formaction', 'action', 'xlink:actuate', 'actuate']);
+const CSS_URL_ATTRS = new Set([
+  'style',
+  'fill',
+  'stroke',
+  'filter',
+  'clip-path',
+  'mask',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'cursor',
+]);
+const UNSAFE_CSS_NEEDLES = [
+  '@import',
+  'expression(',
+  'behavior:',
+  '-moz-binding',
+  'javascript:',
+  'vbscript:',
+  'image-set(',
+  '-webkit-image-set(',
+];
+
+function checkCssUrlsUnsafe(haystack: string): boolean {
+  let pos = 0;
+  while (pos < haystack.length) {
+    const idx = haystack.indexOf('url(', pos);
+    if (idx === -1) return false;
+    const afterStart = idx + 4;
+    const closeIdx = haystack.indexOf(')', afterStart);
+    if (closeIdx === -1) return true;
+    let inner = haystack.slice(afterStart, closeIdx).trim();
+    if (
+      (inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2) ||
+      (inner.startsWith("'") && inner.endsWith("'") && inner.length >= 2)
+    ) {
+      inner = inner.slice(1, -1).trim();
+    }
+    if (inner.length <= 1 || !inner.startsWith('#') || /[\\\s\u0000-\u001f\u007f]/.test(inner)) {
+      return true;
+    }
+    pos = closeIdx + 1;
+  }
+  return false;
+}
+
+function hasUnsafeCssReference(css: string): boolean {
+  let stripped = '';
+  let pos = 0;
+  while (pos < css.length) {
+    const start = css.indexOf('/*', pos);
+    if (start === -1) {
+      stripped += css.slice(pos);
+      break;
+    }
+    stripped += css.slice(pos, start);
+    const end = css.indexOf('*/', start + 2);
+    if (end === -1) return true;
+    pos = end + 2;
+  }
+
+  const collapsed = stripped.replace(/\\/g, '').toLowerCase();
+  if (UNSAFE_CSS_NEEDLES.some((needle) => collapsed.includes(needle))) {
+    return true;
+  }
+  return checkCssUrlsUnsafe(collapsed) || checkCssUrlsUnsafe(stripped.toLowerCase());
+}
+
+function stripProcessingInstructions(node: Node): void {
+  const children = Array.from(node.childNodes);
+  for (const child of children) {
+    if (child.nodeType === 7) {
+      child.parentNode?.removeChild(child);
+    } else if (child.hasChildNodes()) {
+      stripProcessingInstructions(child);
+    }
+  }
+}
+
+function isAllowedSvgNamespace(ns: string | null): boolean {
+  return ns === null || ns === 'http://www.w3.org/2000/svg';
+}
 
 function sanitizeMermaidSvgElement(svgEl: Element): void {
+  stripProcessingInstructions(svgEl);
+
   const descendants = Array.from(svgEl.querySelectorAll('*'));
   for (const el of descendants) {
-    if (!el.isConnected) continue;
+    if (!el.parentNode) continue;
     const tag = el.localName.toLowerCase();
-    if (FORBIDDEN_SVG_TAGS.has(tag)) {
+    if (!isAllowedSvgNamespace(el.namespaceURI) || !ALLOWED_SVG_TAGS.has(tag)) {
       el.remove();
       continue;
     }
-    if (tag === 'image') {
-      const rawHref = el.getAttribute('href') ?? el.getAttribute('xlink:href') ?? '';
-      const compactHref = rawHref.replace(/[\u0000-\u0020\u007f]+/g, '');
-      if (!SAFE_RASTER_DATA_URI_RE.test(compactHref)) {
-        el.remove();
-        continue;
-      }
+    if (tag === 'style' && hasUnsafeCssReference(el.textContent ?? '')) {
+      el.remove();
     }
   }
 
   for (const el of [svgEl, ...Array.from(svgEl.querySelectorAll('*'))]) {
+    if (!el.parentNode && el !== svgEl) continue;
+    const tag = el.localName.toLowerCase();
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on')) {
+      if (name.startsWith('on') || BLOCKED_SVG_ATTRS.has(name)) {
         el.removeAttribute(attr.name);
         continue;
       }
       if (name === 'href' || name === 'xlink:href' || name === 'src') {
-        const compact = attr.value.replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase();
-        if (compact.startsWith('#')) continue;
-        if (SAFE_RASTER_DATA_URI_RE.test(compact)) continue;
-        if (
-          compact.startsWith('javascript:') ||
-          compact.startsWith('vbscript:') ||
-          compact.startsWith('data:text/html') ||
-          compact.startsWith('data:image/svg') ||
-          compact.startsWith('http:') ||
-          compact.startsWith('https:') ||
-          compact.startsWith('//')
-        ) {
+        const rawTrimmed = attr.value.trim();
+        const compact = rawTrimmed.replace(/[\u0000-\u0020\u007f]+/g, '');
+        const isSafeFragment =
+          compact.startsWith('#') &&
+          compact.length > 1 &&
+          !/[\u0000-\u001f\u007f]/.test(rawTrimmed);
+        const isSafeRaster = tag === 'image' && SAFE_RASTER_DATA_URI_RE.test(compact);
+        if (!isSafeFragment && !isSafeRaster) {
           el.removeAttribute(attr.name);
         }
+        continue;
+      }
+      if (CSS_URL_ATTRS.has(name) && hasUnsafeCssReference(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+    if (tag === 'image') {
+      const hasValidHref = el.hasAttribute('href') || el.hasAttribute('xlink:href');
+      if (!hasValidHref) {
+        el.remove();
       }
     }
   }
 }
 
-function normalizeSvgForExport(svgHtml: string, theme: ThemeMode): { svgString: string; width: number; height: number } {
+export function parseAndSanitizeMermaidSvg(svgHtml: string): Element {
   const parser = new DOMParser();
   const parsed = parser.parseFromString(svgHtml, 'image/svg+xml');
-  let svgEl = parsed.querySelector('parsererror') === null ? parsed.querySelector('svg') : null;
-  if (!svgEl) {
+  let svgEl: Element | null =
+    parsed.querySelector('parsererror') === null ? parsed.documentElement : null;
+  if (!svgEl || svgEl.localName.toLowerCase() !== 'svg') {
     const htmlDoc = parser.parseFromString(svgHtml, 'text/html');
     svgEl = htmlDoc.querySelector('svg');
   }
-  if (!svgEl) {
+  if (!svgEl || svgEl.localName.toLowerCase() !== 'svg') {
     throw new Error('无效的 Mermaid SVG 内容');
   }
   sanitizeMermaidSvgElement(svgEl);
+  return svgEl;
+}
+
+function normalizeSvgForExport(svgHtml: string, theme: ThemeMode): { svgString: string; width: number; height: number } {
+  const svgEl = parseAndSanitizeMermaidSvg(svgHtml);
   svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
   svgEl.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
 
@@ -323,12 +463,10 @@ function createRenderedDiagramBlock(
 
   const canvas = document.createElement('div');
   canvas.className = 'reed-mermaid-canvas';
-  canvas.innerHTML = svg;
-  const renderedSvg = canvas.querySelector('svg');
-  if (renderedSvg) {
-    sanitizeMermaidSvgElement(renderedSvg);
-  }
-  const sanitizedSvg = renderedSvg ? renderedSvg.outerHTML : svg;
+  const parsedSvg = parseAndSanitizeMermaidSvg(svg);
+  const importedSvg = document.importNode(parsedSvg, true) as Element;
+  canvas.appendChild(importedSvg);
+  const sanitizedSvg = new XMLSerializer().serializeToString(importedSvg);
   const lightboxSvg = sanitizedSvg.replaceAll(renderId, `${renderId}-lb`);
 
   if (onExportMermaid) {

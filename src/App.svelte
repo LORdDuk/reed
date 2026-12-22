@@ -28,6 +28,7 @@
     pickPdfExportTarget,
     pickWorkspaceFile,
     pickWorkspaceFolder,
+    pruneMissingRecentFiles,
     readDocumentSection,
     readMarkdownFile,
     readSecondaryDocument,
@@ -2427,6 +2428,20 @@
     }
   }
 
+  async function handlePruneMissingRecent() {
+    try {
+      const res = await pruneMissingRecentFiles();
+      recentFiles = res.recentFiles;
+      showToast(
+        res.removedCount > 0
+          ? `已清理 ${res.removedCount} 条失效记录`
+          : '最近阅读记录均有效，无需清理',
+      );
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   function handleOpenRename(path: string, currentName: string) {
     contextMenu = null;
     renameError = null;
@@ -4239,6 +4254,7 @@
       onBookContextMenu={handleLibraryBookContextMenu}
       onFolderContextMenu={handleLibraryFolderContextMenu}
       onRemoveRecent={(path) => void handleRemoveRecent(path)}
+      onPruneMissingRecent={() => void handlePruneMissingRecent()}
       onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
       onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
       onOpenAppSettings={() => (appSettingsOpen = true)}

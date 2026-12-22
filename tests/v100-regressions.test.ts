@@ -2,7 +2,11 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import AnnotationsPanel from '../src/lib/components/AnnotationsPanel.svelte';
 import MobileChrome from '../src/lib/components/MobileChrome.svelte';
-import { computePngExportScale, exportSvgDocument } from '../src/lib/enhancers/mermaid';
+import {
+  computePngExportScale,
+  exportSvgDocument,
+  parseAndSanitizeMermaidSvg,
+} from '../src/lib/enhancers/mermaid';
 
 describe('v1.0.0 frontend audit regressions', () => {
   it('dismisses MobileChrome sheet on Escape and exposes modal layer attribute', async () => {
@@ -72,5 +76,47 @@ describe('v1.0.0 frontend audit regressions', () => {
     expect(svg).toContain('y="-40"');
     expect(svg).toContain('width="400"');
     expect(svg).toContain('height="200"');
+  });
+
+  it('sanitizes Mermaid SVG strictly via inert DOMParser and allowlist before insertion', () => {
+    const dirty = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 60" onload="alert(1)">',
+      '<?xml-stylesheet type="text/xsl" href="evil.xsl"?>',
+      '<defs><marker id="arr"><path d="M0 0 L5 5"/></marker></defs>',
+      '<style>#mmd-1{marker-end:url(#arr);}</style>',
+      '<style>@import url("https://evil.example/a.css");</style>',
+      '<script>alert(1)</script>',
+      '<foreignObject><div>html</div></foreignObject>',
+      '<animate attributeName="href" to="javascript:alert(1)"/>',
+      '<set attributeName="onbegin" to="alert(1)"/>',
+      '<path d="M0 0 L50 50" marker-end="url(#arr)" style="fill:url(https://evil.example/bg.png)" onclick="alert(1)"/>',
+      '<use xlink:href="#arr"/>',
+      '<use href="data:image/png;base64,AAAA"/>',
+      '<image href="https://evil.example/track.png"/>',
+      '<image href="data:image/png;base64,iVBORw0KGgo="/>',
+      '</svg>',
+    ].join('');
+
+    const sanitized = parseAndSanitizeMermaidSvg(dirty);
+    const out = new XMLSerializer().serializeToString(sanitized);
+    expect(out).not.toContain('xml-stylesheet');
+    expect(out).not.toContain('<script');
+    expect(out).not.toContain('foreignObject');
+    expect(out).not.toContain('<animate');
+    expect(out).not.toContain('<set');
+    expect(out).not.toContain('onload');
+    expect(out).not.toContain('onclick');
+    expect(out).not.toContain('@import');
+    expect(out).not.toContain('evil.example');
+    expect(out).toContain('marker-end="url(#arr)"');
+    expect(out).toContain('url(#arr)');
+    expect(out).toContain('data:image/png;base64,iVBORw0KGgo=');
+    // Only the valid raster <image> survives; the external <image> is removed
+    expect(sanitized.querySelectorAll('image').length).toBe(1);
+    // <use> with data: URI had its href stripped; the #arr one kept its xlink:href
+    const uses = sanitized.querySelectorAll('use');
+    expect(uses[0]?.getAttribute('xlink:href')).toBe('#arr');
+    expect(uses[1]?.hasAttribute('href')).toBe(false);
   });
 });

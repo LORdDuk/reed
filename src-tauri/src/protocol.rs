@@ -570,7 +570,9 @@ mod tests {
         writer.write_all(b"\x89PNG\r\n\x1a\nOK").unwrap();
         writer.finish().unwrap();
 
-        let scope = WorkspaceScope::Folder { root: docs };
+        let scope = WorkspaceScope::Folder {
+            root: reader_core::canonical_display_path(&docs),
+        };
         let hex: String = "sample.docx"
             .bytes()
             .map(|b| format!("{b:02x}"))
@@ -633,7 +635,9 @@ mod tests {
         }
         fs::write(&mobi_path, out).unwrap();
 
-        let scope = WorkspaceScope::Folder { root: docs };
+        let scope = WorkspaceScope::Folder {
+            root: reader_core::canonical_display_path(&docs),
+        };
         let hex: String = "book.mobi".bytes().map(|b| format!("{b:02x}")).collect();
 
         let ok = handle_bookasset_request(
@@ -664,7 +668,9 @@ mod tests {
         fs::write(hidden.join("secret.png"), png).unwrap();
         fs::write(hidden.join("secret.pdf"), pdf).unwrap();
 
-        let scope = WorkspaceScope::Folder { root: root.clone() };
+        let scope = WorkspaceScope::Folder {
+            root: reader_core::canonical_display_path(&root),
+        };
         let img_res = handle_mdasset_request(Some(scope.clone()), &Method::GET, "/.hidden/secret.png");
         assert_eq!(img_res.status(), StatusCode::FORBIDDEN);
 

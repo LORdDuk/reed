@@ -103,19 +103,11 @@ struct ScopeCheckPolicy {
 }
 
 #[cfg(windows)]
-fn expand_windows_short_path(path: &Path) -> Option<PathBuf> {
+fn query_windows_long_path(path: &Path) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Storage::FileSystem::GetLongPathNameW;
     use windows_core::PCWSTR;
-
-    let has_tilde = path.components().any(|c| match c {
-        std::path::Component::Normal(part) => part.to_string_lossy().contains('~'),
-        _ => false,
-    });
-    if !has_tilde {
-        return None;
-    }
 
     let wide_in: Vec<u16> = path
         .as_os_str()
@@ -136,6 +128,42 @@ fn expand_windows_short_path(path: &Path) -> Option<PathBuf> {
     }
     buf.truncate(written as usize);
     Some(PathBuf::from(OsString::from_wide(&buf)))
+}
+
+#[cfg(windows)]
+fn expand_windows_short_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+
+    let has_tilde = path.components().any(|c| match c {
+        std::path::Component::Normal(part) => part.to_string_lossy().contains('~'),
+        _ => false,
+    });
+    if !has_tilde {
+        return None;
+    }
+
+    if let Some(long) = query_windows_long_path(path) {
+        return Some(long);
+    }
+
+    // When the leaf (or intermediate dir) was deleted, walk up to the nearest
+    // existing ancestor so Windows 8.3 short components (e.g. `RUNNER~1`) still
+    // expand before lexical scope comparison.
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = path;
+    for _ in 0..64 {
+        let name = cur.file_name()?;
+        let parent = cur.parent()?;
+        tail.push(name.to_os_string());
+        if let Some(mut expanded) = query_windows_long_path(parent) {
+            for part in tail.into_iter().rev() {
+                expanded.push(part);
+            }
+            return Some(expanded);
+        }
+        cur = parent;
+    }
+    None
 }
 
 enum ScopedPathStatus {
@@ -8993,5 +9021,53 @@ mod tests {
             vec!["Noto Serif SC"]
         );
         assert!(parse_windows_font_registry_name("@Microsoft YaHei (TrueType)").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_windows_short_path_handles_deleted_leaf_when_short_names_available() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows_core::PCWSTR;
+
+        let temp = TempDir::new().unwrap();
+        let long_dir = temp.path().join("very-long-directory-name-for-8dot3");
+        fs::create_dir_all(&long_dir).unwrap();
+        let doc = long_dir.join("note.md");
+        fs::write(&doc, "# Deleted").unwrap();
+
+        let wide_in: Vec<u16> = doc
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide_in` is null-terminated UTF-16; passing `None` queries the required size.
+        let needed = unsafe { GetShortPathNameW(PCWSTR(wide_in.as_ptr()), None) };
+        if needed == 0 || needed > 32_768 {
+            return;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        // SAFETY: `buf` has `needed` writable UTF-16 elements.
+        let written = unsafe { GetShortPathNameW(PCWSTR(wide_in.as_ptr()), Some(&mut buf)) };
+        if written == 0 || written as usize > buf.len() {
+            return;
+        }
+        buf.truncate(written as usize);
+        let short_doc = PathBuf::from(OsString::from_wide(&buf));
+        let has_tilde = short_doc.components().any(|c| match c {
+            std::path::Component::Normal(part) => part.to_string_lossy().contains('~'),
+            _ => false,
+        });
+        if !has_tilde {
+            // Volume has 8.3 short name generation disabled; skip assertion gracefully.
+            return;
+        }
+
+        let expected_long = query_windows_long_path(&short_doc).unwrap();
+        fs::remove_file(&doc).unwrap();
+        let expanded = expand_windows_short_path(&short_doc).unwrap();
+        assert!(paths_equal(&expanded, &expected_long));
     }
 }

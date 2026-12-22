@@ -162,13 +162,19 @@ export async function subscribeUpdateProgress(
       const phase = rec.phase;
       const downloadedBytes = rec.downloadedBytes;
       const totalBytes = rec.totalBytes;
+      const rawToken = rec.token;
       if (phase !== 'downloading' && phase !== 'installing') return;
       if (typeof downloadedBytes !== 'number' || !Number.isFinite(downloadedBytes)) return;
       const validTotal =
         typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0
           ? totalBytes
           : null;
+      const validToken =
+        typeof rawToken === 'number' && Number.isSafeInteger(rawToken) && rawToken >= 0
+          ? rawToken
+          : undefined;
       callback({
+        ...(validToken !== undefined ? { token: validToken } : {}),
         phase,
         downloadedBytes: Math.max(0, downloadedBytes),
         totalBytes: validTotal,

@@ -590,6 +590,8 @@ impl PersistedState {
 
         let mut updated_recent: Vec<RecentEntry> = Vec::with_capacity(self.recent_files.len());
         let mut seen_keys: HashMap<String, usize> = HashMap::new();
+        let evict_dest_orphan =
+            new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key;
         for mut entry in self.recent_files.drain(..) {
             if matches_old(&entry.path) {
                 entry.path = normalized_new.clone();
@@ -600,6 +602,9 @@ impl PersistedState {
                 if entry.workspace_kind == Some(WorkspaceKind::SingleFile) {
                     entry.workspace_root = Some(normalized_new.clone());
                 }
+            } else if evict_dest_orphan && persisted_path_compare_key(&entry.path) == new_canonical_key {
+                // Evict stale orphaned recent entry already at the destination path.
+                continue;
             }
             let key = persisted_path_compare_key(&entry.path);
             if let Some(&idx) = seen_keys.get(&key) {
@@ -618,8 +623,6 @@ impl PersistedState {
         let mut updated_favorites: Vec<FavoriteEntry> =
             Vec::with_capacity(self.favorite_files.len());
         let mut seen_fav_keys: HashMap<String, usize> = HashMap::new();
-        let evict_dest_fav_orphan =
-            new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key;
         for mut entry in self.favorite_files.drain(..) {
             if matches_old(&entry.path) {
                 entry.path = normalized_new.clone();
@@ -630,7 +633,7 @@ impl PersistedState {
                 if entry.workspace_kind == Some(WorkspaceKind::SingleFile) {
                     entry.workspace_root = Some(normalized_new.clone());
                 }
-            } else if evict_dest_fav_orphan && persisted_path_compare_key(&entry.path) == new_canonical_key {
+            } else if evict_dest_orphan && persisted_path_compare_key(&entry.path) == new_canonical_key {
                 // Evict stale orphaned favorite already at the destination path.
                 continue;
             }
@@ -909,7 +912,9 @@ impl PersistedState {
         deduped_targets.retain(|t| {
             if t.kind == WorkspaceKind::SingleFile {
                 let fp = Path::new(&t.path);
-                !folder_roots.iter().any(|fr| path_is_within(fp, fr))
+                !folder_roots
+                    .iter()
+                    .any(|fr| path_is_within(fp, fr) && !path_has_ignored_dir_relative_to(fp, fr))
             } else {
                 true
             }
@@ -1012,6 +1017,7 @@ impl PersistedState {
                 }
             }
         }
+        self.window_preferences = self.window_preferences.clone().sanitized();
         self.positions = merged_positions;
         self.prune_positions();
     }
@@ -1032,6 +1038,18 @@ fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
         .page_offset_ratio
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 1.0));
+    position.active_heading_id = position.active_heading_id.and_then(|raw| {
+        let cleaned: String = raw
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(256).collect())
+        }
+    });
     position
 }
 
@@ -1082,10 +1100,28 @@ impl StateStore {
     /// Load persisted state from `state_file`, falling back to defaults if missing or invalid.
     pub fn load(state_file: PathBuf) -> Self {
         let mut state = match fs::read_to_string(&state_file) {
-            Ok(raw) => serde_json::from_str::<PersistedState>(&raw).unwrap_or_default(),
-            Err(_) => PersistedState::default(),
+            Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!(
+                        "Failed to parse state file {}: {err}; backing up corrupt copy.",
+                        state_file.display()
+                    );
+                    let mut backup = state_file.as_os_str().to_os_string();
+                    backup.push(".corrupt");
+                    let _ = fs::copy(&state_file, PathBuf::from(backup));
+                    PersistedState::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
+            Err(err) => {
+                eprintln!(
+                    "Failed to read state file {}: {err}; using defaults.",
+                    state_file.display()
+                );
+                PersistedState::default()
+            }
         };
-        state.window_preferences = state.window_preferences.clone().sanitized();
         state.migrate_and_deduplicate();
 
         Self { state_file, state }
@@ -2161,5 +2197,100 @@ mod tests {
             store.state().window_preferences,
             WindowPreferences::default()
         );
+    }
+
+    #[test]
+    fn batch3a_state_migrations_corruption_backup_heading_and_recent_orphan() {
+        let temp = TempDir::new().expect("tempdir");
+
+        // 1. Corrupt JSON creates `.corrupt` backup and falls back cleanly.
+        let corrupt_path = temp.path().join("reader-state.json");
+        fs::write(&corrupt_path, "{ not valid json").unwrap();
+        let corrupt_store = StateStore::load(corrupt_path.clone());
+        assert_eq!(corrupt_store.state().theme, ThemeMode::System);
+        let backup_path = temp.path().join("reader-state.json.corrupt");
+        assert_eq!(fs::read_to_string(&backup_path).unwrap(), "{ not valid json");
+
+        // 2. SingleFile target inside an ignored subdir survives migrate_and_deduplicate.
+        let folder = temp.path().join("notes");
+        let hidden_dir = folder.join(".hidden");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        let secret_md = hidden_dir.join("secret.md");
+        fs::write(&secret_md, "# Secret").unwrap();
+        let normal_md = folder.join("normal.md");
+        fs::write(&normal_md, "# Normal").unwrap();
+        let mut persisted = PersistedState::default();
+        persisted.opened_targets.push(WorkspaceTarget {
+            kind: WorkspaceKind::Folder,
+            path: normalize_display_path(&folder),
+        });
+        persisted.opened_targets.push(WorkspaceTarget {
+            kind: WorkspaceKind::SingleFile,
+            path: normalize_display_path(&secret_md),
+        });
+        persisted.opened_targets.push(WorkspaceTarget {
+            kind: WorkspaceKind::SingleFile,
+            path: normalize_display_path(&normal_md),
+        });
+        persisted.window_preferences.full_opacity = 5;
+        persisted.migrate_and_deduplicate();
+        assert_eq!(persisted.window_preferences.full_opacity, 15);
+        assert!(persisted
+            .opened_targets
+            .iter()
+            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == normalize_display_path(&secret_md)));
+        assert!(!persisted
+            .opened_targets
+            .iter()
+            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == normalize_display_path(&normal_md)));
+
+        // 3. rename_file_history evicts stale destination orphan in recent_files.
+        let src_md = folder.join("src.md");
+        let dst_md = folder.join("dst.md");
+        fs::write(&src_md, "# Src").unwrap();
+        fs::write(&dst_md, "# Dst").unwrap();
+        let src_s = normalize_display_path(&src_md);
+        let dst_s = normalize_display_path(&dst_md);
+        persisted.recent_files = vec![
+            RecentEntry {
+                path: dst_s.clone(),
+                file_name: "dst.md".to_string(),
+                title: "Stale Orphan".to_string(),
+                last_opened_at: 9999,
+                workspace_kind: Some(WorkspaceKind::SingleFile),
+                workspace_root: Some(dst_s.clone()),
+            },
+            RecentEntry {
+                path: src_s.clone(),
+                file_name: "src.md".to_string(),
+                title: "Moved Doc".to_string(),
+                last_opened_at: 100,
+                workspace_kind: Some(WorkspaceKind::SingleFile),
+                workspace_root: Some(src_s.clone()),
+            },
+        ];
+        persisted.rename_file_history(&src_s, &dst_s, "dst.md", Some("Moved Doc"));
+        assert_eq!(persisted.recent_files.len(), 1);
+        assert_eq!(persisted.recent_files[0].title, "Moved Doc");
+
+        // 4. sanitize_reading_position strips control chars, trims, caps at 256, empty -> None.
+        let cleaned = sanitize_reading_position(ReadingPosition {
+            scroll_top: 10.0,
+            scroll_ratio: 0.5,
+            active_heading_id: Some(format!("  \x07{}\n  ", "a".repeat(300))),
+            section_index: None,
+            page_offset_ratio: None,
+            updated_at: 1,
+        });
+        assert_eq!(cleaned.active_heading_id.as_deref().unwrap().len(), 256);
+        let empty = sanitize_reading_position(ReadingPosition {
+            scroll_top: 0.0,
+            scroll_ratio: 0.0,
+            active_heading_id: Some("  \x00\t\n ".to_string()),
+            section_index: None,
+            page_offset_ratio: None,
+            updated_at: 1,
+        });
+        assert_eq!(empty.active_heading_id, None);
     }
 }

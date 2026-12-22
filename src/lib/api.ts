@@ -6,6 +6,7 @@ import type {
   AnnotationStorageMode,
   BackupExportSummary,
   BackupImportSummary,
+  BookCoverResponse,
   BootstrapPayload,
   CloseBehavior,
   ConfirmRelativeResponse,
@@ -95,10 +96,12 @@ export function readDocumentSection(
 export function readSecondaryDocument(
   path: string,
   sectionIndex?: number | null,
+  sessionEpoch?: number,
 ): Promise<RenderedDocument> {
   return invoke<RenderedDocument>('read_secondary_document', {
     path,
     sectionIndex: sectionIndex ?? null,
+    sessionEpoch,
   });
 }
 
@@ -424,6 +427,10 @@ export function pickPdfExportTarget(docTitle?: string | null): Promise<number | 
   return invoke<number | null>('pick_pdf_export_target', {
     docTitle: docTitle ?? null,
   });
+}
+
+export function getBookCover(path: string): Promise<BookCoverResponse> {
+  return invoke<BookCoverResponse>('get_book_cover', { path });
 }
 
 export function exportAuthorizedPdf(params: {

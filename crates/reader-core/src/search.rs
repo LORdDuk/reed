@@ -19,8 +19,8 @@ use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
 use crate::workspace::{
     canonical_display_path, canonicalize_local_path, is_unc_path, normalize_display_path,
     open_target, path_compare_key, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    strip_prefix_components, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
-    MAX_DOCUMENT_BYTES,
+    reject_symlink_components_under, strip_prefix_components, WorkspaceKind, WorkspaceNode,
+    WorkspaceScope, WorkspaceSnapshot, MAX_DOCUMENT_BYTES,
 };
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -241,6 +241,16 @@ impl WorkspaceSearchEngine {
                 if fs::symlink_metadata(raw_path).is_ok_and(|m| m.file_type().is_symlink()) {
                     return Ok(empty_response(query, start_time));
                 }
+                for (_, snap) in workspaces {
+                    if snap.kind == WorkspaceKind::Folder {
+                        let ws_root = Path::new(&snap.root_path);
+                        if strip_prefix_components(raw_path, ws_root)
+                            .is_some_and(|rel| reject_symlink_components_under(ws_root, &rel).is_err())
+                        {
+                            return Ok(empty_response(query, start_time));
+                        }
+                    }
+                }
                 let Ok(canon) = canonicalize_local_path(raw_path) else {
                     return Ok(empty_response(query, start_time));
                 };
@@ -281,7 +291,13 @@ impl WorkspaceSearchEngine {
                 if is_unc_path(node_path) {
                     continue;
                 }
-                // Reject symlinks before canonicalizing to avoid non-document/UNC dereference.
+                // Reject symlinks (leaf & intermediate dirs) before canonicalizing to avoid UNC dereference.
+                if snapshot.kind == WorkspaceKind::Folder
+                    && strip_prefix_components(node_path, &ws_root_canon)
+                        .is_some_and(|rel| reject_symlink_components_under(&ws_root_canon, &rel).is_err())
+                {
+                    continue;
+                }
                 if fs::symlink_metadata(node_path).is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
                 }
@@ -415,7 +431,7 @@ impl WorkspaceSearchEngine {
                         break 'outer;
                     }
                     total_hits += file_hits.len();
-                    if file_hits.len() < file_matched_lines && file_hits.len() == remaining_global {
+                    if file_hits.len() < file_matched_lines && remaining_global < max_hits_per_file {
                         truncated = true;
                     }
                     let relative_path = if snapshot.kind == WorkspaceKind::Folder {
@@ -438,6 +454,9 @@ impl WorkspaceSearchEngine {
                         total_matches: file_total_matches,
                         hits: file_hits,
                     });
+                    if total_hits >= limit && truncated {
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -497,6 +516,12 @@ impl SearchEngine for WorkspaceSearchEngine {
                 break;
             }
             let p = Path::new(&node.path);
+            if snapshot.kind == WorkspaceKind::Folder
+                && strip_prefix_components(p, &canonical)
+                    .is_some_and(|rel| reject_symlink_components_under(&canonical, &rel).is_err())
+            {
+                continue;
+            }
             if is_unc_path(p)
                 || fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
             {

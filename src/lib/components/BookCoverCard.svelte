@@ -1,0 +1,663 @@
+<script lang="ts">
+  import { getFormatBadge } from '../formats';
+  import type { LibraryBookItem, LibraryViewMode } from '../types';
+
+  interface Props {
+    item: LibraryBookItem;
+    viewMode: LibraryViewMode;
+    coverUrl?: string | null;
+    disabled?: boolean;
+    onOpen: (item: LibraryBookItem) => void;
+    onToggleFavorite?: (item: LibraryBookItem) => void;
+    onContextMenu?: (event: MouseEvent, item: LibraryBookItem) => void;
+  }
+
+  let {
+    item,
+    viewMode,
+    coverUrl = null,
+    disabled = false,
+    onOpen,
+    onToggleFavorite,
+    onContextMenu,
+  }: Props = $props();
+
+  const badge = $derived(getFormatBadge(item.format, item.fileName));
+  const progressPercent = $derived(
+    Math.round(Math.min(1, Math.max(0, Number.isFinite(item.progress) ? item.progress : 0)) * 100),
+  );
+  const progressLabel = $derived(progressPercent > 0 ? `${progressPercent}%` : '未读');
+
+  const timestampLabel = $derived.by(() => {
+    const raw = item.lastOpenedAt ?? item.modifiedAt ?? null;
+    if (!raw || raw <= 0) return '';
+    // Rust stores unix seconds; handle milliseconds gracefully if ever passed.
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startOfToday - startOfDay) / 86_400_000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+
+    if (diffDays === 0) return `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (diffDays === 1) return '昨天';
+    if (d.getFullYear() === now.getFullYear()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  });
+
+  const detailText = $derived.by(() => {
+    const parts: string[] = [];
+    if (item.subtitle) parts.push(item.subtitle);
+    if (item.fileName && item.fileName !== item.title) {
+      parts.push(item.fileName);
+    }
+    return parts.join(' · ') || item.fileName;
+  });
+
+  const isBookFormat = $derived(item.format === 'epub' || item.format === 'mobi');
+
+  function handleOpen() {
+    if (!disabled) {
+      onOpen(item);
+    }
+  }
+
+  function handleFavoriteClick(event: MouseEvent) {
+    event.stopPropagation();
+    if (!disabled) {
+      onToggleFavorite?.(item);
+    }
+  }
+
+  function handleContext(event: MouseEvent) {
+    if (onContextMenu) {
+      event.preventDefault();
+      onContextMenu(event, item);
+    }
+  }
+</script>
+
+{#snippet docGlyph()}
+  {#if isBookFormat}
+    <svg class="doc-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M5 4.5A1.5 1.5 0 0 1 6.5 3H18v15H6.5A1.5 1.5 0 0 0 5 19.5V4.5z"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"
+      />
+      <path
+        d="M5 19.5A1.5 1.5 0 0 0 6.5 21H18v-3"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <line x1="9" y1="8" x2="14.5" y2="8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <line x1="9" y1="11.5" x2="13" y2="11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+    </svg>
+  {:else if item.format === 'tabular'}
+    <svg class="doc-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="4" y="4.5" width="16" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.5" />
+      <line x1="4" y1="9.5" x2="20" y2="9.5" stroke="currentColor" stroke-width="1.4" />
+      <line x1="10" y1="9.5" x2="10" y2="19.5" stroke="currentColor" stroke-width="1.4" />
+    </svg>
+  {:else}
+    <svg class="doc-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M6.5 3.5h7.8L18.5 7.7V19a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"
+      />
+      <path d="M14 3.5V8h4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+      <line x1="8.5" y1="12" x2="15.5" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <line x1="8.5" y1="15.5" x2="13.5" y2="15.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+    </svg>
+  {/if}
+{/snippet}
+
+{#if viewMode === 'grid'}
+  <div
+    class="book-card-grid"
+    class:is-disabled={disabled}
+    role="button"
+    tabindex={disabled ? -1 : 0}
+    aria-label={`打开 ${item.title}`}
+    onclick={handleOpen}
+    onkeydown={(e) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleOpen();
+      }
+    }}
+    oncontextmenu={handleContext}
+  >
+    <div class="cover-frame" class:has-real-cover={coverUrl !== null}>
+      {#if coverUrl}
+        <img class="cover-img" src={coverUrl} alt={item.title} loading="lazy" decoding="async" />
+      {:else}
+        <div class="index-card" aria-hidden="true">
+          <div class="index-top">
+            {#if badge}
+              <span class="index-format-pill">{badge.label}</span>
+            {/if}
+            <span class="index-icon">{@render docGlyph()}</span>
+          </div>
+          <div class="index-body">
+            <span class="index-title">{item.title}</span>
+            <span class="index-file">{item.fileName}</span>
+          </div>
+        </div>
+      {/if}
+
+      {#if onToggleFavorite}
+        <button
+          type="button"
+          class="cover-fav-btn"
+          class:is-fav={item.isFavorite}
+          title={item.isFavorite ? '取消收藏' : '加入收藏'}
+          aria-label={item.isFavorite ? `取消收藏 ${item.title}` : `收藏 ${item.title}`}
+          aria-pressed={item.isFavorite}
+          onclick={handleFavoriteClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.9L12 16.9 6.8 19.7l1-5.9-4.3-4.1 5.9-.9L12 3.5z"
+              fill={item.isFavorite ? 'currentColor' : 'none'}
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      {/if}
+    </div>
+
+    <div class="card-meta">
+      <div class="card-title" title={item.title}>{item.title}</div>
+      <div class="card-sub">
+        <span class="card-progress" class:is-started={progressPercent > 0}>{progressLabel}</span>
+        {#if timestampLabel}
+          <span class="card-time">{timestampLabel}</span>
+        {:else if badge && coverUrl}
+          <span class="card-badge-inline">{badge.label}</span>
+        {/if}
+      </div>
+    </div>
+  </div>
+{:else}
+  <div
+    class="book-card-list"
+    class:is-disabled={disabled}
+    role="button"
+    tabindex={disabled ? -1 : 0}
+    aria-label={`打开 ${item.title}`}
+    onclick={handleOpen}
+    onkeydown={(e) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleOpen();
+      }
+    }}
+    oncontextmenu={handleContext}
+  >
+    {#if coverUrl}
+      <div class="list-thumb-cover">
+        <img src={coverUrl} alt={item.title} loading="lazy" decoding="async" />
+      </div>
+    {:else}
+      <div class="list-thumb-icon" aria-hidden="true">
+        {@render docGlyph()}
+      </div>
+    {/if}
+
+    <div class="list-info">
+      <div class="list-title-row">
+        <span class="list-title" title={item.title}>{item.title}</span>
+        {#if badge}
+          <span class="list-format-badge">{badge.label}</span>
+        {/if}
+      </div>
+      <div class="list-subtitle" title={item.path}>{detailText}</div>
+    </div>
+
+    <div class="list-trailing">
+      {#if timestampLabel}
+        <span class="list-time">{timestampLabel}</span>
+      {/if}
+
+      <div class="list-progress-group" title={`阅读进度 ${progressLabel}`}>
+        <div class="progress-track" aria-hidden="true">
+          <div class="progress-fill" style={`width: ${progressPercent}%`}></div>
+        </div>
+        <span class="list-progress" class:is-started={progressPercent > 0}>{progressLabel}</span>
+      </div>
+
+      {#if onToggleFavorite}
+        <button
+          type="button"
+          class="list-fav-btn"
+          class:is-fav={item.isFavorite}
+          title={item.isFavorite ? '取消收藏' : '加入收藏'}
+          aria-label={item.isFavorite ? `取消收藏 ${item.title}` : `收藏 ${item.title}`}
+          aria-pressed={item.isFavorite}
+          onclick={handleFavoriteClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.9L12 16.9 6.8 19.7l1-5.9-4.3-4.1 5.9-.9L12 3.5z"
+              fill={item.isFavorite ? 'currentColor' : 'none'}
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .doc-svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+  }
+
+  /* Grid mode — real cover or quiet paper index card (no giant monogram) */
+  .book-card-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    outline: none;
+    border-radius: 10px;
+    transition: transform 0.16s ease;
+  }
+
+  .book-card-grid.is-disabled,
+  .book-card-list.is-disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .book-card-grid:hover:not(.is-disabled) .cover-frame {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.11);
+  }
+
+  .book-card-grid:focus-visible .cover-frame {
+    box-shadow: 0 0 0 2px var(--text-accent);
+  }
+
+  .cover-frame {
+    position: relative;
+    aspect-ratio: 3 / 4.1;
+    width: 100%;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--bg-paper);
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+  }
+
+  .cover-frame.has-real-cover {
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  }
+
+  .cover-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .index-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: 100%;
+    padding: 13px 13px 12px;
+    color: var(--text-primary);
+  }
+
+  .index-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .index-format-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+
+  .index-icon {
+    color: var(--text-muted);
+    opacity: 0.72;
+  }
+
+  .index-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .index-title {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.42;
+    color: var(--text-primary);
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .index-file {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cover-fav-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 2;
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--bg-paper) 84%, transparent);
+    backdrop-filter: blur(8px);
+    opacity: 0;
+    transition: opacity 0.14s ease, transform 0.14s ease, color 0.14s ease;
+  }
+
+  .cover-fav-btn.is-fav {
+    opacity: 1;
+    color: #d99a26;
+  }
+
+  .book-card-grid:hover .cover-fav-btn,
+  .cover-fav-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .cover-fav-btn:hover {
+    transform: scale(1.08);
+    color: #d99a26;
+  }
+
+  .cover-fav-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0 2px;
+    min-width: 0;
+  }
+
+  .card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .card-sub {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .card-progress.is-started {
+    color: var(--text-secondary);
+  }
+
+  .card-time,
+  .card-badge-inline {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  /* Detailed List mode (default) */
+  .book-card-list {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: transparent;
+    cursor: pointer;
+    outline: none;
+    transition: background-color 0.14s ease;
+  }
+
+  .book-card-list:hover:not(.is-disabled) {
+    background: var(--bg-paper);
+  }
+
+  .book-card-list:focus-visible {
+    background: var(--bg-paper);
+    box-shadow: 0 0 0 1.5px var(--text-accent);
+  }
+
+  .list-thumb-cover {
+    flex: 0 0 36px;
+    width: 36px;
+    height: 48px;
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+  }
+
+  .list-thumb-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .list-thumb-icon {
+    flex: 0 0 36px;
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+  }
+
+  .list-info {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .list-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .list-title {
+    font-size: 13.5px;
+    font-weight: 550;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .list-format-badge {
+    flex: 0 0 auto;
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    letter-spacing: 0.03em;
+  }
+
+  .list-subtitle {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .list-trailing {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .list-time {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 72px;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .list-progress-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 82px;
+    justify-content: flex-end;
+  }
+
+  .progress-track {
+    width: 40px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--bg-pill-hover);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-accent);
+    transition: width 0.2s ease;
+  }
+
+  .list-progress {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 30px;
+    text-align: right;
+  }
+
+  .list-progress.is-started {
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .list-fav-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+    opacity: 0.4;
+    transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .book-card-list:hover .list-fav-btn,
+  .list-fav-btn.is-fav {
+    opacity: 1;
+  }
+
+  .list-fav-btn.is-fav {
+    color: #d99a26;
+  }
+
+  .list-fav-btn:hover {
+    background: var(--bg-hover);
+    color: #d99a26;
+  }
+
+  .list-fav-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  @media (max-width: 680px) {
+    .list-time,
+    .progress-track {
+      display: none;
+    }
+
+    .list-trailing {
+      gap: 8px;
+    }
+
+    .list-progress-group {
+      min-width: 36px;
+    }
+  }
+</style>

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
   import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
   import type {
@@ -1302,10 +1302,14 @@
 
   function applyZoomScale(nextScale: number) {
     pdfSelectionPill = null;
+    const savedPage = currentPage;
     zoomMode = 'custom';
     customScale = Math.min(MAX_PDF_SCALE, Math.max(MIN_PDF_SCALE, Math.round(nextScale * 100) / 100));
     resetAllPageTasks();
-    void tick().then(() => scheduleVisibleRenders());
+    void tick().then(() => {
+      if (totalPages > 0) jumpToPage(savedPage);
+      else scheduleVisibleRenders();
+    });
   }
 
   function zoomIn() {
@@ -1318,16 +1322,24 @@
 
   function setFitWidth() {
     pdfSelectionPill = null;
+    const savedPage = currentPage;
     zoomMode = 'fit-width';
     resetAllPageTasks();
-    void tick().then(() => scheduleVisibleRenders());
+    void tick().then(() => {
+      if (totalPages > 0) jumpToPage(savedPage);
+      else scheduleVisibleRenders();
+    });
   }
 
   function rotateClockwise() {
     pdfSelectionPill = null;
+    const savedPage = currentPage;
     userRotation = ((userRotation + 90) % 360) as 0 | 90 | 180 | 270;
     resetAllPageTasks();
-    void tick().then(() => scheduleVisibleRenders());
+    void tick().then(() => {
+      if (totalPages > 0) jumpToPage(savedPage);
+      else scheduleVisibleRenders();
+    });
   }
 
   function toggleDualPage() {
@@ -1390,8 +1402,9 @@
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' && pdfSelectionPill) {
-        if (document.querySelector('[role="dialog"][aria-modal="true"]') === null) {
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-layer]') === null) {
           event.preventDefault();
           event.stopImmediatePropagation();
           pdfSelectionPill = null;
@@ -1399,12 +1412,12 @@
         }
       }
       if (event.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-layer]') !== null) return;
       const target = event.target as HTMLElement | null;
       const isEditing =
         target !== null &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-      if (document.querySelector('[role="menu"], [role="dialog"][aria-modal="true"]') !== null) {
+      if (document.querySelector('[role="menu"], [role="dialog"][aria-modal="true"], [data-popover-layer]') !== null) {
         return;
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !isEditing && totalPages > 0) {
@@ -1441,7 +1454,7 @@
     };
     window.addEventListener('mousedown', onDocMouseDown);
     if (!isSecondary) {
-      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keydown', onKeyDown, true);
     }
 
     return () => {
@@ -1454,7 +1467,7 @@
       resizeObserver.disconnect();
       window.removeEventListener('mousedown', onDocMouseDown);
       if (!isSecondary) {
-        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keydown', onKeyDown, true);
       }
       void cleanupDocument();
     };
@@ -1464,7 +1477,7 @@
     void doc;
     const resourceUrl = doc.resourceUrl;
     const knownSize = doc.fileSizeBytes ?? null;
-    const pos = initialPosition;
+    const pos = untrack(() => initialPosition);
     const myEpoch = ++loadEpoch;
 
     pdfLoading = true;
@@ -1845,6 +1858,7 @@
       }
     }}
     oncontextmenu={(event) => {
+      if (pdfSelectionPill) pdfSelectionPill = null;
       if (!onReaderContextMenu) return;
       const target = event.target as HTMLElement | null;
       if (

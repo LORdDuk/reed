@@ -56,8 +56,9 @@
 
   const activeRootName = $derived.by(() => {
     if (!rootFilter) return null;
+    const normFilter = rootFilter.replace(/\\/g, '/').toLowerCase();
     const match = workspaces.find(
-      (ws) => ws.rootPath.toLowerCase() === rootFilter?.toLowerCase(),
+      (ws) => ws.rootPath.replace(/\\/g, '/').toLowerCase() === normFilter,
     );
     return match?.displayName ?? rootFilter.split(/[\\/]/).filter(Boolean).pop() ?? rootFilter;
   });
@@ -167,10 +168,12 @@
 
   $effect(() => {
     if (!open) {
+      isComposing = false;
       clearDebounce();
       localSearchSeq += 1;
       return;
     }
+    isComposing = false;
 
     const initQ = untrack(() => initialQuery);
     const initRoot = untrack(() => initialRootFilter);
@@ -200,7 +203,7 @@
       if (event.isComposing || event.keyCode === 229) return;
       if (
         document.querySelector(
-          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="shortcuts-dialog"]',
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="app-settings-modal"], [data-modal-layer="shortcuts-dialog"]',
         ) !== null
       ) {
         return;

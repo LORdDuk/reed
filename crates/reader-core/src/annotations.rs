@@ -986,13 +986,12 @@ impl FileAnnotationStore {
                 }
                 (Some((_, old_ps, old_rel)), None) => {
                     if old_ps.exists() {
-                        if !app_exists {
-                            let mut p_doc = self.read_file(&old_ps, &old_rel)?;
-                            p_doc.version = ANNOTATION_SCHEMA_VERSION;
-                            p_doc.doc_path = new_norm;
-                            Self::sort_annotations(&mut p_doc.annotations);
-                            self.write_file_atomic(&new_sidecar, &p_doc)?;
-                        }
+                        // Portable sidecar is authoritative over any stale AppData shadow copied above.
+                        let mut p_doc = self.read_file(&old_ps, &old_rel)?;
+                        p_doc.version = ANNOTATION_SCHEMA_VERSION;
+                        p_doc.doc_path = new_norm;
+                        Self::sort_annotations(&mut p_doc.annotations);
+                        self.write_file_atomic(&new_sidecar, &p_doc)?;
                         remove_file_ignore_not_found(&old_ps)?;
                     }
                 }
@@ -1963,5 +1962,55 @@ mod tests {
 
         // Relative export path must be rejected.
         assert!(FileAnnotationStore::write_markdown_export(Path::new("notes.md"), "# Hi").is_err());
+    }
+
+    #[test]
+    fn moving_out_of_portable_root_preserves_authoritative_portable_sidecar_over_stale_app_shadow() {
+        let temp = TempDir::new().unwrap();
+        let store = FileAnnotationStore::new(temp.path().join("app-ann"));
+        let root = temp.path().join("ws");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let doc = root.join("note.md");
+        let moved = outside.join("note.md");
+        fs::write(&doc, "hello").unwrap();
+
+        // Seed stale AppData sidecar directly.
+        store
+            .create_with_root(
+                &doc,
+                None,
+                sample_anchor("stale", 1, None),
+                HighlightColor::Yellow,
+                "STALE_APP".to_string(),
+            )
+            .unwrap();
+        // Seed newer authoritative portable sidecar directly (without deleting AppData shadow).
+        let (p_dir, p_path, p_rel) =
+            FileAnnotationStore::portable_sidecar_for(&doc, &root).unwrap().unwrap();
+        let p_doc = DocumentAnnotations {
+            version: ANNOTATION_SCHEMA_VERSION,
+            doc_path: p_rel,
+            annotations: vec![Annotation {
+                id: "ann-portable".to_string(),
+                anchor: sample_anchor("fresh", 1, None),
+                color: HighlightColor::Green,
+                note: "FRESH_PORTABLE".to_string(),
+                created_at: 20,
+                updated_at: 20,
+            }],
+        };
+        FileAnnotationStore::write_file_atomic_in_portable(&p_dir, &p_path, &p_doc).unwrap();
+        assert!(p_path.exists());
+
+        store
+            .rename_document_with_root(&doc, &moved, Some(&root))
+            .unwrap();
+
+        assert!(!p_path.exists(), "old portable sidecar should be removed");
+        let after = store.list_with_root(&moved, None).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].note, "FRESH_PORTABLE");
     }
 }

@@ -20,6 +20,8 @@ const MAX_AUTHORIZED_TARGETS: usize = 32;
 const UNRESPONSIVE_EXIT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(any(desktop, test))]
 const UNACKED_CLOSE_FORCE_AFTER: Duration = Duration::from_millis(1500);
+#[cfg(any(desktop, test))]
+const UPDATE_EXIT_TTL: Duration = Duration::from_secs(60);
 
 /// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
 /// while invalidating any stale in-flight requests from prior epochs.
@@ -69,10 +71,19 @@ pub struct PendingLaunchTarget {
 struct ExitState {
     webview_ready: bool,
     allow_exit: bool,
+    #[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+    update_exit_allowed_until: Option<Instant>,
     in_progress: bool,
     generation: u64,
     last_timed_out_at: Option<Instant>,
     pending_ui_close_at: Option<Instant>,
+}
+
+#[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+fn exit_is_allowed(s: &ExitState) -> bool {
+    s.allow_exit
+        || s.update_exit_allowed_until
+            .is_some_and(|until| Instant::now() < until)
 }
 
 /// Outcome of requesting a graceful exit attempt.
@@ -134,12 +145,17 @@ pub enum CloseIntent {
     RequestFlushAndExit,
 }
 
+#[derive(Default)]
+struct SecondaryScopeState {
+    generation: u64,
+    snapshot: Option<ActiveScopeSnapshot>,
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub session: Mutex<SessionState>,
     pub active_scope: RwLock<Option<ActiveScopeSnapshot>>,
-    pub secondary_scope: RwLock<Option<ActiveScopeSnapshot>>,
-    secondary_generation: AtomicU64,
+    secondary_scope: RwLock<SecondaryScopeState>,
     pub request_tracker: Mutex<RequestTracker>,
     authorized_targets: Mutex<AuthorizedTargets>,
     pub pending_launch_target: Mutex<Option<PendingLaunchTarget>>,
@@ -174,8 +190,7 @@ impl AppState {
                 last_position_save_seq: HashMap::new(),
             }),
             active_scope: RwLock::new(None),
-            secondary_scope: RwLock::new(None),
-            secondary_generation: AtomicU64::new(0),
+            secondary_scope: RwLock::new(SecondaryScopeState::default()),
             request_tracker: Mutex::new(RequestTracker::default()),
             authorized_targets: Mutex::new(AuthorizedTargets::default()),
             pending_launch_target: Mutex::new(None),
@@ -332,17 +347,31 @@ impl AppState {
     #[cfg(any(desktop, test))]
     pub fn set_pending_launch_target_and_authorize(&self, path: PathBuf) -> u64 {
         let token = self.authorize_target(path.clone());
-        let mut slot = self
-            .pending_launch_target
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        *slot = Some(PendingLaunchTarget {
-            path,
-            authorized_token: Some(token),
-        });
+        let displaced_token = {
+            let mut slot = self
+                .pending_launch_target
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let prev = slot.replace(PendingLaunchTarget {
+                path,
+                authorized_token: Some(token),
+            });
+            prev.and_then(|pending| pending.authorized_token)
+        };
+        if let Some(old_token) = displaced_token {
+            self.discard_authorized_target(old_token);
+        }
         token
     }
 
+    pub fn peek_pending_launch_target(&self) -> Option<PendingLaunchTarget> {
+        self.pending_launch_target
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
     pub fn take_pending_launch_target(&self) -> Option<PendingLaunchTarget> {
         let taken = {
             let mut slot = self
@@ -456,10 +485,11 @@ impl AppState {
 
     #[cfg(any(desktop, test))]
     pub fn should_allow_exit(&self) -> bool {
-        self.exit_state
+        let s = self
+            .exit_state
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .allow_exit
+            .unwrap_or_else(|err| err.into_inner());
+        exit_is_allowed(&s)
     }
 
     #[cfg(test)]
@@ -468,7 +498,7 @@ impl AppState {
             .exit_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if !s.allow_exit && !s.in_progress {
+        if !exit_is_allowed(&s) && !s.in_progress {
             s.in_progress = true;
             s.generation = s.generation.saturating_add(1);
             Some(s.generation)
@@ -483,7 +513,7 @@ impl AppState {
             .exit_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if s.allow_exit {
+        if exit_is_allowed(&s) {
             return BeginExitOutcome::ForceExitNow;
         }
         if !s.webview_ready {
@@ -523,7 +553,7 @@ impl AppState {
             .exit_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if s.in_progress && !s.allow_exit && s.generation == generation {
+        if s.in_progress && !exit_is_allowed(&s) && s.generation == generation {
             s.in_progress = false;
             s.generation = s.generation.saturating_add(1);
             s.last_timed_out_at = Some(Instant::now());
@@ -556,7 +586,7 @@ impl AppState {
             .exit_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        s.allow_exit = true;
+        s.update_exit_allowed_until = Some(Instant::now() + UPDATE_EXIT_TTL);
         s.in_progress = false;
         s.last_timed_out_at = None;
         s.pending_ui_close_at = None;
@@ -568,7 +598,7 @@ impl AppState {
             .exit_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        s.allow_exit = false;
+        s.update_exit_allowed_until = None;
     }
 
     #[cfg(test)]
@@ -577,7 +607,7 @@ impl AppState {
             .exit_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        s.in_progress && !s.allow_exit && s.generation == generation
+        s.in_progress && !exit_is_allowed(&s) && s.generation == generation
     }
 
     #[cfg(any(desktop, test))]
@@ -609,7 +639,7 @@ impl AppState {
                 .exit_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if s.allow_exit
+            if exit_is_allowed(&s)
                 || !s.webview_ready
                 || s.last_timed_out_at
                     .is_some_and(|t| t.elapsed() <= UNRESPONSIVE_EXIT_RETRY_WINDOW)
@@ -617,6 +647,7 @@ impl AppState {
                     .is_some_and(|t| t.elapsed() >= UNACKED_CLOSE_FORCE_AFTER)
             {
                 s.allow_exit = true;
+                s.update_exit_allowed_until = None;
                 s.in_progress = false;
                 s.last_timed_out_at = None;
                 s.pending_ui_close_at = None;
@@ -697,6 +728,14 @@ impl AppState {
         stamp.session_epoch != tracker.session_epoch || stamp.seq < tracker.latest_request_seq
     }
 
+    pub fn is_session_epoch_stale(&self, session_epoch: u64) -> bool {
+        let tracker = self
+            .request_tracker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        tracker.session_epoch != 0 && tracker.session_epoch != session_epoch
+    }
+
     pub(crate) fn sync_active_scope(&self, snapshot: Option<ActiveScopeSnapshot>) {
         let mut guard = self
             .active_scope
@@ -722,31 +761,83 @@ impl AppState {
     }
 
     pub fn next_secondary_generation(&self) -> u64 {
-        self.secondary_generation.fetch_add(1, Ordering::SeqCst) + 1
+        let mut guard = self
+            .secondary_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.generation
     }
 
-    pub fn current_secondary_generation(&self) -> u64 {
-        self.secondary_generation.load(Ordering::SeqCst)
-    }
-
+    #[cfg(test)]
     pub(crate) fn sync_secondary_scope(&self, snapshot: Option<ActiveScopeSnapshot>) {
         let mut guard = self
             .secondary_scope
             .write()
             .unwrap_or_else(|err| err.into_inner());
-        *guard = snapshot;
+        guard.generation = guard.generation.saturating_add(1);
+        guard.snapshot = snapshot;
+    }
+
+    pub(crate) fn commit_secondary_scope_if_gen(
+        &self,
+        expected_gen: u64,
+        snapshot: ActiveScopeSnapshot,
+    ) -> bool {
+        let mut guard = self
+            .secondary_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.generation != expected_gen {
+            return false;
+        }
+        guard.snapshot = Some(snapshot);
+        true
     }
 
     pub(crate) fn clear_secondary_scope(&self) {
-        self.next_secondary_generation();
-        self.sync_secondary_scope(None);
+        let mut guard = self
+            .secondary_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.snapshot = None;
+    }
+
+    pub(crate) fn update_secondary_single_file_if_matches(
+        &self,
+        old_canonical: &Path,
+        replacement: Option<ActiveScopeSnapshot>,
+    ) {
+        let mut guard = self
+            .secondary_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        let matches = matches!(
+            &guard.snapshot,
+            Some(ActiveScopeSnapshot {
+                scope: WorkspaceScope::SingleFile { file, .. },
+                ..
+            }) if paths_equal(file, old_canonical)
+        );
+        if matches {
+            if replacement.is_none() {
+                guard.generation = guard.generation.saturating_add(1);
+            }
+            guard.snapshot = replacement;
+        }
     }
 
     pub(crate) fn prune_secondary_scope(&self, workspaces: &[ActiveWorkspace]) {
-        let Some(sec_scope) = self.get_secondary_scope() else {
+        let mut guard = self
+            .secondary_scope
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(ref sec_snap) = guard.snapshot else {
             return;
         };
-        let still_covered = workspaces.iter().any(|ws| match (&ws.scope, &sec_scope) {
+        let sec_scope = &sec_snap.scope;
+        let still_covered = workspaces.iter().any(|ws| match (&ws.scope, sec_scope) {
             (WorkspaceScope::Folder { root: r_ws }, WorkspaceScope::Folder { root: r_sec }) => {
                 path_is_within(r_sec, r_ws) && !path_has_ignored_dir_relative_to(r_sec, r_ws)
             }
@@ -760,7 +851,8 @@ impl AppState {
             _ => false,
         });
         if !still_covered {
-            self.clear_secondary_scope();
+            guard.generation = guard.generation.saturating_add(1);
+            guard.snapshot = None;
         }
     }
 
@@ -769,7 +861,7 @@ impl AppState {
             .secondary_scope
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        guard.as_ref().map(|snapshot| snapshot.scope.clone())
+        guard.snapshot.as_ref().map(|snapshot| snapshot.scope.clone())
     }
 
     pub fn get_secondary_mdasset_scope(&self) -> Option<WorkspaceScope> {
@@ -777,7 +869,7 @@ impl AppState {
             .secondary_scope
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        Self::mdasset_scope_from_snapshot(guard.as_ref()?)
+        Self::mdasset_scope_from_snapshot(guard.snapshot.as_ref()?)
     }
 
     fn mdasset_scope_from_snapshot(snapshot: &ActiveScopeSnapshot) -> Option<WorkspaceScope> {
@@ -814,17 +906,32 @@ impl AppState {
 
     pub fn find_workspace_for_document(&self, canonical_path: &Path) -> Option<ActiveWorkspace> {
         let guard = self.session.lock().ok()?;
-        if let Some(active) = guard.active.as_ref() {
-            if active.snapshot.kind == WorkspaceKind::Folder
-                && active.scope.allows_document(canonical_path)
+        let active_root = guard
+            .active
+            .as_ref()
+            .map(|ws| ws.snapshot.root_path.as_str());
+
+        let mut best_folder: Option<(usize, bool, &ActiveWorkspace)> = None;
+        for ws in &guard.workspaces {
+            if ws.snapshot.kind != WorkspaceKind::Folder
+                || !ws.scope.allows_document(canonical_path)
             {
-                return Some(active.clone());
+                continue;
+            }
+            let depth = Path::new(&ws.snapshot.root_path).components().count();
+            let is_active = active_root.is_some_and(|r| r == ws.snapshot.root_path);
+            let replace = match best_folder {
+                None => true,
+                Some((best_depth, best_active, _)) => {
+                    depth > best_depth || (depth == best_depth && is_active && !best_active)
+                }
+            };
+            if replace {
+                best_folder = Some((depth, is_active, ws));
             }
         }
-        if let Some(folder_ws) = guard.workspaces.iter().find(|ws| {
-            ws.snapshot.kind == WorkspaceKind::Folder && ws.scope.allows_document(canonical_path)
-        }) {
-            return Some(folder_ws.clone());
+        if let Some((_, _, ws)) = best_folder {
+            return Some(ws.clone());
         }
         if let Some(active) = guard.active.as_ref() {
             if active.scope.allows_document(canonical_path) {
@@ -843,23 +950,6 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|guard| guard.active_document_path.clone())
-    }
-
-    pub fn is_path_in_any_workspace_or_dir(&self, canonical_path: &Path) -> bool {
-        let Ok(guard) = self.session.lock() else {
-            return false;
-        };
-        guard.workspaces.iter().any(|ws| {
-            let root = Path::new(&ws.snapshot.root_path);
-            if paths_equal(canonical_path, root) {
-                return true;
-            }
-            if ws.snapshot.kind == WorkspaceKind::Folder {
-                return path_is_within(canonical_path, root)
-                    && !path_has_ignored_dir_relative_to(canonical_path, root);
-            }
-            ws.scope.allows_document(canonical_path)
-        })
     }
 
     pub fn clear_active_workspace_if_current(&self, stamp: RequestStamp) {
@@ -936,7 +1026,13 @@ pub fn extract_launch_target(args: &[String], cwd: Option<&Path>) -> Option<Path
         if is_unc_path(&candidate) {
             continue;
         }
-        if candidate.exists() && (candidate.is_dir() || is_supported_document_file(&candidate)) {
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() || (meta.is_file() && is_supported_document_file(&candidate)) {
             return Some(canonical_display_path(&candidate));
         }
     }

@@ -139,7 +139,7 @@
         <input type="checkbox" bind:checked={remember} disabled={busy} />
         <span class="remember-copy">
           <span class="remember-title">记住我的选择，下次不再询问</span>
-          <span class="remember-hint">之后可随时在左下角「外观与设置」中更改</span>
+          <span class="remember-hint">之后可随时在「设置」或「Aa → 应用」中更改</span>
         </span>
       </label>
 
@@ -186,7 +186,7 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 250;
+    z-index: 280;
     background: rgba(16, 18, 22, 0.44);
     display: flex;
     align-items: center;

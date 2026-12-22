@@ -73,7 +73,8 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
         .strip_prefix("COM")
         .or_else(|| cleaned.strip_prefix("LPT"))
     {
-        return rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit();
+        let mut chars = rest.chars();
+        return matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none();
     }
     false
 }
@@ -322,6 +323,12 @@ pub fn stage_stream_into_library<R: Read>(
         .map_err(|err| format!("同步导入文件失败：{err}"))?;
 
     if inferred_zip && reader_core::sniff_zip_book_extension(temp.path()) == "docx" {
+        if written > MAX_DOCX_BYTES {
+            return Err(format!(
+                "文件体积超过当前格式上限（{} MiB）。",
+                MAX_DOCX_BYTES / (1024 * 1024)
+            ));
+        }
         if let Some(stem) = file_name.strip_suffix(".epub") {
             file_name = format!("{stem}.docx");
         }
@@ -393,6 +400,9 @@ pub fn write_mobile_picked_file(
         .open(dest, opts)
         .map_err(|err| format!("无法创建导出文件：{err}"))?;
     io::Write::write_all(&mut file, bytes).map_err(|err| format!("写入导出文件失败：{err}"))?;
+    io::Write::flush(&mut file).map_err(|err| format!("刷新导出文件失败：{err}"))?;
+    file.sync_all()
+        .map_err(|err| format!("同步导出文件失败：{err}"))?;
     Ok(label)
 }
 

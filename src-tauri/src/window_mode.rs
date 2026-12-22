@@ -217,10 +217,7 @@ pub struct TransitionOutcome {
 }
 
 #[cfg(windows)]
-type MonitorHandle = (
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    std::thread::JoinHandle<()>,
-);
+type MonitorHandle = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 #[derive(Debug)]
 struct WindowModeInner {
@@ -229,16 +226,24 @@ struct WindowModeInner {
     #[cfg(desktop)]
     pre_borderless_size: Option<(u32, u32)>,
     #[cfg(windows)]
-    hotkey_thread_id: Option<u32>,
-    #[cfg(windows)]
     click_through_monitor: Option<MonitorHandle>,
 }
 
 /// Shared managed state for desktop window modes, lock snapshots, and global hotkey lifecycle.
 pub struct WindowModeState {
     inner: Mutex<WindowModeInner>,
+    #[cfg(desktop)]
+    native_apply_lock: Mutex<()>,
     #[cfg(windows)]
     overlay_interactive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    scale_factor_bits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(windows)]
+    monitor_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(windows)]
+    hotkey_thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    shutdown_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WindowModeState {
@@ -250,13 +255,39 @@ impl WindowModeState {
                 #[cfg(desktop)]
                 pre_borderless_size: None,
                 #[cfg(windows)]
-                hotkey_thread_id: None,
-                #[cfg(windows)]
                 click_through_monitor: None,
             }),
+            #[cfg(desktop)]
+            native_apply_lock: Mutex::new(()),
             #[cfg(windows)]
             overlay_interactive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(windows)]
+            scale_factor_bits: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                1.0_f64.to_bits(),
+            )),
+            #[cfg(windows)]
+            monitor_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(windows)]
+            hotkey_thread_id: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            #[cfg(windows)]
+            shutdown_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_scale_factor(&self, scale: f64) {
+        #[cfg(windows)]
+        {
+            let valid = if scale.is_finite() && scale > 0.0 {
+                scale.max(0.5)
+            } else {
+                1.0
+            };
+            self.scale_factor_bits
+                .store(valid.to_bits(), std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(not(windows))]
+        let _ = scale;
     }
 
     pub fn set_lock_overlay_interactive(&self, active: bool) {
@@ -275,8 +306,61 @@ impl WindowModeState {
             .clone()
     }
 
+    pub fn preview_persisted_preferences(&self, patch: &WindowModePatch) -> (WindowPreferences, bool) {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut simulated = guard.snapshot.clone();
+        let prev_prefs = simulated.to_preferences();
+        if let Some(mode) = patch.transparency_mode {
+            simulated.transparency_mode = mode;
+        }
+        if let Some(bg) = patch.background_opacity {
+            simulated.background_opacity = bg.min(95);
+        }
+        if let Some(full) = patch.full_opacity {
+            simulated.full_opacity = full.clamp(15, 95);
+        }
+        if let Some(halo) = patch.text_halo {
+            simulated.text_halo = halo;
+        }
+        if let Some(on_top) = patch.always_on_top {
+            simulated.always_on_top = on_top;
+        }
+        if let Some(click_through) = patch.click_through_on_window_lock {
+            simulated.click_through_on_window_lock = click_through;
+        }
+        let was_locked = simulated.window_locked;
+        let explicit_borderless = patch.borderless;
+        if let Some(want_locked) = patch.window_locked {
+            if want_locked && !was_locked {
+                simulated.window_locked = true;
+                simulated.borderless = true;
+            } else if !want_locked && was_locked {
+                simulated.window_locked = false;
+                if let Some(saved) = guard.pre_lock {
+                    simulated.borderless = explicit_borderless.unwrap_or(saved.borderless);
+                } else if let Some(b) = explicit_borderless {
+                    simulated.borderless = b;
+                }
+            }
+        } else if let Some(b) = explicit_borderless {
+            if !simulated.window_locked {
+                simulated.borderless = b;
+            }
+        }
+        let next_prefs = simulated.to_preferences();
+        (next_prefs.clone(), next_prefs != prev_prefs)
+    }
+
     pub fn apply_patch(&self, patch: WindowModePatch) -> (WindowModeSnapshot, TransitionOutcome) {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        self.apply_patch_locked(&mut guard, patch)
+    }
+
+    fn apply_patch_locked(
+        &self,
+        guard: &mut WindowModeInner,
+        patch: WindowModePatch,
+    ) -> (WindowModeSnapshot, TransitionOutcome) {
         let prev_snapshot = guard.snapshot.clone();
         let prev_prefs = prev_snapshot.to_preferences();
         let was_borderless = prev_snapshot.borderless;
@@ -339,22 +423,30 @@ impl WindowModeState {
 
     #[cfg(any(desktop, test))]
     pub fn toggle_window_lock(&self) -> (WindowModeSnapshot, TransitionOutcome) {
-        let locked = self.snapshot().window_locked;
-        self.apply_patch(WindowModePatch {
-            window_locked: Some(!locked),
-            ..WindowModePatch::default()
-        })
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let locked = guard.snapshot.window_locked;
+        self.apply_patch_locked(
+            &mut guard,
+            WindowModePatch {
+                window_locked: Some(!locked),
+                ..WindowModePatch::default()
+            },
+        )
     }
 
     #[cfg(any(desktop, test))]
     pub fn unlock_if_locked(&self) -> Option<(WindowModeSnapshot, TransitionOutcome)> {
-        if !self.snapshot().window_locked {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if !guard.snapshot.window_locked {
             return None;
         }
-        Some(self.apply_patch(WindowModePatch {
-            window_locked: Some(false),
-            ..WindowModePatch::default()
-        }))
+        Some(self.apply_patch_locked(
+            &mut guard,
+            WindowModePatch {
+                window_locked: Some(false),
+                ..WindowModePatch::default()
+            },
+        ))
     }
 
     pub fn reset_all(&self) -> (WindowModeSnapshot, TransitionOutcome) {
@@ -397,22 +489,24 @@ impl WindowModeState {
     }
 
     #[cfg(windows)]
-    fn set_hotkey_registration(&self, thread_id: u32, active: bool) {
+    fn set_hotkey_active(&self, active: bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard.hotkey_thread_id = if active { Some(thread_id) } else { None };
         guard.snapshot.global_hotkey_active = active;
     }
 
     #[cfg(windows)]
     pub fn start_global_hotkey(&self, app: AppHandle) {
-        use std::sync::mpsc;
+        use std::sync::atomic::Ordering;
+        use std::sync::{mpsc, Arc};
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
-        let (tx, rx) = mpsc::sync_channel::<(u32, bool)>(1);
+        let hotkey_tid_worker = Arc::clone(&self.hotkey_thread_id);
+        let shutdown_worker = Arc::clone(&self.shutdown_requested);
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
         let spawn_result = std::thread::Builder::new()
             .name("reed-hotkey".to_string())
             .spawn(move || {
@@ -427,14 +521,28 @@ impl WindowModeState {
                         u32::from(b'L'),
                     ) != 0
                 };
-                let _ = tx.send((tid, ok));
+                if ok {
+                    hotkey_tid_worker.store(tid, Ordering::Release);
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        hotkey_tid_worker.store(0, Ordering::Release);
+                        // SAFETY: Matches the successful `RegisterHotKey` call on this thread.
+                        unsafe {
+                            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_TOGGLE_WINDOW_LOCK_ID);
+                        }
+                        let _ = tx.send(false);
+                        return;
+                    }
+                }
+                let _ = tx.send(ok);
                 if !ok {
                     return;
                 }
 
                 // SAFETY: Standard Win32 message loop for receiving `WM_HOTKEY` / `WM_QUIT`.
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
-                while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+                while !shutdown_worker.load(Ordering::Acquire)
+                    && unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0
+                {
                     if msg.message == WM_HOTKEY
                         && msg.wParam == HOTKEY_TOGGLE_WINDOW_LOCK_ID as usize
                     {
@@ -442,6 +550,7 @@ impl WindowModeState {
                     }
                 }
 
+                hotkey_tid_worker.store(0, Ordering::Release);
                 // SAFETY: Matches the successful `RegisterHotKey` call on this thread.
                 unsafe {
                     UnregisterHotKey(std::ptr::null_mut(), HOTKEY_TOGGLE_WINDOW_LOCK_ID);
@@ -449,8 +558,8 @@ impl WindowModeState {
             });
 
         if spawn_result.is_ok() {
-            if let Ok((tid, ok)) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                self.set_hotkey_registration(tid, ok);
+            if let Ok(ok) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                self.set_hotkey_active(ok && !self.shutdown_requested.load(Ordering::Acquire));
                 if !ok {
                     eprintln!("Failed to register global hotkey Ctrl+Alt+L (may be in use).");
                 }
@@ -464,17 +573,17 @@ impl WindowModeState {
 
     #[cfg(windows)]
     pub fn stop_click_through_monitor(&self) {
-        self.overlay_interactive
-            .store(false, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        self.overlay_interactive.store(false, Ordering::Release);
+        self.monitor_generation.fetch_add(1, Ordering::AcqRel);
         let taken = self
             .inner
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .click_through_monitor
             .take();
-        if let Some((stop_flag, handle)) = taken {
-            stop_flag.store(true, std::sync::atomic::Ordering::Release);
-            let _ = handle.join();
+        if let Some(stop_flag) = taken {
+            stop_flag.store(true, Ordering::Release);
         }
     }
 
@@ -486,22 +595,12 @@ impl WindowModeState {
         use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetCursorPos, GetWindowLongW, GetWindowRect, SetWindowLongW, GWL_EXSTYLE,
+            GetCursorPos, GetWindowLongW, GetWindowRect, IsWindow, SetWindowLongW, GWL_EXSTYLE,
             WS_EX_LAYERED, WS_EX_TRANSPARENT,
         };
 
         if !enable {
             self.stop_click_through_monitor();
-            return;
-        }
-
-        let already_running = self
-            .inner
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .click_through_monitor
-            .is_some();
-        if already_running {
             return;
         }
 
@@ -511,24 +610,45 @@ impl WindowModeState {
         let Ok(raw_hwnd) = window.hwnd() else {
             return;
         };
+        if let Ok(scale) = window.scale_factor() {
+            self.set_scale_factor(scale);
+        }
+
+        let (stop_flag, my_gen) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            if !guard.snapshot.window_locked || !guard.snapshot.click_through_on_window_lock {
+                return;
+            }
+            if guard.click_through_monitor.is_some() {
+                return;
+            }
+            let my_gen = self.monitor_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            guard.click_through_monitor = Some(Arc::clone(&stop_flag));
+            (stop_flag, my_gen)
+        };
+
         let hwnd_val = raw_hwnd.0 as isize;
-        let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
+        let gen_worker = Arc::clone(&self.monitor_generation);
+        let scale_bits_worker = Arc::clone(&self.scale_factor_bits);
         let overlay_worker = Arc::clone(&self.overlay_interactive);
         let app_worker = app.clone();
 
         let spawned = std::thread::Builder::new()
             .name("reed-lock-handle".to_string())
             .spawn(move || {
-                // Allow Tao's window-thread executor to finish applying initial
-                // `WS_EX_LAYERED | WS_EX_TRANSPARENT` before we start polling.
-                std::thread::sleep(Duration::from_millis(40));
-
                 let mut interaction = LockHandleInteraction::new();
                 let mut currently_interactive = false;
                 let hwnd = hwnd_val as HWND;
 
-                while !stop_worker.load(Ordering::Acquire) {
+                while !stop_worker.load(Ordering::Acquire)
+                    && gen_worker.load(Ordering::Acquire) == my_gen
+                {
+                    // SAFETY: `IsWindow` is safe to probe for window liveness before geometry queries.
+                    if unsafe { IsWindow(hwnd) } == 0 {
+                        break;
+                    }
                     let mut pt = POINT { x: 0, y: 0 };
                     let mut rect = RECT {
                         left: 0,
@@ -536,16 +656,12 @@ impl WindowModeState {
                         right: 0,
                         bottom: 0,
                     };
-                    // SAFETY: `pt` and `rect` are valid stack structs, and `hwnd` is the live
-                    // main window handle belonging to this process while the monitor is active.
+                    // SAFETY: `pt` and `rect` are valid stack structs, and `hwnd` belongs to this process.
                     let has_geo = unsafe {
                         GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut rect) != 0
                     };
                     let lbutton_down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 };
-                    let scale = app_worker
-                        .get_webview_window("main")
-                        .and_then(|w| w.scale_factor().ok())
-                        .unwrap_or(1.0);
+                    let scale = f64::from_bits(scale_bits_worker.load(Ordering::Acquire)).max(0.5);
                     let in_handle = has_geo
                         && cursor_in_lock_handle(
                             pt.x,
@@ -563,19 +679,32 @@ impl WindowModeState {
                     );
 
                     if want_interactive != currently_interactive {
-                        // SAFETY: Toggle only `WS_EX_TRANSPARENT` on `GWL_EXSTYLE` (always keeping
-                        // `WS_EX_LAYERED` intact) without calling `ShowWindow` or stealing focus.
-                        unsafe {
-                            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                            let next_style = if want_interactive {
-                                (ex_style | WS_EX_LAYERED) & !WS_EX_TRANSPARENT
-                            } else {
-                                ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
-                            };
-                            if next_style != ex_style {
-                                SetWindowLongW(hwnd, GWL_EXSTYLE, next_style as i32);
+                        let stop_apply = Arc::clone(&stop_worker);
+                        let gen_apply = Arc::clone(&gen_worker);
+                        let _ = app_worker.run_on_main_thread(move || {
+                            if stop_apply.load(Ordering::Acquire)
+                                || gen_apply.load(Ordering::Acquire) != my_gen
+                            {
+                                return;
                             }
-                        }
+                            let main_hwnd = hwnd_val as HWND;
+                            // SAFETY: Runs on the HWND-owning main thread; checks liveness and
+                            // toggles only `WS_EX_TRANSPARENT` while preserving `WS_EX_LAYERED`.
+                            unsafe {
+                                if IsWindow(main_hwnd) == 0 {
+                                    return;
+                                }
+                                let ex_style = GetWindowLongW(main_hwnd, GWL_EXSTYLE) as u32;
+                                let next_style = if want_interactive {
+                                    (ex_style | WS_EX_LAYERED) & !WS_EX_TRANSPARENT
+                                } else {
+                                    ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                                };
+                                if next_style != ex_style {
+                                    SetWindowLongW(main_hwnd, GWL_EXSTYLE, next_style as i32);
+                                }
+                            }
+                        });
                         currently_interactive = want_interactive;
                     }
 
@@ -583,23 +712,31 @@ impl WindowModeState {
                 }
             });
 
-        if let Ok(handle) = spawned {
+        if spawned.is_err() {
             let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-            guard.click_through_monitor = Some((stop_flag, handle));
+            if guard
+                .click_through_monitor
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &stop_flag))
+            {
+                guard.click_through_monitor = None;
+            }
         }
     }
 
     #[cfg(windows)]
     pub fn shutdown(&self) {
+        use std::sync::atomic::Ordering;
+        self.shutdown_requested.store(true, Ordering::Release);
         self.stop_click_through_monitor();
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
-        let tid = {
+        {
             let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
             guard.snapshot.global_hotkey_active = false;
-            guard.hotkey_thread_id.take()
-        };
-        if let Some(tid) = tid {
+        }
+        let tid = self.hotkey_thread_id.swap(0, Ordering::AcqRel);
+        if tid != 0 {
             // SAFETY: Posts `WM_QUIT` to the live hotkey message thread so it unregisters cleanly.
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
@@ -616,14 +753,22 @@ impl WindowModeState {
 pub fn apply_native_window_state(
     app: &AppHandle,
     state: &WindowModeState,
-    snapshot: &WindowModeSnapshot,
+    _snapshot: &WindowModeSnapshot,
     entering_borderless: bool,
     exiting_borderless: bool,
 ) {
+    let _apply_guard = state
+        .native_apply_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let flags = compute_native_flags(snapshot);
+    if let Ok(scale) = window.scale_factor() {
+        state.set_scale_factor(scale);
+    }
+    let latest = state.snapshot();
+    let flags = compute_native_flags(&latest);
 
     if entering_borderless {
         if let Ok(size) = window.inner_size() {
@@ -687,10 +832,14 @@ pub fn apply_native_window_state(
 
 #[cfg(desktop)]
 pub fn apply_initial_window_state(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     if let Some(state) = app.try_state::<WindowModeState>() {
+        if let Ok(scale) = window.scale_factor() {
+            state.set_scale_factor(scale);
+        }
         let snapshot = state.snapshot();
         apply_native_window_state(app, &state, &snapshot, false, false);
     }
@@ -980,5 +1129,65 @@ mod tests {
         assert!(inter.update(false, true, true));
         // Closing popover restores click-through outside handle once released.
         assert!(!inter.update(false, false, false));
+    }
+
+    #[test]
+    fn preview_persisted_preferences_and_atomic_lock_transitions() {
+        let state = WindowModeState::from_persisted(WindowPreferences {
+            transparency_mode: TransparencyMode::Off,
+            background_opacity: 25,
+            full_opacity: 65,
+            text_halo: true,
+            always_on_top: false,
+            click_through_on_window_lock: true,
+        });
+
+        let (preview, changed) = state.preview_persisted_preferences(&WindowModePatch {
+            full_opacity: Some(50),
+            ..WindowModePatch::default()
+        });
+        assert!(changed);
+        assert_eq!(preview.full_opacity, 50);
+        // Must NOT mutate state before persistence succeeds.
+        assert_eq!(state.snapshot().full_opacity, 65);
+
+        let (locked, lock_outcome) = state.toggle_window_lock();
+        assert!(locked.window_locked);
+        assert!(locked.borderless);
+        assert!(lock_outcome.entering_borderless);
+
+        // Non-mutating preview of unlocking does not mutate lock/borderless or persist borderless.
+        let (_unlock_preview, unlock_changed) =
+            state.preview_persisted_preferences(&WindowModePatch {
+                window_locked: Some(false),
+                ..WindowModePatch::default()
+            });
+        assert!(!unlock_changed);
+        assert!(state.snapshot().window_locked);
+
+        let unlocked = state.unlock_if_locked().expect("should unlock");
+        assert!(!unlocked.0.window_locked);
+        assert!(!unlocked.0.borderless);
+        assert!(unlocked.1.unlocked_from_lock);
+        assert!(state.unlock_if_locked().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_click_through_monitor_signals_stop_and_bumps_generation_without_blocking() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let state = WindowModeState::from_persisted(WindowPreferences::default());
+        let flag = Arc::new(AtomicBool::new(false));
+        let gen_before = state.monitor_generation.load(Ordering::Acquire);
+        {
+            let mut guard = state.inner.lock().unwrap();
+            guard.click_through_monitor = Some(Arc::clone(&flag));
+        }
+        state.stop_click_through_monitor();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(state.monitor_generation.load(Ordering::Acquire) > gen_before);
+        assert!(state.inner.lock().unwrap().click_through_monitor.is_none());
     }
 }

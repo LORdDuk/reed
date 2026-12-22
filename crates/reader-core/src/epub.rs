@@ -207,7 +207,8 @@ fn load_epub_structure(epub_path: &Path, max_bytes: u64) -> Result<LoadedEpubStr
         .ok_or_else(|| {
             CoreError::Render("EPUB container.xml is missing <rootfile full-path>".to_string())
         })?;
-    let opf_zip_path = normalize_zip_path(opf_raw_path);
+    let opf_decoded = percent_decode_str(opf_raw_path).unwrap_or_else(|_| opf_raw_path.to_string());
+    let opf_zip_path = normalize_zip_path(&opf_decoded);
     let opf_dir = zip_parent_dir(&opf_zip_path);
 
     let opf_bytes =
@@ -765,6 +766,207 @@ pub fn read_scoped_epub_asset(
     read_scoped_epub_asset_with_limit(scope, request_path, MAX_ASSET_BYTES)
 }
 
+/// Extract the cover raster image from an EPUB archive without loading chapters.
+/// Resolution order:
+/// 1. EPUB 3 manifest item with `properties` containing `cover-image`.
+/// 2. EPUB 2 `<meta name="cover" content="<manifest-id>">`.
+/// 3. Fallback: raster manifest item whose id or href contains `"cover"`.
+///
+/// Always verifies actual raster magic bytes (never returns SVG or non-image content).
+pub fn extract_epub_cover_image(
+    epub_path: &Path,
+    max_bytes: u64,
+) -> Result<Option<ScopedAsset>, CoreError> {
+    if !is_epub_file(epub_path) {
+        return Ok(None);
+    }
+    let file = fs::File::open(epub_path)?;
+    let meta = file.metadata()?;
+    let size_bytes = meta.len();
+    if size_bytes > MAX_EPUB_BYTES {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(epub_path),
+            size_bytes,
+            limit_bytes: MAX_EPUB_BYTES,
+        });
+    }
+
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| CoreError::Render(format!("Invalid EPUB archive: {err}")))?;
+    if archive.len() > MAX_EPUB_ENTRIES {
+        return Err(CoreError::Render(format!(
+            "EPUB archive exceeds entry limit ({} > {MAX_EPUB_ENTRIES})",
+            archive.len()
+        )));
+    }
+    let cache_key = EpubIndexCacheKey {
+        path: PathBuf::from(normalize_display_path(epub_path)),
+        file_size: size_bytes,
+        modified: meta.modified().ok(),
+    };
+    let entry_index = get_or_build_entry_index(&cache_key, &archive);
+
+    let container_bytes = read_zip_entry_bounded(
+        &mut archive,
+        &entry_index,
+        "META-INF/container.xml",
+        MAX_EPUB_XML_BYTES,
+    )?;
+    let (container_xml, _) = decode_text_bytes(&container_bytes);
+    let container_clean = replace_common_xml_entities(&container_xml);
+    let container_doc = parse_xml_doc(&container_clean, "META-INF/container.xml")?;
+
+    let opf_raw_path = container_doc
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("rootfile"))
+        .and_then(|node| attr_ci(node, "full-path"))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            CoreError::Render("EPUB container.xml is missing <rootfile full-path>".to_string())
+        })?;
+    let opf_decoded_path =
+        percent_decode_str(opf_raw_path).unwrap_or_else(|_| opf_raw_path.to_string());
+    let opf_zip_path = normalize_zip_path(&opf_decoded_path);
+    let opf_dir = zip_parent_dir(&opf_zip_path);
+
+    let opf_bytes =
+        read_zip_entry_bounded(&mut archive, &entry_index, &opf_zip_path, MAX_EPUB_XML_BYTES)?;
+    let (opf_xml, _) = decode_text_bytes(&opf_bytes);
+    let opf_clean = replace_common_xml_entities(&opf_xml);
+    let opf_doc = parse_xml_doc(&opf_clean, &opf_zip_path)?;
+
+    let epub2_cover_id = opf_doc
+        .descendants()
+        .filter(|node| {
+            node.is_element()
+                && node.tag_name().name().eq_ignore_ascii_case("meta")
+                && attr_ci(*node, "name")
+                    .map(|n| n.trim().eq_ignore_ascii_case("cover"))
+                    .unwrap_or(false)
+        })
+        .find_map(|node| {
+            attr_ci(node, "content")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+    let epub2_cover_href_normalized = epub2_cover_id.as_deref().map(|raw| {
+        let decoded = percent_decode_str(raw).unwrap_or_else(|_| raw.to_string());
+        resolve_zip_relative_path(opf_dir, &decoded)
+    });
+
+    let mut epub3_cover: Option<String> = None;
+    let mut epub2_cover: Option<String> = None;
+    let mut exact_cover_fallbacks: Vec<String> = Vec::new();
+    let mut substring_cover_fallbacks: Vec<String> = Vec::new();
+
+    if let Some(manifest_node) = opf_doc
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("manifest"))
+    {
+        for item in manifest_node
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("item"))
+        {
+            let Some(id) = attr_ci(item, "id").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(raw_href) = attr_ci(item, "href").map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let decoded_href =
+                percent_decode_str(raw_href).unwrap_or_else(|_| raw_href.to_string());
+            let resolved_href = resolve_zip_relative_path(opf_dir, &decoded_href);
+            if resolved_href.is_empty() {
+                continue;
+            }
+            let media_type = attr_ci(item, "media-type")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let properties = attr_ci(item, "properties").unwrap_or("").trim();
+
+            let is_raster_candidate = matches!(
+                media_type.as_str(),
+                "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp" | "image/bmp"
+            ) || matches!(
+                Path::new(&resolved_href)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp")
+            );
+            if !is_raster_candidate {
+                continue;
+            }
+
+            let is_epub3 = properties
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("cover-image"));
+            if epub3_cover.is_none() && is_epub3 {
+                epub3_cover = Some(resolved_href.clone());
+            }
+            let is_epub2 = epub2_cover_id
+                .as_deref()
+                .map(|cid| cid.eq_ignore_ascii_case(id))
+                .unwrap_or(false)
+                || epub2_cover_href_normalized
+                    .as_deref()
+                    .map(|norm| !norm.is_empty() && norm.eq_ignore_ascii_case(&resolved_href))
+                    .unwrap_or(false);
+            if epub2_cover.is_none() && is_epub2 {
+                epub2_cover = Some(resolved_href.clone());
+            }
+
+            let is_primary = epub3_cover.as_deref() == Some(resolved_href.as_str())
+                || epub2_cover.as_deref() == Some(resolved_href.as_str());
+            if !is_primary && exact_cover_fallbacks.len() + substring_cover_fallbacks.len() < 16 {
+                let stem_is_cover = Path::new(&resolved_href)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("cover"))
+                    .unwrap_or(false);
+                if stem_is_cover {
+                    exact_cover_fallbacks.push(resolved_href);
+                } else if id.to_ascii_lowercase().contains("cover")
+                    || resolved_href.to_ascii_lowercase().contains("cover")
+                {
+                    substring_cover_fallbacks.push(resolved_href);
+                }
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for cand in [epub3_cover, epub2_cover]
+        .into_iter()
+        .flatten()
+        .chain(exact_cover_fallbacks)
+        .chain(substring_cover_fallbacks)
+    {
+        if !candidates.iter().any(|existing: &String| existing == &cand) {
+            candidates.push(cand);
+        }
+    }
+
+    for entry_path in candidates {
+        let bytes = match read_zip_entry_bounded(&mut archive, &entry_index, &entry_path, max_bytes)
+        {
+            Ok(bytes) => bytes,
+            Err(CoreError::FileTooLarge { .. } | CoreError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        };
+        if let Some((mime_type, _)) = crate::mobi::sniff_raster_image_mime(&bytes) {
+            return Ok(Some(ScopedAsset { bytes, mime_type }));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Serve a scoped embedded EPUB image with a custom uncompressed size guard.
 pub fn read_scoped_epub_asset_with_limit(
     scope: &WorkspaceScope,
@@ -1002,7 +1204,7 @@ fn read_zip_entry_bounded<R: std::io::Read + std::io::Seek>(
 
 fn parse_xml_doc<'a>(input: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
     let clean = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
-    check_xml_nesting_depth(clean, MAX_EPUB_XML_DEPTH, label)?;
+    check_xml_nesting_depth(clean, MAX_EPUB_XML_DEPTH, MAX_EPUB_XML_NODES, label)?;
     Document::parse_with_options(
         clean,
         ParsingOptions {
@@ -1013,8 +1215,30 @@ fn parse_xml_doc<'a>(input: &'a str, label: &str) -> Result<Document<'a>, CoreEr
     .map_err(|err| CoreError::Render(format!("Failed to parse XML `{label}`: {err}")))
 }
 
-pub(crate) fn check_xml_nesting_depth(input: &str, max_depth: usize, label: &str) -> Result<(), CoreError> {
+pub(crate) fn check_xml_nesting_depth(
+    input: &str,
+    max_depth: usize,
+    max_nodes: u32,
+    label: &str,
+) -> Result<(), CoreError> {
     let bytes = input.as_bytes();
+    // Guard against roxmltree 0.20 upfront Vec::with_capacity preallocations driven by raw `<` / `=` counts.
+    let mut lt_count = 0usize;
+    let mut eq_count = 0usize;
+    for &b in bytes {
+        if b == b'<' {
+            lt_count += 1;
+        } else if b == b'=' {
+            eq_count += 1;
+        }
+    }
+    let max_lt = (max_nodes as usize).saturating_mul(2).min(600_000);
+    let max_eq = (max_nodes as usize).saturating_mul(4).min(800_000);
+    if lt_count > max_lt || eq_count > max_eq {
+        return Err(CoreError::Render(format!(
+            "XML `{label}` contains excessive markup tokens (lt={lt_count}, eq={eq_count})"
+        )));
+    }
     let mut i = 0usize;
     let mut depth = 0usize;
 
@@ -1785,7 +2009,7 @@ fn replace_cover_svg_images(input: &str) -> String {
     let mut copied_until = 0usize;
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    'outer: while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
             continue;
@@ -1797,6 +2021,25 @@ fn replace_cover_svg_images(input: &str) -> String {
                 break;
             }
             continue;
+        }
+        for raw_tag in ["script", "style"] {
+            let prefix_len = 1 + raw_tag.len();
+            if bytes[i + 1..].starts_with(raw_tag.as_bytes())
+                && is_tag_name_boundary(bytes.get(i + prefix_len).copied())
+            {
+                if let Some(open_gt) = find_tag_end(input, i + prefix_len) {
+                    if input[i..open_gt].trim_end().ends_with('/') {
+                        i = open_gt + 1;
+                    } else if let Some((_, close_end)) =
+                        find_closing_tag(&lower, open_gt + 1, raw_tag)
+                    {
+                        i = close_end;
+                    } else {
+                        i = bytes.len();
+                    }
+                    continue 'outer;
+                }
+            }
         }
         if bytes[i..].starts_with(b"<svg") && is_tag_name_boundary(bytes.get(i + 4).copied()) {
             let Some(open_gt) = find_tag_end(input, i + 4) else {
@@ -2681,5 +2924,151 @@ mod tests {
         let (res2, counted2) = read_zip_file_counted(entry2, "ch1.xhtml", chapter_html.len() as u64);
         assert!(res2.is_ok());
         assert_eq!(counted2, chapter_html.len() as u64);
+    }
+
+    #[test]
+    fn extract_epub_cover_image_handles_epub3_epub2_and_rejects_svg() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        let temp = TempDir::new().unwrap();
+
+        let epub3_path = temp.path().join("epub3.epub");
+        {
+            let file = fs::File::create(&epub3_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package version="3.0"><metadata/><manifest><item id="c" href="images/c.png" media-type="image/png" properties="cover-image"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            zip.start_file("OEBPS/images/c.png", opts).unwrap();
+            zip.write_all(png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let cover3 = extract_epub_cover_image(&epub3_path, 1024 * 1024)
+            .unwrap()
+            .expect("epub3 cover");
+        assert_eq!(cover3.mime_type, "image/png");
+        assert_eq!(cover3.bytes, png_bytes);
+
+        let epub2_path = temp.path().join("epub2.epub");
+        {
+            let file = fs::File::create(&epub2_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zip.start_file("content.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package version="2.0"><metadata><meta name="cover" content="cov-img"/></metadata><manifest><item id="cov-img" href="art.png" media-type="image/png"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            zip.start_file("art.png", opts).unwrap();
+            zip.write_all(png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let cover2 = extract_epub_cover_image(&epub2_path, 1024 * 1024)
+            .unwrap()
+            .expect("epub2 cover");
+        assert_eq!(cover2.mime_type, "image/png");
+
+        let svg_only_path = temp.path().join("svg-cover.epub");
+        {
+            let file = fs::File::create(&svg_only_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zip.start_file("content.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package version="3.0"><metadata/><manifest><item id="cov" href="cover.svg" media-type="image/svg+xml" properties="cover-image"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            zip.start_file("cover.svg", opts).unwrap();
+            zip.write_all(b"<svg></svg>").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(extract_epub_cover_image(&svg_only_path, 1024 * 1024)
+            .unwrap()
+            .is_none());
+
+        // Oversized primary cover-image should fall back to smaller cover-thumb.png.
+        let fallback_path = temp.path().join("fallback.epub");
+        {
+            let file = fs::File::create(&fallback_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content%20opf.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zip.start_file("OEBPS/content opf.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package version="3.0"><metadata/><manifest><item id="cover-hd" href="cover-hd.png" media-type="image/png" properties="cover-image"/><item id="cover-thumb" href="cover-thumb.png" media-type="image/png"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            let mut big_png = png_bytes.to_vec();
+            big_png.extend(vec![0u8; 4096]);
+            zip.start_file("OEBPS/cover-hd.png", opts).unwrap();
+            zip.write_all(&big_png).unwrap();
+            zip.start_file("OEBPS/cover-thumb.png", opts).unwrap();
+            zip.write_all(png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let fb_cover = extract_epub_cover_image(&fallback_path, 1024)
+            .unwrap()
+            .expect("should fall back to cover-thumb.png");
+        assert_eq!(fb_cover.bytes, png_bytes);
+
+        // EPUB 2 meta cover referencing href instead of manifest id, after an empty meta tag.
+        let href_meta_path = temp.path().join("epub2-href.epub");
+        {
+            let file = fs::File::create(&href_meta_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zip.start_file("content.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package version="2.0"><metadata><meta name="cover" content=""/><meta name="cover" content="images/art.png"/></metadata><manifest><item id="img01" href="images/art.png" media-type="image/png"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            zip.start_file("images/art.png", opts).unwrap();
+            zip.write_all(png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let href_cover = extract_epub_cover_image(&href_meta_path, 1024 * 1024)
+            .unwrap()
+            .expect("should match epub2 href meta");
+        assert_eq!(href_cover.bytes, png_bytes);
+    }
+
+    #[test]
+    fn check_xml_nesting_depth_rejects_excessive_cdata_markup_tokens() {
+        let mut xml = String::from("<root><![CDATA[");
+        xml.push_str(&"<".repeat(200_005));
+        xml.push_str("]]></root>");
+        let err = check_xml_nesting_depth(&xml, 64, 100_000, "test.xml").unwrap_err();
+        assert!(err.to_string().contains("excessive markup tokens"));
+
+        let mut eq_xml = String::from("<root><![CDATA[");
+        eq_xml.push_str(&"=".repeat(400_005));
+        eq_xml.push_str("]]></root>");
+        let eq_err = check_xml_nesting_depth(&eq_xml, 64, 100_000, "eq.xml").unwrap_err();
+        assert!(eq_err.to_string().contains("excessive markup tokens"));
+    }
+
+    #[test]
+    fn parse_epub_decodes_percent_encoded_opf_path_and_ignores_script_svg() {
+        let temp = TempDir::new().unwrap();
+        let epub_path = temp.path().join("encoded-opf.epub");
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content%20opf.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zip.start_file("OEBPS/content opf.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package version="3.0"><metadata><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">Encoded OPF</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><html><body><script>const x = '<svg><image href="fake.png"/></svg>';</script><p>Real body text</p></body></html>"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let doc = parse_epub_file(&epub_path, None, Some(temp.path())).expect("percent-encoded OPF should parse");
+        assert_eq!(doc.title, "Encoded OPF");
+        assert!(doc.html.contains("Real body text"));
+        assert!(!doc.html.contains("fake.png"));
     }
 }

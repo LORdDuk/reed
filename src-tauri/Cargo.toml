@@ -3,7 +3,7 @@ name = "reed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri 2 desktop shell for Reed (闁伙絾鐟у▍?"
+description = "Tauri 2 desktop shell for Reed (留白)"
 
 [lib]
 name = "reed_lib"
@@ -16,12 +16,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 reader-core = { path = "../crates/reader-core" }
-tauri = { version = "2" }
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "sync"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

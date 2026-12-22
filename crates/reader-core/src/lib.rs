@@ -26,9 +26,9 @@ pub use docx::{
     parse_docx_file, sniff_zip_book_extension, MAX_DOCX_BYTES, MAX_DOCX_ENTRIES, MAX_DOCX_XML_BYTES,
 };
 pub use epub::{
-    book_asset_url, parse_epub_file, read_scoped_book_asset, read_scoped_book_asset_with_limit,
-    read_scoped_epub_asset, read_scoped_epub_asset_with_limit, BOOK_ASSET_PROTOCOL_SCHEME,
-    MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
+    book_asset_url, extract_epub_cover_image, parse_epub_file, read_scoped_book_asset,
+    read_scoped_book_asset_with_limit, read_scoped_epub_asset, read_scoped_epub_asset_with_limit,
+    BOOK_ASSET_PROTOCOL_SCHEME, MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
 };
 pub use error::CoreError;
 pub use extensions::{
@@ -51,7 +51,8 @@ pub use markdown::{
     DocumentSectionInfo, DocumentStats, FrontMatterField, RenderedDocument, TocItem,
 };
 pub use mobi::{
-    parse_mobi_file, MAX_MOBI_BYTES, MAX_MOBI_RECORDS, MAX_MOBI_TEXT_BYTES,
+    extract_mobi_cover_image, parse_mobi_file, MAX_MOBI_BYTES, MAX_MOBI_RECORDS,
+    MAX_MOBI_TEXT_BYTES,
 };
 pub use pdf::{
     parse_http_range_header, parse_pdf_metadata, pdf_doc_url, read_scoped_pdf_slice,
@@ -75,13 +76,15 @@ pub use tabular::{
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, canonicalize_local_path, contains_file,
-    decode_base64_standard, image_mime_for_path, inspect_relative_markdown, is_unc_path,
+    decode_base64_standard, encode_base64_standard, image_mime_for_path, inspect_relative_markdown,
+    is_unc_path,
     normalize_display_path, open_target, open_target_with_limit, open_target_with_limits,
     path_has_ignored_dir_relative_to, path_is_within, paths_equal, percent_decode_str,
     percent_encode_path_segments, read_document, read_document_in_scope,
     read_document_in_scope_at_section, read_document_in_scope_with_limit, read_scoped_asset,
-    read_scoped_asset_with_limit, resolve_relative_markdown, rewrite_relative_image,
-    should_ignore_dir, strip_prefix_components, write_safe_export_file, ImageRewrite,
+    read_scoped_asset_with_limit, reject_symlink_components_under, resolve_relative_markdown,
+    rewrite_relative_image, should_ignore_dir, strip_prefix_components, validate_exported_svg,
+    write_safe_export_file, ImageRewrite,
     RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode,
     WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES,
     MAX_EXPORT_MEDIA_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,

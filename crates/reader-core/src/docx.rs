@@ -1924,7 +1924,7 @@ fn attr_local<'a>(node: Node<'a, '_>, local_name: &str) -> Option<&'a str> {
 
 fn parse_xml_strict<'a>(xml: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
     let clean = xml.strip_prefix('\u{feff}').unwrap_or(xml).trim_start();
-    crate::epub::check_xml_nesting_depth(clean, MAX_DOCX_XML_DEPTH, label)?;
+    crate::epub::check_xml_nesting_depth(clean, MAX_DOCX_XML_DEPTH, MAX_DOCX_XML_NODES, label)?;
     Document::parse_with_options(
         clean,
         ParsingOptions {
@@ -2504,5 +2504,14 @@ mod tests {
 
         assert_eq!(sniff_zip_book_extension(&docx_path), "docx");
         assert_eq!(sniff_zip_book_extension(&epub_path), "epub");
+    }
+
+    #[test]
+    fn parse_xml_strict_rejects_roxmltree_prealloc_bomb() {
+        let mut xml = String::from("<w:document><![CDATA[");
+        xml.push_str(&"<".repeat(600_005));
+        xml.push_str("]]></w:document>");
+        let err = parse_xml_strict(&xml, "word/document.xml").unwrap_err();
+        assert!(err.to_string().contains("excessive markup tokens"));
     }
 }

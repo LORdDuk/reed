@@ -79,6 +79,28 @@ export type LightboxMedia =
   | { kind: 'svg'; svgHtml: string; title: string; source?: string };
 
 export type TreeSortMode = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-asc';
+export type ViewStage = 'library' | 'reader';
+export type LibraryFilterTab = 'all' | 'favorites' | 'recent' | 'folders';
+export type LibraryViewMode = 'grid' | 'list';
+
+export interface BookCoverResponse {
+  dataUrl: string | null;
+}
+
+export interface LibraryBookItem {
+  path: string;
+  title: string;
+  fileName: string;
+  format: DocumentFormat | null;
+  progress: number;
+  isFavorite: boolean;
+  subtitle?: string;
+  lastOpenedAt?: number;
+  modifiedAt?: number | null;
+  workspaceKind?: WorkspaceKind | null;
+  workspaceRoot?: string | null;
+  source: 'workspace' | 'recent' | 'favorite';
+}
 
 export type FontFamilyPreset = 'system' | 'serif' | 'sans' | 'kai' | 'mono';
 export type ReadingLayout = 'scroll' | 'paged' | 'dual';
@@ -226,6 +248,7 @@ export interface BootstrapPayload {
   trayAvailable: boolean;
   recentFiles: RecentEntry[];
   favoriteFiles: FavoriteEntry[];
+  readingProgress?: Record<string, number>;
   workspace: WorkspaceSnapshot | null;
   workspaces: WorkspaceSnapshot[];
   activeDocument: RenderedDocument | null;
@@ -241,6 +264,7 @@ export interface OpenTargetResponse {
   document: RenderedDocument | null;
   position: ReadingPosition | null;
   recentFiles: RecentEntry[];
+  openedFileExplicitly?: boolean;
 }
 
 export interface ReadFileResponse {

@@ -54,12 +54,14 @@
     updateAnnotation,
   } from './lib/api';
   import AppearancePopover from './lib/components/AppearancePopover.svelte';
+  import AppSettingsModal from './lib/components/AppSettingsModal.svelte';
   import BorderlessHoverBar from './lib/components/BorderlessHoverBar.svelte';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
   import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
   import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
   import FindBar from './lib/components/FindBar.svelte';
+  import LibraryHome from './lib/components/LibraryHome.svelte';
   import LockedDragHandle from './lib/components/LockedDragHandle.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
   import MobileChrome, { type MobileSheetKind } from './lib/components/MobileChrome.svelte';
@@ -100,6 +102,7 @@
     DEFAULT_WINDOW_MODE,
     clampBackgroundOpacity,
     clampFullOpacity,
+    hasActiveWindowMode,
     resolveEffectiveMobileMode,
     sanitizeWindowModeSnapshot,
     shouldEnableLowBgTextHalo,
@@ -109,10 +112,12 @@
     AnnotationAnchor,
     AnnotationStorageMode,
     CloseBehavior,
+    DocumentSectionInfo,
     FavoriteEntry,
     FileMutationResponse,
     HighlightColor,
     InstallKind,
+    LibraryBookItem,
     LightboxMedia,
     PendingRelativePrompt,
     RawHtmlPolicy,
@@ -125,6 +130,7 @@
     TocItem,
     UpdateAvailableInfo,
     UpdateProgressEvent,
+    ViewStage,
     WindowModePatch,
     WindowModeSnapshot,
     WorkspaceChangedEvent,
@@ -169,6 +175,10 @@
   }
 
   let loading = $state(true);
+  let viewStage = $state<ViewStage>('library');
+  let readingProgress = $state<Record<string, number>>({});
+  let appSettingsOpen = $state(false);
+  let librarySelectedFolder = $state<string | null>(null);
   let busyLabel = $state<string | null>(null);
   let dialogPending = $state(false);
   let errorMessage = $state<string | null>(null);
@@ -219,6 +229,7 @@
   let pdfCurrentPage = $state(1);
   let splitOpen = $state(false);
   let secondaryDocument = $state<RenderedDocument | null>(null);
+  let secondaryInitialPosition = $state<ReadingPosition | null>(null);
   let secondaryLoading = $state(false);
   let secondaryPendingPath: string | null = null;
   let splitRatio = $state(loadInitialSplitRatio());
@@ -359,6 +370,9 @@
     !windowMode.borderless &&
       ((showFiles && filesOverlayMode) || (showToc && tocOverlayMode && !!activeDocument)),
   );
+  const isLibraryStage = $derived(
+    !mobileMode && !windowMode.borderless && viewStage === 'library',
+  );
 
   $effect(() => {
     globalThis.document.documentElement.setAttribute('data-theme', theme);
@@ -404,16 +418,16 @@
   );
 
   $effect(() => {
-    const isPdf = activeDocument?.format === 'pdf';
-    if (!isPdf) {
+    if (activeDocument?.format !== 'pdf') {
       pdfToc = null;
     }
+  });
+
+  $effect(() => {
+    const isPdf = activeDocument?.format === 'pdf';
     const needsPdf = isPdf || (splitOpen && secondaryDocument?.format === 'pdf');
     if (!needsPdf) {
       return;
-    }
-    if (isPdf) {
-      pdfToc = null;
     }
     if (PdfViewComp || pdfLoadFailed) return;
     void import('./lib/components/PdfView.svelte')
@@ -433,6 +447,7 @@
         Promise.allSettled([
           themeSaveChain,
           prefsSaveChain,
+          windowModeSaveChain,
           closeBehaviorSaveChain,
           rawHtmlSaveChain,
           annotationStorageSaveChain,
@@ -449,13 +464,36 @@
     }
   }
 
+  function normalizeProgressKey(path: string): string {
+    return path.replace(/\\/g, '/').toLowerCase();
+  }
+
+  function updateReadingProgress(
+    path: string,
+    scrollRatio: number,
+    section?: DocumentSectionInfo | null,
+  ) {
+    const clamped = Number.isFinite(scrollRatio) ? Math.min(1, Math.max(0, scrollRatio)) : 0;
+    const overall =
+      section && section.total > 1
+        ? Math.min(1, Math.max(0, (section.index + clamped) / section.total))
+        : clamped;
+    const key = normalizeProgressKey(path);
+    readingProgress = { ...readingProgress, [key]: overall };
+  }
+
   async function flushCurrentPosition(): Promise<string | null> {
     const path = activeDocument?.path;
+    const section = activeDocument?.section ?? null;
     const pos =
       activeDocument?.format === 'pdf'
         ? pdfView?.captureCurrentPosition()
         : markdownView?.captureCurrentPosition();
     if (!path || !pos) return null;
+    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
+      initialPosition = pos;
+    }
+    updateReadingProgress(path, pos.scrollRatio, section);
     try {
       await saveReadingPosition(path, pos, true);
       return null;
@@ -527,11 +565,13 @@
           return;
         }
         if (lower === 'b' && !event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           handleToggleFiles();
           return;
         }
         if (lower === 'f' && !event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           handleOpenFindBar();
           return;
@@ -542,11 +582,13 @@
           return;
         }
         if (lower === 'a' && event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           handleToggleAnnotationsTab();
           return;
         }
         if (lower === 'd' && !event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           if (activeDocument?.path) {
             void handleToggleFavorite(activeDocument.path, activeDocument.title);
@@ -554,6 +596,7 @@
           return;
         }
         if (lower === 'e' && !event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           if (activeDocument?.path) {
             void handleOpenExternalEditor(activeDocument.path);
@@ -567,11 +610,13 @@
           return;
         }
         if (lower === 'p' && event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           if (!mobileMode) handleOpenExportPdf();
           return;
         }
         if ((event.code === 'Backslash' || event.key === '\\') && !event.shiftKey) {
+          if (isLibraryStage) return;
           event.preventDefault();
           if (!mobileMode) void handleToggleSplit();
           return;
@@ -584,13 +629,39 @@
         }
       }
 
+      if (
+        event.key === 'F1' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !isEditingInput
+      ) {
+        event.preventDefault();
+        contextMenu = null;
+        shortcutsOpen = true;
+        return;
+      }
+
       if (event.altKey && !event.ctrlKey && !event.metaKey && !isEditingInput) {
+        if (
+          event.key === 'Home' &&
+          !mobileMode &&
+          viewStage === 'reader' &&
+          !windowMode.windowLocked
+        ) {
+          event.preventDefault();
+          void handleGoHome();
+          return;
+        }
         if (event.key === 'ArrowLeft') {
+          if (isLibraryStage) return;
           event.preventDefault();
           void navigateHistory('back');
           return;
         }
         if (event.key === 'ArrowRight') {
+          if (isLibraryStage) return;
           event.preventDefault();
           void navigateHistory('forward');
           return;
@@ -598,6 +669,7 @@
         if (!mobileMode) {
           const lower = event.key.toLowerCase();
           if (lower === 'b' && !event.shiftKey) {
+            if (isLibraryStage) return;
             event.preventDefault();
             if (!windowMode.windowLocked) {
               handleCommitWindowMode({ borderless: !windowMode.borderless });
@@ -615,6 +687,7 @@
       if (event.ctrlKey && event.altKey && !event.metaKey && !mobileMode) {
         const lower = event.key.toLowerCase();
         if (lower === 'l' && !windowMode.globalHotkeyActive) {
+          if (isLibraryStage && !activeDocument) return;
           event.preventDefault();
           handleCommitWindowMode({ windowLocked: !windowMode.windowLocked });
           return;
@@ -636,19 +709,20 @@
         }
       }
 
-      if (event.key === 'F3' && findOpen && findQuery) {
+      if (event.key === 'F3' && !isLibraryStage && findOpen && findQuery) {
         event.preventDefault();
         void handleStepFind(event.shiftKey ? -1 : 1);
         return;
       }
 
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (findOpen) {
-        handleCloseFindBar();
-        return;
-      }
       if (pendingRelativePrompt) {
         pendingRelativePrompt = null;
+        return;
+      }
+      if (isLibraryStage) return;
+      if (findOpen) {
+        handleCloseFindBar();
         return;
       }
       if (hasActiveDrawer) {
@@ -669,7 +743,7 @@
         closeDialogOpen ||
         contextMenu !== null ||
         globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
-      if (modalOpen) return;
+      if (modalOpen || isLibraryStage) return;
       if (event.button === 3) {
         event.preventDefault();
         void navigateHistory('back');
@@ -854,8 +928,31 @@
         initialPosition = payload.activePosition;
         favoriteFiles = payload.favoriteFiles ?? [];
         recentFiles = payload.recentFiles;
+        const normalizedProgress: Record<string, number> = {};
+        for (const [key, value] of Object.entries(payload.readingProgress ?? {})) {
+          if (typeof value === 'number' && Number.isFinite(value)) {
+            normalizedProgress[normalizeProgressKey(key)] = Math.min(1, Math.max(0, value));
+          }
+        }
+        readingProgress = normalizedProgress;
+        if (payload.activeDocument?.path && payload.activePosition) {
+          updateReadingProgress(
+            payload.activeDocument.path,
+            payload.activePosition.scrollRatio,
+            payload.activeDocument.section ?? null,
+          );
+        }
         samplesAvailable = payload.samplesAvailable;
         consumedLaunchToken = payload.consumedLaunchToken ?? null;
+        if (
+          payload.isMobile === true ||
+          detectMobileMode(false, viewportWidth) ||
+          (consumedLaunchToken !== null && payload.activeDocument !== null)
+        ) {
+          viewStage = 'reader';
+        } else {
+          viewStage = 'library';
+        }
         if (payload.bootstrapError) {
           errorMessage = payload.bootstrapError;
         }
@@ -1207,12 +1304,14 @@
           showToast(`已定位到第 ${hit.line} 行`);
         }
         if (filesOverlayMode) showFiles = false;
+        enterReaderStage(viewStage === 'library');
         return;
       }
       if (hit.sectionIndex != null) {
         pendingSearchJump = targetJump;
         await handleSelectSection(hit.sectionIndex, null, false, true);
         if (filesOverlayMode) showFiles = false;
+        enterReaderStage(viewStage === 'library');
         return;
       }
     }
@@ -1258,6 +1357,7 @@
         recentFiles = res.recentFiles;
       }
       if (filesOverlayMode) showFiles = false;
+      enterReaderStage(viewStage === 'library');
     } catch (err) {
       if (seq !== requestSeq) return;
       pendingSearchJump = null;
@@ -1317,8 +1417,19 @@
           ignoringNextPopState = false;
         }
       }
-    } else if (mobileSheet !== null) {
-      mobileSheet = null;
+    } else {
+      if (mobileSheet !== null) {
+        mobileSheet = null;
+      }
+      if (mobileSentinelActive) {
+        mobileSentinelActive = false;
+        ignoringNextPopState = true;
+        try {
+          window.history.back();
+        } catch {
+          ignoringNextPopState = false;
+        }
+      }
     }
     if (!activeDocument && (mobileSheet === 'toc' || mobileSheet === 'annotations')) {
       mobileSheet = null;
@@ -1640,7 +1751,7 @@
       const secSection = secondaryDocument.section?.index ?? null;
       const savedSecPos = splitViewRef?.captureCurrentPosition() ?? null;
       const mySplitSeq = ++splitRequestSeq;
-      void readSecondaryDocument(secPath, secSection)
+      void readSecondaryDocument(secPath, secSection, sessionEpoch)
         .then((refreshedSec) => {
           if (
             epochAtStart === sessionEpoch &&
@@ -1648,12 +1759,8 @@
             splitOpen &&
             samePathCI(secondaryDocument?.path, secPath)
           ) {
+            secondaryInitialPosition = savedSecPos;
             secondaryDocument = refreshedSec;
-            if (savedSecPos) {
-              requestAnimationFrame(() => {
-                splitViewRef?.jumpToHeading(savedSecPos.activeHeadingId ?? '', false);
-              });
-            }
           }
         })
         .catch((err) => {
@@ -1678,7 +1785,7 @@
 
     const curPath = activeDocument.path;
     const curSection = activeDocument.section?.index ?? null;
-    const savedPos = markdownView?.captureCurrentPosition() ?? null;
+    const savedPos = markdownView?.captureCurrentPosition() ?? initialPosition;
     const myDocSeq = ++docRefreshSeq;
     try {
       const refreshedDoc = await refreshActiveDocument(curPath, curSection, sessionEpoch, navSeqAtStart);
@@ -1910,6 +2017,7 @@
 
   async function loadAuthorizedTarget(token: number) {
     recordCurrentCheckpoint();
+    errorMessage = null;
     pendingRelativePrompt = null;
     pendingJumpTarget = null;
     clearPendingJumps();
@@ -1927,7 +2035,14 @@
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (filesOverlayMode) showFiles = false;
+      if (res.openedFileExplicitly || res.workspace.kind === 'single-file') {
+        enterReaderStage(viewStage === 'library');
+      } else if (viewStage === 'library') {
+        librarySelectedFolder = null;
+        showToast(`已添加文件夹「${res.workspace.displayName}」`);
+      } else if (filesOverlayMode) {
+        showFiles = false;
+      }
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -1957,7 +2072,11 @@
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (filesOverlayMode) showFiles = false;
+      if (viewStage === 'library') {
+        showToast('已加载示例书库');
+      } else if (filesOverlayMode) {
+        showFiles = false;
+      }
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -1966,13 +2085,67 @@
     }
   }
 
-  async function handleSelectFile(path: string) {
+  function enterReaderStage(fromLibrary = false) {
+    viewStage = 'reader';
+    if (fromLibrary && !mobileMode) {
+      showFiles = false;
+    }
+  }
+
+  async function handleGoHome() {
+    await flushCurrentPosition();
+    if (!mobileMode && windowMode.borderless && !windowMode.windowLocked) {
+      handleCommitWindowMode({ borderless: false });
+    }
+    librarySelectedFolder = null;
+    handleCloseFindBar();
+    contextMenu = null;
+    pendingRelativePrompt = null;
+    viewStage = 'library';
+  }
+
+  async function handleOpenBookFromLibrary(item: LibraryBookItem) {
     if (loading || printingPdf) return;
+    if (activeDocument?.path && samePathCI(activeDocument.path, item.path)) {
+      errorMessage = null;
+      enterReaderStage(true);
+      return;
+    }
+    let ok = false;
+    if (item.source === 'favorite') {
+      ok = await handleSelectFavorite(item.path);
+    } else if (item.source === 'recent') {
+      ok = await handleSelectRecent(item.path);
+    } else {
+      ok = await handleSelectFile(item.path);
+    }
+    if (ok && activeDocument?.path && samePathCI(activeDocument.path, item.path)) {
+      enterReaderStage(true);
+    }
+  }
+
+  async function openFromSwitcher(kind: 'workspace' | 'favorite' | 'recent', path: string) {
+    const fromLibrary = viewStage === 'library';
+    let ok = false;
+    if (kind === 'favorite') {
+      ok = await handleSelectFavorite(path);
+    } else if (kind === 'recent') {
+      ok = await handleSelectRecent(path);
+    } else {
+      ok = await handleSelectFile(path);
+    }
+    if (ok && activeDocument?.path && samePathCI(activeDocument.path, path)) {
+      enterReaderStage(fromLibrary);
+    }
+  }
+
+  async function handleSelectFile(path: string): Promise<boolean> {
+    if (loading || printingPdf) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
-    if (activeDocument?.path && activeDocument.path === path) {
+    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
       if (filesOverlayMode) showFiles = false;
-      return;
+      return true;
     }
     recordCurrentCheckpoint();
     pendingJumpTarget = null;
@@ -1983,29 +2156,31 @@
     busyLabel = '正在切换文档...';
     try {
       await flushCurrentPosition();
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       const res = await readMarkdownFile(path, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
       if (filesOverlayMode) showFiles = false;
+      return true;
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       errorMessage = err instanceof Error ? err.message : String(err);
+      return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
   }
 
-  async function handleSelectRecent(path: string) {
-    if (loading || printingPdf) return;
+  async function handleSelectRecent(path: string): Promise<boolean> {
+    if (loading || printingPdf) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
-    if (activeDocument?.path && activeDocument.path === path) {
+    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
       if (filesOverlayMode) showFiles = false;
-      return;
+      return true;
     }
     recordCurrentCheckpoint();
     pendingJumpTarget = null;
@@ -2016,30 +2191,32 @@
     busyLabel = '正在切换历史文档...';
     try {
       await flushCurrentPosition();
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       const res = await openRecentFile(path, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       workspace = res.workspace;
       workspaces = res.workspaces;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
       if (filesOverlayMode) showFiles = false;
+      return true;
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       errorMessage = err instanceof Error ? err.message : String(err);
+      return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
   }
 
-  async function handleSelectFavorite(path: string) {
-    if (loading || printingPdf) return;
+  async function handleSelectFavorite(path: string): Promise<boolean> {
+    if (loading || printingPdf) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
     if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
       if (filesOverlayMode) showFiles = false;
-      return;
+      return true;
     }
     recordCurrentCheckpoint();
     pendingJumpTarget = null;
@@ -2050,18 +2227,20 @@
     busyLabel = '正在打开收藏文档...';
     try {
       await flushCurrentPosition();
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       const res = await openFavoriteFile(path, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       workspace = res.workspace;
       workspaces = res.workspaces;
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
       if (filesOverlayMode) showFiles = false;
+      return true;
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       errorMessage = err instanceof Error ? err.message : String(err);
+      return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
@@ -2220,6 +2399,9 @@
       );
       navHistory.removeUnderRoot(rootPath);
       syncHistoryFlags();
+      if (librarySelectedFolder && samePathCI(librarySelectedFolder, rootPath)) {
+        librarySelectedFolder = null;
+      }
       const secTargetPath = secondaryDocument?.path ?? secondaryPendingPath;
       if (secTargetPath) {
         const normRoot = rootPath.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
@@ -2270,6 +2452,14 @@
       );
       const nextPath = res.renamedPath ?? res.document?.path ?? null;
       if (nextPath) {
+        const oldKey = normalizeProgressKey(target.path);
+        const newKey = normalizeProgressKey(nextPath);
+        if (oldKey !== newKey && oldKey in readingProgress) {
+          const nextMap = { ...readingProgress };
+          nextMap[newKey] = nextMap[oldKey];
+          delete nextMap[oldKey];
+          readingProgress = nextMap;
+        }
         navHistory.renamePath(target.path, nextPath);
         syncHistoryFlags();
         if (
@@ -2283,9 +2473,10 @@
             secondaryPendingPath = null;
             if (splitOpen) {
               const secSeq = ++splitRequestSeq;
-              void readSecondaryDocument(nextPath, secIdx)
+              void readSecondaryDocument(nextPath, secIdx, sessionEpoch)
                 .then((doc) => {
                   if (secSeq === splitRequestSeq && splitOpen) {
+                    secondaryInitialPosition = null;
                     secondaryDocument = doc;
                   }
                 })
@@ -2320,6 +2511,12 @@
         seq,
       );
       if (!res) return;
+      const trashedKey = normalizeProgressKey(path);
+      if (trashedKey in readingProgress) {
+        const nextMap = { ...readingProgress };
+        delete nextMap[trashedKey];
+        readingProgress = nextMap;
+      }
       navHistory.removePath(path);
       syncHistoryFlags();
       if (
@@ -2396,6 +2593,75 @@
   function samePathCI(a: string | null | undefined, b: string | null | undefined): boolean {
     if (!a || !b) return false;
     return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+  }
+
+  function handleLibraryBookContextMenu(
+    event: MouseEvent,
+    item: LibraryBookItem,
+    inRecent: boolean,
+  ) {
+    const items: ContextMenuItem[] = [
+      {
+        type: 'action',
+        id: 'lib-open',
+        label: '打开阅读',
+        onSelect: () => void handleOpenBookFromLibrary(item),
+      },
+      {
+        type: 'action',
+        id: 'lib-toggle-fav',
+        label: item.isFavorite ? '取消收藏' : '收藏书籍',
+        onSelect: () => void handleToggleFavorite(item.path, item.title),
+      },
+      {
+        type: 'action',
+        id: 'lib-reveal',
+        label: '在文件管理器中显示',
+        onSelect: () => void handleRevealInExplorer(item.path, false),
+      },
+    ];
+    if (inRecent) {
+      items.push(
+        { type: 'separator', id: 'lib-sep-recent' },
+        {
+          type: 'action',
+          id: 'lib-remove-recent',
+          label: '从最近阅读移出',
+          onSelect: () => void handleRemoveRecent(item.path),
+        },
+      );
+    }
+    contextMenu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function handleLibraryFolderContextMenu(
+    event: MouseEvent,
+    folder: { path: string; name: string },
+  ) {
+    const items: ContextMenuItem[] = [
+      {
+        type: 'action',
+        id: 'lib-folder-enter',
+        label: '进入文件夹',
+        onSelect: () => {
+          librarySelectedFolder = folder.path;
+        },
+      },
+      {
+        type: 'action',
+        id: 'lib-folder-reveal',
+        label: '在文件管理器中打开',
+        onSelect: () => void handleRevealInExplorer(folder.path, true),
+      },
+      { type: 'separator', id: 'lib-folder-sep' },
+      {
+        type: 'action',
+        id: 'lib-folder-remove',
+        label: '从书架移除',
+        onSelect: () => void handleCloseWorkspaceRoot(folder.path),
+      },
+    ];
+    contextMenu = { x: event.clientX, y: event.clientY, items };
   }
 
   function handleSidebarContextMenu(event: MouseEvent, target: SidebarContextTarget) {
@@ -3071,7 +3337,7 @@
           curPath &&
           activeDocument.dialect.rawHtmlPolicy !== saved
         ) {
-          const savedPos = markdownView?.captureCurrentPosition() ?? null;
+          const savedPos = markdownView?.captureCurrentPosition() ?? initialPosition;
           const navSeq = requestSeq;
           const myDocSeq = ++docRefreshSeq;
           busyLabel = '正在重新渲染文档...';
@@ -3103,7 +3369,7 @@
           const secSeq = ++splitRequestSeq;
           secondaryLoading = true;
           try {
-            const refreshedSec = await readSecondaryDocument(secPath, null);
+            const refreshedSec = await readSecondaryDocument(secPath, null, sessionEpoch);
             if (secSeq === splitRequestSeq && splitOpen && samePathCI(secondaryDocument?.path, secPath)) {
               secondaryDocument = refreshedSec;
             }
@@ -3141,18 +3407,21 @@
         // Reload current document annotations serially via annotationOpChain
         const docPath = activeDocument?.path;
         if (docPath) {
+          const expectedDocSeq = annotationDocSeq;
           const reload = annotationOpChain.then(async () => {
-            const myDocSeq = ++annotationDocSeq;
+            if (expectedDocSeq !== annotationDocSeq || !samePathCI(activeDocument?.path, docPath)) {
+              return;
+            }
             loadedAnnotationKey = `${docPath.replace(/\\/g, '/').toLowerCase()}|${activeDocument?.format === 'pdf' ? 'pdf' : 'doc'}`;
             try {
               const items = await listAnnotations(docPath);
-              if (myDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
+              if (expectedDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
                 documentAnnotations = items;
                 activeAnnotationId = null;
                 orphanedAnnotationIds = new Set();
               }
             } catch (err) {
-              if (myDocSeq === annotationDocSeq) {
+              if (expectedDocSeq === annotationDocSeq) {
                 errorMessage = `重新加载批注失败：${err instanceof Error ? err.message : String(err)}`;
               }
             }
@@ -3216,17 +3485,20 @@
       );
       const docPath = activeDocument?.path;
       if (docPath) {
+        const expectedDocSeq = annotationDocSeq;
         const reload = annotationOpChain.then(async () => {
-          const myDocSeq = ++annotationDocSeq;
+          if (expectedDocSeq !== annotationDocSeq || !samePathCI(activeDocument?.path, docPath)) {
+            return;
+          }
           try {
             const items = await listAnnotations(docPath);
-            if (myDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
+            if (expectedDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
               documentAnnotations = items;
               activeAnnotationId = null;
               orphanedAnnotationIds = new Set();
             }
           } catch (err) {
-            if (myDocSeq === annotationDocSeq) {
+            if (expectedDocSeq === annotationDocSeq) {
               errorMessage = `刷新批注失败：${err instanceof Error ? err.message : String(err)}`;
             }
           }
@@ -3309,8 +3581,9 @@
     secondaryLoading = true;
     secondaryPendingPath = path;
     try {
-      const doc = await readSecondaryDocument(path, sectionIndex ?? null);
+      const doc = await readSecondaryDocument(path, sectionIndex ?? null, sessionEpoch);
       if (seq !== splitRequestSeq) return;
+      secondaryInitialPosition = null;
       secondaryDocument = doc;
       if (tocOverlayMode) showToc = false;
     } catch (err) {
@@ -3400,8 +3673,9 @@
         initialPosition = primaryRes.position;
         recentFiles = primaryRes.recentFiles;
       }
-      const nextSecondary = await readSecondaryDocument(oldPrimaryPath, oldPrimarySection);
+      const nextSecondary = await readSecondaryDocument(oldPrimaryPath, oldPrimarySection, sessionEpoch);
       if (secSeq !== splitRequestSeq || !splitOpen) return;
+      secondaryInitialPosition = null;
       secondaryDocument = nextSecondary;
     } catch (err) {
       if (seq === requestSeq || secSeq === splitRequestSeq) {
@@ -3419,6 +3693,7 @@
   function handleCloseSplit() {
     splitRequestSeq += 1;
     splitOpen = false;
+    secondaryInitialPosition = null;
     secondaryDocument = null;
     secondaryLoading = false;
     secondaryPendingPath = null;
@@ -3524,6 +3799,9 @@
       await flushPendingPreferenceSaves();
       await flushCurrentPosition();
       await installAvailableUpdate(token);
+      if (activeUpdateInstallToken === token) {
+        updateDialogPhase = 'installing';
+      }
       updateUnlockTimer = setTimeout(() => {
         updateUnlockTimer = null;
         if (activeUpdateInstallToken === token && updateDialogPhase === 'installing') {
@@ -3667,6 +3945,10 @@
   }
 
   function handlePositionChange(path: string, position: ReadingPosition) {
+    const section = samePathCI(activeDocument?.path, path)
+      ? (activeDocument?.section ?? null)
+      : null;
+    updateReadingProgress(path, position.scrollRatio, section);
     void saveReadingPosition(path, position).catch(() => {
       // Background scroll persistence should not disrupt reading
     });
@@ -3850,6 +4132,7 @@
   }
 
   function handlePreviewWindowMode(patch: WindowModePatch) {
+    windowModeSeq += 1;
     windowMode = sanitizeWindowModeSnapshot({ ...windowMode, ...patch });
   }
 
@@ -3871,6 +4154,10 @@
       );
     } else if (exitingLock) {
       windowLockBanner = null;
+      if (windowLockBannerTimer) {
+        clearTimeout(windowLockBannerTimer);
+        windowLockBannerTimer = null;
+      }
       showToast('已解除窗口锁定');
     }
     const seq = ++windowModeSeq;
@@ -3921,6 +4208,46 @@
   class:mobile-shell={mobileMode}
   class:is-resizing-sidebar={resizingSidebar || resizingSplit}
 >
+  {#if dragActive}
+    <div class="drop-overlay" aria-live="polite">
+      <div class="drop-card">
+        <span class="drop-title">松开以打开文档或文件夹</span>
+        <span class="drop-sub">支持 MD · MDX · TXT · LOG · CSV · TSV · HTML · DOCX · EPUB · MOBI · AZW3 · PDF</span>
+      </div>
+    </div>
+  {/if}
+
+  {#if isLibraryStage}
+    <LibraryHome
+      {workspaces}
+      {recentFiles}
+      {favoriteFiles}
+      {readingProgress}
+      {samplesAvailable}
+      updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+      {busyLabel}
+      hasActiveWindowMode={hasActiveWindowMode(windowMode)}
+      disabled={loading || printingPdf}
+      {isMaximized}
+      selectedFolderPath={librarySelectedFolder}
+      onSelectFolderPath={(p) => (librarySelectedFolder = p)}
+      onOpenFile={handleOpenFile}
+      onOpenFolder={handleOpenFolder}
+      onOpenSamples={handleOpenSamples}
+      onOpenBook={(item) => void handleOpenBookFromLibrary(item)}
+      onToggleFavorite={(item) => void handleToggleFavorite(item.path, item.title)}
+      onBookContextMenu={handleLibraryBookContextMenu}
+      onFolderContextMenu={handleLibraryFolderContextMenu}
+      onRemoveRecent={(path) => void handleRemoveRecent(path)}
+      onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
+      onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
+      onOpenAppSettings={() => (appSettingsOpen = true)}
+      onResetWindowMode={handleResetWindowMode}
+      onMinimize={() => void minimizeWindow()}
+      onToggleMaximize={() => void handleToggleMaximize()}
+      onCloseWindow={handleRequestClose}
+    />
+  {:else}
   {#if !mobileMode && !windowMode.borderless}
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
@@ -3945,19 +4272,15 @@
     {trayAvailable}
     {showFiles}
     {showToc}
-    showCompactOpen={!showFiles || filesOverlayMode}
     {canGoBack}
     {canGoForward}
     splitOpen={!mobileMode && splitOpen && viewportWidth >= SPLIT_BREAKPOINT}
     {focusMode}
-    {samplesAvailable}
     {busyLabel}
     {dialogPending}
     disabled={loading || printingPdf}
     {isMaximized}
-    onOpenFile={handleOpenFile}
-    onOpenFolder={handleOpenFolder}
-    onOpenSamples={handleOpenSamples}
+    onGoHome={() => void handleGoHome()}
     onToggleFiles={handleToggleFiles}
     onToggleToc={handleToggleToc}
     onToggleSplit={() => void handleToggleSplit()}
@@ -3979,6 +4302,7 @@
       }
     }}
     onOpenShortcuts={() => (shortcutsOpen = true)}
+    onOpenAppSettings={() => (appSettingsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
     onPreviewWindowMode={handlePreviewWindowMode}
@@ -4086,39 +4410,6 @@
       class:mobile-mode={mobileMode}
       class:mobile-chrome-visible={mobileMode && (mobileChromeVisible || !activeDocument)}
     >
-      {#if dragActive}
-        <div class="drop-overlay" aria-live="polite">
-          <div class="drop-card">
-            <span class="drop-title">松开以打开文档或文件夹</span>
-            <span class="drop-sub">支持 Markdown · TXT · EPUB · PDF</span>
-          </div>
-        </div>
-      {/if}
-
-      {#if availableUpdate && !updateBannerDismissed && !updateDialogOpen}
-        <div class="scope-prompt update-banner" role="status" aria-label="发现新版本">
-          <div class="scope-prompt-text">
-            发现新版本 <strong>v{availableUpdate.latestVersion}</strong>（当前 v{availableUpdate.currentVersion}）
-          </div>
-          <div class="scope-prompt-actions">
-            <button
-              type="button"
-              class="scope-primary"
-              onclick={() => handleOpenUpdateDialog(false)}
-            >
-              查看更新
-            </button>
-            <button
-              type="button"
-              class="scope-cancel"
-              onclick={() => (updateBannerDismissed = true)}
-            >
-              稍后
-            </button>
-          </div>
-        </div>
-      {/if}
-
       {#if pdfExternallyChanged && activeDocument?.format === 'pdf'}
         <div class="scope-prompt" role="status" aria-label="PDF 文件已在外部更新">
           <div class="scope-prompt-text">当前 PDF 文件已在外部更新</div>
@@ -4145,10 +4436,12 @@
         matchCount={findMatchCount}
         activeMatchIndex={findActiveIndex}
         searching={findSearching}
+        hasWorkspaces={workspaces.length > 0}
         onQueryChange={handleFindQueryChange}
         onToggleCase={handleToggleFindCase}
         onNext={() => void handleStepFind(1)}
         onPrev={() => void handleStepFind(-1)}
+        onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
         onClose={handleCloseFindBar}
       />
 
@@ -4184,13 +4477,6 @@
               取消
             </button>
           </div>
-        </div>
-      {/if}
-
-      {#if errorMessage}
-        <div class="error-banner" role="alert">
-          <span>{errorMessage}</span>
-          <button type="button" onclick={() => (errorMessage = null)}>关闭</button>
         </div>
       {/if}
 
@@ -4435,7 +4721,7 @@
                   <MarkdownView
                     bind:this={splitViewRef}
                     document={secondaryDocument}
-                    initialPosition={null}
+                    initialPosition={secondaryInitialPosition}
                     pendingJumpTarget={null}
                     annotations={[]}
                     activeAnnotationId={null}
@@ -4505,110 +4791,41 @@
       />
     {/if}
   </div>
+  {/if}
 
-  <CloseConfirmDialog
-    open={closeDialogOpen}
-    {trayAvailable}
-    busy={closePending}
-    saveError={closeSaveError}
-    onMinimizeToTray={(remember) => void performHideToTray(remember)}
-    onExit={(remember, force) => void performExit(remember, { force })}
-    onCancel={() => {
-      if (!closePending) {
-        closeDialogOpen = false;
-        closeSaveError = null;
-      }
-    }}
-  />
-
-  <UpdateDialog
-    open={updateDialogOpen}
-    phase={updateDialogPhase}
-    currentVersion={appVersion}
-    {availableUpdate}
-    progress={updateProgress}
-    errorMessage={updateErrorMessage}
-    allowCloseWhileInstalling={updateInstallerLaunched}
-    onRecheck={() => void runUpdateCheck(false)}
-    onInstall={() => void handleInstallUpdate()}
-    onOpenRelease={(url) => void handleOpenExternalUrl(url)}
-    onClose={() => {
-      if (
-        updateDialogPhase !== 'downloading' &&
-        (updateDialogPhase !== 'installing' || updateInstallerLaunched)
-      ) {
-        if (updateInstallerLaunched) {
-          activeUpdateInstallToken = null;
-          updateInstallerLaunched = false;
-          updateDialogPhase = 'available';
-          updateProgress = null;
-          void resetUpdateExitGuard().catch(() => {});
-        }
-        updateDialogOpen = false;
-      }
-    }}
-  />
-
-  <QuickSwitcher
-    open={quickSwitcherOpen}
-    {workspaces}
-    {favoriteFiles}
-    {recentFiles}
-    activeFilePath={activeDocument?.path ?? null}
-    onSelectWorkspaceFile={(path) => void handleSelectFile(path)}
-    onSelectFavorite={(path) => void handleSelectFavorite(path)}
-    onSelectRecent={(path) => void handleSelectRecent(path)}
-    onClose={() => (quickSwitcherOpen = false)}
-  />
-
-  <WorkspaceSearchModal
-    open={workspaceSearchOpen}
-    {workspaces}
-    initialQuery={workspaceSearchInitialQuery}
-    initialRootFilter={workspaceSearchRootFilter}
-    onSelectHit={(hit, query, caseSensitive) =>
-      void handleSelectSearchHit(hit, query, caseSensitive)}
-    onClose={() => (workspaceSearchOpen = false)}
-  />
-
-  <ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />
-
-  <ExportPdfDialog
-    open={exportPdfOpen}
-    docTitle={activeDocument?.title ?? activeDocument?.fileName ?? 'document'}
-    sectionInfo={activeDocument?.section ?? null}
-    busy={printingPdf || dialogPending}
-    onExportPdf={(settings) => void handleExportPdf(settings)}
-    onSystemPrint={(settings) => void handleSystemPrint(settings)}
-    onClose={() => {
-      if (!printingPdf && !dialogPending) {
-        exportPdfOpen = false;
-      }
-    }}
-  />
-
-  <RenameDialog
-    open={renameTarget !== null}
-    filePath={renameTarget?.path ?? null}
-    currentName={renameTarget?.name ?? ''}
-    busy={renameBusy}
-    errorMessage={renameError}
-    onConfirm={(newName) => void handleConfirmRename(newName)}
-    onCancel={() => {
-      if (!renameBusy) {
-        renameTarget = null;
-        renameError = null;
-      }
-    }}
-  />
-
-  <ContextMenu
-    open={contextMenu !== null}
-    x={contextMenu?.x ?? 0}
-    y={contextMenu?.y ?? 0}
-    items={contextMenu?.items ?? []}
-    onClose={() => (contextMenu = null)}
-  />
+  {#if (availableUpdate && !updateBannerDismissed && !updateDialogOpen) || errorMessage}
+    <div class="global-banner-stack">
+      {#if availableUpdate && !updateBannerDismissed && !updateDialogOpen}
+        <div class="scope-prompt update-banner global-banner-card" role="status" aria-label="发现新版本">
+          <div class="scope-prompt-text">
+            发现新版本 <strong>v{availableUpdate.latestVersion}</strong>（当前 v{availableUpdate.currentVersion}）
+          </div>
+          <div class="scope-prompt-actions">
+            <button
+              type="button"
+              class="scope-primary"
+              onclick={() => handleOpenUpdateDialog(false)}
+            >
+              查看更新
+            </button>
+            <button
+              type="button"
+              class="scope-cancel"
+              onclick={() => (updateBannerDismissed = true)}
+            >
+              稍后
+            </button>
+          </div>
+        </div>
+      {/if}
+      {#if errorMessage}
+        <div class="error-banner global-banner-card" role="alert">
+          <span>{errorMessage}</span>
+          <button type="button" onclick={() => (errorMessage = null)}>关闭</button>
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   {#if mobileMode}
     <MobileChrome
@@ -4833,6 +5050,135 @@
   />
 {/if}
 
+<AppSettingsModal
+  open={appSettingsOpen}
+  {theme}
+  {closeBehavior}
+  {rawHtmlPolicy}
+  {annotationStorage}
+  {backupBusy}
+  {autoCheckUpdates}
+  {appVersion}
+  updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+  {checkingUpdate}
+  {trayAvailable}
+  disabled={loading || printingPdf}
+  onClose={() => (appSettingsOpen = false)}
+  onChangeTheme={handleChangeTheme}
+  onChangeCloseBehavior={handleChangeCloseBehavior}
+  onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+  onChangeAnnotationStorage={handleChangeAnnotationStorage}
+  onExportBackup={() => void handleExportBackup()}
+  onImportBackup={() => void handleImportBackup()}
+  onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
+  onCheckUpdates={() => handleOpenUpdateDialog(true)}
+  onOpenShortcuts={() => (shortcutsOpen = true)}
+/>
+
+<CloseConfirmDialog
+  open={closeDialogOpen}
+  {trayAvailable}
+  busy={closePending}
+  saveError={closeSaveError}
+  onMinimizeToTray={(remember) => void performHideToTray(remember)}
+  onExit={(remember, force) => void performExit(remember, { force })}
+  onCancel={() => {
+    if (!closePending) {
+      closeDialogOpen = false;
+      closeSaveError = null;
+    }
+  }}
+/>
+
+<UpdateDialog
+  open={updateDialogOpen}
+  phase={updateDialogPhase}
+  currentVersion={appVersion}
+  {availableUpdate}
+  progress={updateProgress}
+  errorMessage={updateErrorMessage}
+  allowCloseWhileInstalling={updateInstallerLaunched}
+  onRecheck={() => void runUpdateCheck(false)}
+  onInstall={() => void handleInstallUpdate()}
+  onOpenRelease={(url) => void handleOpenExternalUrl(url)}
+  onClose={() => {
+    if (
+      updateDialogPhase !== 'downloading' &&
+      (updateDialogPhase !== 'installing' || updateInstallerLaunched)
+    ) {
+      if (updateInstallerLaunched) {
+        activeUpdateInstallToken = null;
+        updateInstallerLaunched = false;
+        updateDialogPhase = 'available';
+        updateProgress = null;
+        void resetUpdateExitGuard().catch(() => {});
+      }
+      updateDialogOpen = false;
+    }
+  }}
+/>
+
+<QuickSwitcher
+  open={quickSwitcherOpen}
+  {workspaces}
+  {favoriteFiles}
+  {recentFiles}
+  activeFilePath={activeDocument?.path ?? null}
+  onSelectWorkspaceFile={(path) => void openFromSwitcher('workspace', path)}
+  onSelectFavorite={(path) => void openFromSwitcher('favorite', path)}
+  onSelectRecent={(path) => void openFromSwitcher('recent', path)}
+  onClose={() => (quickSwitcherOpen = false)}
+/>
+
+<WorkspaceSearchModal
+  open={workspaceSearchOpen}
+  {workspaces}
+  initialQuery={workspaceSearchInitialQuery}
+  initialRootFilter={workspaceSearchRootFilter}
+  onSelectHit={(hit, query, caseSensitive) =>
+    void handleSelectSearchHit(hit, query, caseSensitive)}
+  onClose={() => (workspaceSearchOpen = false)}
+/>
+
+<ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />
+
+<ExportPdfDialog
+  open={exportPdfOpen}
+  docTitle={activeDocument?.title ?? activeDocument?.fileName ?? 'document'}
+  sectionInfo={activeDocument?.section ?? null}
+  busy={printingPdf || dialogPending}
+  onExportPdf={(settings) => void handleExportPdf(settings)}
+  onSystemPrint={(settings) => void handleSystemPrint(settings)}
+  onClose={() => {
+    if (!printingPdf && !dialogPending) {
+      exportPdfOpen = false;
+    }
+  }}
+/>
+
+<RenameDialog
+  open={renameTarget !== null}
+  filePath={renameTarget?.path ?? null}
+  currentName={renameTarget?.name ?? ''}
+  busy={renameBusy}
+  errorMessage={renameError}
+  onConfirm={(newName) => void handleConfirmRename(newName)}
+  onCancel={() => {
+    if (!renameBusy) {
+      renameTarget = null;
+      renameError = null;
+    }
+  }}
+/>
+
+<ContextMenu
+  open={contextMenu !== null}
+  x={contextMenu?.x ?? 0}
+  y={contextMenu?.y ?? 0}
+  items={contextMenu?.items ?? []}
+  onClose={() => (contextMenu = null)}
+/>
+
 {#if windowLockBanner}
   <div class="window-lock-banner" role="status" aria-live="polite">{windowLockBanner}</div>
 {/if}
@@ -4907,15 +5253,15 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--surface-paper-bg, var(--bg-paper));
-    border: 1px solid var(--border-canvas);
+    border: none;
     border-radius: var(--radius-canvas);
-    margin: 0 8px 8px 0;
-    box-shadow: var(--shadow-canvas);
+    margin: 0 10px 10px 0;
+    box-shadow: none;
     transition: margin 0.16s ease;
   }
 
   .reading-canvas.no-left-rail {
-    margin-left: 8px;
+    margin-left: 10px;
   }
 
   .app-shell.borderless .reading-canvas,
@@ -4964,7 +5310,7 @@
     bottom: 0;
     left: 2.5px;
     width: 1px;
-    background: var(--border-subtle);
+    background: color-mix(in srgb, var(--text-muted) 16%, transparent);
     transition: width 0.12s ease, background-color 0.12s ease, left 0.12s ease;
   }
 
@@ -4992,8 +5338,8 @@
     justify-content: space-between;
     gap: 8px;
     flex-shrink: 0;
-    border-bottom: 1px solid var(--border-subtle);
-    background: color-mix(in srgb, var(--bg-sidebar) 55%, var(--bg-paper));
+    border-bottom: none;
+    background: var(--bg-pill);
   }
 
   .split-header-title-wrap {
@@ -5174,6 +5520,25 @@
     border-radius: 4px;
     padding: 2px 8px;
     cursor: pointer;
+  }
+
+  .global-banner-stack {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    z-index: 180;
+    width: min(440px, calc(100vw - 36px));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+  }
+
+  .global-banner-card {
+    pointer-events: auto;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--text-muted) 18%, transparent);
+    box-shadow: var(--shadow-popover);
   }
 
   .loading-pane {

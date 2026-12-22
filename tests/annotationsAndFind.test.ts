@@ -153,5 +153,14 @@ describe('annotations & findInDocument helpers', () => {
     const fallbackOut = exportSvgDocument(htmlFallbackSvg, 'light');
     expect(fallbackOut).toContain('<svg');
     expect(fallbackOut).toContain('xmlns="http://www.w3.org/2000/svg"');
+
+    // Strips active scripts, event handlers, and non-raster/external <image> references.
+    const unsafeSvg = `<svg viewBox="0 0 100 100" onload="alert(1)"><script>alert(1)</script><image href="https://evil.example/a.png"/><image href="data:image/png;base64,iVBORw0KGgo="/><a href="javascript:alert(1)"><text>x</text></a></svg>`;
+    const safeOut = exportSvgDocument(unsafeSvg, 'light');
+    expect(safeOut).not.toContain('<script');
+    expect(safeOut).not.toContain('onload=');
+    expect(safeOut).not.toContain('evil.example');
+    expect(safeOut).not.toContain('javascript:');
+    expect(safeOut).toContain('data:image/png;base64,iVBORw0KGgo=');
   });
 });

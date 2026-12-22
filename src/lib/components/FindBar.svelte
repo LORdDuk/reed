@@ -8,10 +8,12 @@
     matchCount: number;
     activeMatchIndex: number;
     searching?: boolean;
+    hasWorkspaces?: boolean;
     onQueryChange: (value: string) => void;
     onToggleCase: () => void;
     onNext: () => void;
     onPrev: () => void;
+    onOpenWorkspaceSearch?: () => void;
     onClose: () => void;
   }
 
@@ -22,10 +24,12 @@
     matchCount,
     activeMatchIndex,
     searching = false,
+    hasWorkspaces = false,
     onQueryChange,
     onToggleCase,
     onNext,
     onPrev,
+    onOpenWorkspaceSearch,
     onClose,
   }: Props = $props();
 
@@ -42,7 +46,10 @@
 
   $effect(() => {
     if (open) {
+      isComposing = false;
       focusInput();
+    } else {
+      isComposing = false;
     }
   });
 
@@ -140,6 +147,25 @@
       </svg>
     </button>
 
+    {#if hasWorkspaces && onOpenWorkspaceSearch}
+      <button
+        type="button"
+        class="find-btn"
+        onclick={() => {
+          onClose();
+          onOpenWorkspaceSearch?.();
+        }}
+        title="工作区全文检索 (Ctrl+Shift+F)"
+        aria-label="工作区全文检索"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.2 3.5h6M2.2 6.8h4.5M2.2 10.1h3.5" />
+          <circle cx="10.4" cy="9.6" r="2.8" />
+          <path d="M12.5 11.7l1.8 1.8" />
+        </svg>
+      </button>
+    {/if}
+
     <button
       type="button"
       class="find-btn"
@@ -164,9 +190,9 @@
     align-items: center;
     gap: 4px;
     padding: 5px 7px;
-    border-radius: 9px;
+    border-radius: 999px;
     background: var(--bg-paper);
-    border: 1px solid var(--border-subtle);
+    border: 1px solid color-mix(in srgb, var(--text-muted) 16%, transparent);
     box-shadow: var(--shadow-popover);
     max-width: calc(100% - 24px);
   }
@@ -174,17 +200,17 @@
   .find-input {
     width: 196px;
     height: 26px;
-    padding: 0 8px;
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    background: var(--bg-sidebar);
+    padding: 0 11px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
     color: var(--text-primary);
     font-size: 12.5px;
     outline: none;
   }
 
   .find-input:focus {
-    border-color: color-mix(in srgb, var(--text-accent) 55%, var(--border-strong));
+    background: var(--bg-pill-hover);
   }
 
   .find-count {
@@ -205,8 +231,8 @@
     width: 26px;
     height: 26px;
     padding: 0;
-    border: 1px solid transparent;
-    border-radius: 6px;
+    border: none;
+    border-radius: 999px;
     background: transparent;
     color: var(--text-secondary);
     cursor: pointer;
@@ -245,6 +271,5 @@
   .case-btn.active {
     background: var(--bg-active);
     color: var(--text-accent);
-    border-color: color-mix(in srgb, var(--text-accent) 45%, var(--border-subtle));
   }
 </style>

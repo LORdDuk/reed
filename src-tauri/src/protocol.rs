@@ -652,4 +652,40 @@ mod tests {
         );
         assert_eq!(blocked_svg.status(), StatusCode::FORBIDDEN);
     }
+
+    #[test]
+    fn protocols_block_ignored_hidden_directories_in_folder_scope() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let hidden = root.join(".hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nHIDDEN";
+        let pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF";
+        fs::write(hidden.join("secret.png"), png).unwrap();
+        fs::write(hidden.join("secret.pdf"), pdf).unwrap();
+
+        let scope = WorkspaceScope::Folder { root: root.clone() };
+        let img_res = handle_mdasset_request(Some(scope.clone()), &Method::GET, "/.hidden/secret.png");
+        assert_eq!(img_res.status(), StatusCode::FORBIDDEN);
+
+        let pdf_hex: String = ".hidden/secret.pdf"
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pdf_res =
+            handle_pdfdoc_request(Some(scope), &Method::GET, &format!("/{pdf_hex}"), None, None);
+        assert_eq!(pdf_res.status(), StatusCode::FORBIDDEN);
+
+        // Explicitly opened SingleFile inside a hidden dir still allows reading that exact PDF.
+        let single_scope = WorkspaceScope::from_single_file(&hidden.join("secret.pdf")).unwrap();
+        let single_hex: String = "secret.pdf".bytes().map(|b| format!("{b:02x}")).collect();
+        let ok_res = handle_pdfdoc_request(
+            Some(single_scope),
+            &Method::GET,
+            &format!("/{single_hex}"),
+            None,
+            None,
+        );
+        assert_eq!(ok_res.status(), StatusCode::OK);
+    }
 }

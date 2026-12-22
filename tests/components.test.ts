@@ -2,10 +2,20 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import AnnotationsPanel from '../src/lib/components/AnnotationsPanel.svelte';
 import AppearancePopover from '../src/lib/components/AppearancePopover.svelte';
+import AppSettingsModal from '../src/lib/components/AppSettingsModal.svelte';
+import BookCoverCard from '../src/lib/components/BookCoverCard.svelte';
 import FileTree from '../src/lib/components/FileTree.svelte';
+import LibraryHome from '../src/lib/components/LibraryHome.svelte';
+import ReaderSettingsPopover from '../src/lib/components/ReaderSettingsPopover.svelte';
 import ShortcutsDialog from '../src/lib/components/ShortcutsDialog.svelte';
+import Toolbar from '../src/lib/components/Toolbar.svelte';
 import { DEFAULT_READER_PREFERENCES } from '../src/lib/typography';
-import type { Annotation, WorkspaceSnapshot } from '../src/lib/types';
+import { DEFAULT_WINDOW_MODE } from '../src/lib/windowMode';
+import type { Annotation, LibraryBookItem, WorkspaceSnapshot } from '../src/lib/types';
+
+vi.mock('../src/lib/api', () => ({
+  getBookCover: vi.fn().mockResolvedValue({ dataUrl: null }),
+}));
 
 function makeWorkspace(): WorkspaceSnapshot {
   return {
@@ -260,6 +270,297 @@ describe('ShortcutsDialog.svelte', () => {
     expect(screen.getByText('开启或关闭双文档分屏对照')).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: '关闭快捷键速查' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BookCoverCard.svelte', () => {
+  it('renders detailed list mode without monogram when no cover, real img when cover exists, and fires callbacks', async () => {
+    const onOpen = vi.fn();
+    const onToggleFavorite = vi.fn();
+    const item: LibraryBookItem = {
+      path: 'C:\\vault\\dune.epub',
+      title: 'Dune',
+      fileName: 'dune.epub',
+      format: 'epub',
+      subtitle: 'vault',
+      progress: 0.42,
+      isFavorite: false,
+      source: 'workspace',
+    };
+
+    const { rerender } = render(BookCoverCard, {
+      props: {
+        item,
+        viewMode: 'list',
+        coverUrl: null,
+        onOpen,
+        onToggleFavorite,
+      },
+    });
+
+    expect(screen.getByText('EPUB')).toBeTruthy();
+    expect(screen.getByText('42%')).toBeTruthy();
+    expect(screen.getByText(/vault · dune\.epub/)).toBeTruthy();
+    expect(screen.queryByRole('img')).toBeNull();
+    // Ensure no giant monogram letter is rendered as standalone thumbnail text.
+    expect(screen.queryByText('D')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: '收藏 Dune' }));
+    expect(onToggleFavorite).toHaveBeenCalledWith(item);
+    expect(onOpen).not.toHaveBeenCalled();
+
+    const favBtn = screen.getByRole('button', { name: '收藏 Dune' });
+    await fireEvent.keyDown(favBtn, { key: 'Enter' });
+    await fireEvent.click(favBtn);
+    expect(onOpen).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole('button', { name: '打开 Dune' }));
+    expect(onOpen).toHaveBeenCalledWith(item);
+
+    await rerender({
+      item: { ...item, progress: 0 },
+      viewMode: 'list',
+      coverUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      onOpen,
+      onToggleFavorite,
+    });
+    expect(screen.getByRole('img', { name: 'Dune' })).toBeTruthy();
+    expect(screen.getByText('未读')).toBeTruthy();
+  });
+});
+
+describe('LibraryHome.svelte', () => {
+  it('defaults to detailed list view, deduplicates books, filters tabs & search, toggles view mode, and opens settings', async () => {
+    window.localStorage.clear();
+    const onOpenBook = vi.fn();
+    const onOpenAppSettings = vi.fn();
+    const ws = makeWorkspace();
+
+    render(LibraryHome, {
+      props: {
+        workspaces: [ws],
+        recentFiles: [
+          {
+            path: 'C:\\vault\\guide.md',
+            title: 'Guide Book',
+            fileName: 'guide.md',
+            lastOpenedAt: 500,
+          },
+        ],
+        favoriteFiles: [
+          {
+            path: 'C:\\vault\\novel.epub',
+            title: 'Favorite Novel',
+            fileName: 'novel.epub',
+            pinnedAt: 600,
+          },
+        ],
+        readingProgress: { 'C:\\vault\\novel.epub': 0.23 },
+        samplesAvailable: true,
+        updateAvailableVersion: '1.4.0',
+        onOpenFile: vi.fn(),
+        onOpenFolder: vi.fn(),
+        onOpenSamples: vi.fn(),
+        onOpenBook,
+        onToggleFavorite: vi.fn(),
+        onRemoveRecent: vi.fn(),
+        onRevealInExplorer: vi.fn(),
+        onOpenWorkspaceSearch: vi.fn(),
+        onOpenAppSettings,
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onCloseWindow: vi.fn(),
+      },
+    });
+
+    // Default view mode is detailed list (toggle button offers switching to grid).
+    expect(screen.getByRole('button', { name: '切换为封面网格' })).toBeTruthy();
+
+    // Deduped total count across workspace (4) + recent (guide.md) + favorite (novel.epub) = 4
+    expect(screen.getByRole('tab', { name: /全部\s*4/ })).toBeTruthy();
+    expect(screen.getByText('23%')).toBeTruthy();
+
+    // Recent tab only includes actual recentFiles (guide.md), NOT favorite-only items (novel.epub)
+    expect(screen.getByRole('tab', { name: /最近\s*1/ })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('tab', { name: /最近/ }));
+    expect(screen.getByRole('button', { name: '打开 Guide Book' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开 novel' })).toBeNull();
+
+    // Filter to favorites (uses fav.title fallback 'Favorite Novel' instead of raw filename stem)
+    await fireEvent.click(screen.getByRole('tab', { name: /收藏/ }));
+    expect(screen.getByRole('button', { name: '打开 Favorite Novel' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开 Guide Book' })).toBeNull();
+
+    // Back to all & search
+    await fireEvent.click(screen.getByRole('tab', { name: /全部/ }));
+    const searchInput = screen.getByLabelText('搜索书架');
+    await fireEvent.input(searchInput, { target: { value: 'paper' } });
+    expect(screen.getByRole('button', { name: '打开 paper' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开 story' })).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: '打开 paper' }));
+    expect(onOpenBook).toHaveBeenCalledTimes(1);
+
+    // Toggle to grid mode and back
+    await fireEvent.click(screen.getByRole('button', { name: '切换为封面网格' }));
+    expect(screen.getByRole('button', { name: '切换为列表视图' })).toBeTruthy();
+
+    // Open app settings via pill button
+    await fireEvent.click(screen.getByRole('button', { name: '外观与应用设置' }));
+    expect(onOpenAppSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Toolbar.svelte', () => {
+  it('consolidates controls to 4 right icons, hides history when empty, and exposes updates in 3-tab popover & more menu', async () => {
+    const onGoHome = vi.fn();
+    const onOpenAppSettings = vi.fn();
+    const onCheckUpdates = vi.fn();
+
+    render(Toolbar, {
+      props: {
+        title: 'Demo Doc',
+        hasDocument: true,
+        hasWorkspaces: true,
+        progress: 0.5,
+        theme: 'light',
+        preferences: { ...DEFAULT_READER_PREFERENCES },
+        windowMode: { ...DEFAULT_WINDOW_MODE },
+        updateAvailableVersion: null,
+        showFiles: false,
+        showToc: false,
+        canGoBack: false,
+        canGoForward: false,
+        focusMode: false,
+        busyLabel: null,
+        dialogPending: false,
+        onGoHome,
+        onToggleFiles: vi.fn(),
+        onToggleToc: vi.fn(),
+        onToggleFocusMode: vi.fn(),
+        onGoBack: vi.fn(),
+        onGoForward: vi.fn(),
+        onOpenFind: vi.fn(),
+        onOpenWorkspaceSearch: vi.fn(),
+        onCheckUpdates,
+        onOpenShortcuts: vi.fn(),
+        onOpenAppSettings,
+        onChangeTheme: vi.fn(),
+        onChangePreferences: vi.fn(),
+        onPreviewWindowMode: vi.fn(),
+        onCommitWindowMode: vi.fn(),
+        onResetWindowMode: vi.fn(),
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onCloseWindow: vi.fn(),
+      },
+    });
+
+    // History buttons hidden when no history exists
+    expect(screen.queryByRole('button', { name: '阅读历史后退' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '阅读历史前进' })).toBeNull();
+
+    // Back to library
+    await fireEvent.click(screen.getByRole('button', { name: '返回书架' }));
+    expect(onGoHome).toHaveBeenCalledTimes(1);
+
+    // Open 3-tab ReaderSettingsPopover (排版 / 窗口 / 应用)
+    await fireEvent.click(screen.getByRole('button', { name: '排版与窗口设置' }));
+    expect(screen.getByRole('tab', { name: '排版' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('tab', { name: '窗口' }));
+    expect(screen.getByText('专注阅读')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('tab', { name: '应用' }));
+    await fireEvent.click(screen.getByRole('button', { name: '检查更新' }));
+    expect(onCheckUpdates).toHaveBeenCalledTimes(1);
+
+    // Open More menu and trigger AppSettings
+    await fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: '外观与应用设置' }));
+    expect(onOpenAppSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AppSettingsModal.svelte', () => {
+  it('renders under app-settings-modal layer, closes before checking updates, and yields Escape', async () => {
+    const onClose = vi.fn();
+    const onCheckUpdates = vi.fn();
+
+    render(AppSettingsModal, {
+      props: {
+        open: true,
+        theme: 'light',
+        closeBehavior: 'ask',
+        rawHtmlPolicy: 'omit',
+        annotationStorage: 'app-data',
+        backupBusy: false,
+        autoCheckUpdates: true,
+        appVersion: '1.3.0',
+        updateAvailableVersion: null,
+        checkingUpdate: false,
+        trayAvailable: true,
+        onClose,
+        onChangeTheme: vi.fn(),
+        onChangeCloseBehavior: vi.fn(),
+        onChangeRawHtmlPolicy: vi.fn(),
+        onChangeAnnotationStorage: vi.fn(),
+        onExportBackup: vi.fn(),
+        onImportBackup: vi.fn(),
+        onChangeAutoCheckUpdates: vi.fn(),
+        onCheckUpdates,
+        onOpenShortcuts: vi.fn(),
+      },
+    });
+
+    const dialog = screen.getByRole('dialog', { name: '外观与应用设置' });
+    expect(dialog.closest('[data-modal-layer="app-settings-modal"]')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: '检查更新' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onCheckUpdates).toHaveBeenCalledTimes(1);
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ReaderSettingsPopover.svelte', () => {
+  it('closes only when entering window lock (not when unlocking)', async () => {
+    const onClose = vi.fn();
+    const onCommitWindowMode = vi.fn();
+
+    const baseProps = {
+      theme: 'light' as const,
+      preferences: { ...DEFAULT_READER_PREFERENCES },
+      windowMode: { ...DEFAULT_WINDOW_MODE, windowLocked: false },
+      focusMode: false,
+      appVersion: '1.3.0',
+      updateAvailableVersion: null,
+      checkingUpdate: false,
+      onChangeTheme: vi.fn(),
+      onChangePreferences: vi.fn(),
+      onPreviewWindowMode: vi.fn(),
+      onCommitWindowMode,
+      onResetWindowMode: vi.fn(),
+      onToggleFocusMode: vi.fn(),
+      onOpenAppSettings: vi.fn(),
+      onOpenShortcuts: vi.fn(),
+      onCheckUpdates: vi.fn(),
+      onClose,
+    };
+
+    const { rerender } = render(ReaderSettingsPopover, { props: baseProps });
+    await fireEvent.click(screen.getByRole('tab', { name: '窗口' }));
+    await fireEvent.click(screen.getByRole('button', { name: '锁定' }));
+    expect(onCommitWindowMode).toHaveBeenCalledWith({ windowLocked: true });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await rerender({
+      ...baseProps,
+      windowMode: { ...DEFAULT_WINDOW_MODE, windowLocked: true },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: '已锁定' }));
+    expect(onCommitWindowMode).toHaveBeenCalledWith({ windowLocked: false });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

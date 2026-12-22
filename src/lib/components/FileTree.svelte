@@ -1,5 +1,4 @@
 <script lang="ts">
-  import AppearancePopover from './AppearancePopover.svelte';
   import OpenMenu from './OpenMenu.svelte';
   import { getFormatBadge } from '../formats';
   import type {
@@ -36,13 +35,6 @@
     'mtime-asc': '最早修改',
   };
 
-  const themeLabels: Record<ThemeMode, string> = {
-    system: '自动',
-    light: '浅色',
-    sepia: '护眼',
-    dark: '深色',
-  };
-
   interface Props {
     workspaces: WorkspaceSnapshot[];
     activeWorkspaceRoot: string | null;
@@ -51,17 +43,17 @@
     recentFiles: RecentEntry[];
     width?: number;
     samplesAvailable: boolean;
-    theme: ThemeMode;
-    preferences: ReaderPreferences;
-    closeBehavior: CloseBehavior;
-    rawHtmlPolicy: RawHtmlPolicy;
+    theme?: ThemeMode;
+    preferences?: ReaderPreferences;
+    closeBehavior?: CloseBehavior;
+    rawHtmlPolicy?: RawHtmlPolicy;
     annotationStorage?: AnnotationStorageMode;
     backupBusy?: boolean;
-    autoCheckUpdates: boolean;
-    appVersion: string;
-    updateAvailableVersion: string | null;
-    checkingUpdate: boolean;
-    trayAvailable: boolean;
+    autoCheckUpdates?: boolean;
+    appVersion?: string;
+    updateAvailableVersion?: string | null;
+    checkingUpdate?: boolean;
+    trayAvailable?: boolean;
     dialogPending?: boolean;
     disabled?: boolean;
     overlay?: boolean;
@@ -75,16 +67,16 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenSamples: () => void;
-    onChangeTheme: (theme: ThemeMode) => void;
-    onChangePreferences: (prefs: ReaderPreferences) => void;
-    onChangeCloseBehavior: (behavior: CloseBehavior) => void;
-    onChangeRawHtmlPolicy: (policy: RawHtmlPolicy) => void;
+    onChangeTheme?: (theme: ThemeMode) => void;
+    onChangePreferences?: (prefs: ReaderPreferences) => void;
+    onChangeCloseBehavior?: (behavior: CloseBehavior) => void;
+    onChangeRawHtmlPolicy?: (policy: RawHtmlPolicy) => void;
     onChangeAnnotationStorage?: (mode: AnnotationStorageMode) => void;
     onExportBackup?: () => void;
     onImportBackup?: () => void;
-    onChangeAutoCheckUpdates: (enabled: boolean) => void;
-    onCheckUpdates: () => void;
-    onOpenShortcuts: () => void;
+    onChangeAutoCheckUpdates?: (enabled: boolean) => void;
+    onCheckUpdates?: () => void;
+    onOpenShortcuts?: () => void;
   }
 
   let {
@@ -95,17 +87,6 @@
     recentFiles,
     width,
     samplesAvailable,
-    theme,
-    preferences,
-    closeBehavior,
-    rawHtmlPolicy,
-    annotationStorage = 'app-data',
-    backupBusy = false,
-    autoCheckUpdates,
-    appVersion,
-    updateAvailableVersion,
-    checkingUpdate,
-    trayAvailable,
     dialogPending = false,
     disabled = false,
     overlay = false,
@@ -119,16 +100,6 @@
     onOpenFile,
     onOpenFolder,
     onOpenSamples,
-    onChangeTheme,
-    onChangePreferences,
-    onChangeCloseBehavior,
-    onChangeRawHtmlPolicy,
-    onChangeAnnotationStorage,
-    onExportBackup,
-    onImportBackup,
-    onChangeAutoCheckUpdates,
-    onCheckUpdates,
-    onOpenShortcuts,
   }: Props = $props();
 
   function loadInitialCollapsed(): Record<string, boolean> {
@@ -160,9 +131,7 @@
   let recentExpanded = $state(true);
   let filterQuery = $state('');
   let openMenuOpen = $state(false);
-  let appearanceOpen = $state(false);
   let openWrap = $state<HTMLDivElement | null>(null);
-  let appearanceWrap = $state<HTMLDivElement | null>(null);
 
   const trimmedQuery = $derived(filterQuery.trim().toLowerCase());
 
@@ -286,20 +255,16 @@
   $effect(() => {
     if (disabled || dialogPending) {
       openMenuOpen = false;
-      appearanceOpen = false;
     }
   });
 
   $effect(() => {
-    if (!openMenuOpen && !appearanceOpen) return;
+    if (!openMenuOpen) return;
 
     const handleDocPointerDown = (event: MouseEvent) => {
       const target = event.target as Node;
       if (openMenuOpen && openWrap && !openWrap.contains(target)) {
         openMenuOpen = false;
-      }
-      if (appearanceOpen && appearanceWrap && !appearanceWrap.contains(target)) {
-        appearanceOpen = false;
       }
     };
 
@@ -314,7 +279,6 @@
         event.preventDefault();
         event.stopImmediatePropagation();
         openMenuOpen = false;
-        appearanceOpen = false;
       }
     };
 
@@ -471,27 +435,41 @@
   aria-label="文档与最近阅读"
 >
   <div class="sidebar-top">
+    <div class="sidebar-search-pill">
+      <input
+        type="text"
+        class="filter-input"
+        bind:value={filterQuery}
+        placeholder="过滤文件名..."
+        aria-label="过滤文件名"
+      />
+      {#if filterQuery}
+        <button
+          type="button"
+          class="clear-filter-pill"
+          aria-label="清空过滤"
+          onclick={() => (filterQuery = '')}
+        >
+          ×
+        </button>
+      {/if}
+    </div>
+
     <div class="open-wrap" bind:this={openWrap}>
       <button
         type="button"
-        class="open-primary-btn"
+        class="open-icon-btn"
         class:active={openMenuOpen}
         disabled={disabled || dialogPending}
         onclick={() => {
-          appearanceOpen = false;
           openMenuOpen = !openMenuOpen;
         }}
         aria-expanded={openMenuOpen}
+        aria-label={mobileMode ? '导入文档' : '打开文档或文件夹'}
         title={mobileMode ? '导入文档或内置示例' : '打开文件、文件夹或内置示例 (Ctrl+O)'}
       >
-        <span class="open-primary-left">
-          <svg class="open-plus-icon" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M8 3.2v9.6M3.2 8h9.6" />
-          </svg>
-          <span>{mobileMode ? '导入文档' : '打开文档或文件夹'}</span>
-        </span>
-        <svg class="open-chevron" viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M3 4.5L6 7.5l3-3" />
+        <svg class="open-plus-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 3.2v9.6M3.2 8h9.6" />
         </svg>
       </button>
 
@@ -547,34 +525,10 @@
       </span>
     </div>
 
-    {#if totalFileCount > 1 || workspaces.length > 1 || filterQuery.length > 0}
-      <div class="filter-bar">
-        <input
-          type="text"
-          class="filter-input"
-          bind:value={filterQuery}
-          placeholder="过滤文件名..."
-          aria-label="过滤文件名"
-        />
-        {#if filterQuery}
-          <button
-            type="button"
-            class="clear-filter-btn"
-            onclick={() => (filterQuery = '')}
-            aria-label="清空过滤"
-          >
-            <svg class="close-icon" viewBox="0 0 14 14" aria-hidden="true">
-              <path d="M4 4l6 6M10 4l-6 6" />
-            </svg>
-          </button>
-        {/if}
-      </div>
-    {/if}
-
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="scroll-area" oncontextmenu={handleEmptyContextMenu}>
       {#if workspaces.length === 0}
-        <p class="empty-hint">点击上方“打开文档或文件夹”开始阅读。</p>
+        <p class="empty-hint">点击上方“+”打开文档或文件夹。</p>
       {:else if filteredWorkspaces.length === 0 && trimmedQuery}
         <p class="empty-hint">未找到匹配 “{filterQuery.trim()}” 的文档。</p>
       {:else}
@@ -780,75 +734,6 @@
       {/if}
     </div>
   {/if}
-
-  {#if !mobileMode}
-    <div class="sidebar-footer" bind:this={appearanceWrap}>
-      <button
-        type="button"
-        class="appearance-entry-btn"
-        class:active={appearanceOpen}
-        {disabled}
-        onclick={() => {
-          openMenuOpen = false;
-          appearanceOpen = !appearanceOpen;
-        }}
-        aria-expanded={appearanceOpen}
-        title="外观、排版与关闭行为设置"
-      >
-        <span class="appearance-entry-left">
-          <svg class="footer-icon" viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="8" cy="8" r="2.2" />
-            <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
-          </svg>
-          <span>外观与设置</span>
-          {#if updateAvailableVersion}
-            <span class="update-dot" title={`发现新版本 v${updateAvailableVersion}`} aria-hidden="true"></span>
-          {/if}
-        </span>
-        <span class="theme-chip">{themeLabels[theme]}</span>
-      </button>
-
-      {#if appearanceOpen}
-        <AppearancePopover
-          {theme}
-          {preferences}
-          {closeBehavior}
-          {rawHtmlPolicy}
-          {annotationStorage}
-          {backupBusy}
-          {autoCheckUpdates}
-          {appVersion}
-          {updateAvailableVersion}
-          {checkingUpdate}
-          {trayAvailable}
-          placement="top-start"
-          {disabled}
-          {onChangeTheme}
-          {onChangePreferences}
-          {onChangeCloseBehavior}
-          {onChangeRawHtmlPolicy}
-          {onChangeAnnotationStorage}
-          onExportBackup={() => {
-            appearanceOpen = false;
-            onExportBackup?.();
-          }}
-          onImportBackup={() => {
-            appearanceOpen = false;
-            onImportBackup?.();
-          }}
-          {onChangeAutoCheckUpdates}
-          onCheckUpdates={() => {
-            appearanceOpen = false;
-            onCheckUpdates();
-          }}
-          onOpenShortcuts={() => {
-            appearanceOpen = false;
-            onOpenShortcuts();
-          }}
-        />
-      {/if}
-    </div>
-  {/if}
 </aside>
 
 <style>
@@ -856,15 +741,14 @@
     width: 244px;
     flex-shrink: 0;
     background: var(--surface-sidebar-bg, var(--bg-sidebar));
-    border: 1px solid var(--border-panel);
-    border-radius: var(--radius-panel);
-    box-shadow: var(--shadow-panel);
-    margin: 0 0 8px 8px;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    margin: 0;
     display: flex;
     flex-direction: column;
     min-height: 0;
-    padding: 8px 0 0;
-    overflow: hidden;
+    padding: 6px 0 0;
   }
 
   .sidebar.overlay {
@@ -873,15 +757,16 @@
     bottom: 0;
     left: 0;
     margin: 0;
-    border-radius: 0 var(--radius-panel) var(--radius-panel) 0;
-    border-left: none;
+    border-radius: 0 14px 14px 0;
+    border: none;
     z-index: 50;
     background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-panel);
-    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.18);
+    box-shadow: 10px 0 28px rgba(0, 0, 0, 0.2);
   }
 
   .sidebar-top {
+    position: relative;
+    z-index: 5;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -889,67 +774,86 @@
     flex-shrink: 0;
   }
 
-  .open-wrap {
+  .sidebar-search-pill {
     position: relative;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
-  }
-
-  .open-primary-btn {
-    width: 100%;
-    height: 32px;
-    padding: 0 10px;
-    border-radius: 8px;
-    border: 1px solid color-mix(in srgb, var(--border-strong) 55%, transparent);
-    background: color-mix(in srgb, var(--bg-paper) 55%, var(--bg-elevated));
-    color: var(--text-primary);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    transition: background-color 0.13s ease, border-color 0.13s ease;
   }
 
-  .open-primary-btn:not(:disabled):hover,
-  .open-primary-btn.active {
+  .sidebar-search-pill .filter-input {
+    width: 100%;
+    height: 30px;
+    padding: 0 24px 0 11px;
+    border-radius: 999px;
+    border: none;
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+    transition: background-color 0.14s ease;
+  }
+
+  .sidebar-search-pill .filter-input:focus {
     background: var(--bg-paper);
-    border-color: var(--border-strong);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.08);
   }
 
-  .open-primary-btn:disabled {
-    opacity: 0.48;
-    cursor: not-allowed;
+  .clear-filter-pill {
+    position: absolute;
+    right: 6px;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
   }
 
-  .open-primary-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .open-wrap {
+    position: static;
+    flex: 0 0 auto;
   }
 
-  .open-plus-icon,
-  .open-chevron {
-    width: 13px;
-    height: 13px;
+  .open-icon-btn {
+    width: 30px;
+    height: 30px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 0.13s ease, color 0.13s ease;
+  }
+
+  .open-icon-btn:not(:disabled):hover,
+  .open-icon-btn.active {
+    background: var(--bg-pill-hover);
+    color: var(--text-primary);
+  }
+
+  .open-icon-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .open-plus-icon {
+    width: 14px;
+    height: 14px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1.7;
+    stroke-width: 1.8;
     stroke-linecap: round;
     stroke-linejoin: round;
     flex-shrink: 0;
-  }
-
-  .open-chevron {
-    width: 11px;
-    height: 11px;
-    opacity: 0.65;
   }
 
   .sidebar-section {
@@ -964,10 +868,10 @@
 
   .recent-section,
   .favorites-section {
-    border-top: 1px solid var(--border-subtle);
+    border-top: 1px solid color-mix(in srgb, var(--text-muted) 12%, transparent);
     max-height: 27%;
-    margin-top: 0;
-    padding-top: 0;
+    margin-top: 4px;
+    padding-top: 2px;
   }
 
   .header-meta {
@@ -1024,18 +928,18 @@
   }
 
   .section-header {
-    height: 30px;
-    padding: 0 11px;
+    height: 28px;
+    padding: 0 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
-    letter-spacing: 0.015em;
-    color: var(--text-secondary);
-    background: var(--surface-section-bar, var(--bg-section-bar));
-    border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+    letter-spacing: 0.025em;
+    color: var(--text-muted);
+    background: transparent;
+    border-bottom: none;
     flex-shrink: 0;
   }
 
@@ -1075,54 +979,8 @@
     stroke-linecap: round;
   }
 
-  .filter-bar {
-    position: relative;
-    padding: 8px 10px 6px;
-    flex-shrink: 0;
-  }
-
-  .filter-input {
-    width: 100%;
-    height: 28px;
-    padding: 0 26px 0 9px;
-    border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: color-mix(in srgb, var(--bg-paper) 75%, transparent);
-    color: var(--text-primary);
-    font-size: 12px;
-  }
-
   .filter-input::placeholder {
     color: var(--text-muted);
-  }
-
-  .filter-input:focus {
-    outline: none;
-    background: var(--bg-paper);
-    border-color: color-mix(in srgb, var(--text-accent) 60%, var(--border-strong));
-  }
-
-  .clear-filter-btn {
-    position: absolute;
-    right: 14px;
-    top: calc(50% - 3px);
-    transform: translateY(-50%);
-    width: 18px;
-    height: 18px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: none;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-  }
-
-  .clear-filter-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
   }
 
   .clickable-header {
@@ -1406,75 +1264,5 @@
     background: var(--bg-paper);
     color: var(--text-secondary);
     border: 1px solid var(--border-subtle);
-  }
-
-  .sidebar-footer {
-    position: relative;
-    margin-top: 0;
-    padding: 6px 8px 7px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--surface-section-bar, var(--bg-section-bar));
-    flex-shrink: 0;
-  }
-
-  .appearance-entry-btn {
-    width: 100%;
-    height: 32px;
-    padding: 0 9px;
-    border: none;
-    border-radius: 7px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    transition: background-color 0.12s ease, color 0.12s ease;
-  }
-
-  .appearance-entry-btn:not(:disabled):hover,
-  .appearance-entry-btn.active {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .appearance-entry-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .appearance-entry-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .update-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--text-accent);
-    flex-shrink: 0;
-  }
-
-  .footer-icon {
-    width: 14px;
-    height: 14px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.5;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    opacity: 0.8;
-  }
-
-  .theme-chip {
-    font-size: 11px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
-    color: var(--text-muted);
   }
 </style>

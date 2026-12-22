@@ -52,6 +52,7 @@ fn forbidden_pane_response() -> tauri::http::Response<Vec<u8>> {
     tauri::http::Response::builder()
         .status(tauri::http::StatusCode::FORBIDDEN)
         .header(tauri::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(tauri::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(b"Invalid pane routing parameter".to_vec())
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
@@ -257,6 +258,14 @@ pub fn run() {
             tauri::WindowEvent::ThemeChanged(_) => {
                 tray::refresh_tray_icon(window.app_handle());
             }
+            tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if window.label() == "main" {
+                    if let Some(wm) = window.app_handle().try_state::<window_mode::WindowModeState>()
+                    {
+                        wm.set_scale_factor(*scale_factor);
+                    }
+                }
+            }
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 if window.label() == "main" {
                     handle_authorized_drop(window.app_handle(), paths);
@@ -288,13 +297,6 @@ pub fn run() {
                 }
             }
             _ => {}
-        })
-        .on_webview_event(|webview, event| {
-            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                if webview.label() == "main" {
-                    handle_authorized_drop(webview.app_handle(), paths);
-                }
-            }
         });
 
     builder
@@ -306,6 +308,7 @@ pub fn run() {
             commands::open_sample_workspace,
             commands::read_markdown_file,
             commands::read_document_section,
+            commands::get_book_cover,
             commands::read_secondary_document,
             commands::clear_secondary_document,
             commands::refresh_active_document,
@@ -353,8 +356,15 @@ pub fn run() {
             commands::cancel_graceful_exit,
             commands::show_main_window,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running reed");
+        .build(tauri::generate_context!())
+        .expect("error while building reed")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(wm) = app_handle.try_state::<window_mode::WindowModeState>() {
+                    wm.shutdown();
+                }
+            }
+        });
 }
 
 #[cfg(desktop)]

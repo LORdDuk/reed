@@ -128,6 +128,55 @@ function resolvePaperBg(theme: ThemeMode): string {
   return '#FCFBF8';
 }
 
+const SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
+const FORBIDDEN_SVG_TAGS = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'applet']);
+
+function sanitizeMermaidSvgElement(svgEl: Element): void {
+  const descendants = Array.from(svgEl.querySelectorAll('*'));
+  for (const el of descendants) {
+    if (!el.isConnected) continue;
+    const tag = el.localName.toLowerCase();
+    if (FORBIDDEN_SVG_TAGS.has(tag)) {
+      el.remove();
+      continue;
+    }
+    if (tag === 'image') {
+      const rawHref = el.getAttribute('href') ?? el.getAttribute('xlink:href') ?? '';
+      const compactHref = rawHref.replace(/[\u0000-\u0020\u007f]+/g, '');
+      if (!SAFE_RASTER_DATA_URI_RE.test(compactHref)) {
+        el.remove();
+        continue;
+      }
+    }
+  }
+
+  for (const el of [svgEl, ...Array.from(svgEl.querySelectorAll('*'))]) {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on')) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'href' || name === 'xlink:href' || name === 'src') {
+        const compact = attr.value.replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase();
+        if (compact.startsWith('#')) continue;
+        if (SAFE_RASTER_DATA_URI_RE.test(compact)) continue;
+        if (
+          compact.startsWith('javascript:') ||
+          compact.startsWith('vbscript:') ||
+          compact.startsWith('data:text/html') ||
+          compact.startsWith('data:image/svg') ||
+          compact.startsWith('http:') ||
+          compact.startsWith('https:') ||
+          compact.startsWith('//')
+        ) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+  }
+}
+
 function normalizeSvgForExport(svgHtml: string, theme: ThemeMode): { svgString: string; width: number; height: number } {
   const parser = new DOMParser();
   const parsed = parser.parseFromString(svgHtml, 'image/svg+xml');
@@ -139,6 +188,7 @@ function normalizeSvgForExport(svgHtml: string, theme: ThemeMode): { svgString: 
   if (!svgEl) {
     throw new Error('无效的 Mermaid SVG 内容');
   }
+  sanitizeMermaidSvgElement(svgEl);
   svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
   svgEl.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
 
@@ -271,7 +321,15 @@ function createRenderedDiagramBlock(
   const actions = document.createElement('div');
   actions.className = 'reed-mermaid-actions';
 
-  const lightboxSvg = svg.replaceAll(renderId, `${renderId}-lb`);
+  const canvas = document.createElement('div');
+  canvas.className = 'reed-mermaid-canvas';
+  canvas.innerHTML = svg;
+  const renderedSvg = canvas.querySelector('svg');
+  if (renderedSvg) {
+    sanitizeMermaidSvgElement(renderedSvg);
+  }
+  const sanitizedSvg = renderedSvg ? renderedSvg.outerHTML : svg;
+  const lightboxSvg = sanitizedSvg.replaceAll(renderId, `${renderId}-lb`);
 
   if (onExportMermaid) {
     const svgBtn = document.createElement('button');
@@ -305,10 +363,6 @@ function createRenderedDiagramBlock(
 
   actions.append(inspectBtn);
   toolbar.append(label, actions);
-
-  const canvas = document.createElement('div');
-  canvas.className = 'reed-mermaid-canvas';
-  canvas.innerHTML = svg;
 
   const triggerInspect = () => {
     onInspectMedia?.({ kind: 'svg', svgHtml: lightboxSvg, title: 'Mermaid 图表', source }, wrapper);

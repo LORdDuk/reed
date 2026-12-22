@@ -187,6 +187,7 @@
   let lastAppliedAnnotationsRef: Annotation[] | null = null;
   let lastAppliedActiveId: string | null = null;
   let pagedMeasureToken = 0;
+  let restoreScrollToken = 0;
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -317,6 +318,7 @@
 
   function goToSpread(index: number, persist = true) {
     if (!isPaginated || !doc) return;
+    restoreScrollToken += 1;
     const clamped = Math.min(Math.max(0, totalSpreads - 1), Math.max(0, Math.round(index)));
     currentSpreadIndex = clamped;
     lastRatioBeforeLayout = totalSpreads > 1 ? clamped / (totalSpreads - 1) : 0;
@@ -430,6 +432,7 @@
 
   function scrollTargetToView(rangeOrEl: Range | Element) {
     if (!viewportEl) return;
+    restoreScrollToken += 1;
     openAncestorDetails(rangeOrEl instanceof Range ? rangeOrEl.startContainer : rangeOrEl);
     if (isPaginated && trackEl) {
       measureSpreadCount(false);
@@ -909,6 +912,7 @@
     const headingEl = resolveHeadingElement(id);
     if (!headingEl || !viewportEl) return;
 
+    restoreScrollToken += 1;
     clearPendingTimers();
     if (isPaginated && trackEl) {
       void (async () => {
@@ -962,8 +966,8 @@
     }
   }
 
-  function restoreScrollPosition(pos: ReadingPosition | null) {
-    if (!viewportEl || !doc) return;
+  function restoreScrollPosition(pos: ReadingPosition | null): Promise<void> {
+    if (!viewportEl || !doc) return Promise.resolve();
 
     clearPendingTimers();
     suppressScrollUntil = Date.now() + 180;
@@ -973,9 +977,10 @@
       pos.sectionIndex === doc.section.index;
 
     if (isPaginated && trackEl) {
-      void (async () => {
+      const myRestore = ++restoreScrollToken;
+      return (async () => {
         const ok = await syncPagedLayoutAndMeasure(false);
-        if (!ok || !trackEl || !isPaginated || !doc) return;
+        if (!ok || myRestore !== restoreScrollToken || !trackEl || !isPaginated || !doc) return;
         if (pos && sameSection && pos.scrollRatio > 0 && totalSpreads > 1) {
           currentSpreadIndex = Math.min(
             totalSpreads - 1,
@@ -989,7 +994,6 @@
         onProgressChange(current.scrollRatio);
         onActiveHeadingChange(pos?.activeHeadingId ?? current.activeHeadingId);
       })();
-      return;
     }
 
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
@@ -1009,12 +1013,12 @@
     const current = computeCurrentState();
     onProgressChange(current.scrollRatio);
     onActiveHeadingChange(pos?.activeHeadingId ?? current.activeHeadingId);
+    return Promise.resolve();
   }
 
   $effect(() => {
-    if (isSecondary) return;
     const currentDoc = doc;
-    const pos = initialPosition;
+    const pos = untrack(() => initialPosition);
     const activeTheme = untrack(() => theme);
 
     clearPendingTimers();
@@ -1112,7 +1116,7 @@
       renderReadyForDoc = currentDoc;
       requestAnimationFrame(() => {
         if (cancelled) return;
-        const jump = untrack(() => pendingJumpTarget);
+        const jump = isSecondary ? null : untrack(() => pendingJumpTarget);
         if (jump) {
           onPendingJumpHandled?.(jump.token);
           if (resolveHeadingElement(jump.id)) {
@@ -1120,12 +1124,15 @@
               viewportEl.scrollTop = 0;
             }
             jumpToHeading(jump.id, true);
-            onRenderReady?.();
+            if (!isSecondary) onRenderReady?.();
             return;
           }
         }
-        restoreScrollPosition(pos);
-        onRenderReady?.();
+        void restoreScrollPosition(pos).then(() => {
+          if (!cancelled && !isSecondary) {
+            onRenderReady?.();
+          }
+        });
       });
     })();
 
@@ -1188,7 +1195,11 @@
         openLightboxWithGallery(media, element);
       },
       onExportMermaidDiagram ? handleMermaidExportClick : undefined,
-    );
+    ).then(() => {
+      if (token === themeRenderToken && isPaginated && !printing) {
+        scheduleMeasureSpreads(true);
+      }
+    });
   });
 
   $effect(() => {
@@ -1279,6 +1290,7 @@
 
   onMount(() => {
     const onDocKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' && (selectionPill || annotationPopover)) {
         if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
           return;
@@ -1381,7 +1393,11 @@
           openLightboxWithGallery(media, element);
         },
         onExportMermaidDiagram ? handleMermaidExportClick : undefined,
-      );
+      ).then(() => {
+        if (token === themeRenderToken && isPaginated && !printing) {
+          scheduleMeasureSpreads(true);
+        }
+      });
     };
     mq.addEventListener('change', onSchemeChange);
     return () => {

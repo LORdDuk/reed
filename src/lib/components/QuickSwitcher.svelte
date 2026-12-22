@@ -12,11 +12,16 @@
   interface SwitcherItem {
     id: string;
     name: string;
+    fileName?: string;
     subtitle: string;
     path: string;
     format: DocumentFormat | null;
     source: 'workspace' | 'favorite' | 'recent';
     isFavorite?: boolean;
+  }
+
+  function normalizePathKey(p: string): string {
+    return p.replace(/\\/g, '/').toLowerCase();
   }
 
   interface Props {
@@ -98,19 +103,20 @@
   }
 
   const allItems = $derived.by(() => {
-    const favSet = new Set(favoriteFiles.map((f) => f.path.toLowerCase()));
+    const favSet = new Set(favoriteFiles.map((f) => normalizePathKey(f.path)));
     const showRootPrefix = workspaces.length > 1;
     const favItems: SwitcherItem[] = [];
     const wsItems: SwitcherItem[] = [];
     const seen = new Set<string>();
 
     for (const fav of favoriteFiles) {
-      const key = fav.path.toLowerCase();
+      const key = normalizePathKey(fav.path);
       if (seen.has(key)) continue;
       seen.add(key);
       favItems.push({
         id: `fav:${fav.path}`,
         name: fav.title || fav.fileName,
+        fileName: fav.fileName,
         subtitle: `★ 收藏 · ${fav.fileName}`,
         path: fav.path,
         format: null,
@@ -123,9 +129,9 @@
       const rootLabel = ws.kind === 'single-file' ? '单文件' : ws.displayName;
       const prefix = showRootPrefix && ws.kind === 'folder' ? ws.displayName : '';
       for (const item of flattenTree(ws.tree, rootLabel, prefix)) {
-        const key = item.path.toLowerCase();
+        const key = normalizePathKey(item.path);
         if (seen.has(key)) {
-          const existingFav = favItems.find((fi) => fi.path.toLowerCase() === key);
+          const existingFav = favItems.find((fi) => normalizePathKey(fi.path) === key);
           if (existingFav && !existingFav.format) {
             existingFav.format = item.format;
           }
@@ -134,17 +140,20 @@
         seen.add(key);
         wsItems.push({
           ...item,
+          fileName: item.name,
           isFavorite: favSet.has(key),
         });
       }
     }
     const recentItems: SwitcherItem[] = [];
     for (const rec of recentFiles) {
-      if (seen.has(rec.path.toLowerCase())) continue;
-      seen.add(rec.path.toLowerCase());
+      const key = normalizePathKey(rec.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
       recentItems.push({
         id: `rec:${rec.path}`,
         name: rec.title || rec.fileName,
+        fileName: rec.fileName,
         subtitle: `最近阅读 · ${rec.fileName}`,
         path: rec.path,
         format: null,
@@ -187,7 +196,7 @@
       if (event.isComposing || event.keyCode === 229) return;
       if (
         document.querySelector(
-          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="workspace-search"], [data-modal-layer="shortcuts-dialog"]',
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="app-settings-modal"], [data-modal-layer="workspace-search"], [data-modal-layer="shortcuts-dialog"]',
         ) !== null
       ) {
         return;
@@ -321,7 +330,7 @@
                 class="switcher-row"
                 class:selected={idx === selectedIndex}
                 class:current={activeFilePath !== null &&
-                  item.path.toLowerCase() === activeFilePath.toLowerCase()}
+                  normalizePathKey(item.path) === normalizePathKey(activeFilePath)}
                 data-idx={idx}
                 onmouseenter={() => (selectedIndex = idx)}
                 onfocus={() => (selectedIndex = idx)}
@@ -333,8 +342,8 @@
                     <span class="row-sub">{item.subtitle}</span>
                   {/if}
                 </div>
-                {#if formatBadge(item.format, item.name)}
-                  <span class="row-badge">{formatBadge(item.format, item.name)}</span>
+                {#if formatBadge(item.format, item.fileName ?? item.name)}
+                  <span class="row-badge">{formatBadge(item.format, item.fileName ?? item.name)}</span>
                 {:else if item.source === 'favorite'}
                   <span class="row-badge recent">收藏</span>
                 {:else if item.source === 'recent'}

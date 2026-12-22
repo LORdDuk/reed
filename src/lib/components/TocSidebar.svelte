@@ -156,10 +156,10 @@
     width: 232px;
     flex-shrink: 0;
     background: var(--surface-sidebar-bg, var(--bg-sidebar));
-    border: 1px solid var(--border-panel);
-    border-radius: var(--radius-panel);
-    box-shadow: var(--shadow-panel);
-    margin: 0 8px 8px 0;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    margin: 0;
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -172,17 +172,16 @@
     bottom: 0;
     right: 0;
     margin: 0;
-    border-radius: var(--radius-panel) 0 0 var(--radius-panel);
-    border-right: none;
+    border-radius: 14px 0 0 14px;
+    border: none;
     z-index: 40;
     background: var(--bg-sidebar);
-    border-left: 1px solid var(--border-panel);
-    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
+    box-shadow: -10px 0 28px rgba(0, 0, 0, 0.18);
   }
 
   .toc-header {
-    height: 38px;
-    padding: 0 8px;
+    height: 40px;
+    padding: 0 10px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -190,8 +189,8 @@
     font-weight: 600;
     letter-spacing: 0.01em;
     color: var(--text-muted);
-    background: var(--surface-section-bar, var(--bg-section-bar));
-    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+    border-bottom: none;
     flex-shrink: 0;
   }
 
@@ -200,16 +199,16 @@
     align-items: center;
     gap: 2px;
     padding: 2px;
-    border-radius: 7px;
-    background: color-mix(in srgb, var(--bg-app) 55%, transparent);
-    border: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
+    border-radius: 999px;
+    background: var(--bg-pill);
+    border: none;
   }
 
   .tab-btn {
     height: 23px;
-    padding: 0 9px;
+    padding: 0 10px;
     border: none;
-    border-radius: 5px;
+    border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
     font-size: 11.5px;
@@ -227,9 +226,9 @@
   }
 
   .tab-btn.active {
-    background: var(--bg-paper);
-    color: var(--text-accent);
-    box-shadow: var(--shadow-sm);
+    background: var(--bg-seg-active, var(--bg-paper));
+    color: var(--text-primary);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
     font-weight: 600;
   }
 

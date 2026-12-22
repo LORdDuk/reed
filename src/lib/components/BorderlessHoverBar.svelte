@@ -59,7 +59,9 @@
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
+        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         popoverOpen = false;

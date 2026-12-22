@@ -3,7 +3,10 @@ use std::path::Path;
 
 use crate::dialect::{DialectInfo, RawHtmlPolicy};
 use crate::format::{is_tsv_file, DocumentFormat};
-use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
+use crate::markdown::{
+    compute_reading_minutes, compute_stats, DocumentSectionInfo, DocumentStats, RenderedDocument,
+    TocItem,
+};
 use crate::plaintext::{decode_text_bytes, TxtSearchSection};
 use crate::workspace::normalize_display_path;
 
@@ -57,7 +60,7 @@ pub fn parse_delimited_records(text: &str, delimiter: u8) -> ParsedTable {
             continue;
         }
 
-        if raw_rows.len() >= MAX_TABULAR_ROWS {
+        if raw_rows.len() > MAX_TABULAR_ROWS {
             truncated_rows = true;
             break;
         }
@@ -171,7 +174,8 @@ pub fn parse_delimited_records(text: &str, delimiter: u8) -> ParsedTable {
         });
     }
 
-    if raw_rows.is_empty() {
+    let mut raw_iter = raw_rows.into_iter();
+    let Some(first) = raw_iter.next() else {
         return ParsedTable {
             delimiter_label,
             header: Vec::new(),
@@ -180,9 +184,8 @@ pub fn parse_delimited_records(text: &str, delimiter: u8) -> ParsedTable {
             truncated_rows,
             truncated_cols,
         };
-    }
-
-    let first = raw_rows.remove(0);
+    };
+    let rows: Vec<TabularRow> = raw_iter.collect();
     let col_count = max_cols.max(first.cells.len());
     let mut header = first.cells;
     header.resize(col_count, String::new());
@@ -195,7 +198,7 @@ pub fn parse_delimited_records(text: &str, delimiter: u8) -> ParsedTable {
     ParsedTable {
         delimiter_label,
         header,
-        rows: raw_rows,
+        rows,
         col_count,
         truncated_rows,
         truncated_cols,
@@ -236,28 +239,34 @@ pub fn parse_tabular_bytes(
         .unwrap_or(0)
         .min(total_sections.saturating_sub(1));
 
-    let mut stats_text = String::new();
-    for cell in &table.header {
-        if !cell.is_empty() {
-            stats_text.push_str(cell);
-            stats_text.push(' ');
+    let mut cjk_chars = 0usize;
+    let mut latin_words = 0usize;
+    let mut chars = 0usize;
+    for cell in table
+        .header
+        .iter()
+        .chain(table.rows.iter().flat_map(|r| r.cells.iter()))
+    {
+        if cell.is_empty() {
+            continue;
         }
+        let s = compute_stats(cell);
+        cjk_chars = cjk_chars.saturating_add(s.cjk_chars);
+        latin_words = latin_words.saturating_add(s.latin_words);
+        chars = chars.saturating_add(s.chars);
     }
-    stats_text.push('\n');
-    for row in &table.rows {
-        for cell in &row.cells {
-            if !cell.is_empty() {
-                stats_text.push_str(cell);
-                stats_text.push(' ');
-            }
-        }
-        stats_text.push('\n');
-    }
-    let mut stats = compute_stats(&stats_text);
-    stats.lines = if table.col_count == 0 {
-        0
-    } else {
-        total_data_rows + 1
+    let words = cjk_chars.saturating_add(latin_words);
+    let stats = DocumentStats {
+        lines: if table.col_count == 0 {
+            0
+        } else {
+            total_data_rows + 1
+        },
+        words,
+        chars,
+        cjk_chars,
+        latin_words,
+        reading_minutes: compute_reading_minutes(cjk_chars, latin_words),
     };
 
     let start_row = active_idx * TABULAR_ROWS_PER_SECTION;

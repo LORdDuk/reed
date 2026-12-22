@@ -31,7 +31,33 @@ const PROGRESS_THROTTLE_BYTES: u64 = 64 * 1024;
 #[cfg(desktop)]
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(desktop)]
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(desktop)]
 const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
+
+#[cfg(desktop)]
+fn validate_update_download_url(raw: &str) -> Result<(), String> {
+    let parsed = tauri::Url::parse(raw.trim())
+        .map_err(|_| "更新包下载地址格式无效。".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("更新包下载地址必须使用 HTTPS。".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("更新包下载地址缺少主机名。".to_string());
+    };
+    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = matches!(
+        host_clean.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    );
+    if !allowed {
+        return Err(format!("拒绝从非 GitHub 官方域名下载更新包：{host}"));
+    }
+    Ok(())
+}
 
 /// Distribution type of the currently running executable.
 #[cfg_attr(mobile, allow(dead_code))]
@@ -215,6 +241,8 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
         });
     };
 
+    validate_update_download_url(update.download_url.as_str())?;
+
     let latest_version = update.version.clone();
     let pub_date = update.date.map(|d| {
         format!(
@@ -242,6 +270,9 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
             .pending
             .lock()
             .map_err(|_| "Updater state lock poisoned.".to_string())?;
+        if updater_state.installing.load(Ordering::Acquire) {
+            return Err("正在下载或安装更新，请稍候。".to_string());
+        }
         *slot = Some(PendingUpdate { token, update });
     }
 
@@ -293,14 +324,17 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
             }
         }
     };
+    validate_update_download_url(pending.update.download_url.as_str())?;
 
     let progress_app = app.clone();
     let downloaded = Arc::new(AtomicU64::new(0));
+    let oversized = Arc::new(AtomicBool::new(false));
     let last_emitted_bytes = Mutex::new(0u64);
     let last_emitted_at = Mutex::new(None::<Instant>);
     let total_seen = Arc::new(Mutex::new(None::<u64>));
 
     let dl_bytes = Arc::clone(&downloaded);
+    let dl_oversized = Arc::clone(&oversized);
     let dl_total = Arc::clone(&total_seen);
     let finish_app = app.clone();
     let finish_bytes = Arc::clone(&downloaded);
@@ -313,6 +347,11 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
                 let current = dl_bytes
                     .fetch_add(chunk_len as u64, Ordering::Relaxed)
                     .saturating_add(chunk_len as u64);
+                if current > MAX_UPDATE_DOWNLOAD_BYTES
+                    || content_length.is_some_and(|tot| tot > MAX_UPDATE_DOWNLOAD_BYTES)
+                {
+                    dl_oversized.store(true, Ordering::Release);
+                }
                 if let Ok(mut slot) = dl_total.lock() {
                     if content_length.is_some() {
                         *slot = content_length;
@@ -349,7 +388,12 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
         .await;
 
     let bytes = match dl_res {
-        Ok(bytes) => bytes,
+        Ok(bytes) => {
+            if oversized.load(Ordering::Acquire) || bytes.len() as u64 > MAX_UPDATE_DOWNLOAD_BYTES {
+                return Err("更新包体积超过安全上限（128 MiB），已取消安装。".to_string());
+            }
+            bytes
+        }
         Err(err) => {
             // Keep pending update retryable if a newer check has not replaced it.
             if let Ok(mut slot) = updater_state.pending.lock() {
@@ -371,9 +415,14 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
     let app_state = app.state::<AppState>();
     app_state.allow_immediate_exit();
 
-    if let Err(err) = pending.update.install(bytes) {
+    let update_to_install = pending.update;
+    let install_res = tokio::task::spawn_blocking(move || update_to_install.install(bytes))
+        .await
+        .map_err(|err| format!("安装任务异常中止：{err}"))
+        .and_then(|r| r.map_err(|err| format!("启动更新安装器失败：{err}")));
+    if let Err(err) = install_res {
         app_state.reset_allow_exit();
-        return Err(format!("启动更新安装器失败：{err}"));
+        return Err(err);
     }
 
     Ok(())
@@ -443,5 +492,19 @@ mod tests {
             build_release_url("0.6.3?foo=bar"),
             "https://github.com/LORdDuk/reed/releases/latest"
         );
+    }
+
+    #[test]
+    fn validate_update_download_url_allows_only_github_https() {
+        assert!(validate_update_download_url(
+            "https://github.com/LORdDuk/reed/releases/download/v1.3.0/Reed_1.3.0_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_update_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        )
+        .is_ok());
+        assert!(validate_update_download_url("http://github.com/LORdDuk/reed/releases/a.exe").is_err());
+        assert!(validate_update_download_url("https://evil.example/Reed.exe").is_err());
     }
 }

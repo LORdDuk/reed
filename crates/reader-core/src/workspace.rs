@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -129,7 +129,10 @@ impl WorkspaceScope {
     pub fn allows_document(&self, canonical_path: &Path) -> bool {
         match self {
             Self::SingleFile { file, .. } => paths_equal(canonical_path, file),
-            Self::Folder { root } => path_is_within(canonical_path, root),
+            Self::Folder { root } => {
+                path_is_within(canonical_path, root)
+                    && !path_has_ignored_dir_relative_to(canonical_path, root)
+            }
         }
     }
 
@@ -139,6 +142,7 @@ impl WorkspaceScope {
 
     pub fn allows_asset(&self, canonical_path: &Path) -> bool {
         path_is_within(canonical_path, self.asset_root())
+            && !path_has_ignored_dir_relative_to(canonical_path, self.asset_root())
     }
 }
 
@@ -267,6 +271,29 @@ pub fn open_target_with_limit(
     )
 }
 
+fn read_file_bounded(path: &Path, limit_bytes: u64) -> Result<Vec<u8>, CoreError> {
+    let file = fs::File::open(path)?;
+    let size_bytes = file.metadata()?.len();
+    if size_bytes > limit_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(path),
+            size_bytes,
+            limit_bytes,
+        });
+    }
+    let mut bytes = Vec::with_capacity((size_bytes as usize).min(1024 * 1024));
+    file.take(limit_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(path),
+            size_bytes: bytes.len() as u64,
+            limit_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
 /// Open a file or folder tree with explicit depth, file, and entry scan limits.
 pub fn open_target_with_limits(
     path: &Path,
@@ -278,8 +305,18 @@ pub fn open_target_with_limits(
             normalize_display_path(path)
         )));
     }
-    if !path.exists() {
-        return Err(CoreError::NotFound(normalize_display_path(path)));
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(normalize_display_path(path)));
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(CoreError::OutOfScope(format!(
+            "Symlinks are not allowed as workspace targets: {}",
+            normalize_display_path(path)
+        )));
     }
 
     let resolved = canonical_display_path(path);
@@ -389,8 +426,18 @@ fn read_document_in_scope_internal(
     if is_unc_path(path) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
-    if !path.exists() {
-        return Err(CoreError::NotFound(normalize_display_path(path)));
+    if let Some(rel) = strip_prefix_components(path, scope.asset_root()) {
+        reject_symlink_components_under(scope.asset_root(), &rel)?;
+    }
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(normalize_display_path(path)));
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
 
     let resolved = fs::canonicalize(path)
@@ -426,32 +473,23 @@ fn read_document_in_scope_internal(
         DocumentFormat::Pdf => MAX_PDF_BYTES,
     });
 
-    let size_bytes = fs::metadata(&resolved)?.len();
-    if size_bytes > limit_bytes {
-        return Err(CoreError::FileTooLarge {
-            path: normalize_display_path(&resolved),
-            size_bytes,
-            limit_bytes,
-        });
-    }
-
     match format {
         DocumentFormat::Markdown => {
-            let bytes = fs::read(&resolved)?;
+            let bytes = read_file_bounded(&resolved, limit_bytes)?;
             let content = String::from_utf8(bytes)
                 .map_err(|_| CoreError::NotUtf8(normalize_display_path(&resolved)))?;
             parse_markdown_with_scope(&content, Some(&resolved), Some(scope.asset_root()), dialect)
         }
         DocumentFormat::PlainText => {
-            let bytes = fs::read(&resolved)?;
+            let bytes = read_file_bounded(&resolved, limit_bytes)?;
             Ok(parse_plain_text_bytes(&bytes, Some(&resolved), section_index))
         }
         DocumentFormat::Tabular => {
-            let bytes = fs::read(&resolved)?;
+            let bytes = read_file_bounded(&resolved, limit_bytes)?;
             Ok(parse_tabular_bytes(&bytes, Some(&resolved), section_index))
         }
         DocumentFormat::Html => {
-            let bytes = fs::read(&resolved)?;
+            let bytes = read_file_bounded(&resolved, limit_bytes)?;
             parse_html_bytes_with_scope(&bytes, Some(&resolved), Some(scope.asset_root()))
         }
         DocumentFormat::Docx => parse_docx_file(&resolved, section_index, Some(scope.asset_root())),
@@ -469,8 +507,15 @@ pub fn read_document(
     if is_unc_path(path) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
-    if !path.exists() {
-        return Err(CoreError::NotFound(normalize_display_path(path)));
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(normalize_display_path(path)));
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
     let scope = WorkspaceScope::from_single_file(path)?;
     read_document_in_scope(path, &scope, dialect)
@@ -560,6 +605,12 @@ pub fn inspect_relative_markdown(
         )));
     }
 
+    if is_unc_path(base_file) {
+        return Err(CoreError::OutOfScope(decoded_rel));
+    }
+    if fs::symlink_metadata(base_file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CoreError::OutOfScope(normalize_display_path(base_file)));
+    }
     let canonical_base = fs::canonicalize(base_file)
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(|_| CoreError::NotFound(normalize_display_path(base_file)))?;
@@ -574,12 +625,40 @@ pub fn inspect_relative_markdown(
         .parent()
         .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(&canonical_base)))?;
 
-    let candidate = base_dir.join(rel_path);
+    // Walk `rel_path` lexically and reject symlink components before `exists()` / `canonicalize()`
+    // to prevent Windows SMB/UNC dereference through symlinked directories or files.
+    let mut candidate = base_dir.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                candidate.push(part);
+                if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(CoreError::OutOfScope(decoded_rel));
+                }
+            }
+            Component::ParentDir => {
+                if !candidate.pop() {
+                    return Err(CoreError::OutOfScope(decoded_rel));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::OutOfScope(decoded_rel));
+            }
+        }
+    }
     if is_unc_path(&candidate) {
         return Err(CoreError::OutOfScope(decoded_rel));
     }
-    if !candidate.exists() {
-        return Err(CoreError::NotFound(decoded_rel));
+    let cand_meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(decoded_rel));
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if cand_meta.file_type().is_symlink() {
+        return Err(CoreError::OutOfScope(decoded_rel));
     }
 
     let resolved = fs::canonicalize(&candidate)
@@ -730,6 +809,7 @@ pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path)
 
     if !canonical_asset.is_file()
         || !path_is_within(&canonical_asset, &canonical_root)
+        || path_has_ignored_dir_relative_to(&canonical_asset, &canonical_root)
         || image_mime_for_path(&canonical_asset).is_none()
     {
         return ImageRewrite::Blocked;
@@ -798,7 +878,9 @@ pub fn read_scoped_asset_with_limit(
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(CoreError::Io)?;
 
-    if !path_is_within(&canonical_asset, &canonical_root) {
+    if !path_is_within(&canonical_asset, &canonical_root)
+        || path_has_ignored_dir_relative_to(&canonical_asset, &canonical_root)
+    {
         return Err(CoreError::OutOfScope(normalize_display_path(
             &canonical_asset,
         )));
@@ -817,16 +899,7 @@ pub fn read_scoped_asset_with_limit(
         )));
     };
 
-    let size_bytes = fs::metadata(&canonical_asset)?.len();
-    if size_bytes > max_bytes {
-        return Err(CoreError::FileTooLarge {
-            path: normalize_display_path(&canonical_asset),
-            size_bytes,
-            limit_bytes: max_bytes,
-        });
-    }
-
-    let bytes = fs::read(&canonical_asset)?;
+    let bytes = read_file_bounded(&canonical_asset, max_bytes)?;
     Ok(ScopedAsset { bytes, mime_type })
 }
 
@@ -978,7 +1051,7 @@ fn preprocess_whatwg_url(value: &str) -> String {
         .collect()
 }
 
-pub(crate) fn reject_symlink_components_under(
+pub fn reject_symlink_components_under(
     canonical_root: &Path,
     rel_path: &Path,
 ) -> Result<(), CoreError> {
@@ -1053,6 +1126,7 @@ pub(crate) fn is_disallowed_markdown_image_protocol(raw: &str) -> bool {
     if let Ok(parsed) = ammonia::Url::parse(cleaned) {
         return matches!(parsed.scheme(), "bookasset" | "pdfdoc")
             || parsed.host_str().is_some_and(|host| {
+                let host = host.trim_end_matches('.');
                 host.eq_ignore_ascii_case("bookasset.localhost")
                     || host.eq_ignore_ascii_case("pdfdoc.localhost")
             });
@@ -1367,6 +1441,32 @@ fn is_windows_reserved_export_name(stem: &str) -> bool {
     false
 }
 
+/// Pure-Rust RFC 4648 standard Base64 encoder (with `=` padding).
+pub fn encode_base64_standard(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) & 0x3f] as char);
+        out.push(ALPHABET[(n >> 12) & 0x3f] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Pure-Rust RFC 4648 standard Base64 decoder (ignores ASCII whitespace, rejects non-canonical pad bits).
 pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, CoreError> {
     fn val(b: u8) -> Result<u8, CoreError> {
@@ -1647,6 +1747,79 @@ fn first_file_in_tree(nodes: &[WorkspaceNode]) -> Option<&str> {
         }
     }
     None
+}
+
+/// Validate exported SVG markup strictly before persisting to disk.
+pub fn validate_exported_svg(raw: &str) -> Result<Vec<u8>, CoreError> {
+    if raw.len() > MAX_EXPORT_MEDIA_BYTES {
+        return Err(CoreError::Render("导出的 SVG 文件超过大小限制（20 MiB）。".to_string()));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Render("无效的 SVG 图表数据。".to_string()));
+    }
+    crate::epub::check_xml_nesting_depth(trimmed, 128, 200_000, "exported.svg")?;
+    let doc = roxmltree::Document::parse_with_options(
+        trimmed,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 200_000,
+        },
+    )
+    .map_err(|err| CoreError::Render(format!("无效的 SVG XML 结构：{err}")))?;
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+        return Err(CoreError::Render("导出的 SVG 根节点必须是 <svg>。".to_string()));
+    }
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        if matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "script" | "foreignobject" | "iframe" | "object" | "embed" | "applet"
+        ) {
+            return Err(CoreError::Render(format!(
+                "导出的 SVG 包含不允许的元素：<{tag}>。"
+            )));
+        }
+        for attr in node.attributes() {
+            let attr_name = attr.name();
+            let attr_lower = attr_name.to_ascii_lowercase();
+            if attr_lower.starts_with("on") {
+                return Err(CoreError::Render(format!(
+                    "导出的 SVG 包含不允许的事件属性：{attr_name}。"
+                )));
+            }
+            if matches!(attr_lower.as_str(), "href" | "xlink:href" | "src") {
+                let val_trimmed = attr.value().trim();
+                let val_compact: String = val_trimmed
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .collect();
+                let val_lower = val_compact.to_ascii_lowercase();
+                if val_lower.starts_with('#') {
+                    continue;
+                }
+                let is_safe_raster_data = val_lower.starts_with("data:image/png;base64,")
+                    || val_lower.starts_with("data:image/jpeg;base64,")
+                    || val_lower.starts_with("data:image/gif;base64,")
+                    || val_lower.starts_with("data:image/webp;base64,");
+                let is_blocked = val_lower.starts_with("javascript:")
+                    || val_lower.starts_with("vbscript:")
+                    || val_lower.starts_with("data:text/html")
+                    || val_lower.starts_with("data:image/svg")
+                    || val_lower.starts_with("http:")
+                    || val_lower.starts_with("https:")
+                    || val_lower.starts_with("//")
+                    || (has_url_scheme(&val_compact) && !is_safe_raster_data);
+                if is_blocked {
+                    return Err(CoreError::Render(
+                        "导出的 SVG 包含不安全或外部资源链接。".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(raw.as_bytes().to_vec())
 }
 
 #[cfg(test)]
@@ -2110,6 +2283,15 @@ mod tests {
 
         let decoded = decode_base64_standard("iVBORw0KGgo=").expect("valid base64");
         assert_eq!(decoded, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(encode_base64_standard(&[]), "");
+        assert_eq!(encode_base64_standard(b"f"), "Zg==");
+        assert_eq!(encode_base64_standard(b"fo"), "Zm8=");
+        assert_eq!(encode_base64_standard(b"foo"), "Zm9v");
+        assert_eq!(encode_base64_standard(&decoded), "iVBORw0KGgo=");
+        assert_eq!(
+            decode_base64_standard(&encode_base64_standard(b"reed-cover-roundtrip!")).unwrap(),
+            b"reed-cover-roundtrip!"
+        );
         assert!(decode_base64_standard("not!valid").is_err());
         assert!(decode_base64_standard("abc").is_err());
         assert!(decode_base64_standard("AB==").is_err(), "non-zero pad bits must fail");
@@ -2129,5 +2311,35 @@ mod tests {
         );
         let trailing_sep = format!("{}\\", temp.path().join("chart.svg").display());
         assert!(write_safe_export_file(Path::new(&trailing_sep), &["svg"], b"<svg/>").is_err());
+    }
+
+    #[test]
+    fn read_file_bounded_enforces_exact_limit() {
+        let temp = TempDir::new().unwrap();
+        let p = temp.path().join("sample.txt");
+        fs::write(&p, b"12345").unwrap();
+        assert_eq!(read_file_bounded(&p, 5).unwrap(), b"12345");
+        assert!(matches!(
+            read_file_bounded(&p, 4),
+            Err(CoreError::FileTooLarge {
+                size_bytes: 5,
+                limit_bytes: 4,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn validate_exported_svg_accepts_safe_svg_and_rejects_active_content() {
+        let safe = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><marker id="a"/></defs><path d="M0 0 L10 10" marker-end="url(#a)"/><image href="data:image/png;base64,iVBORw0KGgo="/></svg>"##;
+        assert!(validate_exported_svg(safe).is_ok());
+        assert!(validate_exported_svg("<div></div>").is_err());
+        assert!(validate_exported_svg("<svg><script>alert(1)</script></svg>").is_err());
+        assert!(validate_exported_svg("<svg><foreignObject/></svg>").is_err());
+        assert!(validate_exported_svg(r#"<svg onload="alert(1)"/>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><a href="javascript:alert(1)"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><image href="https://evil.example/x.png"/></svg>"#).is_err());
+        assert!(validate_exported_svg(r#"<svg><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>"#).is_err());
+        assert!(validate_exported_svg("<!DOCTYPE svg [<!ENTITY x 'y'>]><svg/>").is_err());
     }
 }

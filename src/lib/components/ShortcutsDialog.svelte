@@ -19,6 +19,7 @@
         { keys: 'Ctrl + P', desc: '快速切换文档 / 最近阅读' },
         { keys: 'Ctrl + O', desc: '打开文档文件' },
         { keys: 'Ctrl + Shift + O', desc: '打开本地文件夹' },
+        { keys: 'Alt + Home', desc: '返回书架首页' },
         { keys: 'Alt + ← / →', desc: '阅读历史后退 / 前进' },
         { keys: '鼠标侧键', desc: '阅读历史后退 / 前进' },
       ],
@@ -37,7 +38,7 @@
         { keys: '← / → / PgUp / PgDn', desc: '翻页或双栏模式翻页' },
         { keys: 'Ctrl + B', desc: '展开或收起左侧文件栏' },
         { keys: 'Esc', desc: '关闭浮层或退出专注 / 无边框' },
-        { keys: 'Ctrl + /', desc: '打开快捷键速查' },
+        { keys: 'F1 / Ctrl + /', desc: '打开快捷键速查' },
       ],
     },
     {
@@ -63,7 +64,7 @@
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
       if (
         document.querySelector(
-          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"]',
+          '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="app-settings-modal"]',
         ) !== null
       ) {
         return;

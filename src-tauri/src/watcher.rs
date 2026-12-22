@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use notify::event::{ModifyKind, RemoveKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use reader_core::{
     is_supported_document_file, path_is_within, paths_equal, should_ignore_dir,
@@ -118,17 +118,28 @@ impl WorkspaceWatcherState {
         // Drop old watcher (signals stop_tx in Drop) before creating the new OS handle.
         *guard = None;
 
-        let (event_tx, event_rx) = mpsc::channel::<WatchEvent>();
+        let (event_tx, event_rx) = mpsc::sync_channel::<WatchEvent>(512);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let active_file_shared = Arc::new(Mutex::new(active_file));
 
         let watcher_result = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
                 if is_content_or_lifecycle_event(ev.kind) {
-                    let _ = event_tx.send(WatchEvent {
-                        kind: ev.kind,
-                        paths: ev.paths,
+                    let has_non_ignored = ev.paths.iter().any(|p| {
+                        !p.components().any(|c| match c {
+                            Component::Normal(part) => {
+                                let name = part.to_string_lossy();
+                                name == ".git" || name == "node_modules" || name == "target"
+                            }
+                            _ => false,
+                        })
                     });
+                    if has_non_ignored {
+                        let _ = event_tx.try_send(WatchEvent {
+                            kind: ev.kind,
+                            paths: ev.paths,
+                        });
+                    }
                 }
             }
         });
@@ -153,10 +164,10 @@ impl WorkspaceWatcherState {
             folder_roots.push(folder);
         }
 
-        let mut watched_any = false;
+        let mut watched_folders: Vec<PathBuf> = Vec::new();
         for folder in &folder_roots {
             if watcher.watch(folder, RecursiveMode::Recursive).is_ok() {
-                watched_any = true;
+                watched_folders.push(folder.clone());
             }
         }
 
@@ -165,7 +176,7 @@ impl WorkspaceWatcherState {
             let Some(parent) = root.root_path.parent() else {
                 continue;
             };
-            if folder_roots.iter().any(|fr| path_is_within(parent, fr)) {
+            if watched_folders.iter().any(|fr| path_is_within(parent, fr)) {
                 continue;
             }
             if watched_parents.iter().any(|p| paths_equal(p, parent)) {
@@ -173,16 +184,29 @@ impl WorkspaceWatcherState {
             }
             if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
                 watched_parents.push(parent.to_path_buf());
-                watched_any = true;
             }
         }
 
-        if !watched_any {
+        let successfully_watched_roots: Vec<WatchRoot> = roots
+            .into_iter()
+            .filter(|root| match root.kind {
+                WorkspaceKind::Folder => watched_folders
+                    .iter()
+                    .any(|fr| path_is_within(&root.root_path, fr)),
+                WorkspaceKind::SingleFile => root.root_path.parent().is_some_and(|parent| {
+                    watched_folders.iter().any(|fr| path_is_within(parent, fr))
+                        || watched_parents.iter().any(|p| paths_equal(p, parent))
+                }),
+            })
+            .collect();
+
+        if successfully_watched_roots.is_empty() {
             return;
         }
+        let signature = normalized_signature(&successfully_watched_roots);
 
         let app_handle = app.clone();
-        let watched_roots = roots;
+        let watched_roots = successfully_watched_roots;
         let active_file_thread = Arc::clone(&active_file_shared);
 
         thread::spawn(move || {
@@ -374,18 +398,11 @@ fn classify_watch_events(
                         if active_file.is_some_and(|a| paths_equal(path, a)) {
                             active_document_changed = true;
                         }
-                        let maybe_removed_or_moved_dir = matches!(
-                            ev.kind,
-                            EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
-                                | EventKind::Modify(ModifyKind::Name(
-                                    RenameMode::From | RenameMode::Any
-                                ))
-                        ) && !is_transient_temp_path(path);
                         if structural
                             && (is_supported_document_file(path)
-                                || path.extension().is_none()
+                                || (path.extension().is_none() && !is_transient_temp_path(path))
                                 || path.is_dir()
-                                || maybe_removed_or_moved_dir)
+                                || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder)))
                         {
                             tree_changed = true;
                         }
@@ -408,7 +425,7 @@ fn classify_watch_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, DataChange};
+    use notify::event::{CreateKind, DataChange, RenameMode};
 
     #[test]
     fn single_file_watcher_triggers_only_for_target_file() {

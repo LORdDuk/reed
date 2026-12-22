@@ -571,7 +571,7 @@
 
   .pop-section-title,
   .pop-label {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
   }
 
@@ -588,7 +588,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -677,7 +677,7 @@
   .pop-value {
     min-width: 44px;
     text-align: center;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
@@ -699,7 +699,7 @@
     height: 26px;
     padding: 0 4px;
     border-radius: var(--radius-sm);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -724,7 +724,7 @@
   }
 
   .pop-sub-hint {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     line-height: 1.3;
   }
@@ -743,7 +743,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -762,7 +762,7 @@
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -792,7 +792,7 @@
     height: 26px;
     padding: 0 6px;
     border-radius: var(--radius-sm);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -827,7 +827,7 @@
     height: 26px;
     padding: 0 8px;
     border-radius: var(--radius-sm);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     background: transparent;
     border: 1px solid transparent;
     color: var(--text-muted);
@@ -844,7 +844,7 @@
   }
 
   .pop-version-text {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -853,7 +853,7 @@
     height: 26px;
     padding: 0 10px;
     border-radius: var(--radius-sm);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
@@ -880,7 +880,7 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 

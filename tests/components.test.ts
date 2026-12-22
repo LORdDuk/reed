@@ -563,9 +563,101 @@ describe('Toolbar.svelte', () => {
 });
 
 describe('AppSettingsModal.svelte', () => {
-  it('renders under app-settings-modal layer, closes before checking updates, and yields Escape', async () => {
+  it('checks updates inline without closing, shows up-to-date/available states, and guards Escape during downloads', async () => {
     const onClose = vi.fn();
     const onCheckUpdates = vi.fn();
+    const onInstallUpdate = vi.fn();
+    const onOpenRelease = vi.fn();
+
+    const baseProps = {
+      open: true,
+      theme: 'light' as const,
+      closeBehavior: 'ask' as const,
+      rawHtmlPolicy: 'omit' as const,
+      annotationStorage: 'app-data' as const,
+      backupBusy: false,
+      autoCheckUpdates: true,
+      appVersion: '1.4.1',
+      updateAvailableVersion: null,
+      checkingUpdate: false,
+      trayAvailable: true,
+      onClose,
+      onChangeTheme: vi.fn(),
+      onChangeCloseBehavior: vi.fn(),
+      onChangeRawHtmlPolicy: vi.fn(),
+      onChangeAnnotationStorage: vi.fn(),
+      onExportBackup: vi.fn(),
+      onImportBackup: vi.fn(),
+      onChangeAutoCheckUpdates: vi.fn(),
+      onCheckUpdates,
+      onInstallUpdate,
+      onOpenRelease,
+      onOpenShortcuts: vi.fn(),
+    };
+
+    const { rerender } = render(AppSettingsModal, { props: baseProps });
+
+    const dialog = screen.getByRole('dialog', { name: '外观与应用设置' });
+    expect(dialog.closest('[data-modal-layer="app-settings-modal"]')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: '检查更新' }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onCheckUpdates).toHaveBeenCalledTimes(1);
+
+    await rerender({ ...baseProps, updatePhase: 'up-to-date' });
+    expect(screen.getByText(/当前已是最新版本/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新检查' })).toBeTruthy();
+
+    await rerender({
+      ...baseProps,
+      updatePhase: 'available',
+      updateAvailableVersion: '1.5.0',
+      availableUpdate: {
+        token: 7,
+        currentVersion: '1.4.1',
+        latestVersion: '1.5.0',
+        notes: '新版本说明内容',
+        pubDate: '2026-12-23',
+        installKind: 'nsis',
+        canAutoInstall: true,
+        releaseUrl: 'https://github.com/LORdDuk/reed/releases/tag/v1.5.0',
+      },
+    });
+    expect(screen.getByText(/发现新版本 v1\.4\.1 → v1\.5\.0/)).toBeTruthy();
+    expect(screen.getByText('新版本说明内容')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '下载并安装' }));
+    expect(onInstallUpdate).toHaveBeenCalledTimes(1);
+
+    await rerender({
+      ...baseProps,
+      updatePhase: 'downloading',
+      updateAvailableVersion: '1.5.0',
+      availableUpdate: {
+        token: 7,
+        currentVersion: '1.4.1',
+        latestVersion: '1.5.0',
+        notes: '',
+        pubDate: null,
+        installKind: 'nsis',
+        canAutoInstall: true,
+        releaseUrl: 'https://github.com/LORdDuk/reed/releases/tag/v1.5.0',
+      },
+      updateProgress: { token: 7, phase: 'downloading', downloadedBytes: 50, totalBytes: 100 },
+    });
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await rerender({ ...baseProps, updatePhase: 'idle' });
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports UI font preset/dropdown with Escape-local guard and window bounds controls', async () => {
+    const onClose = vi.fn();
+    const onChangePreferences = vi.fn();
+    const onRequestSystemFonts = vi.fn();
+    const onChangeRememberWindowBounds = vi.fn();
+    const onResetWindowBounds = vi.fn();
 
     render(AppSettingsModal, {
       props: {
@@ -576,32 +668,63 @@ describe('AppSettingsModal.svelte', () => {
         annotationStorage: 'app-data',
         backupBusy: false,
         autoCheckUpdates: true,
-        appVersion: '1.3.0',
+        rememberWindowBounds: true,
+        preferences: { ...DEFAULT_READER_PREFERENCES },
+        systemFonts: ['MiSans', 'Microsoft YaHei UI'],
+        appVersion: '1.4.1',
         updateAvailableVersion: null,
         checkingUpdate: false,
         trayAvailable: true,
         onClose,
         onChangeTheme: vi.fn(),
+        onChangePreferences,
+        onRequestSystemFonts,
+        onChangeRememberWindowBounds,
+        onResetWindowBounds,
         onChangeCloseBehavior: vi.fn(),
         onChangeRawHtmlPolicy: vi.fn(),
         onChangeAnnotationStorage: vi.fn(),
         onExportBackup: vi.fn(),
         onImportBackup: vi.fn(),
         onChangeAutoCheckUpdates: vi.fn(),
-        onCheckUpdates,
+        onCheckUpdates: vi.fn(),
         onOpenShortcuts: vi.fn(),
       },
     });
 
-    const dialog = screen.getByRole('dialog', { name: '外观与应用设置' });
-    expect(dialog.closest('[data-modal-layer="app-settings-modal"]')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '衬线' }));
+    expect(onChangePreferences).toHaveBeenCalledWith(
+      expect.objectContaining({ uiFontFamily: 'serif' }),
+    );
 
-    await fireEvent.click(screen.getByRole('button', { name: '检查更新' }));
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onCheckUpdates).toHaveBeenCalledTimes(1);
+    const uiFontInput = screen.getByLabelText('自定义界面字体名称');
+    await fireEvent.focus(uiFontInput);
+    expect(onRequestSystemFonts).toHaveBeenCalledTimes(1);
 
-    await fireEvent.keyDown(window, { key: 'Escape' });
-    expect(onClose).toHaveBeenCalledTimes(2);
+    await fireEvent.keyDown(uiFontInput, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await fireEvent.focus(uiFontInput);
+    await fireEvent.click(screen.getByRole('option', { name: 'MiSans' }));
+    expect(onChangePreferences).toHaveBeenCalledWith(
+      expect.objectContaining({ customUiFontFamily: 'MiSans' }),
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: '增大界面字号' }));
+    expect(onChangePreferences).toHaveBeenCalledWith(
+      expect.objectContaining({ uiFontSize: 15 }),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: '减小界面字号' }));
+    expect(onChangePreferences).toHaveBeenCalledWith(
+      expect.objectContaining({ uiFontSize: 13 }),
+    );
+
+    const boundsRow = screen.getByText('记住窗口大小与位置').closest('.sm-row') as HTMLElement;
+    const boundsButtons = boundsRow.querySelectorAll('button');
+    await fireEvent.click(boundsButtons[1]);
+    expect(onChangeRememberWindowBounds).toHaveBeenCalledWith(false);
+    await fireEvent.click(screen.getByRole('button', { name: '重置大小' }));
+    expect(onResetWindowBounds).toHaveBeenCalledTimes(1);
   });
 });
 

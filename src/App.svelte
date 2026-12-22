@@ -42,6 +42,7 @@
     removeRecentFile,
     renameScopedFile,
     resetUpdateExitGuard,
+    resetWindowBounds,
     resetWindowMode,
     revealInExplorer,
     saveAnnotationsMarkdown,
@@ -53,6 +54,7 @@
     setCloseBehavior,
     setRawHtmlPolicy,
     setReaderPreferences,
+    setRememberWindowBounds,
     setTheme,
     setWindowMode,
     showMainWindow,
@@ -87,7 +89,13 @@
   import { detectMobileMode } from './lib/platform';
   import { getLocalDateKey } from './lib/readingStats';
   import { createTtsController, type TtsController, type TtsState, type TtsVoiceOption } from './lib/tts';
-  import { buildReaderFontStack, DEFAULT_READER_PREFERENCES } from './lib/typography';
+  import {
+    buildReaderFontStack,
+    buildUiFontScale,
+    buildUiFontStack,
+    DEFAULT_READER_PREFERENCES,
+    DEFAULT_UI_FONT_SIZE,
+  } from './lib/typography';
   import { extractExternalUrlLabel } from './lib/urlSafety';
   import {
     checkpointToReadingPosition,
@@ -212,6 +220,7 @@
   let annotationStorage = $state<AnnotationStorageMode>('app-data');
   let backupBusy = $state(false);
   let autoCheckUpdates = $state(true);
+  let rememberWindowBounds = $state(true);
   let appVersion = $state('0.0.0');
   let installKind = $state<InstallKind>('dev');
   let hostIsMobile = $state(false);
@@ -457,6 +466,17 @@
     rootStyle.setProperty(
       '--reader-font-family',
       buildReaderFontStack(preferences.fontFamily ?? 'system', preferences.customFontFamily ?? ''),
+    );
+    rootStyle.setProperty(
+      '--ui-font-family',
+      buildUiFontStack(
+        preferences.uiFontFamily ?? 'system',
+        preferences.customUiFontFamily ?? '',
+      ),
+    );
+    rootStyle.setProperty(
+      '--ui-font-scale',
+      String(buildUiFontScale(preferences.uiFontSize ?? DEFAULT_UI_FONT_SIZE)),
     );
     rootEl.setAttribute('data-paragraph-indent', preferences.paragraphIndent ? 'true' : 'false');
     rootEl.setAttribute('data-cjk-spacing', preferences.cjkSpacing ? 'true' : 'false');
@@ -1191,6 +1211,7 @@
         annotationStorage = payload.annotationStorage ?? 'app-data';
         lastCommittedAnnotationStorage = annotationStorage;
         autoCheckUpdates = payload.autoCheckUpdates;
+        rememberWindowBounds = payload.rememberWindowBounds ?? true;
         appVersion = payload.appVersion;
         installKind = payload.installKind;
         hostIsMobile = payload.isMobile === true;
@@ -1243,7 +1264,7 @@
         if (payload.autoCheckUpdates) {
           autoUpdateTimer = setTimeout(() => {
             if (active && autoCheckUpdates && !checkingUpdate) {
-              void runUpdateCheck(true);
+              void runUpdateCheck('silent');
             }
           }, 4000);
         }
@@ -4175,21 +4196,42 @@
     });
   }
 
+  async function handleChangeRememberWindowBounds(enabled: boolean) {
+    try {
+      rememberWindowBounds = await setRememberWindowBounds(enabled);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleResetWindowBounds() {
+    try {
+      await resetWindowBounds();
+      showToast('已恢复默认窗口大小');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   function isUpdateTransferring(): boolean {
     return updateDialogPhase === 'downloading' || updateDialogPhase === 'installing';
   }
 
-  async function runUpdateCheck(silent: boolean) {
+  async function runUpdateCheck(mode: 'silent' | 'dialog' | 'inline-settings' | 'inline-toast') {
     if (isUpdateTransferring()) {
       return;
     }
     if (checkingUpdate) return;
     checkingUpdate = true;
-    if (!silent) {
+    if (mode === 'dialog') {
       updateErrorMessage = null;
       updateProgress = null;
       updateDialogPhase = 'checking';
       updateDialogOpen = true;
+    } else if (mode === 'inline-settings') {
+      updateErrorMessage = null;
+      updateProgress = null;
+      updateDialogPhase = 'checking';
     }
     try {
       const res = await checkForUpdates();
@@ -4200,26 +4242,44 @@
         const { status: _status, ...info } = res;
         availableUpdate = info;
         updateBannerDismissed = false;
-        if (!silent || updateDialogOpen) {
+        if (mode !== 'silent' || updateDialogOpen || appSettingsOpen) {
           updateDialogPhase = 'available';
+        }
+        if (mode === 'inline-toast' && !appSettingsOpen) {
+          updateDialogOpen = true;
         }
       } else {
         availableUpdate = null;
-        if (!silent || updateDialogOpen) {
+        if (mode !== 'silent' || updateDialogOpen || appSettingsOpen) {
           updateDialogPhase = 'up-to-date';
+        }
+        if (mode === 'inline-toast') {
+          showToast(`当前已是最新版本 v${appVersion}`);
         }
       }
     } catch (err) {
       if (isUpdateTransferring()) {
         return;
       }
-      if (!silent || updateDialogOpen) {
-        updateErrorMessage = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (mode !== 'silent' || updateDialogOpen || appSettingsOpen) {
+        updateErrorMessage = msg;
         updateDialogPhase = 'error';
+      }
+      if (mode === 'inline-toast') {
+        showToast(`检查更新失败：${msg}`);
       }
     } finally {
       checkingUpdate = false;
     }
+  }
+
+  function handleSecondaryCheckUpdates() {
+    if (isUpdateTransferring() || availableUpdate) {
+      handleOpenUpdateDialog(false);
+      return;
+    }
+    void runUpdateCheck('inline-toast');
   }
 
   function handleOpenUpdateDialog(forceCheck = true) {
@@ -4234,7 +4294,7 @@
       updateDialogOpen = true;
       return;
     }
-    void runUpdateCheck(false);
+    void runUpdateCheck('dialog');
   }
 
   async function handleInstallUpdate() {
@@ -4781,7 +4841,7 @@
     onExportBackup={() => void handleExportBackup()}
     onImportBackup={() => void handleImportBackup()}
     onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
-    onCheckUpdates={() => handleOpenUpdateDialog(true)}
+    onCheckUpdates={handleSecondaryCheckUpdates}
     onMinimize={() => void minimizeWindow()}
     onToggleMaximize={() => void handleToggleMaximize()}
     onCloseWindow={handleRequestClose}
@@ -4839,7 +4899,7 @@
         onExportBackup={() => void handleExportBackup()}
         onImportBackup={() => void handleImportBackup()}
         onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
-        onCheckUpdates={() => handleOpenUpdateDialog(true)}
+        onCheckUpdates={handleSecondaryCheckUpdates}
         onOpenShortcuts={() => (shortcutsOpen = true)}
       />
       {#if !filesOverlayMode}
@@ -5272,9 +5332,9 @@
   </div>
   {/if}
 
-  {#if (availableUpdate && !updateBannerDismissed && !updateDialogOpen) || errorMessage}
+  {#if (availableUpdate && !updateBannerDismissed && !updateDialogOpen && !appSettingsOpen) || errorMessage}
     <div class="global-banner-stack">
-      {#if availableUpdate && !updateBannerDismissed && !updateDialogOpen}
+      {#if availableUpdate && !updateBannerDismissed && !updateDialogOpen && !appSettingsOpen}
         <div class="scope-prompt update-banner global-banner-card" role="status" aria-label="发现新版本">
           <div class="scope-prompt-text">
             发现新版本 <strong>v{availableUpdate.latestVersion}</strong>（当前 v{availableUpdate.currentVersion}）
@@ -5397,7 +5457,7 @@
           onExportBackup={() => void handleExportBackup()}
           onImportBackup={() => void handleImportBackup()}
           onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
-          onCheckUpdates={() => handleOpenUpdateDialog(true)}
+          onCheckUpdates={handleSecondaryCheckUpdates}
           onOpenShortcuts={() => (shortcutsOpen = true)}
         />
       {/snippet}
@@ -5495,7 +5555,7 @@
           onExportBackup={() => void handleExportBackup()}
           onImportBackup={() => void handleImportBackup()}
           onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
-          onCheckUpdates={() => handleOpenUpdateDialog(true)}
+          onCheckUpdates={handleSecondaryCheckUpdates}
           onOpenShortcuts={() => {
             mobileSheet = null;
             shortcutsOpen = true;
@@ -5565,21 +5625,48 @@
   {annotationStorage}
   {backupBusy}
   {autoCheckUpdates}
+  {rememberWindowBounds}
+  {preferences}
+  {systemFonts}
   {appVersion}
   updateAvailableVersion={availableUpdate?.latestVersion ?? null}
   {checkingUpdate}
+  updatePhase={updateDialogPhase}
+  {availableUpdate}
+  {updateProgress}
+  {updateErrorMessage}
+  allowCloseWhileInstalling={updateInstallerLaunched}
   {trayAvailable}
   {readingStats}
   disabled={loading || printingPdf}
-  onClose={() => (appSettingsOpen = false)}
+  onClose={() => {
+    if (isUpdateTransferring() && !updateInstallerLaunched) return;
+    if (updateInstallerLaunched) {
+      activeUpdateInstallToken = null;
+      updateInstallerLaunched = false;
+      updateDialogPhase = 'available';
+      updateProgress = null;
+      void resetUpdateExitGuard().catch(() => {});
+    } else if (updateDialogPhase === 'up-to-date' || updateDialogPhase === 'error') {
+      updateDialogPhase = 'idle';
+      updateErrorMessage = null;
+    }
+    appSettingsOpen = false;
+  }}
   onChangeTheme={handleChangeTheme}
+  onChangePreferences={handleChangePreferences}
+  onRequestSystemFonts={() => void ensureSystemFontsLoaded()}
+  onChangeRememberWindowBounds={(enabled) => void handleChangeRememberWindowBounds(enabled)}
+  onResetWindowBounds={() => void handleResetWindowBounds()}
   onChangeCloseBehavior={handleChangeCloseBehavior}
   onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
   onChangeAnnotationStorage={handleChangeAnnotationStorage}
   onExportBackup={() => void handleExportBackup()}
   onImportBackup={() => void handleImportBackup()}
   onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
-  onCheckUpdates={() => handleOpenUpdateDialog(true)}
+  onCheckUpdates={() => void runUpdateCheck('inline-settings')}
+  onInstallUpdate={() => void handleInstallUpdate()}
+  onOpenRelease={(url) => void handleOpenExternalUrl(url)}
   onOpenShortcuts={() => (shortcutsOpen = true)}
 />
 
@@ -5606,7 +5693,7 @@
   progress={updateProgress}
   errorMessage={updateErrorMessage}
   allowCloseWhileInstalling={updateInstallerLaunched}
-  onRecheck={() => void runUpdateCheck(false)}
+  onRecheck={() => void runUpdateCheck('dialog')}
   onInstall={() => void handleInstallUpdate()}
   onOpenRelease={(url) => void handleOpenExternalUrl(url)}
   onClose={() => {
@@ -5858,7 +5945,7 @@
   }
 
   .split-doc-title {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
     overflow: hidden;
@@ -5867,7 +5954,7 @@
   }
 
   .split-format-badge {
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     padding: 1px 5px;
     border-radius: 4px;
@@ -5884,7 +5971,7 @@
   }
 
   .split-section-pos {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     padding: 0 3px;
@@ -5898,7 +5985,7 @@
     border-radius: 4px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -5949,7 +6036,7 @@
     padding: 8px 14px;
     background: var(--bg-sidebar);
     border-bottom: 1px solid var(--border-subtle);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-primary);
     display: flex;
     align-items: center;
@@ -5973,7 +6060,7 @@
     height: 27px;
     padding: 0 10px;
     border-radius: var(--radius-sm);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.14s ease, border-color 0.14s ease;
   }
@@ -6014,7 +6101,7 @@
     padding: 8px 14px;
     background: #9f2d2d;
     color: #ffffff;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -6054,7 +6141,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
   }
 
@@ -6070,7 +6157,7 @@
     border: 1px solid var(--border-strong);
     background: var(--bg-sidebar);
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -6104,13 +6191,13 @@
   }
 
   .drop-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
   }
 
   .drop-sub {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -6126,7 +6213,7 @@
     color: var(--text-primary);
     border: 1px solid color-mix(in srgb, var(--brand-dot) 45%, var(--border-panel));
     box-shadow: var(--shadow-popover);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     pointer-events: none;
     white-space: nowrap;
@@ -6144,7 +6231,7 @@
     color: var(--text-primary);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover, 0 10px 28px rgba(0, 0, 0, 0.16));
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     pointer-events: none;
   }
 </style>

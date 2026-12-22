@@ -175,7 +175,7 @@
 
   .modal-header h2 {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     font-weight: 600;
   }
 
@@ -186,7 +186,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -203,7 +203,7 @@
 
   .group h3 {
     margin: 0 0 6px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-muted);
     letter-spacing: 0.03em;
@@ -223,7 +223,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
   }
 
   .desc {
@@ -232,7 +232,7 @@
 
   kbd {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     padding: 2px 7px;
     border-radius: 5px;
     border: 1px solid var(--border-subtle);

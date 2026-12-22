@@ -394,7 +394,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.04em;
   }
@@ -412,7 +412,7 @@
   }
 
   .index-title {
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 600;
     line-height: 1.42;
     color: var(--text-primary);
@@ -425,7 +425,7 @@
   }
 
   .index-file {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -516,7 +516,7 @@
   }
 
   .card-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
     line-height: 1.35;
@@ -533,7 +533,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -544,7 +544,7 @@
 
   .card-time,
   .card-badge-inline {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     white-space: nowrap;
   }
@@ -614,7 +614,7 @@
   }
 
   .list-title {
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
     font-weight: 550;
     color: var(--text-primary);
     white-space: nowrap;
@@ -624,7 +624,7 @@
 
   .list-format-badge {
     flex: 0 0 auto;
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     padding: 1px 6px;
     border-radius: 999px;
@@ -634,7 +634,7 @@
   }
 
   .list-subtitle {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -650,7 +650,7 @@
   }
 
   .list-tag-pill {
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
     line-height: 1;
     padding: 2px 6px;
     border-radius: 999px;
@@ -660,7 +660,7 @@
   }
 
   .list-tag-more {
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     white-space: nowrap;
   }
@@ -673,7 +673,7 @@
   }
 
   .list-time {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     min-width: 72px;
@@ -706,7 +706,7 @@
   }
 
   .list-progress {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     min-width: 30px;

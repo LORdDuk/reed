@@ -223,14 +223,14 @@
 
   .modal-titles h2 {
     margin: 0 0 4px;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
   }
 
   .modal-titles p {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     line-height: 1.5;
     color: var(--text-secondary);
   }
@@ -261,13 +261,13 @@
   }
 
   .remember-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
   }
 
   .remember-hint {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -277,7 +277,7 @@
     border: 1px solid var(--error-border);
     background: var(--error-bg);
     color: var(--error-text);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     line-height: 1.5;
   }
 
@@ -299,7 +299,7 @@
     height: 31px;
     padding: 0 13px;
     border-radius: var(--radius-sm);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;

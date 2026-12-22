@@ -2138,7 +2138,7 @@
     margin-bottom: 24px;
     padding-bottom: 12px;
     border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     opacity: 0.88;
   }
@@ -2157,7 +2157,7 @@
   }
 
   .meta-dialect {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -2168,7 +2168,7 @@
     border-radius: var(--radius-md);
     border: 1px solid var(--border-subtle);
     background: color-mix(in srgb, var(--bg-sidebar) 48%, var(--bg-paper));
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     display: flex;
     flex-direction: column;
@@ -2209,7 +2209,7 @@
   .fm-tag {
     padding: 1px 8px;
     border-radius: 999px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
     border: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
@@ -2226,7 +2226,7 @@
     border-radius: 4px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -2251,7 +2251,7 @@
     display: grid;
     grid-template-columns: minmax(84px, auto) 1fr;
     gap: 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
   }
 
   .fm-kv-row dt {
@@ -2271,7 +2271,7 @@
     border-radius: var(--radius-sm);
     background: var(--code-bg);
     font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     line-height: 1.5;
     overflow-x: auto;
     white-space: pre-wrap;
@@ -2288,7 +2288,7 @@
     white-space: nowrap;
     padding: 6px 12px;
     border-radius: 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     background: var(--bg-paper);
     color: var(--text-secondary);
     border: 1px solid var(--border-strong);
@@ -2324,7 +2324,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-primary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -2397,7 +2397,7 @@
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     padding: 2px 5px;
     border-radius: 4px;
     cursor: pointer;
@@ -2423,7 +2423,7 @@
   }
 
   .pop-quote {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     line-height: 1.45;
     color: var(--text-secondary);
     padding-left: 8px;
@@ -2450,7 +2450,7 @@
     background: var(--bg-sidebar);
     color: var(--text-primary);
     font: inherit;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -2479,7 +2479,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -2518,7 +2518,7 @@
 
   .empty-state p {
     margin: 0 0 6px;
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
   }
 
   .empty-actions {
@@ -2555,7 +2555,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     flex-shrink: 0;
     transition: background-color 0.13s ease, border-color 0.13s ease;
@@ -2572,7 +2572,7 @@
   }
 
   .pager-status {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2669,7 +2669,7 @@
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease;
   }
@@ -2688,7 +2688,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -2696,7 +2696,7 @@
   .flip-badge {
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     background: var(--bg-active);
     color: var(--text-accent);
   }

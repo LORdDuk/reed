@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildReaderFontStack,
+  buildUiFontScale,
+  buildUiFontStack,
+  clampUiFontSize,
   DEFAULT_READER_PREFERENCES,
+  DEFAULT_UI_FONT_SIZE,
   FONT_PRESET_STACKS,
+  MAX_UI_FONT_SIZE,
+  MIN_UI_FONT_SIZE,
   sanitizeCustomFontName,
 } from '../src/lib/typography';
 
@@ -27,5 +33,13 @@ describe('typography', () => {
     expect(buildReaderFontStack('serif', 'LXGW WenKai')).toBe(
       `"LXGW WenKai", ${FONT_PRESET_STACKS.serif}`,
     );
+    expect(buildUiFontStack('sans', '   ')).toBe(FONT_PRESET_STACKS.sans);
+    expect(buildUiFontStack('system', 'MiSans')).toBe(`"MiSans", ${FONT_PRESET_STACKS.system}`);
+    expect(clampUiFontSize(8)).toBe(MIN_UI_FONT_SIZE);
+    expect(clampUiFontSize(26)).toBe(MAX_UI_FONT_SIZE);
+    expect(clampUiFontSize(Number.NaN)).toBe(DEFAULT_UI_FONT_SIZE);
+    expect(buildUiFontScale(14)).toBe(1);
+    expect(buildUiFontScale(12)).toBeCloseTo(12 / 14, 4);
+    expect(buildUiFontScale(18)).toBeCloseTo(18 / 14, 4);
   });
 });

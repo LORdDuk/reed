@@ -8,7 +8,7 @@
 
 *A quiet, paper-like local reader for Markdown, MDX, TXT/LOG, CSV/TSV, HTML, DOCX, EPUB, MOBI/AZW3, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.4.1-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -76,14 +76,14 @@
 
 ## 下载与使用
 
-> 当前桌面端发布版本为 **v1.4.0 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
+> 当前桌面端发布版本为 **v1.4.1 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_1.4.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
-| `reed-v1.4.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_1.4.1_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v1.4.1-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 | `reed-android-aarch64-apk`（大版本 / Actions Artifact） | Android `arm64-v8a` 测试签名 APK | 移动端体验沉浸纸感触控阅读与 SAF 文档导入 |
 
 ### 常用快捷键
@@ -222,11 +222,11 @@ npm run verify
 npm run verify:fast   # 跳过 vite build，加速开发迭代
 npm run check         # svelte-check
 npm run check:tests   # tsc -p tsconfig.test.json --noEmit
-npm test              # Vitest + happy-dom（49 项前端与 Svelte 5 组件测试）
+npm test              # Vitest + happy-dom（50 项前端与 Svelte 5 组件测试）
 npm run test:watch    # Vitest 监听模式
 npm run lint:rust     # cargo clippy --workspace --all-targets --locked -- -D warnings（自动探测本地 Rust/MinGW）
 npm run fmt:rust      # cargo fmt --all -- --check
-npm run test:rust     # cargo test --workspace --locked（215 项 Rust 单元测试）
+npm run test:rust     # cargo test --workspace --locked（219 项 Rust 单元测试）
 
 # 4. 打包 Windows 安装程序与独立可执行文件
 npx tauri build --bundles nsis -- --locked
@@ -238,7 +238,7 @@ npx tauri android init --ci
 npx tauri android build --apk --target aarch64
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.4.0_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.4.1_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
@@ -265,6 +265,7 @@ npx tauri android build --apk --target aarch64
 - [x] **v1.3.0**：全新二阶界面（书架首页 `LibraryHome` → 专注阅读页）、默认详细信息列表视图与 EPUB/MOBI 真实封面按需提取、去卡片化无边框色块层次、设置入口聚合（`AppSettingsModal` + `ReaderSettingsPopover`），并完成全栈安全、并发、解析器与前端交互三轮对抗式自审全量加固
 - [x] **v1.3.1**：终审遗留项稳固收口——`validate_exported_svg` 升级严格元素/命名空间/CSS/PI 白名单、Mermaid SVG 改为惰性 `DOMParser` 解析净化后入 DOM、已删除文档关闭/隐藏至托盘不再误报保存错误、书架首页搜索框中文输入法 `Escape` 防误清空、新增持久化排序菜单（最近阅读 / 名称 / 进度 / 格式）与最近记录单项移出/失效清理，并将 GitHub Actions 升至 Node 24 主版本
 - [x] **v1.4.0**：阅读功能与书架体验进阶——新增位置书签（`Ctrl+Shift+B`、`目录 | 批注 | 书签` 三标签）、书架标签管理（`#tag` 筛选/编辑弹窗）与阅读状态筛选（未读 / 在读 / 已读）、本地阅读统计（今日 / 近 7 天 / 累计，90 天日度记录）、DOCX 真实封面按需提取、Windows 注册表系统字体枚举与搜索、首行两字缩进与中英盘古间距、离线繁简转换、自动滚屏（`Alt+S`）及系统 `speechSynthesis` 离线听书
+- [x] **v1.4.1**：设置体验与窗口细节打磨——设置页「检查更新」改为弹窗内联交互（展示检查中、最新状态、错误提示及新版本说明/下载进度，下载期防误关；侧栏/阅读设置改为轻提示）；新增**界面字体与字号设置（12–18px）**（系统/无衬线/衬线/楷体 + 本机字体搜索 + 全局 `--ui-font-scale` 独立缩放）、**记住窗口大小与位置**（含多显示器安全恢复与一键重置默认尺寸）、重设计右上角**圆角柔光窗口控制按钮**（柔和关闭悬停态与统一 16px 描边图标），并包含 Windows 8.3 短路径删除态展开修复
 
 ---
 

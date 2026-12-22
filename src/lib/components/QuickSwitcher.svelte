@@ -409,12 +409,12 @@
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
     outline: none;
   }
 
   .esc-hint {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     padding: 1px 6px;
     border-radius: 4px;
     border: 1px solid var(--border-subtle);
@@ -424,7 +424,7 @@
   .switcher-empty {
     padding: 28px 16px;
     text-align: center;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -469,7 +469,7 @@
   }
 
   .row-name {
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -477,7 +477,7 @@
   }
 
   .row-sub {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -485,7 +485,7 @@
   }
 
   .row-badge {
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
     font-weight: 600;
     padding: 1px 6px;
     border-radius: 4px;

@@ -149,7 +149,7 @@
   }
 
   .tts-progress {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -201,7 +201,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     padding: 0 6px;
     outline: none;
     cursor: pointer;

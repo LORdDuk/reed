@@ -169,6 +169,8 @@ pub struct AppState {
     #[cfg(any(windows, test))]
     pdf_export_token_seq: AtomicU64,
     pending_pdf_export: Mutex<Option<(u64, AuthorizedPdfExport)>>,
+    #[cfg(any(desktop, test))]
+    last_window_bounds: Mutex<Option<reader_core::SavedWindowBounds>>,
 }
 
 impl AppState {
@@ -178,9 +180,12 @@ impl AppState {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join("annotations");
+        let store = StateStore::load(state_file);
+        #[cfg(any(desktop, test))]
+        let initial_window_bounds = store.state().saved_window_bounds.clone();
         Self {
             session: Mutex::new(SessionState {
-                store: StateStore::load(state_file),
+                store,
                 active: None,
                 workspaces: Vec::new(),
                 active_format: None,
@@ -204,6 +209,8 @@ impl AppState {
             #[cfg(any(windows, test))]
             pdf_export_token_seq: AtomicU64::new(0),
             pending_pdf_export: Mutex::new(None),
+            #[cfg(any(desktop, test))]
+            last_window_bounds: Mutex::new(initial_window_bounds),
         }
     }
 
@@ -444,6 +451,59 @@ impl AppState {
 
     pub fn is_tray_available(&self) -> bool {
         self.tray_available.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(desktop, test))]
+    pub fn record_normal_window_bounds(&self, width: u32, height: u32, x: i32, y: i32) {
+        let next = reader_core::SavedWindowBounds {
+            width,
+            height,
+            x: Some(x),
+            y: Some(y),
+            maximized: false,
+        }
+        .sanitized();
+        let mut guard = self
+            .last_window_bounds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = Some(next);
+    }
+
+    #[cfg(any(desktop, test))]
+    pub fn record_maximized_window_state(&self, maximized: bool) {
+        let mut guard = self
+            .last_window_bounds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(existing) = guard.as_mut() {
+            existing.maximized = maximized;
+        } else {
+            *guard = Some(reader_core::SavedWindowBounds {
+                width: reader_core::DEFAULT_WINDOW_WIDTH,
+                height: reader_core::DEFAULT_WINDOW_HEIGHT,
+                x: None,
+                y: None,
+                maximized,
+            });
+        }
+    }
+
+    #[cfg(any(desktop, test))]
+    pub fn current_cached_window_bounds(&self) -> Option<reader_core::SavedWindowBounds> {
+        self.last_window_bounds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    #[cfg(any(desktop, test))]
+    pub fn clear_cached_window_bounds(&self) {
+        let mut guard = self
+            .last_window_bounds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = None;
     }
 
     pub fn mark_webview_ready(&self) {

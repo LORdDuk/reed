@@ -354,7 +354,7 @@
   }
 
   .wm-section-title {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.03em;
     color: var(--text-muted);
@@ -384,13 +384,13 @@
   }
 
   .wm-label {
-    font-size: 12.2px;
+    font-size: calc(12.2px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
   }
 
   .wm-hint {
-    font-size: 10.8px;
+    font-size: calc(10.8px * var(--ui-font-scale, 1));
     line-height: 1.35;
     color: var(--text-muted);
   }
@@ -403,7 +403,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
@@ -441,7 +441,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 11.8px;
+    font-size: calc(11.8px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
@@ -475,7 +475,7 @@
   }
 
   .wm-value {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-accent);
     font-variant-numeric: tabular-nums;
@@ -492,7 +492,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     margin-top: -2px;
   }
@@ -514,7 +514,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
     color: var(--text-secondary);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -538,7 +538,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
     color: var(--text-muted);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     cursor: pointer;
   }
@@ -553,7 +553,7 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     cursor: pointer;
     user-select: none;
@@ -567,7 +567,7 @@
   .wm-safety-note {
     padding: 6px 8px;
     border-radius: var(--radius-sm);
-    font-size: 10.6px;
+    font-size: calc(10.6px * var(--ui-font-scale, 1));
     line-height: 1.4;
     background: color-mix(in srgb, var(--bg-sidebar) 85%, transparent);
     border: 1px solid var(--border-subtle);
@@ -582,7 +582,7 @@
 
   .wm-safety-note kbd {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
     padding: 0 4px;
     border-radius: 3px;
     background: var(--bg-paper);
@@ -596,7 +596,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease;

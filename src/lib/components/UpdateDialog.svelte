@@ -352,7 +352,7 @@
 
   .modal-titles h2 {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.01em;
     color: var(--text-primary);
@@ -360,7 +360,7 @@
 
   .modal-titles p {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     line-height: 1.5;
     color: var(--text-secondary);
   }
@@ -376,7 +376,7 @@
     border-radius: 9px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     line-height: 1.55;
     color: var(--text-secondary);
   }
@@ -415,7 +415,7 @@
   .notes-text {
     margin: 0;
     font-family: inherit;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     line-height: 1.6;
     color: var(--text-primary);
     white-space: pre-wrap;
@@ -433,7 +433,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
   }
 
@@ -474,7 +474,7 @@
   .error-box {
     padding: 9px 11px;
     border-radius: 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     line-height: 1.5;
     color: var(--error-text);
     background: var(--error-bg);
@@ -500,7 +500,7 @@
     height: 31px;
     padding: 0 13px;
     border-radius: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.13s ease, border-color 0.13s ease, opacity 0.13s ease;

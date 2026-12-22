@@ -306,6 +306,14 @@ impl WindowModeState {
             .clone()
     }
 
+    #[cfg(any(desktop, test))]
+    pub fn is_borderless_or_locked(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.snapshot.borderless || g.snapshot.window_locked)
+            .unwrap_or(false)
+    }
+
     pub fn preview_persisted_preferences(&self, patch: &WindowModePatch) -> (WindowPreferences, bool) {
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut simulated = guard.snapshot.clone();

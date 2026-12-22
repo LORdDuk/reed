@@ -790,7 +790,7 @@
     border: none;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     outline: none;
     transition: background-color 0.14s ease;
   }
@@ -809,7 +809,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     line-height: 1;
     cursor: pointer;
     display: grid;
@@ -888,7 +888,7 @@
     border-radius: 4px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
@@ -901,7 +901,7 @@
   }
 
   .fav-dot {
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
     color: var(--brand-dot, #c86a3b);
     flex-shrink: 0;
     line-height: 1;
@@ -914,7 +914,7 @@
   }
 
   .fav-star {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--brand-dot, #c86a3b);
     flex-shrink: 0;
     line-height: 1;
@@ -934,7 +934,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.025em;
     color: var(--text-muted);
@@ -1002,7 +1002,7 @@
   }
 
   .count {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-muted);
     flex-shrink: 0;
@@ -1033,7 +1033,7 @@
     padding-left: 9px;
     color: var(--text-primary);
     font-weight: 600;
-    font-size: 12.2px;
+    font-size: calc(12.2px * var(--ui-font-scale, 1));
   }
 
   .ws-standalone-row {
@@ -1050,7 +1050,7 @@
   }
 
   .root-count {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-muted);
     flex-shrink: 0;
@@ -1068,7 +1068,7 @@
     border-radius: 4px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     line-height: 1;
     cursor: pointer;
     opacity: 0;
@@ -1116,7 +1116,7 @@
     align-items: center;
     gap: 6px;
     padding: 6px 10px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     transition: background-color 0.12s ease, color 0.12s ease;
   }
@@ -1169,7 +1169,7 @@
   }
 
   .format-badge {
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.03em;
     padding: 1px 5px;
@@ -1228,7 +1228,7 @@
 
   .recent-title {
     width: 100%;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1236,7 +1236,7 @@
 
   .recent-file {
     width: 100%;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1245,21 +1245,21 @@
 
   .empty-hint {
     margin: 14px 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     line-height: 1.5;
     color: var(--text-muted);
   }
 
   .empty-hint.small {
     margin: 4px 12px 8px 26px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
   }
 
   .truncated-hint {
     margin: 4px 10px 6px 22px;
     padding: 5px 8px;
     border-radius: var(--radius-sm);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     line-height: 1.4;
     background: var(--bg-paper);
     color: var(--text-secondary);

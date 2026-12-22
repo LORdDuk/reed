@@ -270,13 +270,13 @@
 
   .tag-header h2 {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     font-weight: 600;
   }
 
   .tag-book-title {
     margin: 2px 0 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     max-width: 300px;
     overflow: hidden;
@@ -291,7 +291,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 18px;
+    font-size: calc(18px * var(--ui-font-scale, 1));
     line-height: 1;
     cursor: pointer;
   }
@@ -315,7 +315,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -326,7 +326,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
   }
@@ -350,7 +350,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-muted);
   }
@@ -361,7 +361,7 @@
 
   .tag-empty {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -381,7 +381,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
   }
 
   .tag-chip.selectable {
@@ -400,7 +400,7 @@
     color: inherit;
     cursor: pointer;
     padding: 0 1px;
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     line-height: 1;
     opacity: 0.75;
   }
@@ -423,7 +423,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 

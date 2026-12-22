@@ -201,7 +201,7 @@
     gap: 4px;
     cursor: grab;
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 500;
   }
 

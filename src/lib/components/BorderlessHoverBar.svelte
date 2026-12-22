@@ -286,14 +286,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
     padding: 0 2px;
   }
 
   .pill-progress {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     padding-right: 2px;

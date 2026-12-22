@@ -118,7 +118,7 @@
     border-radius: 6px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -156,7 +156,7 @@
   }
 
   .shortcut {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;

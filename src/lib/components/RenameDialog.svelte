@@ -181,14 +181,14 @@
 
   .rename-title {
     margin: 0;
-    font-size: 14.5px;
+    font-size: calc(14.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
   }
 
   .rename-path {
     margin: 0;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -203,7 +203,7 @@
     border: 1px solid var(--border-strong);
     background: var(--bg-sidebar);
     color: var(--text-primary);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -214,7 +214,7 @@
 
   .rename-error {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--error-text);
   }
 
@@ -229,7 +229,7 @@
     height: 31px;
     padding: 0 13px;
     border-radius: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 

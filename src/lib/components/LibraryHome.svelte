@@ -923,8 +923,8 @@
           aria-label="最小化"
           onclick={onMinimize}
         >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <path d="M1.5 6h9" stroke="currentColor" stroke-width="1.1" />
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3.5 8h9" />
           </svg>
         </button>
         <button
@@ -936,12 +936,13 @@
           onclick={onToggleMaximize}
         >
           {#if isMaximized}
-            <svg viewBox="0 0 12 12" aria-hidden="true">
-              <path d="M3.5 3.5h5v5h-5zM4.8 3.5V2.3h4.9v4.9H8.5" fill="none" stroke="currentColor" stroke-width="1" />
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="3" y="5" width="7.5" height="7.5" rx="1.5" />
+              <path d="M5.5 5V4.2A1.2 1.2 0 0 1 6.7 3h5.1A1.2 1.2 0 0 1 13 4.2v5.1a1.2 1.2 0 0 1-1.2 1.2h-.8" />
             </svg>
           {:else}
-            <svg viewBox="0 0 12 12" aria-hidden="true">
-              <rect x="2" y="2" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1" />
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" />
             </svg>
           {/if}
         </button>
@@ -953,8 +954,8 @@
           aria-label="关闭"
           onclick={onCloseWindow}
         >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <path d="M2.2 2.2l7.6 7.6M9.8 2.2L2.2 9.8" stroke="currentColor" stroke-width="1.1" />
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
           </svg>
         </button>
       </div>
@@ -1264,7 +1265,7 @@
   }
 
   .lib-brand-name {
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.04em;
     color: var(--text-primary);
@@ -1308,7 +1309,7 @@
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     outline: none;
     padding: 0;
   }
@@ -1375,7 +1376,7 @@
     border-radius: 999px;
     background: var(--bg-active);
     color: var(--text-accent);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
@@ -1433,7 +1434,7 @@
     border-radius: 8px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1467,7 +1468,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease;
@@ -1491,7 +1492,7 @@
   }
 
   .lib-stats-badge {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     background: var(--bg-pill);
     padding: 3px 9px;
@@ -1515,7 +1516,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease;
   }
@@ -1545,7 +1546,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease;
   }
@@ -1578,7 +1579,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease;
@@ -1608,7 +1609,7 @@
   }
 
   .lib-busy-pill {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-accent);
     background: var(--bg-active);
     padding: 2px 10px;
@@ -1617,37 +1618,54 @@
 
   .win-controls {
     display: flex;
-    align-items: stretch;
+    align-items: center;
+    gap: 3px;
     height: 100%;
-    margin-left: 6px;
+    margin-left: 8px;
+    margin-right: 6px;
   }
 
   .win-btn {
-    width: 40px;
-    height: 100%;
+    width: 32px;
+    height: 28px;
     border: none;
+    border-radius: 8px;
     background: transparent;
     color: var(--text-secondary);
     display: grid;
     place-items: center;
     padding: 0;
     cursor: pointer;
-    transition: background-color 0.12s ease, color 0.12s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
   }
 
   .win-btn:hover {
-    background: var(--bg-hover);
+    background: var(--bg-pill-hover);
     color: var(--text-primary);
   }
 
+  .win-btn:active {
+    transform: scale(0.95);
+  }
+
   .win-btn.win-close:hover {
-    background: var(--window-close-hover);
-    color: #fff;
+    background: var(--window-close-hover-bg);
+    color: var(--window-close-hover-text);
+  }
+
+  .win-btn.win-close:active {
+    background: var(--window-close-active-bg);
+    color: var(--window-close-hover-text);
   }
 
   .win-btn svg {
-    width: 11px;
-    height: 11px;
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.45;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .lib-main {
@@ -1684,7 +1702,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.14s ease, color 0.14s ease;
@@ -1703,7 +1721,7 @@
   }
 
   .filter-count {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -1716,7 +1734,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -1771,7 +1789,7 @@
     border-radius: 12px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     text-align: left;
     transition: background-color 0.14s ease, color 0.14s ease;
@@ -1794,7 +1812,7 @@
     background: var(--bg-pill);
     display: grid;
     place-items: center;
-    font-size: 20px;
+    font-size: calc(20px * var(--ui-font-scale, 1));
     font-weight: 300;
     line-height: 1;
   }
@@ -1833,7 +1851,7 @@
   }
 
   .add-label {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
   }
 
@@ -1878,7 +1896,7 @@
   }
 
   .folder-card-name {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
     white-space: nowrap;
@@ -1887,7 +1905,7 @@
   }
 
   .folder-card-count {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -1903,14 +1921,14 @@
 
   .lib-empty-title {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
   }
 
   .lib-empty-desc {
     margin: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     max-width: 340px;
     line-height: 1.6;
@@ -1924,7 +1942,7 @@
     border-radius: 999px;
     background: var(--bg-paper);
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 550;
     cursor: pointer;
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
@@ -1942,7 +1960,7 @@
     border: none;
     background: transparent;
     color: var(--text-accent);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     padding: 4px 6px;
     border-radius: 6px;

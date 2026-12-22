@@ -205,7 +205,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -216,7 +216,7 @@
   .find-count {
     min-width: 48px;
     text-align: center;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     padding: 0 4px;
@@ -263,7 +263,7 @@
   }
 
   .case-btn {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: -0.02em;
   }

@@ -355,7 +355,7 @@
     border: 1px dashed var(--border-strong);
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -372,7 +372,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     margin-bottom: 4px;
   }
@@ -407,7 +407,7 @@
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-muted);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -464,7 +464,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
     color: var(--text-secondary);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -493,7 +493,7 @@
 
   .ann-empty {
     margin: 14px 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     line-height: 1.55;
     color: var(--text-muted);
   }
@@ -548,7 +548,7 @@
   }
 
   .ann-quote {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     line-height: 1.48;
     color: var(--text-primary);
     display: -webkit-box;
@@ -559,7 +559,7 @@
   }
 
   .ann-meta {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     display: flex;
     align-items: center;
@@ -572,7 +572,7 @@
     background: var(--error-bg);
     padding: 0 4px;
     border-radius: 3px;
-    font-size: 10px;
+    font-size: calc(10px * var(--ui-font-scale, 1));
   }
 
   .ann-note-text {
@@ -581,7 +581,7 @@
     background: transparent;
     padding: 5px 0 0;
     text-align: left;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     line-height: 1.5;
     color: var(--text-secondary);
     white-space: pre-wrap;
@@ -603,7 +603,7 @@
     background: var(--bg-sidebar);
     color: var(--text-primary);
     font: inherit;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -641,7 +641,7 @@
     border: none;
     background: transparent;
     padding: 0;
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     cursor: pointer;
   }

@@ -331,7 +331,7 @@
 
   .mob-title {
     max-width: 100%;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
     overflow: hidden;
@@ -340,7 +340,7 @@
   }
 
   .mob-sub {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -398,7 +398,7 @@
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -466,7 +466,7 @@
 
   .sheet-title {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
   }
@@ -475,7 +475,7 @@
     border: none;
     background: transparent;
     color: var(--text-accent);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 500;
     padding: 4px 6px;
   }

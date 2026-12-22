@@ -348,6 +348,14 @@ export function setAutoCheckUpdates(enabled: boolean): Promise<boolean> {
   return invoke<boolean>('set_auto_check_updates', { enabled });
 }
 
+export function setRememberWindowBounds(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>('set_remember_window_bounds', { enabled });
+}
+
+export function resetWindowBounds(): Promise<void> {
+  return invoke<void>('reset_window_bounds');
+}
+
 export function checkForUpdates(): Promise<UpdateCheckResponse> {
   return invoke<UpdateCheckResponse>('check_for_updates');
 }

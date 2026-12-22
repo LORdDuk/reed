@@ -198,6 +198,15 @@ pub fn run() {
                     app_state.set_pending_launch_target(target);
                 }
             }
+            #[cfg(desktop)]
+            let (remember_window_bounds, saved_window_bounds) = app_state
+                .session
+                .lock()
+                .map(|guard| {
+                    let st = guard.store.state();
+                    (st.remember_window_bounds, st.saved_window_bounds.clone())
+                })
+                .unwrap_or((true, None));
             #[cfg(mobile)]
             app_state.set_tray_available(false);
             app.manage(app_state);
@@ -209,20 +218,65 @@ pub fn run() {
             app.manage(watcher::WorkspaceWatcherState::default());
 
             #[cfg(desktop)]
-            tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("留白 · Reed")
-            .inner_size(1280.0, 820.0)
-            .min_inner_size(840.0, 560.0)
-            .decorations(false)
-            .transparent(true)
-            .shadow(true)
-            .on_navigation(is_allowed_webview_navigation)
-            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
-            .build()?;
+            {
+                let init_w = if remember_window_bounds {
+                    saved_window_bounds
+                        .as_ref()
+                        .map(|b| f64::from(b.width))
+                        .unwrap_or(f64::from(reader_core::DEFAULT_WINDOW_WIDTH))
+                } else {
+                    f64::from(reader_core::DEFAULT_WINDOW_WIDTH)
+                };
+                let init_h = if remember_window_bounds {
+                    saved_window_bounds
+                        .as_ref()
+                        .map(|b| f64::from(b.height))
+                        .unwrap_or(f64::from(reader_core::DEFAULT_WINDOW_HEIGHT))
+                } else {
+                    f64::from(reader_core::DEFAULT_WINDOW_HEIGHT)
+                };
+
+                let main_window = tauri::WebviewWindowBuilder::new(
+                    app,
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title("留白 · Reed")
+                .inner_size(init_w, init_h)
+                .min_inner_size(840.0, 560.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(true)
+                .on_navigation(is_allowed_webview_navigation)
+                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+                .build()?;
+
+                if remember_window_bounds {
+                    if let Some(bounds) = saved_window_bounds {
+                        if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+                            let scale = main_window.scale_factor().unwrap_or(1.0);
+                            let phys_w = (f64::from(bounds.width) * scale).round() as i32;
+                            let phys_h = (f64::from(bounds.height) * scale).round() as i32;
+                            let monitors: Vec<(i32, i32, i32, i32)> = main_window
+                                .available_monitors()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|m| {
+                                    let p = m.position();
+                                    let s = m.size();
+                                    (p.x, p.y, s.width as i32, s.height as i32)
+                                })
+                                .collect();
+                            if is_window_rect_visible_on_monitors(x, y, phys_w, phys_h, &monitors) {
+                                let _ = main_window.set_position(tauri::PhysicalPosition::new(x, y));
+                            }
+                        }
+                        if bounds.maximized {
+                            let _ = main_window.maximize();
+                        }
+                    }
+                }
+            }
 
             #[cfg(desktop)]
             {
@@ -266,6 +320,16 @@ pub fn run() {
                     }
                 }
             }
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                if window.label() == "main" {
+                    capture_live_window_bounds(window.app_handle());
+                }
+            }
+            tauri::WindowEvent::Focused(false) => {
+                if window.label() == "main" {
+                    persist_window_bounds_if_enabled(window.app_handle());
+                }
+            }
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 if window.label() == "main" {
                     handle_authorized_drop(window.app_handle(), paths);
@@ -275,6 +339,7 @@ pub fn run() {
                 if window.label() != "main" {
                     return;
                 }
+                persist_window_bounds_if_enabled(window.app_handle());
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     match state.resolve_window_close_intent() {
                         CloseIntent::AllowExit => {}
@@ -353,6 +418,8 @@ pub fn run() {
             commands::export_sync_backup,
             commands::import_sync_backup,
             commands::set_auto_check_updates,
+            commands::set_remember_window_bounds,
+            commands::reset_window_bounds,
             commands::open_external_url,
             updater::check_for_updates,
             updater::install_available_update,
@@ -372,6 +439,85 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(any(desktop, test))]
+pub(crate) fn is_window_rect_visible_on_monitors(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    monitors: &[(i32, i32, i32, i32)],
+) -> bool {
+    if width <= 0 || height <= 0 || monitors.is_empty() {
+        return false;
+    }
+    let right = x.saturating_add(width);
+    let bottom = y.saturating_add(height);
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        if mw <= 0 || mh <= 0 {
+            return false;
+        }
+        let m_right = mx.saturating_add(mw);
+        let m_bottom = my.saturating_add(mh);
+        let overlap_w = right.min(m_right).saturating_sub(x.max(mx));
+        let overlap_h = bottom.min(m_bottom).saturating_sub(y.max(my));
+        let titlebar_visible = y >= my.saturating_sub(16) && y <= m_bottom.saturating_sub(48);
+        overlap_w >= 120 && overlap_h >= 80 && titlebar_visible
+    })
+}
+
+#[cfg(desktop)]
+pub(crate) fn capture_live_window_bounds(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Some(wm) = app.try_state::<window_mode::WindowModeState>() {
+        if wm.is_borderless_or_locked() {
+            return;
+        }
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if window.is_maximized().unwrap_or(false) {
+        state.record_maximized_window_state(true);
+        return;
+    }
+    let (Ok(inner), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let eff_scale = if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    };
+    let logical_w = (f64::from(inner.width) / eff_scale).round().max(1.0) as u32;
+    let logical_h = (f64::from(inner.height) / eff_scale).round().max(1.0) as u32;
+    state.record_normal_window_bounds(logical_w, logical_h, pos.x, pos.y);
+}
+
+#[cfg(desktop)]
+pub(crate) fn persist_window_bounds_if_enabled(app: &tauri::AppHandle) {
+    capture_live_window_bounds(app);
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let cached = state.current_cached_window_bounds();
+    if let Ok(mut session) = state.session.lock() {
+        if !session.store.state().remember_window_bounds {
+            return;
+        }
+        if cached.is_some() && session.store.state().saved_window_bounds != cached {
+            let _ = session
+                .store
+                .update_and_save_relaxed(|persisted| persisted.set_saved_window_bounds(cached));
+        }
+    };
 }
 
 #[cfg(desktop)]
@@ -429,5 +575,18 @@ mod tests {
         assert!(!is_allowed_webview_navigation(
             &tauri::Url::parse("http://mdasset.localhost/pic.png").unwrap()
         ));
+    }
+
+    #[test]
+    fn window_rect_visibility_checks_monitors_and_titlebar() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        assert!(is_window_rect_visible_on_monitors(100, 100, 1280, 820, &monitors));
+        assert!(is_window_rect_visible_on_monitors(2000, 40, 1280, 820, &monitors));
+        // Off-screen after secondary monitor disconnected
+        assert!(!is_window_rect_visible_on_monitors(2000, 40, 1280, 820, &[(0, 0, 1920, 1080)]));
+        // Titlebar dragged far above top edge
+        assert!(!is_window_rect_visible_on_monitors(100, -120, 1280, 820, &monitors));
+        // Mostly off-screen horizontally
+        assert!(!is_window_rect_visible_on_monitors(3780, 100, 1280, 820, &monitors));
     }
 }

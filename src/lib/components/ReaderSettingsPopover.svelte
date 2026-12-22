@@ -80,7 +80,7 @@
     annotationStorage = 'app-data',
     backupBusy = false,
     autoCheckUpdates = true,
-    appVersion = '1.4.0',
+    appVersion = '1.4.1',
     updateAvailableVersion = null,
     checkingUpdate = false,
     trayAvailable = true,
@@ -152,7 +152,7 @@
     const list = q
       ? systemFonts.filter((name) => name.toLowerCase().includes(q))
       : systemFonts;
-    return list.slice(0, 60);
+    return list.slice(0, 240);
   });
 
   const transparencyOptions: { value: TransparencyMode; label: string }[] = [
@@ -370,7 +370,7 @@
                 class="rs-font-option"
                 class:selected={(preferences.customFontFamily ?? '').toLowerCase() === fontName.toLowerCase()}
                 aria-selected={(preferences.customFontFamily ?? '').toLowerCase() === fontName.toLowerCase()}
-                style={`font-family: "${fontName}", inherit;`}
+                style={`font-family: "${fontName}", var(--ui-font-family);`}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => {
                   const cleaned = sanitizeCustomFontName(fontName);
@@ -489,7 +489,12 @@
           {disabled}
           onclick={() => {
             customFontDraft = '';
-            onChangePreferences({ ...DEFAULT_READER_PREFERENCES });
+            onChangePreferences({
+              ...DEFAULT_READER_PREFERENCES,
+              uiFontFamily: preferences.uiFontFamily ?? 'system',
+              customUiFontFamily: preferences.customUiFontFamily ?? '',
+              uiFontSize: preferences.uiFontSize ?? 14,
+            });
           }}
         >
           恢复默认排版
@@ -876,7 +881,9 @@
           class:active={updateAvailableVersion !== null}
           disabled={disabled || checkingUpdate}
           onclick={() => {
-            onClose?.();
+            if (updateAvailableVersion !== null) {
+              onClose?.();
+            }
             onCheckUpdates?.();
           }}
         >
@@ -940,7 +947,7 @@
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     height: 26px;
     border-radius: 999px;
@@ -979,35 +986,40 @@
   }
 
   .rs-label {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     white-space: nowrap;
   }
 
   .rs-font-dropdown {
-    max-height: 150px;
+    display: block;
+    max-height: 168px;
     overflow-y: auto;
     border-radius: 10px;
     background: var(--bg-pill);
     padding: 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
   }
 
   .rs-font-option {
+    display: block;
     width: 100%;
     text-align: left;
     border: none;
     border-radius: 7px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    line-height: 1.45;
     padding: 5px 8px;
+    margin-bottom: 1px;
     cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .rs-font-option:last-child {
+    margin-bottom: 0;
   }
 
   .rs-font-option:hover {
@@ -1021,13 +1033,13 @@
   }
 
   .rs-version-text {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
 
   .rs-val {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-variant-numeric: tabular-nums;
     color: var(--text-primary);
     font-weight: 550;
@@ -1049,7 +1061,7 @@
     border-radius: 10px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.12s ease, box-shadow 0.12s ease;
   }
@@ -1110,8 +1122,10 @@
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
-    height: 25px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    min-height: 25px;
+    height: auto;
+    padding: 3px 6px;
     border-radius: 7px;
     cursor: pointer;
   }
@@ -1141,7 +1155,7 @@
     border-radius: 8px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     padding: 0 26px 0 10px;
     outline: none;
   }
@@ -1157,7 +1171,7 @@
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     line-height: 1;
     padding: 2px;
   }
@@ -1190,7 +1204,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -1206,7 +1220,7 @@
   .rs-stepper span {
     min-width: 48px;
     text-align: center;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-variant-numeric: tabular-nums;
     color: var(--text-primary);
   }
@@ -1219,13 +1233,13 @@
   }
 
   .rs-row-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
   }
 
   .rs-row-hint {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     margin-top: 1px;
   }
@@ -1238,7 +1252,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
   }
@@ -1278,7 +1292,7 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     cursor: pointer;
   }
@@ -1302,7 +1316,7 @@
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     padding: 4px 6px;
     border-radius: 6px;
     cursor: pointer;

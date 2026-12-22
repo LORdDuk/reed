@@ -101,7 +101,7 @@
     annotationStorage = 'app-data',
     backupBusy = false,
     autoCheckUpdates = true,
-    appVersion = '1.4.0',
+    appVersion = '1.4.1',
     updateAvailableVersion,
     checkingUpdate = false,
     trayAvailable = true,
@@ -582,8 +582,8 @@
         data-tip-align="end"
         aria-label="最小化窗口"
       >
-        <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
-          <line x1="1" y1="5" x2="9" y2="5" />
+        <svg class="caption-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3.5 8h9" />
         </svg>
       </button>
 
@@ -596,13 +596,13 @@
         aria-label={isMaximized ? '向下还原窗口' : '最大化窗口'}
       >
         {#if isMaximized}
-          <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
-            <rect x="1.5" y="3" width="5.5" height="5.5" rx="0.5" />
-            <path d="M3 3V1.5h5.5V7H7" />
+          <svg class="caption-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="3" y="5" width="7.5" height="7.5" rx="1.5" />
+            <path d="M5.5 5V4.2A1.2 1.2 0 0 1 6.7 3h5.1A1.2 1.2 0 0 1 13 4.2v5.1a1.2 1.2 0 0 1-1.2 1.2h-.8" />
           </svg>
         {:else}
-          <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
-            <rect x="1.5" y="1.5" width="7" height="7" rx="0.6" />
+          <svg class="caption-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" />
           </svg>
         {/if}
       </button>
@@ -615,8 +615,8 @@
         data-tip-align="end"
         aria-label="关闭窗口"
       >
-        <svg class="caption-icon" viewBox="0 0 10 10" aria-hidden="true">
-          <path d="M1.8 1.8l6.4 6.4M8.2 1.8L1.8 8.2" />
+        <svg class="caption-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
         </svg>
       </button>
     </div>
@@ -680,21 +680,21 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 550;
     color: var(--text-primary);
     letter-spacing: 0.01em;
   }
 
   .progress-text {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
 
   .busy-pill {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-accent);
     background: var(--bg-active);
     padding: 1px 8px;
@@ -787,7 +787,7 @@
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     padding: 7px 10px;
     border-radius: 7px;
     display: flex;
@@ -809,7 +809,7 @@
   }
 
   .menu-kbd {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-family: ui-monospace, 'Cascadia Mono', monospace;
     flex-shrink: 0;
@@ -823,15 +823,18 @@
 
   .window-controls {
     display: flex;
-    align-items: stretch;
+    align-items: center;
+    gap: 3px;
     height: 100%;
-    margin-left: 2px;
+    margin-left: 6px;
+    margin-right: 6px;
   }
 
   .caption-btn {
-    width: 40px;
-    height: 100%;
+    width: 32px;
+    height: 28px;
     border: none;
+    border-radius: 8px;
     background: transparent;
     color: var(--text-secondary);
     display: inline-flex;
@@ -839,25 +842,34 @@
     justify-content: center;
     padding: 0;
     cursor: pointer;
-    transition: background-color 0.12s ease, color 0.12s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
   }
 
   .caption-btn:hover {
-    background: var(--bg-hover);
+    background: var(--bg-pill-hover);
     color: var(--text-primary);
   }
 
+  .caption-btn:active {
+    transform: scale(0.95);
+  }
+
   .caption-btn.close-btn:hover {
-    background: var(--window-close-hover);
-    color: #ffffff;
+    background: var(--window-close-hover-bg);
+    color: var(--window-close-hover-text);
+  }
+
+  .caption-btn.close-btn:active {
+    background: var(--window-close-active-bg);
+    color: var(--window-close-hover-text);
   }
 
   .caption-icon {
-    width: 10px;
-    height: 10px;
+    width: 13px;
+    height: 13px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1.05;
+    stroke-width: 1.45;
     stroke-linecap: round;
     stroke-linejoin: round;
   }

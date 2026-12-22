@@ -49,6 +49,7 @@ pub struct BootstrapPayload {
     pub raw_html_policy: RawHtmlPolicy,
     pub annotation_storage: AnnotationStorageMode,
     pub auto_check_updates: bool,
+    pub remember_window_bounds: bool,
     pub app_version: String,
     pub install_kind: crate::updater::InstallKind,
     pub platform: String,
@@ -759,6 +760,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         raw_html_policy,
         annotation_storage,
         auto_check_updates,
+        remember_window_bounds,
         raw_opened_targets,
         last_target,
         last_active_file,
@@ -774,6 +776,7 @@ pub(crate) fn bootstrap_session_with_stamp(
             s.raw_html_policy,
             s.annotation_storage,
             s.auto_check_updates,
+            s.remember_window_bounds,
             s.opened_targets.clone(),
             s.last_target.clone(),
             s.last_active_file.clone(),
@@ -949,6 +952,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                     raw_html_policy,
                     annotation_storage,
                     auto_check_updates,
+                    remember_window_bounds,
                     app_version,
                     install_kind,
                     platform,
@@ -1002,6 +1006,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                         raw_html_policy,
                         annotation_storage,
                         auto_check_updates,
+                        remember_window_bounds,
                         app_version,
                         install_kind,
                         platform,
@@ -1133,6 +1138,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                 raw_html_policy,
                 annotation_storage,
                 auto_check_updates,
+                remember_window_bounds,
                 app_version,
                 install_kind,
                 platform,
@@ -1167,6 +1173,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         raw_html_policy,
         annotation_storage,
         auto_check_updates,
+        remember_window_bounds,
         app_version,
         install_kind,
         platform,
@@ -2201,6 +2208,23 @@ pub(crate) fn parse_windows_font_registry_name(raw: &str) -> Vec<String> {
         "narrow",
     ];
 
+    const NON_TEXT_FONTS: &[&str] = &[
+        "wingdings",
+        "wingdings 2",
+        "wingdings 3",
+        "webdings",
+        "symbol",
+        "marlett",
+        "mt extra",
+        "holo mdl2 assets",
+        "hololens mdl2 assets",
+        "segoe mdl2 assets",
+        "segoe fluent icons",
+        "segoe ui emoji",
+        "segoe ui symbol",
+        "zwadobef",
+    ];
+
     let mut out = Vec::new();
     for part in without_suffix.split(" & ") {
         let mut candidate = part.trim();
@@ -2216,7 +2240,10 @@ pub(crate) fn parse_windows_font_registry_name(raw: &str) -> Vec<String> {
             }
         }
         let cleaned = reader_core::sanitize_custom_font_family(candidate);
-        if !cleaned.is_empty() && !cleaned.starts_with('@') {
+        if !cleaned.is_empty()
+            && !cleaned.starts_with('@')
+            && !NON_TEXT_FONTS.contains(&cleaned.to_ascii_lowercase().as_str())
+        {
             out.push(cleaned);
         }
     }
@@ -2509,6 +2536,68 @@ pub(crate) fn set_auto_check_updates_impl(
     Ok(enabled)
 }
 
+#[tauri::command]
+pub async fn set_remember_window_bounds(enabled: bool, app: AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    if enabled {
+        crate::capture_live_window_bounds(&app);
+    }
+    let result = run_blocking({
+        let app = app.clone();
+        move || {
+            let state = app.state::<AppState>();
+            set_remember_window_bounds_impl(enabled, &state)
+        }
+    })
+    .await?;
+    #[cfg(desktop)]
+    if enabled {
+        crate::persist_window_bounds_if_enabled(&app);
+    }
+    Ok(result)
+}
+
+pub(crate) fn set_remember_window_bounds_impl(
+    enabled: bool,
+    state: &AppState,
+) -> Result<bool, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| persisted.set_remember_window_bounds(enabled))
+        .map_err(|err| err.to_string())?;
+    drop(session);
+    #[cfg(any(desktop, test))]
+    if !enabled {
+        state.clear_cached_window_bounds();
+    }
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub async fn reset_window_bounds(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            }
+            let _ = window.set_size(tauri::LogicalSize::new(
+                f64::from(reader_core::DEFAULT_WINDOW_WIDTH),
+                f64::from(reader_core::DEFAULT_WINDOW_HEIGHT),
+            ));
+            let _ = window.center();
+            crate::persist_window_bounds_if_enabled(&app);
+        }
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
 pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -2611,6 +2700,7 @@ pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
         if !state.is_tray_available() {
             return Err("System tray is currently unavailable.".to_string());
         }
+        crate::persist_window_bounds_if_enabled(&app);
         if let Some(window) = app.get_webview_window("main") {
             window.hide().map_err(|err| err.to_string())?;
         }
@@ -2630,6 +2720,8 @@ pub fn finalize_exit(
     state: State<'_, AppState>,
 ) -> bool {
     if state.try_finalize_exit(generation) {
+        #[cfg(desktop)]
+        crate::persist_window_bounds_if_enabled(&app);
         if let Some(wm_state) = app.try_state::<crate::window_mode::WindowModeState>() {
             wm_state.shutdown();
         }
@@ -7484,6 +7576,47 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_exposes_and_toggles_remember_window_bounds() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("window-bounds-state.json");
+        let state = AppState::new(state_file);
+
+        let boot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert!(boot.remember_window_bounds);
+
+        state.record_normal_window_bounds(1440, 900, 120, 80);
+        {
+            let mut session = state.session.lock().unwrap();
+            let cached = state.current_cached_window_bounds();
+            session
+                .store
+                .update_and_save(|p| p.set_saved_window_bounds(cached))
+                .unwrap();
+        }
+        assert!(state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .saved_window_bounds
+            .is_some());
+
+        assert!(!set_remember_window_bounds_impl(false, &state).unwrap());
+        let reboot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert!(!reboot.remember_window_bounds);
+        assert!(state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .saved_window_bounds
+            .is_none());
+        assert!(state.current_cached_window_bounds().is_none());
+    }
+
+    #[test]
     fn refresh_active_document_and_workspace_respect_scope_without_reordering_recent() {
         let temp = TempDir::new().unwrap();
         let state_file = temp.path().join("refresh-test.json");
@@ -9021,6 +9154,8 @@ mod tests {
             vec!["Noto Serif SC"]
         );
         assert!(parse_windows_font_registry_name("@Microsoft YaHei (TrueType)").is_empty());
+        assert!(parse_windows_font_registry_name("Wingdings (TrueType)").is_empty());
+        assert!(parse_windows_font_registry_name("Segoe Fluent Icons (TrueType)").is_empty());
     }
 
     #[cfg(windows)]

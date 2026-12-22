@@ -303,13 +303,13 @@
 
   .modal-header h2 {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     font-weight: 600;
   }
 
   .doc-subtitle {
     margin: 3px 0 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     max-width: 310px;
     overflow: hidden;
@@ -325,7 +325,7 @@
     border-radius: 6px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -351,7 +351,7 @@
   }
 
   .row-label {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
   }
 
@@ -369,7 +369,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
@@ -392,7 +392,7 @@
     border-radius: var(--radius-sm);
     background: var(--bg-sidebar);
     border: 1px solid var(--border-subtle);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     line-height: 1.45;
     color: var(--text-secondary);
   }
@@ -418,7 +418,7 @@
     height: 30px;
     padding: 0 12px;
     border-radius: var(--radius-sm);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 

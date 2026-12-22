@@ -162,6 +162,9 @@ export interface ReaderPreferences {
   paragraphIndent?: boolean;
   cjkSpacing?: boolean;
   chineseVariant?: ChineseVariant;
+  uiFontFamily?: FontFamilyPreset;
+  customUiFontFamily?: string;
+  uiFontSize?: number;
 }
 
 export interface DialectInfo {
@@ -287,6 +290,7 @@ export interface BootstrapPayload {
   rawHtmlPolicy: RawHtmlPolicy;
   annotationStorage: AnnotationStorageMode;
   autoCheckUpdates: boolean;
+  rememberWindowBounds?: boolean;
   appVersion: string;
   installKind: InstallKind;
   platform?: string;

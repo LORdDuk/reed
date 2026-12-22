@@ -223,7 +223,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.01em;
     color: var(--text-muted);
@@ -249,7 +249,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     display: inline-flex;
@@ -306,7 +306,7 @@
   }
 
   .count {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-muted);
   }
@@ -332,7 +332,7 @@
     text-align: left;
     cursor: pointer;
     padding: 5px 10px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     line-height: 1.45;
     color: var(--text-secondary);
     transition: background-color 0.12s ease, color 0.12s ease;
@@ -359,7 +359,7 @@
 
   .toc-empty {
     margin: 14px 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 </style>

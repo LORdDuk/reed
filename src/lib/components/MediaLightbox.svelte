@@ -323,7 +323,7 @@
   }
 
   .lightbox-title {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
     overflow: hidden;
@@ -346,7 +346,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -354,11 +354,11 @@
   }
 
   .lb-btn.text {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
   }
 
   .lb-btn.close {
-    font-size: 16px;
+    font-size: calc(16px * var(--ui-font-scale, 1));
     margin-left: 4px;
   }
 
@@ -375,7 +375,7 @@
   .lb-zoom {
     min-width: 44px;
     text-align: center;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
   }
@@ -383,7 +383,7 @@
   .lb-counter {
     min-width: 44px;
     text-align: center;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }

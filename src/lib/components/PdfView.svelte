@@ -1987,7 +1987,7 @@
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -2011,7 +2011,7 @@
   }
 
   .text-btn {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     padding: 0 9px;
   }
 
@@ -2019,7 +2019,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -2032,7 +2032,7 @@
     background: var(--bg-paper);
     color: var(--text-primary);
     text-align: center;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
   }
 
   .page-input:focus {
@@ -2042,7 +2042,7 @@
 
   .page-total,
   .zoom-readout {
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
     min-width: 36px;
@@ -2101,7 +2101,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     text-align: center;
   }
 
@@ -2182,7 +2182,7 @@
     border-radius: 50%;
     background: transparent;
     color: var(--text-muted);
-    font-size: 14px;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     cursor: pointer;
     display: inline-flex;
     align-items: center;

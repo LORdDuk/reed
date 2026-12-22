@@ -528,7 +528,7 @@
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -540,7 +540,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-sidebar);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 600;
     cursor: pointer;
   }
@@ -552,7 +552,7 @@
   }
 
   .esc-hint {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     padding: 1px 6px;
     border-radius: 4px;
     border: 1px solid var(--border-subtle);
@@ -583,7 +583,7 @@
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -603,7 +603,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     padding: 2px 7px;
     border-radius: 999px;
     background: var(--bg-active);
@@ -616,7 +616,7 @@
     color: inherit;
     cursor: pointer;
     padding: 0 2px;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     line-height: 1;
   }
 
@@ -627,7 +627,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     max-width: 220px;
   }
 
@@ -644,7 +644,7 @@
   .ws-empty {
     padding: 34px 16px;
     text-align: center;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -652,7 +652,7 @@
     padding: 16px;
     margin: 6px;
     border-radius: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--error-text);
     background: var(--error-bg);
     border: 1px solid var(--error-border);
@@ -680,7 +680,7 @@
   }
 
   .ws-badge {
-    font-size: 9.5px;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     padding: 1px 5px;
     border-radius: 4px;
@@ -691,14 +691,14 @@
   }
 
   .ws-group-name {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
     flex-shrink: 0;
   }
 
   .ws-group-path {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -706,7 +706,7 @@
   }
 
   .ws-group-count {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     flex-shrink: 0;
   }
@@ -740,7 +740,7 @@
   }
 
   .ws-hit-loc {
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -749,7 +749,7 @@
   }
 
   .ws-hit-snippet {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     line-height: 1.45;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -772,7 +772,7 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    font-size: 11px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 

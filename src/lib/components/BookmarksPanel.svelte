@@ -177,7 +177,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.14s ease;
@@ -211,7 +211,7 @@
     border-radius: 7px;
     background: var(--bg-pill);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     outline: none;
   }
 
@@ -228,7 +228,7 @@
     border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
   }
 
@@ -246,7 +246,7 @@
 
   .bm-empty {
     margin: 14px 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
     line-height: 1.6;
     color: var(--text-muted);
   }
@@ -286,7 +286,7 @@
   }
 
   .bm-label {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     color: var(--text-primary);
     overflow: hidden;
@@ -299,7 +299,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -313,7 +313,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 15px;
+    font-size: calc(15px * var(--ui-font-scale, 1));
     line-height: 1;
     cursor: pointer;
     opacity: 0;

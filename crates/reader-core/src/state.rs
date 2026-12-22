@@ -19,6 +19,13 @@ const MAX_RECENT_FILES: usize = 15;
 pub const MAX_FAVORITE_FILES: usize = 50;
 const MAX_SAVED_POSITIONS: usize = 1_000;
 pub const MAX_OPENED_WORKSPACES: usize = 20;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1280;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 820;
+const MIN_SAVED_WINDOW_WIDTH: u32 = 840;
+const MAX_SAVED_WINDOW_WIDTH: u32 = 7_680;
+const MIN_SAVED_WINDOW_HEIGHT: u32 = 560;
+const MAX_SAVED_WINDOW_HEIGHT: u32 = 4_320;
+const MAX_SAVED_WINDOW_COORD: i32 = 32_768;
 pub const MAX_BOOKMARKS_PER_DOC: usize = 100;
 const MAX_BOOKMARK_DOCS: usize = 500;
 const MAX_BOOKMARK_LABEL_CHARS: usize = 80;
@@ -93,6 +100,10 @@ pub enum ChineseVariant {
 
 fn default_paragraph_spacing() -> f64 {
     1.05
+}
+
+fn default_ui_font_size() -> u16 {
+    14
 }
 
 const MAX_CUSTOM_FONT_CHARS: usize = 64;
@@ -179,6 +190,12 @@ pub struct ReaderPreferences {
     pub cjk_spacing: bool,
     #[serde(default)]
     pub chinese_variant: ChineseVariant,
+    #[serde(default)]
+    pub ui_font_family: FontFamilyPreset,
+    #[serde(default)]
+    pub custom_ui_font_family: String,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: u16,
 }
 
 impl Default for ReaderPreferences {
@@ -194,6 +211,9 @@ impl Default for ReaderPreferences {
             paragraph_indent: false,
             cjk_spacing: false,
             chinese_variant: ChineseVariant::Original,
+            ui_font_family: FontFamilyPreset::System,
+            custom_ui_font_family: String::new(),
+            ui_font_size: default_ui_font_size(),
         }
     }
 }
@@ -213,6 +233,8 @@ impl ReaderPreferences {
             default_paragraph_spacing()
         };
         let custom_font_family = sanitize_custom_font_family(&self.custom_font_family);
+        let custom_ui_font_family = sanitize_custom_font_family(&self.custom_ui_font_family);
+        let ui_font_size = self.ui_font_size.clamp(12, 18);
         Self {
             font_size,
             line_height,
@@ -224,6 +246,9 @@ impl ReaderPreferences {
             paragraph_indent: self.paragraph_indent,
             cjk_spacing: self.cjk_spacing,
             chinese_variant: self.chinese_variant,
+            ui_font_family: self.ui_font_family,
+            custom_ui_font_family,
+            ui_font_size,
         }
     }
 }
@@ -350,6 +375,46 @@ impl WindowPreferences {
     }
 }
 
+/// Persisted desktop window dimensions, position, and maximized state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWindowBounds {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl SavedWindowBounds {
+    pub fn sanitized(self) -> Self {
+        let width = self
+            .width
+            .clamp(MIN_SAVED_WINDOW_WIDTH, MAX_SAVED_WINDOW_WIDTH);
+        let height = self
+            .height
+            .clamp(MIN_SAVED_WINDOW_HEIGHT, MAX_SAVED_WINDOW_HEIGHT);
+        let (x, y) = match (self.x, self.y) {
+            (Some(x), Some(y))
+                if x.abs() <= MAX_SAVED_WINDOW_COORD && y.abs() <= MAX_SAVED_WINDOW_COORD =>
+            {
+                (Some(x), Some(y))
+            }
+            _ => (None, None),
+        };
+        Self {
+            width,
+            height,
+            x,
+            y,
+            maximized: self.maximized,
+        }
+    }
+}
+
 /// Saved lightweight bookmark pointing to a reading position inside a document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -399,6 +464,10 @@ pub struct PersistedState {
     pub annotation_storage: AnnotationStorageMode,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub remember_window_bounds: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_window_bounds: Option<SavedWindowBounds>,
     #[serde(default)]
     pub opened_targets: Vec<WorkspaceTarget>,
     pub last_target: Option<WorkspaceTarget>,
@@ -426,6 +495,8 @@ impl Default for PersistedState {
             raw_html_policy: RawHtmlPolicy::Omit,
             annotation_storage: AnnotationStorageMode::AppData,
             auto_check_updates: true,
+            remember_window_bounds: true,
+            saved_window_bounds: None,
             opened_targets: Vec::new(),
             last_target: None,
             last_active_file: None,
@@ -466,6 +537,17 @@ impl PersistedState {
 
     pub fn set_auto_check_updates(&mut self, enabled: bool) {
         self.auto_check_updates = enabled;
+    }
+
+    pub fn set_remember_window_bounds(&mut self, enabled: bool) {
+        self.remember_window_bounds = enabled;
+        if !enabled {
+            self.saved_window_bounds = None;
+        }
+    }
+
+    pub fn set_saved_window_bounds(&mut self, bounds: Option<SavedWindowBounds>) {
+        self.saved_window_bounds = bounds.map(SavedWindowBounds::sanitized);
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -1322,6 +1404,10 @@ impl PersistedState {
             }
         }
         self.window_preferences = self.window_preferences.clone().sanitized();
+        self.saved_window_bounds = self
+            .saved_window_bounds
+            .clone()
+            .map(SavedWindowBounds::sanitized);
         self.positions = merged_positions;
         self.prune_positions();
 
@@ -1920,6 +2006,8 @@ mod tests {
             raw_html_policy: RawHtmlPolicy::Omit,
             annotation_storage: AnnotationStorageMode::AppData,
             auto_check_updates: true,
+            remember_window_bounds: true,
+            saved_window_bounds: None,
             opened_targets: Vec::new(),
             last_target: Some(WorkspaceTarget {
                 kind: WorkspaceKind::Folder,
@@ -2015,6 +2103,8 @@ mod tests {
             raw_html_policy: RawHtmlPolicy::Omit,
             annotation_storage: AnnotationStorageMode::AppData,
             auto_check_updates: true,
+            remember_window_bounds: true,
+            saved_window_bounds: None,
             opened_targets: Vec::new(),
             last_target: None,
             last_active_file: None,
@@ -2878,5 +2968,74 @@ mod tests {
         assert!(!st.book_tags.contains_key(&dst_key));
         assert!(!st.reading_stats.document_seconds.contains_key(&dst_key));
         assert_eq!(st.reading_stats.total_seconds, total_before);
+    }
+
+    #[test]
+    fn v141_ui_font_and_window_bounds_preferences_sanitize_and_default() {
+        let legacy_prefs: ReaderPreferences =
+            serde_json::from_str(r#"{"fontSize":16,"lineHeight":1.8,"contentWidth":760}"#).unwrap();
+        assert_eq!(legacy_prefs.ui_font_family, FontFamilyPreset::System);
+        assert!(legacy_prefs.custom_ui_font_family.is_empty());
+        assert_eq!(legacy_prefs.ui_font_size, 14);
+
+        let dirty = ReaderPreferences {
+            ui_font_family: FontFamilyPreset::Serif,
+            custom_ui_font_family: "  Noto; \"Serif\" /*SC*/  ".to_string(),
+            ui_font_size: 6,
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert_eq!(dirty.ui_font_family, FontFamilyPreset::Serif);
+        assert_eq!(dirty.custom_ui_font_family, "Noto Serif SC");
+        assert_eq!(dirty.ui_font_size, 12);
+
+        let too_big = ReaderPreferences {
+            ui_font_size: 40,
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert_eq!(too_big.ui_font_size, 18);
+
+        let legacy_state: PersistedState = serde_json::from_str(
+            r#"{
+              "version": 1,
+              "theme": "light",
+              "preferences": {"fontSize": 16, "lineHeight": 1.85, "contentWidth": 760},
+              "lastTarget": null,
+              "lastActiveFile": null,
+              "recentFiles": [],
+              "positions": {}
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy_state.remember_window_bounds);
+        assert!(legacy_state.saved_window_bounds.is_none());
+
+        let clamped = SavedWindowBounds {
+            width: 300,
+            height: 99_999,
+            x: Some(40_000),
+            y: Some(100),
+            maximized: true,
+        }
+        .sanitized();
+        assert_eq!(clamped.width, MIN_SAVED_WINDOW_WIDTH);
+        assert_eq!(clamped.height, MAX_SAVED_WINDOW_HEIGHT);
+        assert_eq!(clamped.x, None);
+        assert_eq!(clamped.y, None);
+        assert!(clamped.maximized);
+
+        let mut st = PersistedState::default();
+        st.set_saved_window_bounds(Some(SavedWindowBounds {
+            width: 1440,
+            height: 900,
+            x: Some(120),
+            y: Some(80),
+            maximized: false,
+        }));
+        assert!(st.saved_window_bounds.is_some());
+        st.set_remember_window_bounds(false);
+        assert!(!st.remember_window_bounds);
+        assert!(st.saved_window_bounds.is_none());
     }
 }

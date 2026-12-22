@@ -1,5 +1,9 @@
 import type { FontFamilyPreset, ReaderPreferences } from './types';
 
+export const MIN_UI_FONT_SIZE = 12;
+export const MAX_UI_FONT_SIZE = 18;
+export const DEFAULT_UI_FONT_SIZE = 14;
+
 export const DEFAULT_READER_PREFERENCES: ReaderPreferences = {
   fontSize: 16,
   lineHeight: 1.85,
@@ -11,6 +15,9 @@ export const DEFAULT_READER_PREFERENCES: ReaderPreferences = {
   paragraphIndent: false,
   cjkSpacing: false,
   chineseVariant: 'original',
+  uiFontFamily: 'system',
+  customUiFontFamily: '',
+  uiFontSize: DEFAULT_UI_FONT_SIZE,
 };
 
 export const FONT_PRESET_STACKS: Record<FontFamilyPreset, string> = {
@@ -102,4 +109,19 @@ export function buildReaderFontStack(preset: FontFamilyPreset, customFont: strin
   const baseStack = FONT_PRESET_STACKS[preset] ?? FONT_PRESET_STACKS.system;
   const safe = sanitizeCustomFontName(customFont);
   return safe ? `"${safe}", ${baseStack}` : baseStack;
+}
+
+export function buildUiFontStack(preset: FontFamilyPreset, customFont: string): string {
+  const baseStack = FONT_PRESET_STACKS[preset] ?? FONT_PRESET_STACKS.system;
+  const safe = sanitizeCustomFontName(customFont);
+  return safe ? `"${safe}", ${baseStack}` : baseStack;
+}
+
+export function clampUiFontSize(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_UI_FONT_SIZE;
+  return Math.round(Math.min(MAX_UI_FONT_SIZE, Math.max(MIN_UI_FONT_SIZE, value)));
+}
+
+export function buildUiFontScale(size: number): number {
+  return Number((clampUiFontSize(size) / DEFAULT_UI_FONT_SIZE).toFixed(4));
 }

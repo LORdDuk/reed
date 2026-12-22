@@ -3,7 +3,7 @@ name = "reed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri 2 desktop shell for Reed (留白)"
+description = "Tauri 2 desktop shell for Reed (闁伙絾鐟у▍?"
 
 [lib]
 name = "reed_lib"

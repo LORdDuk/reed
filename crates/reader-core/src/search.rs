@@ -7,11 +7,15 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::docx::{extract_docx_searchable_sections, MAX_DOCX_SEARCH_BYTES};
 use crate::epub::{extract_epub_searchable_chapters, MAX_EPUB_SEARCH_BYTES};
 use crate::error::CoreError;
 use crate::extensions::{SearchEngine, SearchHit};
 use crate::format::DocumentFormat;
+use crate::html::{extract_html_searchable_text, MAX_HTML_BYTES};
+use crate::mobi::{extract_mobi_searchable_sections, MAX_MOBI_SEARCH_BYTES};
 use crate::plaintext::extract_txt_searchable_sections;
+use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
 use crate::workspace::{
     canonical_display_path, canonicalize_local_path, is_unc_path, normalize_display_path,
     open_target, path_compare_key, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
@@ -24,6 +28,8 @@ const MAX_CACHE_ENTRIES: usize = 1_000;
 const MAX_SEARCH_FILES: usize = 2_000;
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_TXT_SEARCH_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_HTML_SEARCH_BYTES: u64 = MAX_HTML_BYTES;
+const MAX_TABULAR_SEARCH_BYTES: u64 = MAX_TABULAR_BYTES;
 const MAX_UNREAD_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 500;
@@ -332,7 +338,11 @@ impl WorkspaceSearchEngine {
                 let max_bytes = match format {
                     DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
                     DocumentFormat::PlainText => MAX_TXT_SEARCH_BYTES,
+                    DocumentFormat::Tabular => MAX_TABULAR_SEARCH_BYTES,
+                    DocumentFormat::Html => MAX_HTML_SEARCH_BYTES,
+                    DocumentFormat::Docx => MAX_DOCX_SEARCH_BYTES,
                     DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
+                    DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
                     DocumentFormat::Pdf => continue,
                 };
                 if file_size > max_bytes {
@@ -515,7 +525,11 @@ impl SearchEngine for WorkspaceSearchEngine {
             let max_bytes = match format {
                 DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
                 DocumentFormat::PlainText => MAX_TXT_SEARCH_BYTES,
+                DocumentFormat::Tabular => MAX_TABULAR_SEARCH_BYTES,
+                DocumentFormat::Html => MAX_HTML_SEARCH_BYTES,
+                DocumentFormat::Docx => MAX_DOCX_SEARCH_BYTES,
                 DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
+                DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
                 DocumentFormat::Pdf => continue,
             };
             if meta.len() > max_bytes
@@ -692,6 +706,77 @@ where
                 raw_bytes,
             ))
         }
+        DocumentFormat::Tabular => {
+            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let raw_bytes = bytes.len() as u64;
+            let (title, tab_sections) =
+                extract_tabular_searchable_sections(&bytes, Some(canonical));
+            let mut byte_size = 0usize;
+            let sections = tab_sections
+                .into_iter()
+                .map(|s| {
+                    byte_size = byte_size.saturating_add(s.text.len());
+                    IndexedSection {
+                        section_index: s.section_index,
+                        section_title: s.title,
+                        start_line: s.start_line,
+                        text: s.text,
+                    }
+                })
+                .collect();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
+        DocumentFormat::Html => {
+            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let raw_bytes = bytes.len() as u64;
+            let (title, plain_text) = extract_html_searchable_text(&bytes, Some(canonical));
+            let byte_size = plain_text.len();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections: vec![IndexedSection {
+                        section_index: None,
+                        section_title: None,
+                        start_line: 1,
+                        text: plain_text,
+                    }],
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
+        DocumentFormat::Docx => {
+            let (title, docx_sections, raw_bytes) =
+                extract_docx_searchable_sections(canonical, is_cancelled)?;
+            let mut byte_size = 0usize;
+            let sections = docx_sections
+                .into_iter()
+                .map(|s| {
+                    byte_size = byte_size.saturating_add(s.text.len());
+                    IndexedSection {
+                        section_index: s.section_index,
+                        section_title: s.title,
+                        start_line: s.start_line,
+                        text: s.text,
+                    }
+                })
+                .collect();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
         DocumentFormat::Epub => {
             let (title, chapters, raw_bytes) =
                 extract_epub_searchable_chapters(canonical, is_cancelled)?;
@@ -705,6 +790,31 @@ where
                         section_title: Some(c.title),
                         start_line: 1,
                         text: c.text,
+                    }
+                })
+                .collect();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
+        DocumentFormat::Mobi => {
+            let (title, mobi_sections, raw_bytes) =
+                extract_mobi_searchable_sections(canonical, is_cancelled)?;
+            let mut byte_size = 0usize;
+            let sections = mobi_sections
+                .into_iter()
+                .map(|s| {
+                    byte_size = byte_size.saturating_add(s.text.len());
+                    IndexedSection {
+                        section_index: Some(s.section_index),
+                        section_title: Some(s.title),
+                        start_line: 1,
+                        text: s.text,
                     }
                 })
                 .collect();
@@ -1317,5 +1427,155 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
         assert!(bad_sub.is_empty());
         let overlap = find_match_byte_spans("İ\u{0307}", "i\u{0307}", Some("i\u{0307}"), false);
         assert_eq!(overlap.len(), 1);
+    }
+
+    #[test]
+    fn searches_phase1_formats_and_respects_format_filter() {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join("notes.mdx"), "import X from 'x'\n\n# MDX\nphaseone_token mdx\n").unwrap();
+        fs::write(temp.path().join("app.log"), "2026-12-21 [INFO] phaseone_token log\n").unwrap();
+        fs::write(temp.path().join("data.csv"), "k,v\nrow1,phaseone_token csv\n").unwrap();
+        fs::write(temp.path().join("data.tsv"), "k\tv\nrow1\tphaseone_token tsv\n").unwrap();
+        fs::write(
+            temp.path().join("page.html"),
+            "<html><head><title>HTML Doc</title><script>var s='phaseone_token_script';</script></head><body><p>phaseone_token html</p></body></html>",
+        )
+        .unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+
+        let all = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "phaseone_token".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(all.matched_files, 5);
+        assert_eq!(all.total_hits, 5);
+        assert!(all
+            .groups
+            .iter()
+            .flat_map(|g| &g.hits)
+            .all(|h| !h.snippet.contains("phaseone_token_script")));
+
+        let only_tabular = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "phaseone_token".into(),
+                    format_filter: Some(DocumentFormat::Tabular),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(only_tabular.matched_files, 2);
+
+        let only_html = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "phaseone_token".into(),
+                    format_filter: Some(DocumentFormat::Html),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(only_html.matched_files, 1);
+    }
+
+    #[test]
+    fn searches_docx_and_respects_docx_format_filter() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let docx_path = temp.path().join("report.docx");
+        let file = fs::File::create(&docx_path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("word/document.xml", opts).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Hello phasetwo_docx_needle world</w:t></w:r></w:p></w:body>
+</w:document>"#,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+        let res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "phasetwo_docx_needle".into(),
+                    format_filter: Some(DocumentFormat::Docx),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(res.matched_files, 1);
+        assert_eq!(res.total_hits, 1);
+    }
+
+    #[test]
+    fn searches_mobi_and_respects_mobi_format_filter() {
+        let temp = TempDir::new().unwrap();
+        let mobi_path = temp.path().join("novel.mobi");
+        let body = b"<html><body><h1>Ch1</h1><p>Hello phasethree_mobi_needle text</p></body></html>";
+        let mut rec0 = vec![0u8; 248];
+        rec0[0..2].copy_from_slice(&1u16.to_be_bytes()); // uncompressed
+        rec0[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        rec0[8..10].copy_from_slice(&1u16.to_be_bytes());
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+        rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+        rec0[36..40].copy_from_slice(&6u32.to_be_bytes());
+        rec0[108..112].copy_from_slice(&u32::MAX.to_be_bytes());
+        rec0[192..196].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        let mut hdr = vec![0u8; 78];
+        hdr[0..5].copy_from_slice(b"novel");
+        hdr[60..64].copy_from_slice(b"BOOK");
+        hdr[64..68].copy_from_slice(b"MOBI");
+        hdr[76..78].copy_from_slice(&2u16.to_be_bytes());
+
+        let off0 = (78 + 16) as u32;
+        let off1 = off0 + rec0.len() as u32;
+        let mut out = hdr;
+        out.extend_from_slice(&off0.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&off1.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&rec0);
+        out.extend_from_slice(body);
+        fs::write(&mobi_path, out).unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+        let res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "phasethree_mobi_needle".into(),
+                    format_filter: Some(DocumentFormat::Mobi),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(res.matched_files, 1);
+        assert_eq!(res.total_hits, 1);
     }
 }

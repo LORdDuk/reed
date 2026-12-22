@@ -7,7 +7,7 @@ use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8};
 
 use crate::dialect::{DialectInfo, RawHtmlPolicy};
 use crate::extensions::DocumentHookPipeline;
-use crate::format::DocumentFormat;
+use crate::format::{is_log_file, DocumentFormat};
 use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
 use crate::workspace::normalize_display_path;
 
@@ -181,6 +181,7 @@ pub(crate) fn extract_txt_searchable_sections(
     path: Option<&Path>,
 ) -> (String, Vec<TxtSearchSection>) {
     let (decoded, _encoding_label) = decode_text_bytes(bytes);
+    let log_mode = path.is_some_and(is_log_file);
 
     let mut headings: Vec<DetectedHeading> = Vec::new();
     let mut total_headings = 0usize;
@@ -193,7 +194,7 @@ pub(crate) fn extract_txt_searchable_sections(
             if first_visible.is_none() {
                 first_visible = Some((scan_offset, idx + 1));
             }
-            if raw_line.len() <= 1024 {
+            if !log_mode && raw_line.len() <= 1024 {
                 if let Some((level, heading_title)) = detect_txt_heading(trimmed) {
                     total_headings += 1;
                     if headings.len() < MAX_TXT_HEADINGS {
@@ -274,6 +275,7 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
     chunk_bytes: usize,
 ) -> RenderedDocument {
     let (decoded, encoding_label) = decode_text_bytes(bytes);
+    let log_mode = path.is_some_and(is_log_file);
     let stats = compute_stats(&decoded);
 
     let normalized_path = path.map(normalize_display_path);
@@ -292,7 +294,7 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
             if first_visible.is_none() {
                 first_visible = Some((scan_offset, idx + 1));
             }
-            if raw_line.len() <= 1024 {
+            if !log_mode && raw_line.len() <= 1024 {
                 if let Some((level, heading_title)) = detect_txt_heading(trimmed) {
                     total_headings += 1;
                     if headings.len() < MAX_TXT_HEADINGS {
@@ -318,11 +320,20 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         .or(first_heading_title)
         .unwrap_or_else(|| "Untitled".to_string());
 
-    let dialect = DialectInfo {
-        id: "plain-text".to_string(),
-        name: format!("TXT · {encoding_label}"),
-        raw_html_policy: RawHtmlPolicy::Omit,
-        extensions: vec!["txt".to_string(), encoding_label.clone()],
+    let dialect = if log_mode {
+        DialectInfo {
+            id: "log".to_string(),
+            name: format!("LOG · {encoding_label}"),
+            raw_html_policy: RawHtmlPolicy::Omit,
+            extensions: vec!["log".to_string(), encoding_label.clone()],
+        }
+    } else {
+        DialectInfo {
+            id: "plain-text".to_string(),
+            name: format!("TXT · {encoding_label}"),
+            raw_html_policy: RawHtmlPolicy::Omit,
+            extensions: vec!["txt".to_string(), encoding_label.clone()],
+        }
     };
 
     if decoded.len() <= section_threshold_bytes {
@@ -338,7 +349,11 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         }
 
         let mut html = String::with_capacity(decoded.len().min(512 * 1024));
-        render_slice_html(&decoded, 0, 1, &headings, 0, &mut html);
+        if log_mode {
+            render_log_slice_html(&decoded, 1, &mut html);
+        } else {
+            render_slice_html(&decoded, 0, 1, &headings, 0, &mut html);
+        }
 
         let mut doc = RenderedDocument {
             path: normalized_path,
@@ -419,14 +434,18 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         active_html,
         "<div id=\"txt-sec-{active_idx}\" class=\"txt-section-anchor\"></div>"
     );
-    render_slice_html(
-        active_slice,
-        active_section.start_byte,
-        active_section.start_line,
-        &headings,
-        first_heading_in_slice,
-        &mut active_html,
-    );
+    if log_mode {
+        render_log_slice_html(active_slice, active_section.start_line, &mut active_html);
+    } else {
+        render_slice_html(
+            active_slice,
+            active_section.start_byte,
+            active_section.start_line,
+            &headings,
+            first_heading_in_slice,
+            &mut active_html,
+        );
+    }
 
     let mut doc = RenderedDocument {
         path: normalized_path,
@@ -451,6 +470,23 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
     };
     let _ = DocumentHookPipeline::with_default_hooks().run(&mut doc);
     doc
+}
+
+fn render_log_slice_html(slice: &str, base_line_num: usize, out: &mut String) {
+    out.push_str("<div class=\"reed-log-view\">\n");
+    for (rel_idx, raw_line) in slice.split('\n').enumerate() {
+        let line_num = base_line_num + rel_idx;
+        let _ = writeln!(
+            out,
+            "<div class=\"reed-log-line\" data-sourcepos=\"{line_num}:1-{line_num}:1\"><span class=\"reed-log-ln\" aria-hidden=\"true\">{line_num}</span><span class=\"reed-log-text\">{}</span></div>",
+            if raw_line.is_empty() {
+                "\u{00a0}".to_string()
+            } else {
+                escape_html(raw_line)
+            }
+        );
+    }
+    out.push_str("</div>\n");
 }
 
 fn render_slice_html(
@@ -1008,5 +1044,17 @@ mod tests {
             doc.toc.iter().all(|item| item.title != "第一章 开始"),
             "oversized whitespace-padded heading must not create mismatched TOC anchor"
         );
+    }
+
+    #[test]
+    fn log_files_skip_chapter_detection_and_render_line_numbers() {
+        let log = "2026-12-21 [INFO] 第 1 章\nChapter 2\n2026-12-21 [WARN] retry ok\n";
+        let doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/app.log")), None);
+        assert_eq!(doc.format, DocumentFormat::PlainText);
+        assert!(doc.dialect.name.starts_with("LOG"));
+        assert!(doc.toc.is_empty());
+        assert!(doc.html.contains("reed-log-view"));
+        assert!(doc.html.contains("data-sourcepos=\"3:1-3:1\""));
+        assert!(doc.html.contains("retry ok"));
     }
 }

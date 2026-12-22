@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { searchWorkspace } from '../api';
+  import { getFormatBadgeLabel } from '../formats';
   import type {
     DocumentFormat,
     SearchHit,
@@ -65,7 +66,11 @@
     { id: null, label: '全部' },
     { id: 'markdown', label: 'MD' },
     { id: 'plain-text', label: 'TXT' },
+    { id: 'tabular', label: '表格' },
+    { id: 'html', label: 'HTML' },
+    { id: 'docx', label: 'DOCX' },
     { id: 'epub', label: 'EPUB' },
+    { id: 'mobi', label: 'MOBI' },
   ];
 
   function clearDebounce() {
@@ -143,16 +148,16 @@
     });
   }
 
-  function formatBadge(format: DocumentFormat): string {
-    if (format === 'markdown') return 'MD';
-    if (format === 'plain-text') return 'TXT';
-    if (format === 'epub') return 'EPUB';
-    return 'PDF';
+  function formatBadge(format: DocumentFormat, fileName?: string): string {
+    return getFormatBadgeLabel(format, fileName) ?? 'DOC';
   }
 
   function formatHitLocation(hit: SearchHit): string {
-    if (hit.format === 'epub' && hit.sectionIndex != null) {
+    if ((hit.format === 'epub' || hit.format === 'mobi') && hit.sectionIndex != null) {
       return hit.sectionTitle ? hit.sectionTitle : `第 ${hit.sectionIndex + 1} 章`;
+    }
+    if (hit.format === 'tabular' && hit.sectionIndex != null) {
+      return `第 ${hit.sectionIndex + 1} 页 · 行 ${hit.line}`;
     }
     if (hit.sectionIndex != null) {
       return `第 ${hit.sectionIndex + 1} 节 · 行 ${hit.line}`;
@@ -416,7 +421,7 @@
             <section class="ws-group">
               <div class="ws-group-header">
                 <div class="ws-group-meta">
-                  <span class="ws-badge">{formatBadge(group.format)}</span>
+                  <span class="ws-badge">{formatBadge(group.format, group.fileName)}</span>
                   <span class="ws-group-name">{group.fileName}</span>
                   <span class="ws-group-path" title={group.path}>
                     {workspaces.length > 1 ? `${group.workspaceName} / ` : ''}{group.relativePath}

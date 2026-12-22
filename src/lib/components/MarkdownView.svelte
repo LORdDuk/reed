@@ -11,6 +11,7 @@
     parseSourcePos,
   } from '../annotations';
   import { copyTextToClipboard } from '../clipboard';
+  import { isLogFileName, isSupportedDocumentPath } from '../formats';
   import { rerenderMermaidForTheme } from '../enhancers/mermaid';
   import { classifyHorizontalSwipe, isCenterTapZone } from '../platform';
   import {
@@ -1515,7 +1516,7 @@
 
     const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href);
     const pathPart = href.split('#')[0].split('?')[0];
-    if (!hasScheme && /\.(md|markdown|mdown|mkd|txt|epub|pdf)$/i.test(pathPart)) {
+    if (!hasScheme && isSupportedDocumentPath(pathPart)) {
       onOpenRelativeFile?.(href);
       return;
     }
@@ -1784,8 +1785,13 @@
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <article
               class="md-prose"
-              class:is-txt={doc.format === 'plain-text'}
+              class:is-txt={doc.format === 'plain-text' && !isLogFileName(doc.fileName)}
+              class:is-log={doc.format === 'plain-text' && isLogFileName(doc.fileName)}
+              class:is-tabular={doc.format === 'tabular'}
+              class:is-html={doc.format === 'html'}
+              class:is-docx={doc.format === 'docx'}
               class:is-epub={doc.format === 'epub'}
+              class:is-mobi={doc.format === 'mobi'}
               bind:this={articleEl}
               onclick={handleArticleClick}
               onauxclick={handleArticleAuxClick}
@@ -1798,7 +1804,12 @@
             <span class="paged-end-sentinel" bind:this={sentinelEl} aria-hidden="true"></span>
           {:else if doc.section}
             {@const sec = doc.section}
-            {@const unitLabel = doc.format === 'epub' ? '章' : '节'}
+            {@const unitLabel =
+              doc.format === 'epub' || doc.format === 'mobi'
+                ? '章'
+                : doc.format === 'tabular'
+                  ? '页'
+                  : '节'}
             <nav class="section-pager" aria-label="章节翻页">
               <button
                 type="button"
@@ -1827,7 +1838,12 @@
 
     {#if isPaginated}
       {@const sec = doc.section}
-      {@const unitLabel = doc.format === 'epub' ? '章' : '节'}
+      {@const unitLabel =
+        doc.format === 'epub' || doc.format === 'mobi'
+          ? '章'
+          : doc.format === 'tabular'
+            ? '页'
+            : '节'}
       {@const atFirst = currentSpreadIndex <= 0}
       {@const atLast = currentSpreadIndex >= totalSpreads - 1}
       <nav class="page-flip-bar" aria-label="翻页控制">

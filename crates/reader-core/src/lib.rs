@@ -1,14 +1,18 @@
 pub mod annotations;
 pub mod dialect;
+pub mod docx;
 pub mod epub;
 pub mod error;
 pub mod extensions;
 pub mod format;
+pub mod html;
 pub mod markdown;
+pub mod mobi;
 pub mod pdf;
 pub mod plaintext;
 pub mod search;
 pub mod state;
+pub mod tabular;
 pub mod workspace;
 
 pub use annotations::{
@@ -18,9 +22,13 @@ pub use annotations::{
     MAX_SIDECAR_BYTES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
+pub use docx::{
+    parse_docx_file, sniff_zip_book_extension, MAX_DOCX_BYTES, MAX_DOCX_ENTRIES, MAX_DOCX_XML_BYTES,
+};
 pub use epub::{
-    book_asset_url, parse_epub_file, read_scoped_epub_asset, read_scoped_epub_asset_with_limit,
-    BOOK_ASSET_PROTOCOL_SCHEME, MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
+    book_asset_url, parse_epub_file, read_scoped_book_asset, read_scoped_book_asset_with_limit,
+    read_scoped_epub_asset, read_scoped_epub_asset_with_limit, BOOK_ASSET_PROTOCOL_SCHEME,
+    MAX_EPUB_BYTES, MAX_EPUB_CHAPTER_BYTES, MAX_EPUB_XML_BYTES,
 };
 pub use error::CoreError;
 pub use extensions::{
@@ -29,12 +37,21 @@ pub use extensions::{
     SearchHit,
 };
 pub use format::{
-    is_epub_file, is_markdown_file, is_pdf_file, is_supported_document_file, is_txt_file,
-    DocumentFormat, EPUB_EXTENSIONS, MARKDOWN_EXTENSIONS, PDF_EXTENSIONS, TXT_EXTENSIONS,
+    is_azw3_file, is_docx_file, is_epub_file, is_html_file, is_log_file, is_markdown_file,
+    is_mdx_file, is_mobi_file, is_pdf_file, is_supported_document_file, is_tabular_file,
+    is_tsv_file, is_txt_file, DocumentFormat, ALL_SUPPORTED_EXTENSIONS, DOCX_EXTENSIONS,
+    EPUB_EXTENSIONS, HTML_EXTENSIONS, MARKDOWN_EXTENSIONS, MOBI_EXTENSIONS, PDF_EXTENSIONS,
+    TABULAR_EXTENSIONS, TXT_EXTENSIONS,
+};
+pub use html::{
+    decode_html_bytes, parse_html_bytes_with_scope, MAX_HTML_BYTES, MAX_HTML_DATA_IMAGE_LEN,
 };
 pub use markdown::{
     parse_markdown, parse_markdown_with_hooks, parse_markdown_with_scope, DocumentFrontMatter,
     DocumentSectionInfo, DocumentStats, FrontMatterField, RenderedDocument, TocItem,
+};
+pub use mobi::{
+    parse_mobi_file, MAX_MOBI_BYTES, MAX_MOBI_RECORDS, MAX_MOBI_TEXT_BYTES,
 };
 pub use pdf::{
     parse_http_range_header, parse_pdf_metadata, pdf_doc_url, read_scoped_pdf_slice,
@@ -51,6 +68,10 @@ pub use state::{
     FontFamilyPreset, PersistedState, ReaderPreferences, ReadingLayout, ReadingPosition,
     RecentEntry, StateStore, ThemeMode, TransparencyMode, WindowPreferences, WorkspaceTarget,
     MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES,
+};
+pub use tabular::{
+    parse_delimited_records, parse_tabular_bytes, ParsedTable, TabularRow, MAX_TABULAR_BYTES,
+    MAX_TABULAR_COLUMNS, MAX_TABULAR_ROWS, TABULAR_ROWS_PER_SECTION,
 };
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, canonicalize_local_path, contains_file,

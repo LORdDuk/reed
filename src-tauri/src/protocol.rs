@@ -1,5 +1,5 @@
 use reader_core::{
-    parse_http_range_header, read_scoped_asset, read_scoped_epub_asset, read_scoped_pdf_slice,
+    parse_http_range_header, read_scoped_asset, read_scoped_book_asset, read_scoped_pdf_slice,
     CoreError, PdfRangeRequest, ScopedAsset, WorkspaceScope,
 };
 use tauri::http::{header, Method, Response, StatusCode};
@@ -22,7 +22,7 @@ pub fn handle_mdasset_request(
     build_asset_response(read_scoped_asset(scope.asset_root(), rel_path))
 }
 
-/// Serve strictly scoped embedded images from within EPUB archives for the `bookasset` protocol.
+/// Serve strictly scoped embedded images from within container books (EPUB / DOCX / MOBI / AZW3) for `bookasset`.
 pub fn handle_bookasset_request(
     scope: Option<WorkspaceScope>,
     method: &Method,
@@ -37,7 +37,7 @@ pub fn handle_bookasset_request(
     };
 
     let rel_path = uri_path.trim_start_matches('/');
-    build_asset_response(read_scoped_epub_asset(&scope, rel_path))
+    build_asset_response(read_scoped_book_asset(&scope, rel_path))
 }
 
 /// Serve strictly scoped PDF byte slices with HTTP `Range`, `HEAD`, and CORS support (`pdfdoc://`).
@@ -549,5 +549,107 @@ mod tests {
             Some(Err(())),
         );
         assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bookasset_serves_docx_media_images_and_blocks_xml_or_outside() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let docx_path = docs.join("sample.docx");
+        let file = fs::File::create(&docx_path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("word/document.xml", opts).unwrap();
+        writer.write_all(b"<w:document/>").unwrap();
+        writer.start_file("word/media/pic.png", opts).unwrap();
+        writer.write_all(b"\x89PNG\r\n\x1a\nOK").unwrap();
+        writer.finish().unwrap();
+
+        let scope = WorkspaceScope::Folder { root: docs };
+        let hex: String = "sample.docx"
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let ok = handle_bookasset_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{hex}/word/media/pic.png"),
+        );
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert!(ok.body().starts_with(b"\x89PNG"));
+
+        let blocked_xml = handle_bookasset_request(
+            Some(scope),
+            &Method::GET,
+            &format!("/{hex}/word/document.xml"),
+        );
+        assert_eq!(blocked_xml.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bookasset_serves_mobi_embedded_images_and_blocks_non_images() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("books");
+        fs::create_dir_all(&docs).unwrap();
+        let mobi_path = docs.join("book.mobi");
+
+        let body = b"<html><body><p>Hi</p></body></html>";
+        let png = b"\x89PNG\r\n\x1a\nMOBIOK";
+        let not_img = b"<svg></svg>";
+        let mut rec0 = vec![0u8; 248];
+        rec0[0..2].copy_from_slice(&1u16.to_be_bytes());
+        rec0[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        rec0[8..10].copy_from_slice(&1u16.to_be_bytes());
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+        rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+        rec0[36..40].copy_from_slice(&6u32.to_be_bytes());
+        rec0[108..112].copy_from_slice(&2u32.to_be_bytes());
+        rec0[192..196].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        let records: [&[u8]; 4] = [&rec0, body, png, not_img];
+        let mut hdr = vec![0u8; 78];
+        hdr[0..4].copy_from_slice(b"book");
+        hdr[60..64].copy_from_slice(b"BOOK");
+        hdr[64..68].copy_from_slice(b"MOBI");
+        hdr[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+
+        let mut off = (78 + records.len() * 8) as u32;
+        let mut out = hdr;
+        for (i, r) in records.iter().enumerate() {
+            out.extend_from_slice(&off.to_be_bytes());
+            out.extend_from_slice(&[0, 0, 0, i as u8]);
+            off += r.len() as u32;
+        }
+        for r in records {
+            out.extend_from_slice(r);
+        }
+        fs::write(&mobi_path, out).unwrap();
+
+        let scope = WorkspaceScope::Folder { root: docs };
+        let hex: String = "book.mobi".bytes().map(|b| format!("{b:02x}")).collect();
+
+        let ok = handle_bookasset_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{hex}/res/1.png"),
+        );
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert!(ok.body().starts_with(b"\x89PNG"));
+
+        let blocked_svg = handle_bookasset_request(
+            Some(scope),
+            &Method::GET,
+            &format!("/{hex}/res/2.svg"),
+        );
+        assert_eq!(blocked_svg.status(), StatusCode::FORBIDDEN);
     }
 }

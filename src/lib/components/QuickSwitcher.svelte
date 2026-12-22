@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { getFormatBadgeLabel } from '../formats';
   import type {
     DocumentFormat,
     FavoriteEntry,
@@ -273,12 +274,8 @@
     }
   }
 
-  function formatBadge(format: DocumentFormat | null): string | null {
-    if (format === 'markdown') return 'MD';
-    if (format === 'plain-text') return 'TXT';
-    if (format === 'epub') return 'EPUB';
-    if (format === 'pdf') return 'PDF';
-    return null;
+  function formatBadge(format: DocumentFormat | null, fileName?: string): string | null {
+    return getFormatBadgeLabel(format, fileName);
   }
 </script>
 
@@ -336,8 +333,8 @@
                     <span class="row-sub">{item.subtitle}</span>
                   {/if}
                 </div>
-                {#if formatBadge(item.format)}
-                  <span class="row-badge">{formatBadge(item.format)}</span>
+                {#if formatBadge(item.format, item.name)}
+                  <span class="row-badge">{formatBadge(item.format, item.name)}</span>
                 {:else if item.source === 'favorite'}
                   <span class="row-badge recent">收藏</span>
                 {:else if item.source === 'recent'}

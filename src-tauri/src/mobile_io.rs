@@ -7,23 +7,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reader_core::{
-    is_supported_document_file, normalize_display_path, MAX_DOCUMENT_BYTES, MAX_EPUB_BYTES,
-    MAX_PDF_BYTES, MAX_TXT_BYTES,
+    is_supported_document_file, normalize_display_path, MAX_DOCX_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES, MAX_PDF_BYTES, MAX_TABULAR_BYTES,
+    MAX_TXT_BYTES,
 };
 #[cfg(mobile)]
 use reader_core::MAX_OPENED_WORKSPACES;
 use tempfile::NamedTempFile;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
-const MAGIC_SNIFF_BYTES: usize = 8;
+const MAGIC_SNIFF_BYTES: usize = 68;
 static UNIQUE_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum permitted imported byte length aligned with `reader-core` limits.
 pub fn max_import_bytes_for_ext(ext: &str) -> u64 {
     match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "md" | "markdown" | "mdown" | "mkd" => MAX_DOCUMENT_BYTES,
-        "txt" => MAX_TXT_BYTES,
+        "md" | "markdown" | "mdown" | "mkd" | "mdx" => MAX_DOCUMENT_BYTES,
+        "txt" | "log" => MAX_TXT_BYTES,
+        "csv" | "tsv" => MAX_TABULAR_BYTES,
+        "html" | "htm" => MAX_HTML_BYTES,
+        "docx" => MAX_DOCX_BYTES,
         "epub" => MAX_EPUB_BYTES,
+        "mobi" | "azw3" => MAX_MOBI_BYTES,
         "pdf" => MAX_PDF_BYTES,
         _ => MAX_DOCUMENT_BYTES,
     }
@@ -114,8 +119,10 @@ fn infer_extension_from_magic(header: &[u8]) -> Result<&'static str, String> {
         Ok("pdf")
     } else if header.starts_with(&[b'P', b'K', 0x03, 0x04]) {
         Ok("epub")
+    } else if header.get(60..68) == Some(b"BOOKMOBI") {
+        Ok("mobi")
     } else if header.contains(&0u8) {
-        Err("不支持的二进制文件格式（仅支持 Markdown / TXT / EPUB / PDF）。".to_string())
+        Err("不支持的二进制文件格式（仅支持 MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3 / PDF）。".to_string())
     } else {
         Ok("md")
     }
@@ -124,10 +131,18 @@ fn infer_extension_from_magic(header: &[u8]) -> Result<&'static str, String> {
 /// Decode an Android SAF `content://` URI or local path into a safe, supported filename.
 /// Rejects explicit unsupported extensions; falls back to magic-byte format detection only
 /// when no extension is present.
+#[cfg(test)]
 pub fn extract_imported_file_name(
     raw_uri_or_path: &str,
     magic_header: &[u8],
 ) -> Result<String, String> {
+    extract_imported_file_name_with_meta(raw_uri_or_path, magic_header).map(|(name, _)| name)
+}
+
+fn extract_imported_file_name_with_meta(
+    raw_uri_or_path: &str,
+    magic_header: &[u8],
+) -> Result<(String, bool), String> {
     // Strip `?query` and `#fragment` BEFORE percent-decoding so encoded `%3F`/`%23` in filenames survive.
     let trimmed = raw_uri_or_path.trim();
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
@@ -166,19 +181,23 @@ pub fn extract_imported_file_name(
         }
     };
 
+    let mut inferred_zip = false;
     let chosen_ext = match raw_ext {
         Some(ext) if is_supported_document_file(Path::new(&format!("a.{ext}"))) => {
             ext.to_ascii_lowercase()
         }
         Some(ext) => {
             return Err(format!(
-                "不支持导入 .{ext} 格式（仅支持 Markdown / TXT / EPUB / PDF）。"
+                "不支持导入 .{ext} 格式（仅支持 MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3 / PDF）。"
             ));
         }
-        None => infer_extension_from_magic(magic_header)?.to_string(),
+        None => {
+            inferred_zip = magic_header.starts_with(&[b'P', b'K', 0x03, 0x04]);
+            infer_extension_from_magic(magic_header)?.to_string()
+        }
     };
 
-    Ok(format!("{stem}.{chosen_ext}"))
+    Ok((format!("{stem}.{chosen_ext}"), inferred_zip))
 }
 
 fn ensure_library_dir_safe(library_dir: &Path) -> Result<(), String> {
@@ -259,7 +278,7 @@ pub fn stage_stream_into_library<R: Read>(
     }
     sniff_buf.truncate(sniff_len);
 
-    let file_name = extract_imported_file_name(raw_hint, &sniff_buf)?;
+    let (mut file_name, inferred_zip) = extract_imported_file_name_with_meta(raw_hint, &sniff_buf)?;
     let ext = Path::new(&file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -301,6 +320,12 @@ pub fn stage_stream_into_library<R: Read>(
     temp.as_file()
         .sync_all()
         .map_err(|err| format!("同步导入文件失败：{err}"))?;
+
+    if inferred_zip && reader_core::sniff_zip_book_extension(temp.path()) == "docx" {
+        if let Some(stem) = file_name.strip_suffix(".epub") {
+            file_name = format!("{stem}.docx");
+        }
+    }
 
     let dest = persist_unique_noclobber(temp, library_dir, &file_name)?;
     Ok(PathBuf::from(normalize_display_path(&dest)))
@@ -468,9 +493,69 @@ mod tests {
     #[test]
     fn max_import_bytes_matches_reader_core_limits() {
         assert_eq!(max_import_bytes_for_ext("md"), MAX_DOCUMENT_BYTES);
+        assert_eq!(max_import_bytes_for_ext("mdx"), MAX_DOCUMENT_BYTES);
         assert_eq!(max_import_bytes_for_ext("TXT"), MAX_TXT_BYTES);
+        assert_eq!(max_import_bytes_for_ext("log"), MAX_TXT_BYTES);
+        assert_eq!(max_import_bytes_for_ext("csv"), MAX_TABULAR_BYTES);
+        assert_eq!(max_import_bytes_for_ext("tsv"), MAX_TABULAR_BYTES);
+        assert_eq!(max_import_bytes_for_ext("html"), MAX_HTML_BYTES);
+        assert_eq!(max_import_bytes_for_ext("docx"), MAX_DOCX_BYTES);
         assert_eq!(max_import_bytes_for_ext(".epub"), MAX_EPUB_BYTES);
+        assert_eq!(max_import_bytes_for_ext("mobi"), MAX_MOBI_BYTES);
+        assert_eq!(max_import_bytes_for_ext("AZW3"), MAX_MOBI_BYTES);
         assert_eq!(max_import_bytes_for_ext("pdf"), MAX_PDF_BYTES);
+    }
+
+    #[test]
+    fn extract_file_name_sniffs_extensionless_bookmobi_header() {
+        let mut hdr = vec![0u8; 78];
+        hdr[0..6].copy_from_slice(b"mybook");
+        hdr[60..68].copy_from_slice(b"BOOKMOBI");
+        assert_eq!(
+            extract_imported_file_name("content://provider/document/99", &hdr).unwrap(),
+            "99.mobi"
+        );
+    }
+
+    #[test]
+    fn stage_stream_sniffs_extensionless_docx_and_epub_zip() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let make_zip = |entry: &str, content: &[u8]| -> Vec<u8> {
+            let mut buf = io::Cursor::new(Vec::new());
+            {
+                let mut writer = ZipWriter::new(&mut buf);
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                writer.start_file(entry, opts).unwrap();
+                writer.write_all(content).unwrap();
+                writer.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let temp = TempDir::new().unwrap();
+        let lib = temp.path().join("library");
+        let docx_bytes = make_zip("word/document.xml", b"<w:document/>");
+        let epub_bytes = make_zip("META-INF/container.xml", b"<container/>");
+
+        let p_docx = stage_stream_into_library(
+            io::Cursor::new(docx_bytes),
+            &lib,
+            "content://provider/document/42",
+        )
+        .unwrap();
+        let p_epub = stage_stream_into_library(
+            io::Cursor::new(epub_bytes),
+            &lib,
+            "content://provider/document/42",
+        )
+        .unwrap();
+
+        assert!(p_docx.ends_with("42.docx"), "expected .docx, got {p_docx:?}");
+        assert!(p_epub.ends_with("42.epub"), "expected .epub, got {p_epub:?}");
     }
 
     #[test]

@@ -71,6 +71,7 @@
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
   import WorkspaceSearchModal from './lib/components/WorkspaceSearchModal.svelte';
   import { copyTextToClipboard } from './lib/clipboard';
+  import { getFormatBadgeLabel } from './lib/formats';
   import { exportMermaidToPngBase64, exportSvgDocument } from './lib/enhancers/mermaid';
   import { detectMobileMode } from './lib/platform';
   import { buildReaderFontStack, DEFAULT_READER_PREFERENCES } from './lib/typography';
@@ -4341,13 +4342,7 @@
                   </span>
                   {#if secondaryDocument}
                     <span class="split-format-badge">
-                      {secondaryDocument.format === 'markdown'
-                        ? 'MD'
-                        : secondaryDocument.format === 'plain-text'
-                          ? 'TXT'
-                          : secondaryDocument.format === 'epub'
-                            ? 'EPUB'
-                            : 'PDF'}
+                      {getFormatBadgeLabel(secondaryDocument.format, secondaryDocument.fileName) ?? 'DOC'}
                     </span>
                   {/if}
                 </div>

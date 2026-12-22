@@ -2,10 +2,18 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd"];
-pub const TXT_EXTENSIONS: &[&str] = &["txt"];
+pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mdx"];
+pub const TXT_EXTENSIONS: &[&str] = &["txt", "log"];
+pub const TABULAR_EXTENSIONS: &[&str] = &["csv", "tsv"];
+pub const HTML_EXTENSIONS: &[&str] = &["html", "htm"];
+pub const DOCX_EXTENSIONS: &[&str] = &["docx"];
 pub const EPUB_EXTENSIONS: &[&str] = &["epub"];
+pub const MOBI_EXTENSIONS: &[&str] = &["mobi", "azw3"];
 pub const PDF_EXTENSIONS: &[&str] = &["pdf"];
+pub const ALL_SUPPORTED_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "mdown", "mkd", "mdx", "txt", "log", "csv", "tsv", "html", "htm", "docx",
+    "epub", "mobi", "azw3", "pdf",
+];
 
 /// Supported document format kinds routed through `reader-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -14,7 +22,11 @@ pub enum DocumentFormat {
     #[default]
     Markdown,
     PlainText,
+    Tabular,
+    Html,
+    Docx,
     Epub,
+    Mobi,
     Pdf,
 }
 
@@ -33,11 +45,35 @@ impl DocumentFormat {
         {
             return Some(Self::PlainText);
         }
+        if TABULAR_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Tabular);
+        }
+        if HTML_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Html);
+        }
+        if DOCX_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Docx);
+        }
         if EPUB_EXTENSIONS
             .iter()
             .any(|supported| ext.eq_ignore_ascii_case(supported))
         {
             return Some(Self::Epub);
+        }
+        if MOBI_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Mobi);
         }
         if PDF_EXTENSIONS
             .iter()
@@ -52,18 +88,38 @@ impl DocumentFormat {
         match self {
             Self::Markdown => "Markdown",
             Self::PlainText => "TXT",
+            Self::Tabular => "CSV/TSV",
+            Self::Html => "HTML",
+            Self::Docx => "DOCX",
             Self::Epub => "EPUB",
+            Self::Mobi => "MOBI/AZW3",
             Self::Pdf => "PDF",
         }
     }
+
+    /// Return true for formats that are allowed to resolve relative local images via `mdasset:`.
+    pub fn supports_relative_local_assets(self) -> bool {
+        matches!(self, Self::Markdown | Self::Html)
+    }
 }
 
-/// Return true if `path` has a supported Markdown extension.
+fn has_extension_ci(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
+/// Return true if `path` has a supported Markdown extension (including `.mdx`).
 pub fn is_markdown_file(path: &Path) -> bool {
     matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Markdown))
 }
 
-/// Return true if `path` has a supported plain-text (`.txt`) extension.
+/// Return true if `path` has an `.mdx` extension.
+pub fn is_mdx_file(path: &Path) -> bool {
+    has_extension_ci(path, "mdx")
+}
+
+/// Return true if `path` has a supported plain-text (`.txt` / `.log`) extension.
 pub fn is_txt_file(path: &Path) -> bool {
     matches!(
         DocumentFormat::from_path(path),
@@ -71,9 +127,44 @@ pub fn is_txt_file(path: &Path) -> bool {
     )
 }
 
+/// Return true if `path` has a `.log` extension.
+pub fn is_log_file(path: &Path) -> bool {
+    has_extension_ci(path, "log")
+}
+
+/// Return true if `path` has a supported tabular (`.csv` / `.tsv`) extension.
+pub fn is_tabular_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Tabular))
+}
+
+/// Return true if `path` has a `.tsv` extension.
+pub fn is_tsv_file(path: &Path) -> bool {
+    has_extension_ci(path, "tsv")
+}
+
+/// Return true if `path` has a supported offline HTML (`.html` / `.htm`) extension.
+pub fn is_html_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Html))
+}
+
+/// Return true if `path` has a supported Word (`.docx`) extension.
+pub fn is_docx_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Docx))
+}
+
 /// Return true if `path` has a supported EPUB (`.epub`) extension.
 pub fn is_epub_file(path: &Path) -> bool {
     matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Epub))
+}
+
+/// Return true if `path` has a supported MOBI/AZW3 (`.mobi` / `.azw3`) extension.
+pub fn is_mobi_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Mobi))
+}
+
+/// Return true if `path` has an `.azw3` extension.
+pub fn is_azw3_file(path: &Path) -> bool {
+    has_extension_ci(path, "azw3")
 }
 
 /// Return true if `path` has a supported PDF (`.pdf`) extension.
@@ -84,4 +175,37 @@ pub fn is_pdf_file(path: &Path) -> bool {
 /// Return true if `path` matches any document format supported by Reed.
 pub fn is_supported_document_file(path: &Path) -> bool {
     DocumentFormat::from_path(path).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_phase1_extensions_case_insensitively() {
+        assert_eq!(DocumentFormat::from_path(Path::new("guide.MDX")), Some(DocumentFormat::Markdown));
+        assert!(is_mdx_file(Path::new("guide.MDX")));
+        assert_eq!(DocumentFormat::from_path(Path::new("app.LOG")), Some(DocumentFormat::PlainText));
+        assert!(is_log_file(Path::new("app.log")));
+        assert_eq!(DocumentFormat::from_path(Path::new("data.csv")), Some(DocumentFormat::Tabular));
+        assert_eq!(DocumentFormat::from_path(Path::new("data.TSV")), Some(DocumentFormat::Tabular));
+        assert!(is_tsv_file(Path::new("data.TSV")));
+        assert_eq!(DocumentFormat::from_path(Path::new("page.html")), Some(DocumentFormat::Html));
+        assert_eq!(DocumentFormat::from_path(Path::new("page.HTM")), Some(DocumentFormat::Html));
+        assert_eq!(DocumentFormat::from_path(Path::new("doc.DOCX")), Some(DocumentFormat::Docx));
+        assert!(is_docx_file(Path::new("doc.docx")));
+        assert_eq!(DocumentFormat::from_path(Path::new("book.mobi")), Some(DocumentFormat::Mobi));
+        assert_eq!(DocumentFormat::from_path(Path::new("book.AZW3")), Some(DocumentFormat::Mobi));
+        assert!(is_mobi_file(Path::new("book.mobi")));
+        assert!(is_azw3_file(Path::new("book.AZW3")));
+        assert!(!is_azw3_file(Path::new("book.mobi")));
+        assert!(DocumentFormat::Markdown.supports_relative_local_assets());
+        assert!(DocumentFormat::Html.supports_relative_local_assets());
+        assert!(!DocumentFormat::Docx.supports_relative_local_assets());
+        assert!(!DocumentFormat::PlainText.supports_relative_local_assets());
+        assert!(!DocumentFormat::Tabular.supports_relative_local_assets());
+        assert!(!DocumentFormat::Epub.supports_relative_local_assets());
+        assert!(!DocumentFormat::Mobi.supports_relative_local_assets());
+        assert!(!DocumentFormat::Pdf.supports_relative_local_assets());
+    }
 }

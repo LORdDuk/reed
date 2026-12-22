@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::dialect::{DialectInfo, MarkdownDialect};
 use crate::error::CoreError;
 use crate::extensions::DocumentHookPipeline;
-use crate::format::DocumentFormat;
+use crate::format::{is_mdx_file, DocumentFormat};
 use crate::workspace::{
     contains_control_or_url_ws, has_url_scheme, is_disallowed_markdown_image_protocol,
     is_internal_protocol_url, is_protocol_relative_or_backslash_url, normalize_display_path,
@@ -141,7 +141,14 @@ pub fn parse_markdown_with_hooks(
     dialect: &MarkdownDialect,
     hooks: &DocumentHookPipeline,
 ) -> Result<RenderedDocument, CoreError> {
-    let clean_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let raw_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mdx_mode = path.is_some_and(is_mdx_file);
+    let preprocessed: Cow<'_, str> = if mdx_mode {
+        Cow::Owned(preprocess_mdx_source(raw_source))
+    } else {
+        Cow::Borrowed(raw_source)
+    };
+    let clean_source = preprocessed.as_ref();
     let options = dialect.to_comrak_options();
 
     let arena = Arena::new();
@@ -177,11 +184,16 @@ pub fn parse_markdown_with_hooks(
         .unwrap_or_else(|| "Untitled".to_string());
 
     let mut stats = compute_stats(body_for_stats);
-    stats.lines = if clean_source.is_empty() {
+    stats.lines = if raw_source.is_empty() {
         0
     } else {
-        clean_source.lines().count()
+        raw_source.lines().count()
     };
+
+    let mut dialect_info = dialect.info();
+    if mdx_mode {
+        dialect_info.name = format!("{} (MDX 兼容)", dialect_info.name);
+    }
 
     let mut doc = RenderedDocument {
         path: normalized_path,
@@ -189,7 +201,7 @@ pub fn parse_markdown_with_hooks(
         title,
         format: DocumentFormat::Markdown,
         encoding: Some("UTF-8".to_string()),
-        dialect: dialect.info(),
+        dialect: dialect_info,
         html,
         toc,
         stats,
@@ -201,6 +213,106 @@ pub fn parse_markdown_with_hooks(
 
     hooks.run(&mut doc)?;
     Ok(doc)
+}
+
+fn preprocess_mdx_source(source: &str) -> String {
+    const MAX_MULTILINE_ESM_LINES: usize = 32;
+
+    let mut out = String::with_capacity(source.len());
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut in_frontmatter = false;
+    let mut first_line = true;
+    let mut in_multiline_esm = false;
+    let mut multiline_esm_count = 0usize;
+
+    for raw_line in source.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+
+        if first_line {
+            first_line = false;
+            if trimmed == "---" {
+                in_frontmatter = true;
+                out.push_str(raw_line);
+                out.push('\n');
+                continue;
+            }
+        } else if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+
+        if let Some((fence_char, fence_len)) = active_fence {
+            let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+            if count >= fence_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty() {
+                active_fence = None;
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+
+        if in_multiline_esm {
+            multiline_esm_count += 1;
+            let trimmed_end = line.trim_end();
+            let ends_esm = trimmed_end.contains('}')
+                || trimmed_end.contains("from ")
+                || trimmed_end.ends_with(';')
+                || multiline_esm_count >= MAX_MULTILINE_ESM_LINES;
+            if ends_esm {
+                in_multiline_esm = false;
+                multiline_esm_count = 0;
+            }
+            out.push('\n');
+            continue;
+        }
+
+        if let Some(first_ch) = trimmed.chars().next() {
+            if first_ch == '`' || first_ch == '~' {
+                let count = trimmed.chars().take_while(|&c| c == first_ch).count();
+                if count >= 3 {
+                    active_fence = Some((first_ch, count));
+                    out.push_str(raw_line);
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+
+        // Strip top-level ESM import/export statements while keeping line numbers aligned.
+        let is_top_level_esm = line.starts_with("import ")
+            || line.starts_with("export default ")
+            || line.starts_with("export const ")
+            || line.starts_with("export let ")
+            || line.starts_with("export var ")
+            || line.starts_with("export function ")
+            || line.starts_with("export {")
+            || line.starts_with("export * ");
+        if is_top_level_esm {
+            let starts_multiline_braces =
+                (line.starts_with("import ") || line.starts_with("export {"))
+                    && line.contains('{')
+                    && !line.contains('}');
+            if starts_multiline_braces {
+                in_multiline_esm = true;
+                multiline_esm_count = 1;
+            }
+            out.push('\n');
+            continue;
+        }
+
+        out.push_str(raw_line);
+        out.push('\n');
+    }
+
+    if !source.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
 fn rewrite_image_nodes<'a>(
@@ -1274,5 +1386,48 @@ custom_key: hello world\n\
         assert_eq!(fm.description.as_deref(), Some("First line second line"));
         assert_eq!(fm.tags, vec!["rust", "markdown"]);
         assert_eq!(fm.author, None);
+    }
+
+    #[test]
+    fn mdx_strips_top_level_esm_imports_without_altering_code_fences_or_lines() {
+        let mdx = concat!(
+            "---\n",
+            "title: MDX Demo\n",
+            "---\n",
+            "import Chart from './Chart.jsx'\n",
+            "export const meta = { version: 1 }\n",
+            "\n",
+            "# Heading\n",
+            "\n",
+            "```js\n",
+            "import fs from 'node:fs'\n",
+            "```\n",
+        );
+        let doc = parse_markdown(mdx, Some(Path::new("C:/docs/demo.mdx")), &MarkdownDialect::default())
+            .expect("parse mdx");
+        assert_eq!(doc.format, DocumentFormat::Markdown);
+        assert!(doc.dialect.name.contains("MDX"));
+        assert!(!doc.html.contains("Chart.jsx"));
+        assert!(!doc.html.contains("export const meta"));
+        assert!(doc.html.contains("import fs from"));
+        assert_eq!(doc.toc[0].title, "Heading");
+        assert_eq!(doc.toc[0].line, 7);
+
+        let multiline = concat!(
+            "import {\n",
+            "  Card,\n",
+            "  Badge,\n",
+            "} from './ui'\n",
+            "export { Card, Badge }\n",
+            "\n",
+            "# Multi Heading\n",
+        );
+        let doc2 =
+            parse_markdown(multiline, Some(Path::new("C:/docs/multi.mdx")), &MarkdownDialect::default())
+                .expect("parse multiline mdx");
+        assert!(!doc2.html.contains("Card"));
+        assert!(!doc2.html.contains("Badge"));
+        assert_eq!(doc2.toc[0].title, "Multi Heading");
+        assert_eq!(doc2.toc[0].line, 7);
     }
 }

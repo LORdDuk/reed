@@ -784,7 +784,9 @@ impl AppState {
         match &snapshot.scope {
             WorkspaceScope::Folder { .. } => Some(snapshot.scope.clone()),
             WorkspaceScope::SingleFile { asset_root, .. } => {
-                if snapshot.active_format == Some(DocumentFormat::Markdown)
+                if snapshot
+                    .active_format
+                    .is_some_and(DocumentFormat::supports_relative_local_assets)
                     && asset_root.parent().is_some()
                 {
                     Some(snapshot.scope.clone())
@@ -1051,6 +1053,43 @@ mod tests {
             }));
         }
         assert!(state.get_active_mdasset_scope().is_some());
+
+        let html_path = temp.path().join("page.html");
+        let csv_path = temp.path().join("data.csv");
+        fs::write(&html_path, "<h1>Hi</h1>").unwrap();
+        fs::write(&csv_path, "a,b\n1,2\n").unwrap();
+
+        {
+            let mut guard = state.session.lock().unwrap();
+            let scope = WorkspaceScope::from_single_file(&html_path).unwrap();
+            let snapshot = reader_core::open_target(&html_path).unwrap();
+            guard.active = Some(ActiveWorkspace {
+                scope: scope.clone(),
+                snapshot,
+            });
+            guard.active_format = Some(DocumentFormat::Html);
+            state.sync_active_scope(Some(ActiveScopeSnapshot {
+                scope,
+                active_format: Some(DocumentFormat::Html),
+            }));
+        }
+        assert!(state.get_active_mdasset_scope().is_some());
+
+        {
+            let mut guard = state.session.lock().unwrap();
+            let scope = WorkspaceScope::from_single_file(&csv_path).unwrap();
+            let snapshot = reader_core::open_target(&csv_path).unwrap();
+            guard.active = Some(ActiveWorkspace {
+                scope: scope.clone(),
+                snapshot,
+            });
+            guard.active_format = Some(DocumentFormat::Tabular);
+            state.sync_active_scope(Some(ActiveScopeSnapshot {
+                scope,
+                active_format: Some(DocumentFormat::Tabular),
+            }));
+        }
+        assert!(state.get_active_mdasset_scope().is_none());
     }
 
     #[test]

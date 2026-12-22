@@ -605,13 +605,16 @@ pub async fn pick_workspace_file(
         .dialog()
         .file()
         .add_filter(
-            "支持的文档 (Markdown / TXT / EPUB / PDF)",
-            &["md", "markdown", "mdown", "mkd", "txt", "epub", "pdf"],
+            "支持的文档 (MD / HTML / DOCX / 表格 / TXT / EPUB / MOBI / AZW3 / PDF)",
+            reader_core::ALL_SUPPORTED_EXTENSIONS,
         )
-        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
-        .add_filter("PDF 文档", &["pdf"])
-        .add_filter("EPUB 电子书", &["epub"])
-        .add_filter("纯文本 (TXT)", &["txt"]);
+        .add_filter("Markdown / MDX", &["md", "markdown", "mdown", "mkd", "mdx"])
+        .add_filter("电子书 (EPUB / MOBI / AZW3)", &["epub", "mobi", "azw3"])
+        .add_filter("Word 文档 (DOCX)", &["docx"])
+        .add_filter("HTML 离线网页", &["html", "htm"])
+        .add_filter("表格 (CSV / TSV)", &["csv", "tsv"])
+        .add_filter("纯文本 / 日志 (TXT / LOG)", &["txt", "log"])
+        .add_filter("PDF 文档", &["pdf"]);
     #[cfg(any(windows, target_os = "macos"))]
     {
         builder = builder.set_parent(&window);
@@ -2360,7 +2363,7 @@ pub(crate) fn validate_new_file_name(raw: &str) -> Result<String, String> {
         return Err("文件名是系统保留名称，请换一个名称。".to_string());
     }
     if !is_supported_document_file(Path::new(trimmed)) {
-        return Err("请保留受支持的扩展名（.md / .markdown / .mdown / .mkd / .txt / .epub / .pdf）。".to_string());
+        return Err("请保留受支持的扩展名（.md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .epub / .mobi / .azw3 / .pdf）。".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -2393,7 +2396,7 @@ fn validate_mutable_document_target(
     }
     if !is_supported_document_file(&canonical) {
         return Err(
-            "仅支持操作受支持的文档文件（.md / .markdown / .mdown / .mkd / .txt / .epub / .pdf）。"
+            "仅支持操作受支持的文档文件（.md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .epub / .mobi / .azw3 / .pdf）。"
                 .to_string(),
         );
     }
@@ -2998,7 +3001,6 @@ pub(crate) fn rename_scoped_file_with_stamp(
         }
     }
     session.workspaces = merged;
-    state.prune_secondary_scope(&session.workspaces);
 
     let is_current = !state.is_request_stale(stamp) && stamp >= session.last_committed;
     let effective_active_changed = active_changed && is_current;
@@ -3096,14 +3098,15 @@ pub(crate) fn rename_scoped_file_with_stamp(
     if let Some(sec_scope) = state.get_secondary_scope() {
         if matches!(&sec_scope, WorkspaceScope::SingleFile { file, .. } if paths_equal(file, &canonical)) {
             let new_fmt = DocumentFormat::from_path(&new_canonical);
-            if new_fmt == Some(DocumentFormat::Markdown) {
-                state.sync_secondary_scope(Some(ActiveScopeSnapshot {
-                    scope: WorkspaceScope::SingleFile {
-                        file: new_canonical.clone(),
-                        asset_root: new_canonical.clone(),
-                    },
-                    active_format: new_fmt,
-                }));
+            if new_fmt.is_some() {
+                if let Ok(next_scope) = WorkspaceScope::from_single_file(&new_canonical) {
+                    state.sync_secondary_scope(Some(ActiveScopeSnapshot {
+                        scope: next_scope,
+                        active_format: new_fmt,
+                    }));
+                } else {
+                    state.clear_secondary_scope();
+                }
             } else {
                 state.clear_secondary_scope();
             }
@@ -3646,12 +3649,7 @@ fn validate_scoped_annotation_doc(path: &str, state: &AppState) -> Result<PathBu
         return Err("目标不是受支持的常规文档文件。".to_string());
     }
     match DocumentFormat::from_path(&canonical) {
-        Some(
-            DocumentFormat::Markdown
-            | DocumentFormat::PlainText
-            | DocumentFormat::Epub
-            | DocumentFormat::Pdf,
-        ) => Ok(canonical),
+        Some(_) => Ok(canonical),
         None => Err("目标不是受支持的常规文档文件。".to_string()),
     }
 }
@@ -4705,13 +4703,19 @@ pub async fn open_in_external_editor(path: String, app: AppHandle) -> Result<(),
                 return Ok(());
             }
             match format {
-                DocumentFormat::Markdown | DocumentFormat::PlainText => {
+                DocumentFormat::Markdown
+                | DocumentFormat::PlainText
+                | DocumentFormat::Tabular
+                | DocumentFormat::Html => {
                     if shell_execute_verb_on_path("edit", &display_path) > 32 {
                         return Ok(());
                     }
                     spawn_known_windows_text_editor(&display_path)
                 }
-                DocumentFormat::Epub | DocumentFormat::Pdf => {
+                DocumentFormat::Docx
+                | DocumentFormat::Epub
+                | DocumentFormat::Mobi
+                | DocumentFormat::Pdf => {
                     if shell_execute_verb_on_path("openas", &display_path) > 32 {
                         return Ok(());
                     }
@@ -4723,7 +4727,13 @@ pub async fn open_in_external_editor(path: String, app: AppHandle) -> Result<(),
         #[cfg(target_os = "macos")]
         {
             let mut cmd = std::process::Command::new("open");
-            if matches!(format, DocumentFormat::Markdown | DocumentFormat::PlainText) {
+            if matches!(
+                format,
+                DocumentFormat::Markdown
+                    | DocumentFormat::PlainText
+                    | DocumentFormat::Tabular
+                    | DocumentFormat::Html
+            ) {
                 cmd.arg("-t");
             }
             cmd.arg(&display_path);
@@ -6724,6 +6734,98 @@ mod tests {
         )
         .unwrap();
         assert!(state.get_active_mdasset_scope().is_none());
+    }
+
+    #[test]
+    fn renaming_secondary_single_file_html_sets_asset_root_to_parent_dir() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("split-docs");
+        fs::create_dir_all(&dir).unwrap();
+        let main_md = dir.join("main.md");
+        let sec_html = dir.join("side.html");
+        fs::write(&main_md, "# Main").unwrap();
+        fs::write(&sec_html, "<h1>Side</h1>").unwrap();
+
+        let state = AppState::new(temp.path().join("state-sec-rename.json"));
+        open_workspace_internal(&main_md, None, &state).unwrap();
+        open_workspace_internal(&sec_html, None, &state).unwrap();
+        read_secondary_document_impl(&sec_html.to_string_lossy(), None, &state).unwrap();
+
+        let req_seq = state.register_request(None, None);
+        rename_scoped_file_with_stamp(
+            &sec_html.to_string_lossy(),
+            "side-renamed.html",
+            None,
+            req_seq,
+            &state,
+        )
+        .expect("rename secondary html");
+
+        let renamed_path = reader_core::canonical_display_path(&dir.join("side-renamed.html"));
+        let expected_parent = reader_core::canonical_display_path(&dir);
+        let sec_scope = state
+            .get_secondary_mdasset_scope()
+            .expect("secondary html mdasset scope must stay enabled");
+        assert!(reader_core::paths_equal(
+            sec_scope.asset_root(),
+            &expected_parent
+        ));
+        assert!(!reader_core::paths_equal(
+            sec_scope.asset_root(),
+            &renamed_path
+        ));
+    }
+
+    #[test]
+    fn renaming_secondary_single_file_docx_preserves_bookasset_scope_and_blocks_mdasset() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("split-docx");
+        fs::create_dir_all(&dir).unwrap();
+        let main_md = dir.join("main.md");
+        let sec_docx = dir.join("side.docx");
+        fs::write(&main_md, "# Main").unwrap();
+
+        {
+            let file = fs::File::create(&sec_docx).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("word/document.xml", opts).unwrap();
+            writer
+                .write_all(
+                    br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body>
+</w:document>"#,
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        let state = AppState::new(temp.path().join("state-sec-docx-rename.json"));
+        open_workspace_internal(&main_md, None, &state).unwrap();
+        open_workspace_internal(&sec_docx, None, &state).unwrap();
+        read_secondary_document_impl(&sec_docx.to_string_lossy(), None, &state).unwrap();
+
+        let req_seq = state.register_request(None, None);
+        rename_scoped_file_with_stamp(
+            &sec_docx.to_string_lossy(),
+            "side-renamed.docx",
+            None,
+            req_seq,
+            &state,
+        )
+        .expect("rename secondary docx");
+
+        let renamed_path = reader_core::canonical_display_path(&dir.join("side-renamed.docx"));
+        let sec_scope = state
+            .get_secondary_scope()
+            .expect("secondary docx scope must stay preserved for bookasset");
+        assert!(sec_scope.allows_document(Path::new(&renamed_path)));
+        assert!(state.get_secondary_mdasset_scope().is_none());
     }
 
     #[test]

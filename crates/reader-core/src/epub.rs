@@ -718,6 +718,45 @@ pub fn parse_epub_file(
     Ok(doc)
 }
 
+/// Serve a strictly scoped embedded image from inside an opened container book (EPUB or DOCX).
+pub fn read_scoped_book_asset(
+    scope: &WorkspaceScope,
+    request_path: &str,
+) -> Result<ScopedAsset, CoreError> {
+    read_scoped_book_asset_with_limit(scope, request_path, MAX_ASSET_BYTES)
+}
+
+/// Serve a scoped embedded container image (EPUB or DOCX) with a custom uncompressed size guard.
+pub fn read_scoped_book_asset_with_limit(
+    scope: &WorkspaceScope,
+    request_path: &str,
+    max_bytes: u64,
+) -> Result<ScopedAsset, CoreError> {
+    let (canonical_book, normalized_entry) = resolve_scoped_book_entry(scope, request_path)?;
+    match DocumentFormat::from_path(&canonical_book) {
+        Some(DocumentFormat::Epub) => {
+            read_epub_archive_asset_with_limit(&canonical_book, &normalized_entry, max_bytes)
+        }
+        Some(DocumentFormat::Docx) => {
+            crate::docx::read_docx_archive_asset_with_limit(
+                &canonical_book,
+                &normalized_entry,
+                max_bytes,
+            )
+        }
+        Some(DocumentFormat::Mobi) => {
+            crate::mobi::read_mobi_archive_asset_with_limit(
+                &canonical_book,
+                &normalized_entry,
+                max_bytes,
+            )
+        }
+        _ => Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_book,
+        ))),
+    }
+}
+
 /// Serve a strictly scoped embedded image from inside an opened EPUB archive.
 pub fn read_scoped_epub_asset(
     scope: &WorkspaceScope,
@@ -732,13 +771,26 @@ pub fn read_scoped_epub_asset_with_limit(
     request_path: &str,
     max_bytes: u64,
 ) -> Result<ScopedAsset, CoreError> {
+    let (canonical_book, normalized_entry) = resolve_scoped_book_entry(scope, request_path)?;
+    if !is_epub_file(&canonical_book) {
+        return Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_book,
+        )));
+    }
+    read_epub_archive_asset_with_limit(&canonical_book, &normalized_entry, max_bytes)
+}
+
+fn resolve_scoped_book_entry(
+    scope: &WorkspaceScope,
+    request_path: &str,
+) -> Result<(PathBuf, String), CoreError> {
     let trimmed = request_path.trim_start_matches('/');
     let Some((book_hex, raw_entry_path)) = trimmed.split_once('/') else {
-        return Err(CoreError::InvalidPath("Malformed EPUB asset URL".to_string()));
+        return Err(CoreError::InvalidPath("Malformed book asset URL".to_string()));
     };
     if book_hex.is_empty() || raw_entry_path.is_empty() {
         return Err(CoreError::InvalidPath(
-            "Empty EPUB asset segment".to_string(),
+            "Empty book asset segment".to_string(),
         ));
     }
 
@@ -748,9 +800,14 @@ pub fn read_scoped_epub_asset_with_limit(
         || book_rel_posix.starts_with('/')
         || book_rel_posix.starts_with('\\')
         || rel_path.is_absolute()
-        || rel_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
     {
         return Err(CoreError::OutOfScope(book_rel_posix));
     }
@@ -775,21 +832,10 @@ pub fn read_scoped_epub_asset_with_limit(
             &canonical_book,
         )));
     }
-    if !scope.allows_document(&canonical_book) || !is_epub_file(&canonical_book) {
+    if !scope.allows_document(&canonical_book) {
         return Err(CoreError::OutOfScope(normalize_display_path(
             &canonical_book,
         )));
-    }
-
-    let file = fs::File::open(&canonical_book)?;
-    let meta = file.metadata()?;
-    let epub_size = meta.len();
-    if epub_size > MAX_EPUB_BYTES {
-        return Err(CoreError::FileTooLarge {
-            path: normalize_display_path(&canonical_book),
-            size_bytes: epub_size,
-            limit_bytes: MAX_EPUB_BYTES,
-        });
     }
 
     let decoded_entry = percent_decode_str(raw_entry_path)?;
@@ -802,7 +848,26 @@ pub fn read_scoped_epub_asset_with_limit(
     }
 
     let normalized_entry = normalize_zip_path(&decoded_entry);
-    let Some(mime_type) = image_mime_for_path(Path::new(&normalized_entry)) else {
+    Ok((canonical_book, normalized_entry))
+}
+
+pub(crate) fn read_epub_archive_asset_with_limit(
+    canonical_book: &Path,
+    normalized_entry: &str,
+    max_bytes: u64,
+) -> Result<ScopedAsset, CoreError> {
+    let file = fs::File::open(canonical_book)?;
+    let meta = file.metadata()?;
+    let epub_size = meta.len();
+    if epub_size > MAX_EPUB_BYTES {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(canonical_book),
+            size_bytes: epub_size,
+            limit_bytes: MAX_EPUB_BYTES,
+        });
+    }
+
+    let Some(mime_type) = image_mime_for_path(Path::new(normalized_entry)) else {
         return Err(CoreError::OutOfScope(format!(
             "Unsupported or disallowed EPUB asset extension: {normalized_entry}"
         )));
@@ -817,8 +882,8 @@ pub fn read_scoped_epub_asset_with_limit(
         )));
     }
 
-    let direct_bytes = match archive.by_name(&normalized_entry) {
-        Ok(entry) => Some(read_zip_file_bounded(entry, &normalized_entry, max_bytes)?),
+    let direct_bytes = match archive.by_name(normalized_entry) {
+        Ok(entry) => Some(read_zip_file_bounded(entry, normalized_entry, max_bytes)?),
         Err(ZipError::FileNotFound) => None,
         Err(err) => {
             return Err(CoreError::Render(format!(
@@ -830,12 +895,12 @@ pub fn read_scoped_epub_asset_with_limit(
         Some(bytes) => bytes,
         None => {
             let cache_key = EpubIndexCacheKey {
-                path: canonical_book,
+                path: canonical_book.to_path_buf(),
                 file_size: epub_size,
                 modified: meta.modified().ok(),
             };
             let entry_index = get_or_build_entry_index(&cache_key, &archive);
-            read_zip_entry_bounded(&mut archive, &entry_index, &normalized_entry, max_bytes)?
+            read_zip_entry_bounded(&mut archive, &entry_index, normalized_entry, max_bytes)?
         }
     };
     Ok(ScopedAsset { bytes, mime_type })
@@ -948,7 +1013,7 @@ fn parse_xml_doc<'a>(input: &'a str, label: &str) -> Result<Document<'a>, CoreEr
     .map_err(|err| CoreError::Render(format!("Failed to parse XML `{label}`: {err}")))
 }
 
-fn check_xml_nesting_depth(input: &str, max_depth: usize, label: &str) -> Result<(), CoreError> {
+pub(crate) fn check_xml_nesting_depth(input: &str, max_depth: usize, label: &str) -> Result<(), CoreError> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;

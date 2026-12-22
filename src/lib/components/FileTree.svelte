@@ -1,6 +1,7 @@
 <script lang="ts">
   import AppearancePopover from './AppearancePopover.svelte';
   import OpenMenu from './OpenMenu.svelte';
+  import { getFormatBadge } from '../formats';
   import type {
     AnnotationStorageMode,
     CloseBehavior,
@@ -451,14 +452,9 @@
             {#if isFavorited(node.path)}
               <span class="fav-dot" title="已收藏" aria-label="已收藏">★</span>
             {/if}
-            {#if node.format === 'markdown'}
-              <span class="format-badge is-md">MD</span>
-            {:else if node.format === 'plain-text'}
-              <span class="format-badge">TXT</span>
-            {:else if node.format === 'epub'}
-              <span class="format-badge is-epub">EPUB</span>
-            {:else if node.format === 'pdf'}
-              <span class="format-badge is-pdf">PDF</span>
+            {#if getFormatBadge(node.format, node.name)}
+              {@const badge = getFormatBadge(node.format, node.name)!}
+              <span class="format-badge {badge.tone}">{badge.label}</span>
             {/if}
           </button>
         </li>
@@ -662,14 +658,9 @@
                 {#if isFavorited(ws.rootPath)}
                   <span class="fav-dot" title="已收藏" aria-label="已收藏">★</span>
                 {/if}
-                {#if node?.format === 'markdown'}
-                  <span class="format-badge is-md">MD</span>
-                {:else if node?.format === 'plain-text'}
-                  <span class="format-badge">TXT</span>
-                {:else if node?.format === 'epub'}
-                  <span class="format-badge is-epub">EPUB</span>
-                {:else if node?.format === 'pdf'}
-                  <span class="format-badge is-pdf">PDF</span>
+                {#if getFormatBadge(node?.format, node?.name ?? ws.displayName)}
+                  {@const badge = getFormatBadge(node?.format, node?.name ?? ws.displayName)!}
+                  <span class="format-badge {badge.tone}">{badge.label}</span>
                 {/if}
               </button>
               <button
@@ -1343,6 +1334,31 @@
   .format-badge.is-pdf {
     color: var(--brand-dot, #c86a3b);
     background: color-mix(in srgb, var(--brand-dot, #c86a3b) 12%, transparent);
+  }
+
+  .format-badge.is-html {
+    color: var(--badge-html, #b45309);
+    background: color-mix(in srgb, var(--badge-html, #b45309) 13%, transparent);
+  }
+
+  .format-badge.is-docx {
+    color: var(--badge-docx, #2b5ca8);
+    background: color-mix(in srgb, var(--badge-docx, #2b5ca8) 12%, transparent);
+  }
+
+  .format-badge.is-tabular {
+    color: var(--badge-tabular, #1d6f63);
+    background: color-mix(in srgb, var(--badge-tabular, #1d6f63) 12%, transparent);
+  }
+
+  .format-badge.is-log {
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--text-muted) 16%, transparent);
+  }
+
+  .format-badge.is-mobi {
+    color: var(--badge-mobi, #8c5a2b);
+    background: color-mix(in srgb, var(--badge-mobi, #8c5a2b) 13%, transparent);
   }
 
   .recent-row {

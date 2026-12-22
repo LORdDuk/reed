@@ -8,12 +8,16 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::dialect::MarkdownDialect;
+use crate::docx::{parse_docx_file, MAX_DOCX_BYTES};
 use crate::epub::{parse_epub_file, MAX_EPUB_BYTES};
 use crate::error::CoreError;
 use crate::format::{is_supported_document_file, DocumentFormat};
+use crate::html::{parse_html_bytes_with_scope, MAX_HTML_BYTES};
 use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
+use crate::mobi::{parse_mobi_file, MAX_MOBI_BYTES};
 use crate::pdf::{parse_pdf_metadata, MAX_PDF_BYTES};
 use crate::plaintext::{parse_plain_text_bytes, MAX_TXT_BYTES};
+use crate::tabular::{parse_tabular_bytes, MAX_TABULAR_BYTES};
 
 pub const MAX_SCAN_DEPTH: usize = 12;
 pub const MAX_SCAN_FILES: usize = 5_000;
@@ -41,7 +45,7 @@ impl Default for ScanLimits {
     }
 }
 
-const IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist"];
+const IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "__pycache__"];
 
 /// Whether the user opened a single Markdown file or a folder workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +298,7 @@ pub fn open_target_with_limits(
     if resolved.is_file() {
         let Some(format) = DocumentFormat::from_path(&resolved) else {
             return Err(CoreError::InvalidPath(format!(
-                "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub / .pdf): {root_path}"
+                "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .epub / .mobi / .azw3 / .pdf): {root_path}"
             )));
         };
 
@@ -402,7 +406,7 @@ fn read_document_in_scope_internal(
 
     let Some(format) = DocumentFormat::from_path(&resolved) else {
         return Err(CoreError::InvalidPath(format!(
-            "Unsupported file type (expected .md / .markdown / .mdown / .mkd / .txt / .epub / .pdf): {}",
+            "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .epub / .mobi / .azw3 / .pdf): {}",
             normalize_display_path(&resolved)
         )));
     };
@@ -414,7 +418,11 @@ fn read_document_in_scope_internal(
     let limit_bytes = explicit_max_bytes.unwrap_or(match format {
         DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
         DocumentFormat::PlainText => MAX_TXT_BYTES,
+        DocumentFormat::Tabular => MAX_TABULAR_BYTES,
+        DocumentFormat::Html => MAX_HTML_BYTES,
+        DocumentFormat::Docx => MAX_DOCX_BYTES,
         DocumentFormat::Epub => MAX_EPUB_BYTES,
+        DocumentFormat::Mobi => MAX_MOBI_BYTES,
         DocumentFormat::Pdf => MAX_PDF_BYTES,
     });
 
@@ -438,7 +446,17 @@ fn read_document_in_scope_internal(
             let bytes = fs::read(&resolved)?;
             Ok(parse_plain_text_bytes(&bytes, Some(&resolved), section_index))
         }
+        DocumentFormat::Tabular => {
+            let bytes = fs::read(&resolved)?;
+            Ok(parse_tabular_bytes(&bytes, Some(&resolved), section_index))
+        }
+        DocumentFormat::Html => {
+            let bytes = fs::read(&resolved)?;
+            parse_html_bytes_with_scope(&bytes, Some(&resolved), Some(scope.asset_root()))
+        }
+        DocumentFormat::Docx => parse_docx_file(&resolved, section_index, Some(scope.asset_root())),
         DocumentFormat::Epub => parse_epub_file(&resolved, section_index, Some(scope.asset_root())),
+        DocumentFormat::Mobi => parse_mobi_file(&resolved, section_index, Some(scope.asset_root())),
         DocumentFormat::Pdf => parse_pdf_metadata(&resolved, Some(scope.asset_root())),
     }
 }

@@ -16,7 +16,15 @@ export interface WindowModeSnapshot {
 
 export type WindowModePatch = Partial<Omit<WindowModeSnapshot, 'globalHotkeyActive'>>;
 export type WorkspaceKind = 'single-file' | 'folder';
-export type DocumentFormat = 'markdown' | 'plain-text' | 'epub' | 'pdf';
+export type DocumentFormat =
+  | 'markdown'
+  | 'plain-text'
+  | 'tabular'
+  | 'html'
+  | 'docx'
+  | 'epub'
+  | 'mobi'
+  | 'pdf';
 export type RawHtmlPolicy = 'omit' | 'sanitized';
 export type AnnotationStorageMode = 'app-data' | 'workspace-portable';
 export type InstallKind = 'nsis' | 'portable' | 'dev' | 'mobile';

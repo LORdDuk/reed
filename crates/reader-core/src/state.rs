@@ -2235,14 +2235,16 @@ mod tests {
         persisted.window_preferences.full_opacity = 5;
         persisted.migrate_and_deduplicate();
         assert_eq!(persisted.window_preferences.full_opacity, 15);
+        let expected_secret = normalize_display_path(&canonical_display_path(&secret_md));
+        let expected_normal = normalize_display_path(&canonical_display_path(&normal_md));
         assert!(persisted
             .opened_targets
             .iter()
-            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == normalize_display_path(&secret_md)));
+            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == expected_secret));
         assert!(!persisted
             .opened_targets
             .iter()
-            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == normalize_display_path(&normal_md)));
+            .any(|t| t.kind == WorkspaceKind::SingleFile && t.path == expected_normal));
 
         // 3. rename_file_history evicts stale destination orphan in recent_files.
         let src_md = folder.join("src.md");

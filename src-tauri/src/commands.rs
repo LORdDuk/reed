@@ -90,6 +90,42 @@ struct ScopeCheckPolicy {
     opaque_error: &'static str,
 }
 
+#[cfg(windows)]
+fn expand_windows_short_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    use windows_core::PCWSTR;
+
+    let has_tilde = path.components().any(|c| match c {
+        std::path::Component::Normal(part) => part.to_string_lossy().contains('~'),
+        _ => false,
+    });
+    if !has_tilde {
+        return None;
+    }
+
+    let wide_in: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide_in` is null-terminated UTF-16; passing `None` queries the required buffer size.
+    let needed = unsafe { GetLongPathNameW(PCWSTR(wide_in.as_ptr()), None) };
+    if needed == 0 || needed > 32_768 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `buf` has `needed` writable UTF-16 elements matching the preceding query.
+    let written = unsafe { GetLongPathNameW(PCWSTR(wide_in.as_ptr()), Some(&mut buf)) };
+    if written == 0 || written as usize > buf.len() {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(PathBuf::from(OsString::from_wide(&buf)))
+}
+
 /// Resolve a user/IPC path strictly inside allowed scope WITHOUT probing the filesystem
 /// for out-of-scope paths (prevents existence/type oracles and symlink/UNC traversal).
 fn resolve_scoped_local_path(
@@ -136,45 +172,74 @@ fn resolve_scoped_local_path(
         (ws, rec, fav)
     };
 
-    let mut matching_folder_roots: Vec<PathBuf> = Vec::new();
-    let mut pre_allowed = false;
-    for ws in &workspaces {
-        match ws.snapshot.kind {
-            WorkspaceKind::Folder => {
-                let root = Path::new(&ws.snapshot.root_path);
-                if path_is_within(raw_path, root)
-                    && !path_has_ignored_dir_relative_to(raw_path, root)
-                {
-                    matching_folder_roots.push(root.to_path_buf());
-                    pre_allowed = true;
+    let check_lexical = |candidate: &Path| -> (bool, Vec<PathBuf>) {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut allowed = false;
+        for ws in &workspaces {
+            match ws.snapshot.kind {
+                WorkspaceKind::Folder => {
+                    let root = Path::new(&ws.snapshot.root_path);
+                    if path_is_within(candidate, root)
+                        && !path_has_ignored_dir_relative_to(candidate, root)
+                    {
+                        roots.push(root.to_path_buf());
+                        allowed = true;
+                    }
                 }
-            }
-            WorkspaceKind::SingleFile => {
-                if paths_equal(raw_path, Path::new(&ws.snapshot.root_path)) {
-                    pre_allowed = true;
+                WorkspaceKind::SingleFile => {
+                    if paths_equal(candidate, Path::new(&ws.snapshot.root_path)) {
+                        allowed = true;
+                    }
                 }
             }
         }
-    }
-    if !pre_allowed && (policy.allow_recent || policy.allow_favorite) {
-        pre_allowed = recent_paths
-            .iter()
-            .chain(favorite_paths.iter())
-            .any(|p| paths_equal(raw_path, p));
-    }
+        if !allowed && (policy.allow_recent || policy.allow_favorite) {
+            allowed = recent_paths
+                .iter()
+                .chain(favorite_paths.iter())
+                .any(|p| paths_equal(candidate, p));
+        }
+        (allowed, roots)
+    };
+
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let (mut pre_allowed, mut matching_folder_roots) = check_lexical(raw_path);
+    #[cfg(windows)]
+    let expanded_storage: Option<PathBuf> = if !pre_allowed {
+        expand_windows_short_path(raw_path).filter(|expanded| {
+            !is_unc_path(expanded)
+                && !expanded
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        })
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let effective_path: &Path = if let Some(ref expanded) = expanded_storage {
+        let (ok, roots) = check_lexical(expanded);
+        pre_allowed = ok;
+        matching_folder_roots = roots;
+        expanded.as_path()
+    } else {
+        raw_path
+    };
+    #[cfg(not(windows))]
+    let effective_path: &Path = raw_path;
+
     if !pre_allowed {
         return Err(policy.opaque_error.to_string());
     }
 
     for root in &matching_folder_roots {
-        if strip_prefix_components(raw_path, root)
+        if strip_prefix_components(effective_path, root)
             .is_some_and(|rel| reject_symlink_components_under(root, &rel).is_err())
         {
             return Err(policy.opaque_error.to_string());
         }
     }
 
-    let meta = fs::symlink_metadata(raw_path).map_err(|_| policy.opaque_error.to_string())?;
+    let meta = fs::symlink_metadata(effective_path).map_err(|_| policy.opaque_error.to_string())?;
     if meta.file_type().is_symlink() {
         return Err(policy.opaque_error.to_string());
     }
@@ -186,7 +251,8 @@ fn resolve_scoped_local_path(
         return Err(policy.opaque_error.to_string());
     }
 
-    let canonical = canonicalize_local_path(raw_path).map_err(|_| policy.opaque_error.to_string())?;
+    let canonical =
+        canonicalize_local_path(effective_path).map_err(|_| policy.opaque_error.to_string())?;
     if is_unc_path(&canonical) {
         return Err(policy.opaque_error.to_string());
     }
@@ -311,92 +377,17 @@ pub(crate) fn get_book_cover_impl(
         return Ok(BookCoverResponse { data_url: None });
     }
     let input = Path::new(trimmed);
-    if is_unc_path(input) {
-        return Err(OPAQUE_COVER_ERR.to_string());
-    }
-
-    // Snapshot scope strictly BEFORE probing the filesystem so we never expose an existence/type oracle.
-    let (workspaces, recent_paths, favorite_paths) = {
-        let session = state.session.lock().map_err(|_| OPAQUE_COVER_ERR.to_string())?;
-        let ws = session.workspaces.clone();
-        let rec: Vec<PathBuf> = session
-            .store
-            .state()
-            .recent_files
-            .iter()
-            .map(|e| PathBuf::from(&e.path))
-            .collect();
-        let fav: Vec<PathBuf> = session
-            .store
-            .state()
-            .favorite_files
-            .iter()
-            .map(|e| PathBuf::from(&e.path))
-            .collect();
-        (ws, rec, fav)
-    };
-
-    let mut matching_folder_roots: Vec<PathBuf> = Vec::new();
-    let mut pre_allowed = false;
-    for ws in &workspaces {
-        match ws.snapshot.kind {
-            WorkspaceKind::Folder => {
-                let root = Path::new(&ws.snapshot.root_path);
-                if path_is_within(input, root) && !path_has_ignored_dir_relative_to(input, root) {
-                    matching_folder_roots.push(root.to_path_buf());
-                    pre_allowed = true;
-                }
-            }
-            WorkspaceKind::SingleFile => {
-                if paths_equal(input, Path::new(&ws.snapshot.root_path)) {
-                    pre_allowed = true;
-                }
-            }
-        }
-    }
-    if !pre_allowed {
-        pre_allowed = recent_paths
-            .iter()
-            .chain(favorite_paths.iter())
-            .any(|p| paths_equal(input, p));
-    }
-    if !pre_allowed {
-        return Err(OPAQUE_COVER_ERR.to_string());
-    }
-
-    // Reject symlink ancestor components inside matching Folder workspaces before probing leaf.
-    for root in &matching_folder_roots {
-        if strip_prefix_components(input, root)
-            .is_some_and(|rel| reject_symlink_components_under(root, &rel).is_err())
-        {
-            return Err(OPAQUE_COVER_ERR.to_string());
-        }
-    }
-
-    let sym_meta = fs::symlink_metadata(input).map_err(|_| OPAQUE_COVER_ERR.to_string())?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-        return Err(OPAQUE_COVER_ERR.to_string());
-    }
-    let canonical = canonicalize_local_path(input).map_err(|_| OPAQUE_COVER_ERR.to_string())?;
-    if is_unc_path(&canonical) {
-        return Err(OPAQUE_COVER_ERR.to_string());
-    }
-
-    let in_folder_ws = workspaces.iter().any(|ws| {
-        ws.snapshot.kind == WorkspaceKind::Folder
-            && ws.scope.allows_document(&canonical)
-            && !path_has_ignored_dir_relative_to(&canonical, Path::new(&ws.snapshot.root_path))
-    });
-    let in_single_ws = workspaces.iter().any(|ws| {
-        ws.snapshot.kind == WorkspaceKind::SingleFile && ws.scope.allows_document(&canonical)
-    });
-    let in_recent_or_fav = recent_paths
-        .iter()
-        .chain(favorite_paths.iter())
-        .any(|p| paths_equal(p, &canonical));
-    if !(in_folder_ws || in_single_ws || in_recent_or_fav) {
-        return Err(OPAQUE_COVER_ERR.to_string());
-    }
+    let canonical = resolve_scoped_local_path(
+        input,
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_COVER_ERR,
+        },
+    )?;
 
     let cover = match DocumentFormat::from_path(&canonical) {
         Some(DocumentFormat::Epub) => {

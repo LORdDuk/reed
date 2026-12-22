@@ -27,6 +27,7 @@
   import type {
     Annotation,
     AnnotationAnchor,
+    ChineseVariant,
     HighlightColor,
     LightboxMedia,
     ReadingLayout,
@@ -42,6 +43,7 @@
     annotations?: Annotation[];
     activeAnnotationId?: string | null;
     theme: ThemeMode;
+    chineseVariant?: ChineseVariant;
     readingLayout?: ReadingLayout;
     contentWidth?: number;
     typographyKey?: string;
@@ -52,6 +54,7 @@
     busy?: boolean;
     onPendingJumpHandled?: (token: number) => void;
     onTapCenter?: () => void;
+    onUserManualScroll?: () => void;
     onPositionChange: (path: string, position: ReadingPosition) => void;
     onActiveHeadingChange: (headingId: string | null) => void;
     onProgressChange: (ratio: number) => void;
@@ -96,6 +99,7 @@
     annotations = [],
     activeAnnotationId = null,
     theme,
+    chineseVariant = 'original',
     readingLayout = 'scroll',
     contentWidth = 760,
     typographyKey = '',
@@ -106,6 +110,7 @@
     busy = false,
     onPendingJumpHandled,
     onTapCenter,
+    onUserManualScroll,
     onPositionChange,
     onActiveHeadingChange,
     onProgressChange,
@@ -358,6 +363,7 @@
   } | null = null;
 
   function handleTouchStart(event: TouchEvent) {
+    onUserManualScroll?.();
     if (!mobileMode && !isPaginated) return;
     if (event.touches.length !== 1) {
       touchStartInfo = null;
@@ -490,6 +496,9 @@
   }
 
   function handlePagedWheel(event: WheelEvent) {
+    if (Math.abs(event.deltaY) >= 4 || Math.abs(event.deltaX) >= 4) {
+      onUserManualScroll?.();
+    }
     if (!isPaginated || !doc || printing || event.ctrlKey || event.metaKey) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (target?.closest('.ann-popover, .ann-float-pill')) return;
@@ -908,6 +917,22 @@
     };
   }
 
+  export function getArticleElement(): HTMLElement | null {
+    return articleEl;
+  }
+
+  export function scrollByPixels(dy: number): boolean {
+    if (!viewportEl || isPaginated || printing || !doc) return false;
+    const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+    if (maxScroll <= 0) return false;
+    const next = Math.min(maxScroll, Math.max(0, viewportEl.scrollTop + dy));
+    if (next <= viewportEl.scrollTop + 0.01 && dy > 0 && viewportEl.scrollTop >= maxScroll - 1) {
+      return false;
+    }
+    viewportEl.scrollTop = next;
+    return next < maxScroll - 1;
+  }
+
   export function jumpToHeading(id: string, instant = false): void {
     const headingEl = resolveHeadingElement(id);
     if (!headingEl || !viewportEl) return;
@@ -1018,6 +1043,7 @@
 
   $effect(() => {
     const currentDoc = doc;
+    const activeVariant = chineseVariant;
     const pos = untrack(() => initialPosition);
     const activeTheme = untrack(() => theme);
 
@@ -1059,6 +1085,7 @@
       await runRenderPipeline(articleEl, currentDoc, {
         isCancelled: () => cancelled,
         theme: activeTheme,
+        chineseVariant: activeVariant,
         annotations: isSecondary ? undefined : untrack(() => annotations),
         activeAnnotationId: isSecondary ? null : untrack(() => activeAnnotationId),
         onAnnotationsResolved: isSecondary
@@ -1797,6 +1824,7 @@
           {/if}
 
           {#key doc}
+            {#key chineseVariant}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <article
@@ -1814,6 +1842,7 @@
             >
               {@html doc.html}
             </article>
+            {/key}
           {/key}
 
           {#if isPaginated}

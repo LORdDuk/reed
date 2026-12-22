@@ -7,6 +7,7 @@ import type {
   BackupExportSummary,
   BackupImportSummary,
   BookCoverResponse,
+  BookmarkEntry,
   BootstrapPayload,
   CloseBehavior,
   ConfirmRelativeResponse,
@@ -14,6 +15,7 @@ import type {
   FavoriteEntry,
   FileMutationResponse,
   HighlightColor,
+  NewBookmarkInput,
   OpenTargetResponse,
   PageOrientation,
   PaperSize,
@@ -22,6 +24,7 @@ import type {
   ReadFileResponse,
   ReaderPreferences,
   ReadingPosition,
+  ReadingStats,
   RecentEntry,
   RefreshWorkspacesResponse,
   RelativeOpenResponse,
@@ -436,6 +439,34 @@ export function pickPdfExportTarget(docTitle?: string | null): Promise<number | 
 
 export function getBookCover(path: string): Promise<BookCoverResponse> {
   return invoke<BookCoverResponse>('get_book_cover', { path });
+}
+
+export function listBookmarks(path: string): Promise<BookmarkEntry[]> {
+  return invoke<BookmarkEntry[]>('list_bookmarks', { path });
+}
+
+export function addBookmark(path: string, bookmark: NewBookmarkInput): Promise<BookmarkEntry[]> {
+  return invoke<BookmarkEntry[]>('add_bookmark', { path, bookmark });
+}
+
+export function deleteBookmark(path: string, id: string): Promise<BookmarkEntry[]> {
+  return invoke<BookmarkEntry[]>('delete_bookmark', { path, id });
+}
+
+export function setBookTags(path: string, tags: string[]): Promise<Record<string, string[]>> {
+  return invoke<Record<string, string[]>>('set_book_tags', { path, tags });
+}
+
+export function recordReadingTime(
+  path: string,
+  dateKey: string,
+  deltaSeconds: number,
+): Promise<ReadingStats> {
+  return invoke<ReadingStats>('record_reading_time', { path, dateKey, deltaSeconds });
+}
+
+export function listSystemFonts(): Promise<string[]> {
+  return invoke<string[]>('list_system_fonts');
 }
 
 export function exportAuthorizedPdf(params: {

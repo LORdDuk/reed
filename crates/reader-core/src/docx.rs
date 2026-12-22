@@ -711,6 +711,103 @@ pub(crate) fn read_docx_archive_asset_with_limit(
     Ok(ScopedAsset { bytes, mime_type })
 }
 
+/// Extract the best raster cover/thumbnail image strictly from `word/media/*` inside a `.docx`.
+pub fn extract_docx_cover_image(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<ScopedAsset>, CoreError> {
+    if !is_docx_file(path) {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let size_bytes = meta.len();
+    if size_bytes > MAX_DOCX_BYTES {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(path),
+            size_bytes,
+            limit_bytes: MAX_DOCX_BYTES,
+        });
+    }
+
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| CoreError::Render(format!("Invalid DOCX archive: {err}")))?;
+    if archive.len() > MAX_DOCX_ENTRIES {
+        return Err(CoreError::Render(format!(
+            "DOCX archive exceeds entry limit ({} > {MAX_DOCX_ENTRIES})",
+            archive.len()
+        )));
+    }
+
+    struct CoverCandidate {
+        raw_name: String,
+        clean_name: String,
+        mime_type: &'static str,
+        size: u64,
+        is_named_cover: bool,
+    }
+
+    let mut candidates: Vec<CoverCandidate> = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if !entry.is_file() {
+            continue;
+        }
+        let raw_name = entry.name().to_string();
+        let clean_name = normalize_docx_zip_path(&raw_name);
+        if !is_safe_docx_media_path(&clean_name) {
+            continue;
+        }
+        let Some(mime_type) = image_mime_for_path(Path::new(&clean_name)) else {
+            continue;
+        };
+        if !matches!(
+            mime_type,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            continue;
+        }
+        let sz = entry.size();
+        if sz == 0 || sz > max_bytes {
+            continue;
+        }
+        let file_name_lower = clean_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&clean_name)
+            .to_ascii_lowercase();
+        candidates.push(CoverCandidate {
+            raw_name,
+            clean_name,
+            mime_type,
+            size: sz,
+            is_named_cover: file_name_lower.contains("cover"),
+        });
+    }
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    candidates.sort_by(|a, b| a.clean_name.cmp(&b.clean_name));
+    let best = candidates
+        .iter()
+        .find(|c| c.is_named_cover)
+        .or_else(|| candidates.iter().find(|c| c.size >= 4096))
+        .unwrap_or(&candidates[0]);
+
+    let entry = archive
+        .by_name(&best.raw_name)
+        .map_err(|err| CoreError::Render(format!("Failed to read DOCX cover: {err}")))?;
+    let (bytes, _) = read_zip_file_counted(entry, &best.clean_name, max_bytes)?;
+    Ok(Some(ScopedAsset {
+        bytes,
+        mime_type: best.mime_type,
+    }))
+}
+
 /// Sniff an extensionless ZIP archive on disk to distinguish `.docx` from `.epub`.
 pub fn sniff_zip_book_extension(path: &Path) -> &'static str {
     let Ok(file) = fs::File::open(path) else {
@@ -2513,5 +2610,34 @@ mod tests {
         xml.push_str("]]></w:document>");
         let err = parse_xml_strict(&xml, "word/document.xml").unwrap_err();
         assert!(err.to_string().contains("excessive markup tokens"));
+    }
+
+    #[test]
+    fn extract_docx_cover_image_prefers_cover_skips_svg_and_oversized() {
+        let temp = TempDir::new().unwrap();
+        let with_cover = temp.path().join("with_cover.docx");
+        let small_icon = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let mut cover_bytes = vec![0x89, b'P', b'N', b'G', 9, 8, 7, 6];
+        cover_bytes.resize(128, 0xAA);
+        write_zip_entries(
+            &with_cover,
+            &[
+                ("word/media/01_icon.png", &small_icon),
+                ("word/media/02_vector.svg", b"<svg/>"),
+                ("word/media/03_cover.png", &cover_bytes),
+            ],
+        );
+        let got = extract_docx_cover_image(&with_cover, 1024)
+            .unwrap()
+            .expect("cover extracted");
+        assert_eq!(got.mime_type, "image/png");
+        assert_eq!(got.bytes, cover_bytes);
+
+        let too_small_limit = extract_docx_cover_image(&with_cover, 32).unwrap().unwrap();
+        assert_eq!(too_small_limit.bytes, small_icon);
+
+        let no_raster = temp.path().join("no_raster.docx");
+        write_zip_entries(&no_raster, &[("word/media/only.svg", b"<svg/>")]);
+        assert!(extract_docx_cover_image(&no_raster, 1024).unwrap().is_none());
     }
 }

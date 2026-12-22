@@ -87,7 +87,38 @@ export type LibrarySortMode =
   | 'format-asc';
 export type ViewStage = 'library' | 'reader';
 export type LibraryFilterTab = 'all' | 'favorites' | 'recent' | 'folders';
+export type LibraryStatusFilter = 'all' | 'unread' | 'reading' | 'finished';
 export type LibraryViewMode = 'grid' | 'list';
+export type RightSidebarTab = 'toc' | 'annotations' | 'bookmarks';
+export type ChineseVariant = 'original' | 'simplified' | 'traditional';
+
+export interface BookmarkEntry {
+  id: string;
+  label: string;
+  scrollTop: number;
+  scrollRatio: number;
+  sectionIndex?: number | null;
+  headingId?: string | null;
+  pageNumber?: number | null;
+  pageOffsetRatio?: number | null;
+  createdAt: number;
+}
+
+export interface NewBookmarkInput {
+  label: string;
+  scrollTop: number;
+  scrollRatio: number;
+  sectionIndex?: number | null;
+  headingId?: string | null;
+  pageNumber?: number | null;
+  pageOffsetRatio?: number | null;
+}
+
+export interface ReadingStats {
+  totalSeconds: number;
+  dailySeconds: Record<string, number>;
+  documentSeconds: Record<string, number>;
+}
 
 export interface PruneRecentResponse {
   recentFiles: RecentEntry[];
@@ -105,6 +136,7 @@ export interface LibraryBookItem {
   format: DocumentFormat | null;
   progress: number;
   isFavorite: boolean;
+  tags?: string[];
   subtitle?: string;
   lastOpenedAt?: number;
   modifiedAt?: number | null;
@@ -127,6 +159,9 @@ export interface ReaderPreferences {
   fontFamily: FontFamilyPreset;
   customFontFamily: string;
   readingLayout: ReadingLayout;
+  paragraphIndent?: boolean;
+  cjkSpacing?: boolean;
+  chineseVariant?: ChineseVariant;
 }
 
 export interface DialectInfo {
@@ -260,6 +295,9 @@ export interface BootstrapPayload {
   recentFiles: RecentEntry[];
   favoriteFiles: FavoriteEntry[];
   readingProgress?: Record<string, number>;
+  bookTags?: Record<string, string[]>;
+  readingStats?: ReadingStats;
+  activeBookmarks?: BookmarkEntry[];
   workspace: WorkspaceSnapshot | null;
   workspaces: WorkspaceSnapshot[];
   activeDocument: RenderedDocument | null;

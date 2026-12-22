@@ -28,9 +28,11 @@
       title: '查找与阅读',
       items: [
         { keys: 'Ctrl + F', desc: '在当前文档中查找（含 PDF）' },
-        { keys: 'Ctrl + Shift + F', desc: '工作区全文搜索（MD / TXT / EPUB）' },
+        { keys: 'Ctrl + Shift + F', desc: '工作区全文搜索（11 种文本与电子书格式）' },
         { keys: 'F3 / Shift + F3', desc: '下一个 / 上一个匹配项' },
         { keys: 'Ctrl + Shift + A', desc: '打开或切换右侧批注笔记栏' },
+        { keys: 'Ctrl + Shift + B', desc: '添加或查看当前文档书签' },
+        { keys: 'Alt + S', desc: '开启 / 暂停自动滚屏' },
         { keys: 'Ctrl + \\', desc: '开启或关闭双文档分屏对照' },
         { keys: 'Ctrl + D', desc: '收藏 / 取消收藏当前文档' },
         { keys: 'Ctrl + E', desc: '在外部编辑器中打开当前文档' },

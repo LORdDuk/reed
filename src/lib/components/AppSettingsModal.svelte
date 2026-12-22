@@ -1,9 +1,15 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import {
+    formatReadingDuration,
+    getRecentDaysReadingSeconds,
+    getTodayReadingSeconds,
+  } from '../readingStats';
   import type {
     AnnotationStorageMode,
     CloseBehavior,
     RawHtmlPolicy,
+    ReadingStats,
     ThemeMode,
   } from '../types';
 
@@ -19,6 +25,7 @@
     updateAvailableVersion: string | null;
     checkingUpdate: boolean;
     trayAvailable: boolean;
+    readingStats?: ReadingStats | null;
     disabled?: boolean;
     onClose: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
@@ -44,6 +51,7 @@
     updateAvailableVersion,
     checkingUpdate,
     trayAvailable,
+    readingStats = null,
     disabled = false,
     onClose,
     onChangeTheme,
@@ -298,6 +306,26 @@
           </div>
         </section>
 
+        {#if readingStats}
+          <section class="sm-section">
+            <div class="sm-section-label">阅读统计（仅本地保存）</div>
+            <div class="sm-stats-grid">
+              <div class="sm-stat-card">
+                <span class="sm-stat-val">{formatReadingDuration(getTodayReadingSeconds(readingStats))}</span>
+                <span class="sm-stat-label">今日阅读</span>
+              </div>
+              <div class="sm-stat-card">
+                <span class="sm-stat-val">{formatReadingDuration(getRecentDaysReadingSeconds(readingStats, 7))}</span>
+                <span class="sm-stat-label">近 7 天</span>
+              </div>
+              <div class="sm-stat-card">
+                <span class="sm-stat-val">{formatReadingDuration(readingStats.totalSeconds)}</span>
+                <span class="sm-stat-label">累计阅读</span>
+              </div>
+            </div>
+          </section>
+        {/if}
+
         <section class="sm-section">
           <div class="sm-section-label">更新与关于</div>
 
@@ -439,6 +467,35 @@
     font-weight: 600;
     color: var(--text-muted);
     letter-spacing: 0.03em;
+  }
+
+  .sm-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+
+  .sm-stat-card {
+    padding: 10px 8px;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .sm-stat-val {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+
+  .sm-stat-label {
+    font-size: 10.5px;
+    color: var(--text-muted);
   }
 
   .sm-theme-grid {

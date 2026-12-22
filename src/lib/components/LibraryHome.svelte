@@ -35,6 +35,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { getBookCover } from '../api';
+  import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
   import BookCoverCard from './BookCoverCard.svelte';
   import OpenMenu from './OpenMenu.svelte';
   import type {
@@ -43,7 +44,9 @@
     LibraryBookItem,
     LibraryFilterTab,
     LibrarySortMode,
+    LibraryStatusFilter,
     LibraryViewMode,
+    ReadingStats,
     RecentEntry,
     WorkspaceNode,
     WorkspaceSnapshot,
@@ -54,6 +57,8 @@
     recentFiles: RecentEntry[];
     favoriteFiles: FavoriteEntry[];
     readingProgress: Record<string, number>;
+    bookTags?: Record<string, string[]>;
+    readingStats?: ReadingStats | null;
     samplesAvailable: boolean;
     updateAvailableVersion?: string | null;
     busyLabel?: string | null;
@@ -85,6 +90,8 @@
     recentFiles,
     favoriteFiles,
     readingProgress,
+    bookTags = {},
+    readingStats = null,
     samplesAvailable,
     updateAvailableVersion = null,
     busyLabel = null,
@@ -151,6 +158,8 @@
 
   let searchQuery = $state('');
   let filterTab = $state<LibraryFilterTab>('all');
+  let statusFilter = $state<LibraryStatusFilter>('all');
+  let selectedTag = $state<string | null>(null);
   let viewMode = $state<LibraryViewMode>(loadInitialViewMode());
   let sortMode = $state<LibrarySortMode>(loadInitialSortMode());
   let openMenuOpen = $state(false);
@@ -185,6 +194,17 @@
       return readingProgress[p] ?? 0;
     }
     return 0;
+  }
+
+  function lookupTags(p: string): string[] {
+    const norm = normalizePathKey(p);
+    if (Object.prototype.hasOwnProperty.call(bookTags, norm)) {
+      return bookTags[norm] ?? [];
+    }
+    if (Object.prototype.hasOwnProperty.call(bookTags, p)) {
+      return bookTags[p] ?? [];
+    }
+    return [];
   }
 
   function stripExtension(fileName: string): string {
@@ -284,6 +304,7 @@
               title: recent?.title?.trim() || item.title,
               lastOpenedAt: recent?.lastOpenedAt,
               isFavorite: favoriteKeySet.has(key),
+              tags: lookupTags(item.path),
             });
           }
         }
@@ -305,6 +326,7 @@
           format: inferFormat(r.fileName),
           progress: lookupProgress(r.path),
           isFavorite: favoriteKeySet.has(key),
+          tags: lookupTags(r.path),
           subtitle: r.workspaceRoot
             ? r.workspaceRoot.split(/[\\/]/).pop() || r.workspaceRoot
             : '最近阅读',
@@ -333,6 +355,7 @@
           format: inferFormat(fav.fileName),
           progress: lookupProgress(fav.path),
           isFavorite: true,
+          tags: lookupTags(fav.path),
           subtitle: fav.workspaceRoot
             ? fav.workspaceRoot.split(/[\\/]/).pop() || fav.workspaceRoot
             : '已收藏',
@@ -367,6 +390,7 @@
           title: recent?.title?.trim() || item.title,
           lastOpenedAt: recent?.lastOpenedAt,
           isFavorite: favoriteKeySet.has(key),
+          tags: lookupTags(item.path),
         };
       });
       folders.push({
@@ -408,6 +432,22 @@
     return folderEntries.find((f) => normalizePathKey(f.path) === target) ?? null;
   });
 
+  const allTags = $derived.by(() => {
+    const tagSet = new Set<string>();
+    for (const book of allBooks) {
+      for (const tag of book.tags ?? []) {
+        if (tag.trim()) tagSet.add(tag.trim());
+      }
+    }
+    return Array.from(tagSet).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  });
+
+  $effect(() => {
+    if (selectedTag && !allTags.includes(selectedTag)) {
+      selectedTag = null;
+    }
+  });
+
   const visibleBooks = $derived.by(() => {
     let base: LibraryBookItem[];
     if (filterTab === 'favorites') {
@@ -420,13 +460,27 @@
       base = allBooks;
     }
 
+    if (statusFilter === 'unread') {
+      base = base.filter((b) => (b.progress || 0) <= 0);
+    } else if (statusFilter === 'reading') {
+      base = base.filter((b) => (b.progress || 0) > 0 && (b.progress || 0) < 0.95);
+    } else if (statusFilter === 'finished') {
+      base = base.filter((b) => (b.progress || 0) >= 0.95);
+    }
+
+    if (selectedTag) {
+      const targetTag = selectedTag.toLowerCase();
+      base = base.filter((b) => b.tags?.some((t) => t.toLowerCase() === targetTag));
+    }
+
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       base = base.filter(
         (b) =>
           b.title.toLowerCase().includes(q) ||
           b.fileName.toLowerCase().includes(q) ||
-          (b.subtitle ?? '').toLowerCase().includes(q),
+          (b.subtitle ?? '').toLowerCase().includes(q) ||
+          (b.tags?.some((t) => t.toLowerCase().includes(q)) ?? false),
       );
     }
 
@@ -480,9 +534,11 @@
     }
   }
 
-  // Lazy, concurrency-capped (4) cover fetching for EPUB / MOBI / AZW3 with bounded LRU cache
+  // Lazy, concurrency-capped (4) cover fetching for EPUB / MOBI / AZW3 / DOCX with bounded LRU cache
   $effect(() => {
-    const targets = visibleBooks.filter((b) => b.format === 'epub' || b.format === 'mobi');
+    const targets = visibleBooks.filter(
+      (b) => b.format === 'epub' || b.format === 'mobi' || b.format === 'docx',
+    );
     if (targets.length === 0) return;
 
     let cancelled = false;
@@ -931,28 +987,85 @@
         {/each}
       </div>
 
-      {#if busyLabel}
-        <span class="lib-busy-pill" role="status">{busyLabel}</span>
-      {:else if filterTab === 'recent' && recentFiles.length > 0 && onPruneMissingRecent}
+      <div class="lib-toolbar-right">
+        {#if readingStats && readingStats.totalSeconds >= 60}
+          {@const todaySecs = getTodayReadingSeconds(readingStats)}
+          <span class="lib-stats-badge" title={`累计阅读 ${formatReadingDuration(readingStats.totalSeconds)}`}>
+            {todaySecs >= 60
+              ? `今日 ${formatReadingDuration(todaySecs)}`
+              : `累计 ${formatReadingDuration(readingStats.totalSeconds)}`}
+          </span>
+        {/if}
+
+        {#if filterTab !== 'folders' || activeFolder}
+          <div class="lib-status-pills" role="group" aria-label="阅读状态筛选">
+            {#each [
+              { id: 'all', label: '全部状态' },
+              { id: 'unread', label: '未读' },
+              { id: 'reading', label: '在读' },
+              { id: 'finished', label: '已读' },
+            ] as st (st.id)}
+              <button
+                type="button"
+                class="status-pill"
+                class:active={statusFilter === st.id}
+                aria-pressed={statusFilter === st.id}
+                onclick={() => (statusFilter = st.id as LibraryStatusFilter)}
+              >
+                {st.label}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if busyLabel}
+          <span class="lib-busy-pill" role="status">{busyLabel}</span>
+        {:else if filterTab === 'recent' && recentFiles.length > 0 && onPruneMissingRecent}
+          <button
+            type="button"
+            class="lib-prune-btn"
+            {disabled}
+            aria-label="清理失效的最近阅读记录"
+            onclick={onPruneMissingRecent}
+          >
+            清理失效记录
+          </button>
+        {:else if filterTab === 'folders' && activeFolder}
+          <nav class="folder-breadcrumb" aria-label="文件夹路径">
+            <button type="button" class="crumb-btn" onclick={() => onSelectFolderPath?.(null)}>
+              所有文件夹
+            </button>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <span class="crumb-current">{activeFolder.name}</span>
+          </nav>
+        {/if}
+      </div>
+    </div>
+
+    {#if allTags.length > 0 && (filterTab !== 'folders' || activeFolder)}
+      <div class="lib-tag-strip" role="group" aria-label="标签筛选">
         <button
           type="button"
-          class="lib-prune-btn"
-          {disabled}
-          aria-label="清理失效的最近阅读记录"
-          onclick={onPruneMissingRecent}
+          class="tag-filter-pill"
+          class:active={selectedTag === null}
+          aria-pressed={selectedTag === null}
+          onclick={() => (selectedTag = null)}
         >
-          清理失效记录
+          全部标签
         </button>
-      {:else if filterTab === 'folders' && activeFolder}
-        <nav class="folder-breadcrumb" aria-label="文件夹路径">
-          <button type="button" class="crumb-btn" onclick={() => onSelectFolderPath?.(null)}>
-            所有文件夹
+        {#each allTags as tag (tag)}
+          <button
+            type="button"
+            class="tag-filter-pill"
+            class:active={selectedTag === tag}
+            aria-pressed={selectedTag === tag}
+            onclick={() => (selectedTag = selectedTag === tag ? null : tag)}
+          >
+            #{tag}
           </button>
-          <span class="crumb-sep" aria-hidden="true">/</span>
-          <span class="crumb-current">{activeFolder.name}</span>
-        </nav>
-      {/if}
-    </div>
+        {/each}
+      </div>
+    {/if}
 
     <div class="lib-scroll">
       {#if filterTab === 'folders' && !activeFolder}
@@ -1368,6 +1481,79 @@
   .lib-prune-btn:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  .lib-toolbar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .lib-stats-badge {
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--bg-pill);
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lib-status-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+  }
+
+  .status-pill {
+    height: 22px;
+    padding: 0 9px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .status-pill:hover {
+    color: var(--text-primary);
+  }
+
+  .status-pill.active {
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    font-weight: 550;
+  }
+
+  .lib-tag-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: -8px 0 14px;
+  }
+
+  .tag-filter-pill {
+    height: 23px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .tag-filter-pill.active {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    font-weight: 550;
   }
 
   .lib-icon-btn:disabled {

@@ -7,6 +7,8 @@
     progress: number;
     hasDocument: boolean;
     windowMode: WindowModeSnapshot;
+    autoScrollActive?: boolean;
+    onToggleAutoScroll?: () => void;
     onPreviewPatch: (patch: WindowModePatch) => void;
     onCommitPatch: (patch: WindowModePatch, persistRelaxed?: boolean) => void;
     onResetWindowMode: () => void;
@@ -17,6 +19,8 @@
     progress,
     hasDocument,
     windowMode,
+    autoScrollActive = false,
+    onToggleAutoScroll,
     onPreviewPatch,
     onCommitPatch,
     onResetWindowMode,
@@ -126,6 +130,26 @@
     {/if}
 
     <span class="pill-sep" aria-hidden="true"></span>
+
+    {#if hasDocument && onToggleAutoScroll}
+      <button
+        type="button"
+        class="pill-btn"
+        class:active={autoScrollActive}
+        data-tip={autoScrollActive ? '暂停自动滚屏 (Alt+S)' : '开启自动滚屏 (Alt+S)'}
+        aria-label={autoScrollActive ? '暂停自动滚屏' : '开启自动滚屏'}
+        onclick={onToggleAutoScroll}
+      >
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          {#if autoScrollActive}
+            <rect x="4.5" y="3.5" width="2.4" height="9" rx="0.7" fill="currentColor" stroke="none" />
+            <rect x="9.1" y="3.5" width="2.4" height="9" rx="0.7" fill="currentColor" stroke="none" />
+          {:else}
+            <path d="M5.5 3.8L12 8l-6.5 4.2z" fill="currentColor" stroke="none" />
+          {/if}
+        </svg>
+      </button>
+    {/if}
 
     <div class="pill-popover-wrap" bind:this={popoverWrap}>
       <button

@@ -415,6 +415,26 @@ a:focus-visible {
   text-rendering: optimizeLegibility;
 }
 
+:root[data-paragraph-indent='true'] .md-prose p:not(.fm-desc):not(.reed-mermaid-error-banner) {
+  text-indent: 2em;
+}
+
+:root[data-paragraph-indent='true'] .md-prose :where(blockquote, li, td, th) p,
+:root[data-paragraph-indent='true'] .md-prose p:has(> img:only-child) {
+  text-indent: 0;
+}
+
+:root[data-cjk-spacing='true'] .md-prose {
+  text-autospace: normal;
+  letter-spacing: 0.015em;
+}
+
+.md-prose .reed-tts-speaking {
+  background: color-mix(in srgb, var(--text-accent) 13%, transparent);
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
+}
+
 .md-prose > *:first-child {
   margin-top: 0;
 }

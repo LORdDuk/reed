@@ -1,12 +1,20 @@
 import { applyAnnotationHighlights, clearAnnotationHighlights } from './annotations';
+import { chineseVariantEnhancer } from './chineseVariant';
 import { codeBlocksEnhancer } from './enhancers/codeBlocks';
 import { mathEnhancer } from './enhancers/math';
 import { mermaidEnhancer } from './enhancers/mermaid';
-import type { Annotation, LightboxMedia, RenderedDocument, ThemeMode } from './types';
+import type {
+  Annotation,
+  ChineseVariant,
+  LightboxMedia,
+  RenderedDocument,
+  ThemeMode,
+} from './types';
 
 export interface EnhanceContext {
   isCancelled: () => boolean;
   theme: ThemeMode;
+  chineseVariant?: ChineseVariant;
   annotations?: Annotation[];
   activeAnnotationId?: string | null;
   onAnnotationsResolved?: (res: { rangeMap: Map<string, Range>; orphanedIds: Set<string> }) => void;
@@ -46,6 +54,7 @@ export function registerEnhancer(enhancer: RenderEnhancer): void {
 registerEnhancer(mathEnhancer);
 registerEnhancer(mermaidEnhancer);
 registerEnhancer(codeBlocksEnhancer);
+registerEnhancer(chineseVariantEnhancer);
 registerEnhancer(annotationsEnhancer);
 
 export async function runRenderPipeline(

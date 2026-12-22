@@ -46,6 +46,7 @@
     isSecondary?: boolean;
     busy?: boolean;
     onTapCenter?: () => void;
+    onUserManualScroll?: () => void;
     onPositionChange: (path: string, position: ReadingPosition) => void;
     onActiveHeadingChange: (headingId: string | null) => void;
     onProgressChange: (ratio: number) => void;
@@ -90,6 +91,7 @@
     isSecondary = false,
     busy = false,
     onTapCenter,
+    onUserManualScroll,
     onPositionChange,
     onActiveHeadingChange,
     onProgressChange,
@@ -172,6 +174,18 @@
 
   export function getCurrentPage(): number {
     return currentPage;
+  }
+
+  export function scrollByPixels(dy: number): boolean {
+    if (!viewportEl) return false;
+    const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+    if (maxScroll <= 0) return false;
+    const next = Math.min(maxScroll, Math.max(0, viewportEl.scrollTop + dy));
+    if (next <= viewportEl.scrollTop + 0.01 && dy > 0 && viewportEl.scrollTop >= maxScroll - 1) {
+      return false;
+    }
+    viewportEl.scrollTop = next;
+    return next < maxScroll - 1;
   }
 
   export function extractSelectionPageAnchor(): AnnotationAnchor | null {
@@ -1847,8 +1861,16 @@
     class="pdf-scroll"
     bind:this={viewportEl}
     onscroll={handleScroll}
+    onwheel={(e) => {
+      if (Math.abs(e.deltaY) >= 4 || Math.abs(e.deltaX) >= 4) {
+        onUserManualScroll?.();
+      }
+    }}
     onmouseup={handlePdfMouseUp}
-    ontouchstart={handlePdfTouchStart}
+    ontouchstart={(e) => {
+      onUserManualScroll?.();
+      handlePdfTouchStart(e);
+    }}
     ontouchend={handlePdfTouchEnd}
     ontouchcancel={() => (pdfTouchStart = null)}
     onmousedown={(event) => {

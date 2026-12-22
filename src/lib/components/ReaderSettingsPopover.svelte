@@ -10,6 +10,7 @@
   } from '../windowMode';
   import type {
     AnnotationStorageMode,
+    ChineseVariant,
     CloseBehavior,
     FontFamilyPreset,
     RawHtmlPolicy,
@@ -26,6 +27,12 @@
     preferences: ReaderPreferences;
     windowMode: WindowModeSnapshot;
     focusMode: boolean;
+    systemFonts?: string[];
+    autoScrollActive?: boolean;
+    autoScrollSpeed?: number;
+    ttsSupported?: boolean;
+    ttsActive?: boolean;
+    isPdf?: boolean;
     closeBehavior?: CloseBehavior;
     rawHtmlPolicy?: RawHtmlPolicy;
     annotationStorage?: AnnotationStorageMode;
@@ -38,6 +45,10 @@
     disabled?: boolean;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
+    onRequestSystemFonts?: () => void;
+    onToggleAutoScroll?: () => void;
+    onChangeAutoScrollSpeed?: (speed: number) => void;
+    onToggleTts?: () => void;
     onToggleFocusMode: () => void;
     onPreviewWindowMode: (patch: WindowModePatch) => void;
     onCommitWindowMode: (patch: WindowModePatch, persistRelaxed?: boolean) => void;
@@ -58,18 +69,28 @@
     preferences,
     windowMode,
     focusMode,
+    systemFonts = [],
+    autoScrollActive = false,
+    autoScrollSpeed = 3,
+    ttsSupported = false,
+    ttsActive = false,
+    isPdf = false,
     closeBehavior = 'ask',
     rawHtmlPolicy = 'omit',
     annotationStorage = 'app-data',
     backupBusy = false,
     autoCheckUpdates = true,
-    appVersion = '1.3.0',
+    appVersion = '1.4.0',
     updateAvailableVersion = null,
     checkingUpdate = false,
     trayAvailable = true,
     disabled = false,
     onChangeTheme,
     onChangePreferences,
+    onRequestSystemFonts,
+    onToggleAutoScroll,
+    onChangeAutoScrollSpeed,
+    onToggleTts,
     onToggleFocusMode,
     onPreviewWindowMode,
     onCommitWindowMode,
@@ -118,6 +139,21 @@
     { label: '宽', value: 900 },
     { label: '超宽', value: 1060 },
   ];
+
+  const chineseVariantOptions: { value: ChineseVariant; label: string }[] = [
+    { value: 'original', label: '原文' },
+    { value: 'simplified', label: '简体' },
+    { value: 'traditional', label: '繁體' },
+  ];
+
+  const filteredSystemFonts = $derived.by(() => {
+    if (!systemFonts || systemFonts.length === 0) return [];
+    const q = customFontDraft.trim().toLowerCase();
+    const list = q
+      ? systemFonts.filter((name) => name.toLowerCase().includes(q))
+      : systemFonts;
+    return list.slice(0, 60);
+  });
 
   const transparencyOptions: { value: TransparencyMode; label: string }[] = [
     { value: 'off', label: '关闭' },
@@ -279,10 +315,13 @@
             bind:value={customFontDraft}
             {disabled}
             maxlength="64"
-            placeholder="自定义字体（如 霞鹜文楷）"
+            placeholder="搜索或输入系统字体"
             aria-label="自定义字体名称"
             data-escape-local="true"
-            onfocus={() => (customFontFocused = true)}
+            onfocus={() => {
+              customFontFocused = true;
+              onRequestSystemFonts?.();
+            }}
             onblur={() => {
               customFontFocused = false;
               if (skipNextCustomFontBlur) {
@@ -321,6 +360,82 @@
               ×
             </button>
           {/if}
+        </div>
+        {#if customFontFocused && filteredSystemFonts.length > 0}
+          <div class="rs-font-dropdown" role="listbox" aria-label="系统已安装字体">
+            {#each filteredSystemFonts as fontName (fontName)}
+              <button
+                type="button"
+                role="option"
+                class="rs-font-option"
+                class:selected={(preferences.customFontFamily ?? '').toLowerCase() === fontName.toLowerCase()}
+                aria-selected={(preferences.customFontFamily ?? '').toLowerCase() === fontName.toLowerCase()}
+                style={`font-family: "${fontName}", inherit;`}
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => {
+                  const cleaned = sanitizeCustomFontName(fontName);
+                  customFontDraft = cleaned;
+                  skipNextCustomFontBlur = true;
+                  onChangePreferences({ ...preferences, customFontFamily: cleaned });
+                  customFontInputEl?.blur();
+                }}
+              >
+                {fontName}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <div class="rs-toggle-row">
+        <span class="rs-label">段首缩进</span>
+        <button
+          type="button"
+          class="rs-chip-btn"
+          class:active={Boolean(preferences.paragraphIndent)}
+          {disabled}
+          aria-pressed={Boolean(preferences.paragraphIndent)}
+          onclick={() =>
+            onChangePreferences({
+              ...preferences,
+              paragraphIndent: !preferences.paragraphIndent,
+            })}
+        >
+          {preferences.paragraphIndent ? '已开启' : '关闭'}
+        </button>
+      </div>
+
+      <div class="rs-toggle-row">
+        <span class="rs-label">中英间距</span>
+        <button
+          type="button"
+          class="rs-chip-btn"
+          class:active={Boolean(preferences.cjkSpacing)}
+          {disabled}
+          aria-pressed={Boolean(preferences.cjkSpacing)}
+          onclick={() =>
+            onChangePreferences({
+              ...preferences,
+              cjkSpacing: !preferences.cjkSpacing,
+            })}
+        >
+          {preferences.cjkSpacing ? '已开启' : '关闭'}
+        </button>
+      </div>
+
+      <div class="rs-section">
+        <span class="rs-label">繁简转换</span>
+        <div class="rs-seg rs-seg-3">
+          {#each chineseVariantOptions as opt}
+            <button
+              type="button"
+              class:selected={(preferences.chineseVariant ?? 'original') === opt.value}
+              {disabled}
+              onclick={() => onChangePreferences({ ...preferences, chineseVariant: opt.value })}
+            >
+              {opt.label}
+            </button>
+          {/each}
         </div>
       </div>
 
@@ -552,6 +667,71 @@
         />
         <span>锁定后启用鼠标穿透</span>
       </label>
+
+      <div class="rs-toggle-row">
+        <div>
+          <div class="rs-row-title">自动滚屏</div>
+          <div class="rs-row-hint">快捷键 Alt+S，滚动即暂停</div>
+        </div>
+        <button
+          type="button"
+          class="rs-chip-btn"
+          class:active={autoScrollActive}
+          disabled={disabled || !onToggleAutoScroll}
+          aria-pressed={autoScrollActive}
+          onclick={() => onToggleAutoScroll?.()}
+        >
+          {autoScrollActive ? '停止' : '开启'}
+        </button>
+      </div>
+
+      {#if onChangeAutoScrollSpeed}
+        <div class="rs-slider-block">
+          <div class="rs-row">
+            <span class="rs-label">滚屏速度</span>
+            <span class="rs-val">{autoScrollSpeed} 档</span>
+          </div>
+          <input
+            type="range"
+            class="rs-slider"
+            min="1"
+            max="10"
+            step="1"
+            value={autoScrollSpeed}
+            {disabled}
+            aria-label="自动滚屏速度"
+            oninput={(e) => onChangeAutoScrollSpeed?.(Number((e.currentTarget as HTMLInputElement).value))}
+          />
+        </div>
+      {/if}
+
+      <div class="rs-toggle-row">
+        <div>
+          <div class="rs-row-title">离线听书</div>
+          <div class="rs-row-hint">
+            {#if isPdf}
+              PDF 暂不支持语音朗读
+            {:else if !ttsSupported}
+              当前系统语音不可用
+            {:else}
+              调用本地系统语音朗读正文
+            {/if}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="rs-chip-btn"
+          class:active={ttsActive}
+          disabled={disabled || isPdf || !ttsSupported || !onToggleTts}
+          aria-pressed={ttsActive}
+          onclick={() => {
+            onToggleTts?.();
+            onClose?.();
+          }}
+        >
+          {ttsActive ? '停止' : '朗读'}
+        </button>
+      </div>
 
       <div class="rs-footer-actions">
         <button type="button" class="rs-text-btn" {disabled} onclick={onResetWindowMode}>
@@ -802,6 +982,42 @@
     font-size: 11.5px;
     color: var(--text-secondary);
     white-space: nowrap;
+  }
+
+  .rs-font-dropdown {
+    max-height: 150px;
+    overflow-y: auto;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .rs-font-option {
+    width: 100%;
+    text-align: left;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 5px 8px;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rs-font-option:hover {
+    background: var(--bg-hover);
+  }
+
+  .rs-font-option.selected {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    font-weight: 600;
   }
 
   .rs-version-text {

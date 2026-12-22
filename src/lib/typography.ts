@@ -8,6 +8,9 @@ export const DEFAULT_READER_PREFERENCES: ReaderPreferences = {
   fontFamily: 'system',
   customFontFamily: '',
   readingLayout: 'scroll',
+  paragraphIndent: false,
+  cjkSpacing: false,
+  chineseVariant: 'original',
 };
 
 export const FONT_PRESET_STACKS: Record<FontFamilyPreset, string> = {

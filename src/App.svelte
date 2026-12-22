@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import {
     ackCloseEvent,
+    addBookmark,
     bootstrapSession,
     cancelGracefulExit,
     checkForUpdates,
@@ -10,6 +11,7 @@
     confirmRelativeMarkdown,
     createAnnotation,
     deleteAnnotation,
+    deleteBookmark,
     exportAnnotationsMarkdown,
     exportAuthorizedPdf,
     exportSyncBackup,
@@ -18,6 +20,8 @@
     importSyncBackup,
     installAvailableUpdate,
     listAnnotations,
+    listBookmarks,
+    listSystemFonts,
     openAuthorizedTarget,
     openFavoriteFile,
     openInExternalEditor,
@@ -32,6 +36,7 @@
     readDocumentSection,
     readMarkdownFile,
     readSecondaryDocument,
+    recordReadingTime,
     refreshActiveDocument,
     refreshActiveWorkspace,
     removeRecentFile,
@@ -44,6 +49,7 @@
     saveReadingPosition,
     setAnnotationStorage,
     setAutoCheckUpdates,
+    setBookTags,
     setCloseBehavior,
     setRawHtmlPolicy,
     setReaderPreferences,
@@ -69,14 +75,18 @@
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
   import RenameDialog from './lib/components/RenameDialog.svelte';
   import ShortcutsDialog from './lib/components/ShortcutsDialog.svelte';
+  import TagEditorModal from './lib/components/TagEditorModal.svelte';
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
+  import TtsFloatingBar from './lib/components/TtsFloatingBar.svelte';
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
   import WorkspaceSearchModal from './lib/components/WorkspaceSearchModal.svelte';
   import { copyTextToClipboard } from './lib/clipboard';
   import { getFormatBadgeLabel } from './lib/formats';
   import { exportMermaidToPngBase64, exportSvgDocument } from './lib/enhancers/mermaid';
   import { detectMobileMode } from './lib/platform';
+  import { getLocalDateKey } from './lib/readingStats';
+  import { createTtsController, type TtsController, type TtsState, type TtsVoiceOption } from './lib/tts';
   import { buildReaderFontStack, DEFAULT_READER_PREFERENCES } from './lib/typography';
   import { extractExternalUrlLabel } from './lib/urlSafety';
   import {
@@ -112,6 +122,7 @@
     Annotation,
     AnnotationAnchor,
     AnnotationStorageMode,
+    BookmarkEntry,
     CloseBehavior,
     DocumentSectionInfo,
     FavoriteEntry,
@@ -124,8 +135,10 @@
     RawHtmlPolicy,
     ReaderPreferences,
     ReadingPosition,
+    ReadingStats,
     RecentEntry,
     RenderedDocument,
+    RightSidebarTab,
     SearchHit,
     ThemeMode,
     TocItem,
@@ -219,8 +232,39 @@
   let workspaceSearchOpen = $state(false);
   let workspaceSearchInitialQuery = $state('');
   let workspaceSearchRootFilter = $state<string | null>(null);
-  let rightTab = $state<'toc' | 'annotations'>('toc');
+  let rightTab = $state<RightSidebarTab>('toc');
   let documentAnnotations = $state<Annotation[]>([]);
+  let documentBookmarks = $state<BookmarkEntry[]>([]);
+  let bookmarkDocSeq = 0;
+  let loadedBookmarkKey: string | null = null;
+  let bookTags = $state<Record<string, string[]>>({});
+  let readingStats = $state<ReadingStats>({
+    totalSeconds: 0,
+    dailySeconds: {},
+    documentSeconds: {},
+  });
+  let systemFonts = $state<string[]>([]);
+  let systemFontsLoaded = false;
+  let tagEditorTarget = $state<{ path: string; title: string; tags: string[] } | null>(null);
+  let tagEditorBusy = $state(false);
+  let autoScrollActive = $state(false);
+  let autoScrollSpeed = $state(loadInitialAutoScrollSpeed());
+  let autoScrollRaf: number | null = null;
+  let autoScrollLastTs = 0;
+  let autoScrollAccum = 0;
+  let readingTickAccum = 0;
+  let readingTickPath: string | null = null;
+  let ttsController: TtsController | null = null;
+  let ttsVoices = $state<TtsVoiceOption[]>([]);
+  let ttsState = $state<TtsState>({
+    supported: false,
+    speaking: false,
+    paused: false,
+    rate: 1.0,
+    voiceURI: '',
+    currentIndex: 0,
+    totalBlocks: 0,
+  });
   let activeAnnotationId = $state<string | null>(null);
   let orphanedAnnotationIds = $state<Set<string>>(new Set());
   let annotationExportBusy = $state(false);
@@ -323,6 +367,7 @@
     jumpToPage: (pageNumber: number) => void;
     jumpToCheckpoint: (pageNumber: number, pageOffsetRatio: number | null) => void;
     jumpToOutline: (item: TocItem) => void;
+    scrollByPixels?: (dy: number) => boolean;
     runFind: (
       query: string,
       caseSensitive: boolean,
@@ -404,6 +449,7 @@
 
   $effect(() => {
     const rootStyle = globalThis.document.documentElement.style;
+    const rootEl = globalThis.document.documentElement;
     rootStyle.setProperty('--reader-font-size', `${preferences.fontSize}px`);
     rootStyle.setProperty('--reader-line-height', String(preferences.lineHeight));
     rootStyle.setProperty('--reader-max-width', `${preferences.contentWidth}px`);
@@ -412,11 +458,208 @@
       '--reader-font-family',
       buildReaderFontStack(preferences.fontFamily ?? 'system', preferences.customFontFamily ?? ''),
     );
+    rootEl.setAttribute('data-paragraph-indent', preferences.paragraphIndent ? 'true' : 'false');
+    rootEl.setAttribute('data-cjk-spacing', preferences.cjkSpacing ? 'true' : 'false');
   });
 
   const typographyKey = $derived(
-    `${preferences.fontSize}|${preferences.lineHeight}|${preferences.contentWidth}|${preferences.paragraphSpacing ?? 1.05}|${preferences.fontFamily ?? 'system'}|${preferences.customFontFamily ?? ''}|${preferences.readingLayout ?? 'scroll'}`,
+    `${preferences.fontSize}|${preferences.lineHeight}|${preferences.contentWidth}|${preferences.paragraphSpacing ?? 1.05}|${preferences.fontFamily ?? 'system'}|${preferences.customFontFamily ?? ''}|${preferences.readingLayout ?? 'scroll'}|${preferences.paragraphIndent ? '1' : '0'}|${preferences.cjkSpacing ? '1' : '0'}|${preferences.chineseVariant ?? 'original'}`,
   );
+
+  function loadInitialAutoScrollSpeed(): number {
+    try {
+      const raw = Number(window.localStorage.getItem('reed:auto-scroll-speed'));
+      if (Number.isFinite(raw) && raw >= 1 && raw <= 10) return Math.round(raw);
+    } catch {
+      // Ignore storage errors
+    }
+    return 3;
+  }
+
+  function handleChangeAutoScrollSpeed(speed: number) {
+    const clamped = Math.min(10, Math.max(1, Math.round(speed)));
+    autoScrollSpeed = clamped;
+    try {
+      window.localStorage.setItem('reed:auto-scroll-speed', String(clamped));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function stopAutoScroll() {
+    autoScrollActive = false;
+    autoScrollAccum = 0;
+    autoScrollLastTs = 0;
+    if (autoScrollRaf !== null) {
+      cancelAnimationFrame(autoScrollRaf);
+      autoScrollRaf = null;
+    }
+  }
+
+  function toggleAutoScroll() {
+    if (isLibraryStage || !activeDocument) return;
+    if (activeDocument.format !== 'pdf' && (preferences.readingLayout ?? 'scroll') !== 'scroll') {
+      showToast('自动滚屏仅在滚动模式下可用');
+      return;
+    }
+    if (autoScrollActive) {
+      stopAutoScroll();
+    } else {
+      autoScrollActive = true;
+      autoScrollAccum = 0;
+      autoScrollLastTs = 0;
+    }
+  }
+
+  function flushReadingTimeDelta(targetPath?: string | null): Promise<void> {
+    const pathToFlush = targetPath ?? readingTickPath;
+    const secs = Math.floor(readingTickAccum);
+    if (!pathToFlush || secs <= 0) {
+      readingTickAccum = 0;
+      return Promise.resolve();
+    }
+    readingTickAccum = 0;
+    const dateKey = getLocalDateKey();
+    return recordReadingTime(pathToFlush, dateKey, secs)
+      .then((updated) => {
+        readingStats = updated;
+      })
+      .catch(() => {
+        // Ignore transient reading stats errors
+      });
+  }
+
+  async function ensureSystemFontsLoaded() {
+    if (systemFontsLoaded) return;
+    systemFontsLoaded = true;
+    try {
+      systemFonts = await listSystemFonts();
+    } catch {
+      systemFontsLoaded = false;
+    }
+  }
+
+  function ensureTtsController(): TtsController {
+    if (!ttsController) {
+      ttsController = createTtsController((next) => {
+        ttsState = next;
+      });
+      ttsVoices = ttsController.getVoices();
+    }
+    return ttsController;
+  }
+
+  function handleToggleTts() {
+    if (isLibraryStage || !activeDocument || activeDocument.format === 'pdf') return;
+    const ctrl = ensureTtsController();
+    ttsVoices = ctrl.getVoices();
+    if (ttsState.speaking || ttsState.paused) {
+      ctrl.stop();
+      return;
+    }
+    const article = markdownView?.getArticleElement();
+    if (!article) return;
+    stopAutoScroll();
+    const ok = ctrl.start(article, 0);
+    if (!ok) {
+      showToast(ttsState.supported ? '当前文档没有可朗读正文' : '当前系统不支持本地语音朗读');
+    }
+  }
+
+  $effect(() => {
+    if (!autoScrollActive || isLibraryStage || !activeDocument) {
+      if (autoScrollRaf !== null) {
+        cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = null;
+      }
+      return;
+    }
+    if (activeDocument.format !== 'pdf' && (preferences.readingLayout ?? 'scroll') !== 'scroll') {
+      stopAutoScroll();
+      return;
+    }
+    const step = (ts: number) => {
+      if (!autoScrollActive) return;
+      if (autoScrollLastTs === 0) {
+        autoScrollLastTs = ts;
+      }
+      const dt = Math.min(0.2, Math.max(0, (ts - autoScrollLastTs) / 1000));
+      autoScrollLastTs = ts;
+      const pxPerSec = 15 + (autoScrollSpeed - 1) * 18;
+      autoScrollAccum += pxPerSec * dt;
+      if (autoScrollAccum >= 1) {
+        const dy = Math.floor(autoScrollAccum);
+        autoScrollAccum -= dy;
+        const canContinue =
+          activeDocument?.format === 'pdf'
+            ? (pdfView?.scrollByPixels?.(dy) ?? false)
+            : (markdownView?.scrollByPixels?.(dy) ?? false);
+        if (!canContinue) {
+          stopAutoScroll();
+          return;
+        }
+      }
+      autoScrollRaf = requestAnimationFrame(step);
+    };
+    autoScrollRaf = requestAnimationFrame(step);
+    return () => {
+      if (autoScrollRaf !== null) {
+        cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = null;
+      }
+    };
+  });
+
+  $effect(() => {
+    if (isLibraryStage || !activeDocument?.path) {
+      if (readingTickPath && readingTickAccum > 0) {
+        flushReadingTimeDelta(readingTickPath);
+      }
+      readingTickPath = null;
+      return;
+    }
+    const currentPath = activeDocument.path;
+    if (readingTickPath && !samePathCI(readingTickPath, currentPath)) {
+      flushReadingTimeDelta(readingTickPath);
+    }
+    readingTickPath = currentPath;
+    const timer = setInterval(() => {
+      if (globalThis.document.hidden || isLibraryStage || !activeDocument?.path) return;
+      readingTickAccum += 5;
+      if (readingTickAccum >= 30) {
+        flushReadingTimeDelta(currentPath);
+      }
+    }, 5_000);
+    return () => {
+      clearInterval(timer);
+    };
+  });
+
+  const allExistingBookTags = $derived.by(() => {
+    const s = new Set<string>();
+    for (const tags of Object.values(bookTags)) {
+      for (const t of tags) {
+        if (t.trim()) s.add(t.trim());
+      }
+    }
+    return Array.from(s).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  });
+
+  const defaultBookmarkLabel = $derived.by(() => {
+    if (!activeDocument) return '书签';
+    const pct = Math.round(Math.min(1, Math.max(0, progress)) * 100);
+    if (activeDocument.format === 'pdf') {
+      return `第 ${pdfCurrentPage} 页 (${pct}%)`;
+    }
+    const heading = activeHeadingId
+      ? activeDocument.toc.find((t) => t.id === activeHeadingId)?.title
+      : null;
+    if (heading) return heading.slice(0, 40);
+    if (activeDocument.section) {
+      return `${activeDocument.section.title || `第 ${activeDocument.section.index + 1} 节`} (${pct}%)`.slice(0, 40);
+    }
+    return `${activeDocument.title} (${pct}%)`.slice(0, 40);
+  });
 
   $effect(() => {
     if (activeDocument?.format !== 'pdf') {
@@ -484,6 +727,7 @@
   }
 
   async function flushCurrentPosition(): Promise<string | null> {
+    await flushReadingTimeDelta();
     const path = activeDocument?.path;
     const section = activeDocument?.section ?? null;
     const pos =
@@ -569,6 +813,18 @@
           if (isLibraryStage) return;
           event.preventDefault();
           handleToggleFiles();
+          return;
+        }
+        if (lower === 'b' && event.shiftKey) {
+          if (isLibraryStage) return;
+          event.preventDefault();
+          if (activeDocument?.path) {
+            if (focusMode) focusMode = false;
+            rightTab = 'bookmarks';
+            showToc = true;
+            if (filesOverlayMode) showFiles = false;
+            void handleAddBookmark();
+          }
           return;
         }
         if (lower === 'f' && !event.shiftKey) {
@@ -680,6 +936,12 @@
           if (lower === 't' && !event.shiftKey) {
             event.preventDefault();
             handleCommitWindowMode({ alwaysOnTop: !windowMode.alwaysOnTop });
+            return;
+          }
+          if (lower === 's' && !event.shiftKey) {
+            if (isLibraryStage) return;
+            event.preventDefault();
+            toggleAutoScroll();
             return;
           }
         }
@@ -815,6 +1077,17 @@
     window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('popstate', onPopState);
 
+    const onVoicesChanged = () => {
+      if (ttsController) {
+        ttsVoices = ttsController.getVoices();
+      }
+    };
+    const canListenVoices =
+      typeof window !== 'undefined' && typeof window.speechSynthesis?.addEventListener === 'function';
+    if (canListenVoices) {
+      window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
+    }
+
     (async () => {
       try {
         const [
@@ -929,6 +1202,16 @@
         initialPosition = payload.activePosition;
         favoriteFiles = payload.favoriteFiles ?? [];
         recentFiles = payload.recentFiles;
+        bookTags = payload.bookTags ?? {};
+        readingStats = payload.readingStats ?? {
+          totalSeconds: 0,
+          dailySeconds: {},
+          documentSeconds: {},
+        };
+        documentBookmarks = payload.activeBookmarks ?? [];
+        const ctrl = ensureTtsController();
+        ttsState = ctrl.getState();
+        ttsVoices = ctrl.getVoices();
         const normalizedProgress: Record<string, number> = {};
         for (const [key, value] of Object.entries(payload.readingProgress ?? {})) {
           if (typeof value === 'number' && Number.isFinite(value)) {
@@ -1022,6 +1305,11 @@
       window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('popstate', onPopState);
+      if (canListenVoices) {
+        window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
+      }
+      stopAutoScroll();
+      ttsController?.destroy();
     };
   });
 
@@ -1058,6 +1346,136 @@
       }
     });
   });
+
+  $effect(() => {
+    const docPath = activeDocument?.path ?? null;
+    const nextKey = docPath ? docPath.replace(/\\/g, '/').toLowerCase() : null;
+    if (nextKey === loadedBookmarkKey) return;
+    loadedBookmarkKey = nextKey;
+    stopAutoScroll();
+    ttsController?.stop();
+    const mySeq = ++bookmarkDocSeq;
+    documentBookmarks = [];
+    if (!docPath) return;
+    void listBookmarks(docPath)
+      .then((items) => {
+        if (mySeq !== bookmarkDocSeq) return;
+        documentBookmarks = items;
+      })
+      .catch(() => {
+        if (mySeq !== bookmarkDocSeq) return;
+        documentBookmarks = [];
+      });
+  });
+
+  async function handleAddBookmark(customLabel?: string) {
+    if (!activeDocument?.path) return;
+    const docPath = activeDocument.path;
+    const pos =
+      activeDocument.format === 'pdf'
+        ? pdfView?.captureCurrentPosition()
+        : markdownView?.captureCurrentPosition();
+    const label = (customLabel?.trim() || defaultBookmarkLabel).slice(0, 80);
+    try {
+      const updated = await addBookmark(docPath, {
+        label,
+        scrollTop: pos?.scrollTop ?? 0,
+        scrollRatio: pos?.scrollRatio ?? progress,
+        sectionIndex: activeDocument.format === 'pdf' ? pdfCurrentPage - 1 : (pos?.sectionIndex ?? activeDocument.section?.index ?? null),
+        headingId: pos?.activeHeadingId ?? activeHeadingId ?? null,
+        pageNumber: activeDocument.format === 'pdf' ? pdfCurrentPage : null,
+        pageOffsetRatio: pos?.pageOffsetRatio ?? null,
+      });
+      if (samePathCI(activeDocument?.path, docPath)) {
+        documentBookmarks = updated;
+      }
+      showToast('已添加书签');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  let lastTtsContextKey: string | null = null;
+  $effect(() => {
+    const key = isLibraryStage
+      ? 'library'
+      : `${activeDocument?.section?.index ?? -1}|${preferences.chineseVariant ?? 'original'}`;
+    if (lastTtsContextKey !== null && key !== lastTtsContextKey) {
+      ttsController?.stop();
+    }
+    lastTtsContextKey = key;
+  });
+
+  function handleJumpBookmark(bm: BookmarkEntry) {
+    if (!activeDocument) return;
+    if (activeDocument.format === 'pdf') {
+      pdfView?.jumpToCheckpoint(bm.pageNumber ?? 1, bm.pageOffsetRatio ?? null);
+      return;
+    }
+    const checkpoint: ReadingPosition = {
+      scrollTop: bm.scrollTop,
+      scrollRatio: bm.scrollRatio,
+      activeHeadingId: bm.headingId ?? null,
+      sectionIndex: bm.sectionIndex ?? null,
+      pageOffsetRatio: bm.pageOffsetRatio ?? null,
+      updatedAt: bm.createdAt,
+    };
+    const hasScrollOffset = bm.scrollTop > 0 || bm.scrollRatio > 0;
+    if (
+      activeDocument.section &&
+      bm.sectionIndex != null &&
+      bm.sectionIndex !== activeDocument.section.index
+    ) {
+      void handleSelectSection(
+        bm.sectionIndex,
+        hasScrollOffset ? null : (bm.headingId ?? null),
+        true,
+        false,
+        'start',
+        hasScrollOffset ? checkpoint : null,
+      );
+      return;
+    }
+    if (!hasScrollOffset && bm.headingId) {
+      markdownView?.jumpToHeading(bm.headingId);
+      return;
+    }
+    markdownView?.restoreScrollToCheckpoint(checkpoint);
+  }
+
+  async function handleDeleteBookmark(id: string) {
+    if (!activeDocument?.path) return;
+    const docPath = activeDocument.path;
+    try {
+      const updated = await deleteBookmark(docPath, id);
+      if (samePathCI(activeDocument?.path, docPath)) {
+        documentBookmarks = updated;
+      }
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function handleOpenTagEditor(item: LibraryBookItem) {
+    const key = normalizeProgressKey(item.path);
+    const current = bookTags[key] ?? bookTags[item.path] ?? item.tags ?? [];
+    tagEditorTarget = { path: item.path, title: item.title, tags: [...current] };
+  }
+
+  async function handleSaveBookTags(tags: string[]) {
+    if (!tagEditorTarget || tagEditorBusy) return;
+    tagEditorBusy = true;
+    const target = tagEditorTarget;
+    try {
+      bookTags = await setBookTags(target.path, tags);
+      tagEditorTarget = null;
+      showToast('标签已更新');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      tagEditorBusy = false;
+    }
+  }
 
   function handleOpenExportPdf() {
     if (loading || printingPdf || !activeDocument || activeDocument.format === 'pdf') return;
@@ -2094,6 +2512,8 @@
   }
 
   async function handleGoHome() {
+    stopAutoScroll();
+    ttsController?.stop();
     await flushCurrentPosition();
     if (!mobileMode && windowMode.borderless && !windowMode.windowLocked) {
       handleCommitWindowMode({ borderless: false });
@@ -2475,6 +2895,12 @@
           delete nextMap[oldKey];
           readingProgress = nextMap;
         }
+        if (oldKey !== newKey && oldKey in bookTags) {
+          const nextTags = { ...bookTags };
+          nextTags[newKey] = nextTags[oldKey];
+          delete nextTags[oldKey];
+          bookTags = nextTags;
+        }
         navHistory.renamePath(target.path, nextPath);
         syncHistoryFlags();
         if (
@@ -2531,6 +2957,14 @@
         const nextMap = { ...readingProgress };
         delete nextMap[trashedKey];
         readingProgress = nextMap;
+      }
+      if (trashedKey in bookTags) {
+        const nextTags = { ...bookTags };
+        delete nextTags[trashedKey];
+        bookTags = nextTags;
+      }
+      if (tagEditorTarget && samePathCI(tagEditorTarget.path, path)) {
+        tagEditorTarget = null;
       }
       navHistory.removePath(path);
       syncHistoryFlags();
@@ -2627,6 +3061,12 @@
         id: 'lib-toggle-fav',
         label: item.isFavorite ? '取消收藏' : '收藏书籍',
         onSelect: () => void handleToggleFavorite(item.path, item.title),
+      },
+      {
+        type: 'action',
+        id: 'lib-manage-tags',
+        label: '管理标签...',
+        onSelect: () => handleOpenTagEditor(item),
       },
       {
         type: 'action',
@@ -4238,6 +4678,8 @@
       {recentFiles}
       {favoriteFiles}
       {readingProgress}
+      {bookTags}
+      {readingStats}
       {samplesAvailable}
       updateAvailableVersion={availableUpdate?.latestVersion ?? null}
       {busyLabel}
@@ -4277,6 +4719,11 @@
     {theme}
     {preferences}
     {windowMode}
+    {systemFonts}
+    {autoScrollActive}
+    {autoScrollSpeed}
+    ttsSupported={ttsState.supported}
+    ttsActive={ttsState.speaking || ttsState.paused}
     {closeBehavior}
     {rawHtmlPolicy}
     {annotationStorage}
@@ -4321,6 +4768,10 @@
     onOpenAppSettings={() => (appSettingsOpen = true)}
     onChangeTheme={handleChangeTheme}
     onChangePreferences={handleChangePreferences}
+    onRequestSystemFonts={() => void ensureSystemFontsLoaded()}
+    onToggleAutoScroll={toggleAutoScroll}
+    onChangeAutoScrollSpeed={handleChangeAutoScrollSpeed}
+    onToggleTts={handleToggleTts}
     onPreviewWindowMode={handlePreviewWindowMode}
     onCommitWindowMode={handleCommitWindowMode}
     onResetWindowMode={handleResetWindowMode}
@@ -4517,6 +4968,9 @@
                   onTapCenter={() => {
                     if (mobileMode) mobileChromeVisible = !mobileChromeVisible;
                   }}
+                  onUserManualScroll={() => {
+                    if (autoScrollActive) stopAutoScroll();
+                  }}
                   onPositionChange={handlePositionChange}
                   onActiveHeadingChange={(id) => (activeHeadingId = id)}
                   onProgressChange={(ratio) => (progress = ratio)}
@@ -4556,6 +5010,7 @@
                 annotations={documentAnnotations}
                 {activeAnnotationId}
                 {theme}
+                chineseVariant={preferences.chineseVariant ?? 'original'}
                 readingLayout={preferences.readingLayout ?? 'scroll'}
                 contentWidth={preferences.contentWidth}
                 {typographyKey}
@@ -4567,6 +5022,9 @@
                   if (mobileMode) {
                     mobileChromeVisible = !mobileChromeVisible;
                   }
+                }}
+                onUserManualScroll={() => {
+                  if (autoScrollActive) stopAutoScroll();
                 }}
                 onPendingJumpHandled={(token) => {
                   if (pendingJumpTarget?.token === token) {
@@ -4791,6 +5249,8 @@
         documentFormat={activeDocument.format}
         currentPdfPage={pdfCurrentPage}
         annotations={documentAnnotations}
+        bookmarks={documentBookmarks}
+        {defaultBookmarkLabel}
         {activeAnnotationId}
         {orphanedAnnotationIds}
         exportBusy={annotationExportBusy}
@@ -4801,6 +5261,9 @@
         onJumpAnnotation={(ann) => void handleJumpToAnnotation(ann)}
         onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
         onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+        onAddBookmark={(label) => void handleAddBookmark(label)}
+        onJumpBookmark={handleJumpBookmark}
+        onDeleteBookmark={(id) => void handleDeleteBookmark(id)}
         onCreatePdfPageNote={handleCreatePdfPageNote}
         onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
         onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
@@ -5050,6 +5513,8 @@
     {progress}
     hasDocument={activeDocument !== null}
     {windowMode}
+    {autoScrollActive}
+    onToggleAutoScroll={toggleAutoScroll}
     onPreviewPatch={handlePreviewWindowMode}
     onCommitPatch={handleCommitWindowMode}
     onResetWindowMode={handleResetWindowMode}
@@ -5066,6 +5531,32 @@
   />
 {/if}
 
+<TtsFloatingBar
+  state={ttsState}
+  voices={ttsVoices}
+  onPauseResume={() => {
+    const ctrl = ensureTtsController();
+    if (ttsState.paused) ctrl.resume();
+    else ctrl.pause();
+  }}
+  onStep={(delta) => ensureTtsController().step(delta)}
+  onChangeRate={(rate) => ensureTtsController().setRate(rate)}
+  onChangeVoice={(uri) => ensureTtsController().setVoice(uri)}
+  onStop={() => ttsController?.stop()}
+/>
+
+<TagEditorModal
+  open={tagEditorTarget !== null}
+  bookTitle={tagEditorTarget?.title ?? ''}
+  currentTags={tagEditorTarget?.tags ?? []}
+  allExistingTags={allExistingBookTags}
+  busy={tagEditorBusy}
+  onSave={(tags) => void handleSaveBookTags(tags)}
+  onClose={() => {
+    if (!tagEditorBusy) tagEditorTarget = null;
+  }}
+/>
+
 <AppSettingsModal
   open={appSettingsOpen}
   {theme}
@@ -5078,6 +5569,7 @@
   updateAvailableVersion={availableUpdate?.latestVersion ?? null}
   {checkingUpdate}
   {trayAvailable}
+  {readingStats}
   disabled={loading || printingPdf}
   onClose={() => (appSettingsOpen = false)}
   onChangeTheme={handleChangeTheme}

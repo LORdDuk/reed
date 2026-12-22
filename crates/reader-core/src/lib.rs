@@ -23,7 +23,8 @@ pub use annotations::{
 };
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use docx::{
-    parse_docx_file, sniff_zip_book_extension, MAX_DOCX_BYTES, MAX_DOCX_ENTRIES, MAX_DOCX_XML_BYTES,
+    extract_docx_cover_image, parse_docx_file, sniff_zip_book_extension, MAX_DOCX_BYTES,
+    MAX_DOCX_ENTRIES, MAX_DOCX_XML_BYTES,
 };
 pub use epub::{
     book_asset_url, extract_epub_cover_image, parse_epub_file, read_scoped_book_asset,
@@ -65,10 +66,12 @@ pub use plaintext::{
 };
 pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, WorkspaceSearchResponse};
 pub use state::{
-    sanitize_custom_font_family, AnnotationStorageMode, CloseBehavior, FavoriteEntry,
-    FontFamilyPreset, PersistedState, ReaderPreferences, ReadingLayout, ReadingPosition,
-    RecentEntry, StateStore, ThemeMode, TransparencyMode, WindowPreferences, WorkspaceTarget,
-    MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES,
+    sanitize_custom_font_family, AnnotationStorageMode, BookmarkEntry, ChineseVariant,
+    CloseBehavior, FavoriteEntry, FontFamilyPreset, PersistedState, ReaderPreferences,
+    ReadingLayout, ReadingPosition, ReadingStats, RecentEntry, StateStore, ThemeMode,
+    TransparencyMode, WindowPreferences, WorkspaceTarget, MAX_BOOKMARKS_PER_DOC,
+    MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES, MAX_READING_DELTA_SECONDS, MAX_TAGS_PER_BOOK,
+    MAX_TAG_CHARS,
 };
 pub use tabular::{
     parse_delimited_records, parse_tabular_bytes, ParsedTable, TabularRow, MAX_TABULAR_BYTES,

@@ -5,21 +5,20 @@ use std::path::{Path, PathBuf};
 use reader_core::{
     canonical_display_path, canonicalize_local_path, contains_file, decode_base64_standard,
     encode_base64_standard, export_annotations_markdown as render_annotations_markdown,
-    extract_epub_cover_image, extract_mobi_cover_image, inspect_relative_markdown,
-    is_supported_document_file, is_unc_path, normalize_display_path, open_target,
-    path_has_ignored_dir_relative_to, path_is_within, paths_equal,
+    extract_docx_cover_image, extract_epub_cover_image, extract_mobi_cover_image,
+    inspect_relative_markdown, is_supported_document_file, is_unc_path, normalize_display_path,
+    open_target, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
     read_document_in_scope_at_section, reject_symlink_components_under, strip_prefix_components,
-    validate_exported_svg, write_safe_export_file,
-    Annotation, AnnotationAnchor, AnnotationStorageMode, CloseBehavior, DocumentFormat,
-    FavoriteEntry, FileAnnotationStore, HighlightColor, PageOrientation, PaperSize,
-    PdfExportOptions, PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy,
-    ReaderPreferences, ReadingPosition, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
-    SearchOptions, ThemeMode, WorkspaceKind, WorkspaceNode, WorkspaceScope,
-    WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION,
-    MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES,
-    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
+    validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor, AnnotationStorageMode, BookmarkEntry,
+    CloseBehavior, DocumentFormat, FavoriteEntry, FileAnnotationStore, HighlightColor,
+    PageOrientation, PaperSize, PdfExportOptions, PortableBackupBundle, PortableDocumentBackup,
+    RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats, RecentEntry,
+    RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode, WorkspaceKind,
+    WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget,
+    BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES,
+    MAX_OPENED_WORKSPACES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use crate::state::{
@@ -59,6 +58,12 @@ pub struct BootstrapPayload {
     pub favorite_files: Vec<FavoriteEntry>,
     #[serde(default)]
     pub reading_progress: HashMap<String, f64>,
+    #[serde(default)]
+    pub book_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub reading_stats: ReadingStats,
+    #[serde(default)]
+    pub active_bookmarks: Vec<BookmarkEntry>,
     pub workspace: Option<WorkspaceSnapshot>,
     pub workspaces: Vec<WorkspaceSnapshot>,
     pub active_document: Option<RenderedDocument>,
@@ -412,6 +417,24 @@ fn collect_reading_progress_map(state: &AppState) -> HashMap<String, f64> {
     collect_reading_progress_from_state(session.store.state(), &session.workspaces)
 }
 
+fn collect_bootstrap_v140_fields(
+    state: &AppState,
+    active_path: Option<&str>,
+) -> (HashMap<String, Vec<String>>, ReadingStats, Vec<BookmarkEntry>) {
+    let Ok(session) = state.session.lock() else {
+        return (HashMap::new(), ReadingStats::default(), Vec::new());
+    };
+    let st = session.store.state();
+    let active_bookmarks = active_path
+        .map(|p| st.get_bookmarks(p))
+        .unwrap_or_default();
+    (
+        st.book_tags.clone(),
+        st.reading_stats.clone(),
+        active_bookmarks,
+    )
+}
+
 #[tauri::command]
 pub async fn get_book_cover(
     path: String,
@@ -456,6 +479,10 @@ pub(crate) fn get_book_cover_impl(
         }
         Some(DocumentFormat::Mobi) => {
             extract_mobi_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+                .map_err(|_| OPAQUE_COVER_ERR.to_string())?
+        }
+        Some(DocumentFormat::Docx) => {
+            extract_docx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
                 .map_err(|_| OPAQUE_COVER_ERR.to_string())?
         }
         _ => None,
@@ -881,6 +908,10 @@ pub(crate) fn bootstrap_session_with_stamp(
                     state.discard_authorized_target(tok);
                     consumed_launch_token = Some(tok);
                 }
+                let (book_tags, reading_stats, active_bookmarks) = collect_bootstrap_v140_fields(
+                    state,
+                    opened.document.as_ref().and_then(|d| d.path.as_deref()),
+                );
                 return Ok(BootstrapPayload {
                     session_epoch: stamp.session_epoch,
                     theme,
@@ -898,6 +929,9 @@ pub(crate) fn bootstrap_session_with_stamp(
                     recent_files: opened.recent_files,
                     favorite_files: favorite_files.clone(),
                     reading_progress: collect_reading_progress_map(state),
+                    book_tags,
+                    reading_stats,
+                    active_bookmarks,
                     workspace: Some(opened.workspace),
                     workspaces: opened.workspaces,
                     active_document: opened.document,
@@ -927,6 +961,10 @@ pub(crate) fn bootstrap_session_with_stamp(
         if let Some(samples_path) = samples_dir {
             match open_workspace_internal_with_stamp(&samples_path, None, stamp, state) {
                 Ok(opened) => {
+                    let (book_tags, reading_stats, active_bookmarks) = collect_bootstrap_v140_fields(
+                        state,
+                        opened.document.as_ref().and_then(|d| d.path.as_deref()),
+                    );
                     return Ok(BootstrapPayload {
                         session_epoch: stamp.session_epoch,
                         theme,
@@ -944,6 +982,9 @@ pub(crate) fn bootstrap_session_with_stamp(
                         recent_files: opened.recent_files,
                         favorite_files: favorite_files.clone(),
                         reading_progress: collect_reading_progress_map(state),
+                        book_tags,
+                        reading_stats,
+                        active_bookmarks,
                         workspace: Some(opened.workspace),
                         workspaces: opened.workspaces,
                         active_document: opened.document,
@@ -1047,6 +1088,13 @@ pub(crate) fn bootstrap_session_with_stamp(
             let favorite_files = session.store.state().favorite_files.clone();
             let reading_progress =
                 collect_reading_progress_from_state(session.store.state(), &session.workspaces);
+            let book_tags = session.store.state().book_tags.clone();
+            let reading_stats = session.store.state().reading_stats.clone();
+            let active_bookmarks = active_doc
+                .as_ref()
+                .and_then(|d| d.path.as_deref())
+                .map(|p| session.store.get_bookmarks(p))
+                .unwrap_or_default();
 
             return Ok(BootstrapPayload {
                 session_epoch: stamp.session_epoch,
@@ -1065,6 +1113,9 @@ pub(crate) fn bootstrap_session_with_stamp(
                 recent_files,
                 favorite_files,
                 reading_progress,
+                book_tags,
+                reading_stats,
+                active_bookmarks,
                 workspace: Some(active_ws.snapshot),
                 workspaces,
                 active_document: active_doc,
@@ -1077,6 +1128,8 @@ pub(crate) fn bootstrap_session_with_stamp(
     }
 
     state.clear_active_workspace_if_current(stamp);
+    let (book_tags, reading_stats, active_bookmarks) =
+        collect_bootstrap_v140_fields(state, None);
     Ok(BootstrapPayload {
         session_epoch: stamp.session_epoch,
         theme,
@@ -1094,6 +1147,9 @@ pub(crate) fn bootstrap_session_with_stamp(
         recent_files,
         favorite_files,
         reading_progress: collect_reading_progress_map(state),
+        book_tags,
+        reading_stats,
+        active_bookmarks,
         workspace: None,
         workspaces: Vec::new(),
         active_document: None,
@@ -1832,6 +1888,396 @@ pub(crate) fn save_reading_position_with_seq(
     }
     session.last_position_save_seq.insert(key, save_seq);
     Ok(())
+}
+
+static NEXT_BOOKMARK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewBookmarkInput {
+    pub label: String,
+    pub scroll_top: f64,
+    pub scroll_ratio: f64,
+    #[serde(default)]
+    pub section_index: Option<usize>,
+    #[serde(default)]
+    pub heading_id: Option<String>,
+    #[serde(default)]
+    pub page_number: Option<usize>,
+    #[serde(default)]
+    pub page_offset_ratio: Option<f64>,
+}
+
+fn unix_timestamp_now() -> (u64, u128) {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (dur.as_secs(), dur.as_millis())
+}
+
+#[tauri::command]
+pub async fn list_bookmarks(path: String, app: AppHandle) -> Result<Vec<BookmarkEntry>, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        list_bookmarks_impl(&path, &state)
+    })
+    .await
+}
+
+pub(crate) fn list_bookmarks_impl(
+    path: &str,
+    state: &AppState,
+) -> Result<Vec<BookmarkEntry>, String> {
+    let canonical = resolve_scoped_local_path(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let canonical_str = normalize_display_path(&canonical);
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    Ok(session.store.get_bookmarks(&canonical_str))
+}
+
+#[tauri::command]
+pub async fn add_bookmark(
+    path: String,
+    bookmark: NewBookmarkInput,
+    app: AppHandle,
+) -> Result<Vec<BookmarkEntry>, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        add_bookmark_impl(&path, bookmark, &state)
+    })
+    .await
+}
+
+pub(crate) fn add_bookmark_impl(
+    path: &str,
+    bookmark: NewBookmarkInput,
+    state: &AppState,
+) -> Result<Vec<BookmarkEntry>, String> {
+    let canonical = resolve_scoped_local_path(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let canonical_str = normalize_display_path(&canonical);
+    let (now_secs, now_millis) = unix_timestamp_now();
+    let seq = NEXT_BOOKMARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let entry = BookmarkEntry {
+        id: format!("bm-{now_millis}-{seq}"),
+        label: bookmark.label,
+        scroll_top: bookmark.scroll_top,
+        scroll_ratio: bookmark.scroll_ratio,
+        section_index: bookmark.section_index,
+        heading_id: bookmark.heading_id,
+        page_number: bookmark.page_number,
+        page_offset_ratio: bookmark.page_offset_ratio,
+        created_at: now_secs,
+    };
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    session
+        .store
+        .update_and_save(|persisted| {
+            out = persisted.add_bookmark(&canonical_str, entry);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn delete_bookmark(
+    path: String,
+    id: String,
+    app: AppHandle,
+) -> Result<Vec<BookmarkEntry>, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        delete_bookmark_impl(&path, &id, &state)
+    })
+    .await
+}
+
+pub(crate) fn delete_bookmark_impl(
+    path: &str,
+    id: &str,
+    state: &AppState,
+) -> Result<Vec<BookmarkEntry>, String> {
+    let key_str = match resolve_scoped_local_path_status(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )? {
+        ScopedPathStatus::Present(p) => normalize_display_path(&p),
+        ScopedPathStatus::MissingInScope => normalize_display_path(Path::new(path)),
+    };
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    session
+        .store
+        .update_and_save(|persisted| {
+            out = persisted.delete_bookmark(&key_str, id);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn set_book_tags(
+    path: String,
+    tags: Vec<String>,
+    app: AppHandle,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        set_book_tags_impl(&path, tags, &state)
+    })
+    .await
+}
+
+pub(crate) fn set_book_tags_impl(
+    path: &str,
+    tags: Vec<String>,
+    state: &AppState,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let canonical = resolve_scoped_local_path(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let canonical_str = normalize_display_path(&canonical);
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.set_book_tags(&canonical_str, &tags);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(session.store.state().book_tags.clone())
+}
+
+#[tauri::command]
+pub async fn record_reading_time(
+    path: String,
+    date_key: String,
+    delta_seconds: u64,
+    app: AppHandle,
+) -> Result<ReadingStats, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        record_reading_time_impl(&path, &date_key, delta_seconds, &state)
+    })
+    .await
+}
+
+pub(crate) fn record_reading_time_impl(
+    path: &str,
+    date_key: &str,
+    delta_seconds: u64,
+    state: &AppState,
+) -> Result<ReadingStats, String> {
+    let canonical = match resolve_scoped_local_path_status(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )? {
+        ScopedPathStatus::Present(p) => p,
+        ScopedPathStatus::MissingInScope => {
+            let session = state.session.lock().map_err(|e| e.to_string())?;
+            return Ok(session.store.state().reading_stats.clone());
+        }
+    };
+    let canonical_str = normalize_display_path(&canonical);
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save_relaxed(|persisted| {
+            persisted.record_reading_time(&canonical_str, date_key, delta_seconds);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(session.store.state().reading_stats.clone())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_font_registry_name(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return Vec::new();
+    }
+    let without_suffix = if let Some(idx) = trimmed.rfind(" (") {
+        let tail = trimmed[idx + 2..].trim_end();
+        if let Some(stripped) = tail.strip_suffix(')') {
+            let inside = stripped.to_ascii_lowercase();
+            if inside.contains("truetype")
+                || inside.contains("opentype")
+                || inside.contains("all res")
+                || inside.contains("plotter")
+            {
+                &trimmed[..idx]
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    const STYLE_SUFFIXES: &[&str] = &[
+        "regular",
+        "bold",
+        "italic",
+        "light",
+        "medium",
+        "semibold",
+        "thin",
+        "black",
+        "heavy",
+        "extralight",
+        "extrabold",
+        "oblique",
+        "demibold",
+        "condensed",
+        "narrow",
+    ];
+
+    let mut out = Vec::new();
+    for part in without_suffix.split(" & ") {
+        let mut candidate = part.trim();
+        if candidate.is_empty() || candidate.starts_with('@') {
+            continue;
+        }
+        while let Some((prefix, last_word)) = candidate.rsplit_once(' ') {
+            let lower_last = last_word.to_ascii_lowercase();
+            if STYLE_SUFFIXES.contains(&lower_last.as_str()) {
+                candidate = prefix.trim_end();
+            } else {
+                break;
+            }
+        }
+        let cleaned = reader_core::sanitize_custom_font_family(candidate);
+        if !cleaned.is_empty() && !cleaned.starts_with('@') {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn enumerate_system_fonts_os() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ,
+    };
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+    const MAX_VALUES_PER_HIVE: u32 = 4_096;
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was successfully opened by `RegOpenKeyExW`.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut fonts: Vec<String> = Vec::new();
+
+    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: `subkey` is null-terminated UTF-16 and `hkey` is a valid out-pointer.
+        let status = unsafe { RegOpenKeyExW(hive, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if status != ERROR_SUCCESS || hkey.is_null() {
+            continue;
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let mut name_buf = vec![0u16; 512];
+        for index in 0..MAX_VALUES_PER_HIVE {
+            let mut name_len = name_buf.len() as u32;
+            // SAFETY: `name_buf` has capacity `name_len` UTF-16 code units; optional output pointers are null.
+            let res = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if res == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if res != ERROR_SUCCESS {
+                continue;
+            }
+            let raw_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            for family in parse_windows_font_registry_name(&raw_name) {
+                let key = family.to_ascii_lowercase();
+                if seen.insert(key) {
+                    fonts.push(family);
+                }
+            }
+        }
+    }
+
+    fonts.sort_by_key(|a| a.to_ascii_lowercase());
+    fonts
+}
+
+#[cfg(not(windows))]
+fn enumerate_system_fonts_os() -> Vec<String> {
+    Vec::new()
+}
+
+#[tauri::command]
+pub async fn list_system_fonts() -> Result<Vec<String>, String> {
+    run_blocking(|| Ok(enumerate_system_fonts_os())).await
 }
 
 fn position_seq_key(path: &str) -> String {
@@ -7643,6 +8089,7 @@ mod tests {
                 font_family: reader_core::FontFamilyPreset::Serif,
                 custom_font_family: "  LXGW; \"WenKai\"  ".to_string(),
                 reading_layout: reader_core::ReadingLayout::Dual,
+                ..ReaderPreferences::default()
             },
             &state,
         )
@@ -8444,5 +8891,107 @@ mod tests {
         let err_missing = validate_scoped_annotation_doc(&out_missing.to_string_lossy(), &state)
             .unwrap_err();
         assert_eq!(err_existing, err_missing);
+    }
+
+    #[test]
+    fn v140_bookmarks_tags_reading_time_and_docx_cover_enforce_scope() {
+        let temp = TempDir::new().unwrap();
+        let vault = temp.path().join("vault");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let doc = vault.join("note.md");
+        fs::write(&doc, "# Note\n\nBody.").unwrap();
+        let out_doc = outside.join("secret.md");
+        fs::write(&out_doc, "# Secret").unwrap();
+
+        let docx_path = vault.join("illustrated.docx");
+        {
+            use std::io::Write as _;
+            let file = fs::File::create(&docx_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("word/document.xml", opts).unwrap();
+            zip.write_all(
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+            )
+            .unwrap();
+            zip.start_file("word/media/cover.png", opts).unwrap();
+            zip.write_all(b"\x89PNG\r\n\x1a\nDOCXCOVER").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let state = AppState::new(temp.path().join("v140-state.json"));
+        open_workspace_internal(&vault, None, &state).unwrap();
+        let doc_str = normalize_display_path(&doc);
+        let out_str = normalize_display_path(&out_doc);
+
+        // Bookmarks CRUD & scope enforcement
+        let added = add_bookmark_impl(
+            &doc_str,
+            NewBookmarkInput {
+                label: "第一章要点".to_string(),
+                scroll_top: 240.0,
+                scroll_ratio: 0.45,
+                section_index: Some(0),
+                heading_id: Some("sec-1".to_string()),
+                page_number: None,
+                page_offset_ratio: None,
+            },
+            &state,
+        )
+        .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(list_bookmarks_impl(&doc_str, &state).unwrap().len(), 1);
+        assert_eq!(
+            list_bookmarks_impl(&out_str, &state).unwrap_err(),
+            OPAQUE_SCOPE_ERR
+        );
+        let after_del = delete_bookmark_impl(&doc_str, &added[0].id, &state).unwrap();
+        assert!(after_del.is_empty());
+
+        // Tags CRUD & scope enforcement
+        let tags_map =
+            set_book_tags_impl(&doc_str, vec!["技术".to_string(), " Rust ".to_string()], &state)
+                .unwrap();
+        assert_eq!(tags_map.len(), 1);
+        assert_eq!(
+            set_book_tags_impl(&out_str, vec!["x".to_string()], &state).unwrap_err(),
+            OPAQUE_SCOPE_ERR
+        );
+
+        // Reading stats clamping + deleted in-scope tolerance + out-of-scope rejection
+        let stats = record_reading_time_impl(&doc_str, "2026-12-22", 600, &state).unwrap();
+        assert_eq!(stats.total_seconds, reader_core::MAX_READING_DELTA_SECONDS);
+        assert_eq!(
+            record_reading_time_impl(&out_str, "2026-12-22", 15, &state).unwrap_err(),
+            OPAQUE_SCOPE_ERR
+        );
+        fs::remove_file(&doc).unwrap();
+        let stats_after_del =
+            record_reading_time_impl(&doc_str, "2026-12-22", 20, &state).unwrap();
+        assert_eq!(
+            stats_after_del.total_seconds,
+            reader_core::MAX_READING_DELTA_SECONDS
+        );
+
+        // DOCX cover extraction via get_book_cover_impl
+        let cover_resp = get_book_cover_impl(&normalize_display_path(&docx_path), &state).unwrap();
+        assert!(cover_resp
+            .data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+
+        // Font registry name parsing
+        assert_eq!(
+            parse_windows_font_registry_name("Microsoft YaHei & Microsoft YaHei UI (TrueType)"),
+            vec!["Microsoft YaHei", "Microsoft YaHei UI"]
+        );
+        assert_eq!(
+            parse_windows_font_registry_name("Noto Serif SC SemiBold Italic (OpenType)"),
+            vec!["Noto Serif SC"]
+        );
+        assert!(parse_windows_font_registry_name("@Microsoft YaHei (TrueType)").is_empty());
     }
 }

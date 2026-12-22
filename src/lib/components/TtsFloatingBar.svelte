@@ -1,0 +1,219 @@
+<script lang="ts">
+  import type { TtsState, TtsVoiceOption } from '../tts';
+
+  interface Props {
+    state: TtsState;
+    voices: TtsVoiceOption[];
+    onPauseResume: () => void;
+    onStep: (delta: 1 | -1) => void;
+    onChangeRate: (rate: number) => void;
+    onChangeVoice: (voiceURI: string) => void;
+    onStop: () => void;
+  }
+
+  let {
+    state: tts,
+    voices,
+    onPauseResume,
+    onStep,
+    onChangeRate,
+    onChangeVoice,
+    onStop,
+  }: Props = $props();
+
+  const rates = [0.8, 1.0, 1.25, 1.5, 1.75];
+</script>
+
+{#if tts.speaking || tts.paused}
+  <div class="tts-bar" role="toolbar" aria-label="离线听书控制栏">
+    <span class="tts-dot" class:is-paused={tts.paused} aria-hidden="true"></span>
+    <span class="tts-progress">
+      第 {tts.currentIndex + 1} / {Math.max(1, tts.totalBlocks)} 段
+    </span>
+
+    <span class="tts-sep" aria-hidden="true"></span>
+
+    <button
+      type="button"
+      class="tts-btn"
+      aria-label="上一段"
+      title="上一段"
+      disabled={tts.currentIndex <= 0}
+      onclick={() => onStep(-1)}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M10.5 3.5L5.5 8l5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      class="tts-btn primary"
+      aria-label={tts.paused ? '继续朗读' : '暂停朗读'}
+      title={tts.paused ? '继续朗读' : '暂停朗读'}
+      onclick={onPauseResume}
+    >
+      {#if tts.paused}
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M5.5 3.8L12 8l-6.5 4.2z" fill="currentColor" />
+        </svg>
+      {:else}
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="4.5" y="3.5" width="2.4" height="9" rx="0.8" fill="currentColor" />
+          <rect x="9.1" y="3.5" width="2.4" height="9" rx="0.8" fill="currentColor" />
+        </svg>
+      {/if}
+    </button>
+
+    <button
+      type="button"
+      class="tts-btn"
+      aria-label="下一段"
+      title="下一段"
+      disabled={tts.currentIndex >= tts.totalBlocks - 1}
+      onclick={() => onStep(1)}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M5.5 3.5L10.5 8l-5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <select
+      class="tts-select"
+      aria-label="朗读语速"
+      value={String(tts.rate)}
+      onchange={(e) => onChangeRate(Number((e.currentTarget as HTMLSelectElement).value))}
+    >
+      {#each rates as r}
+        <option value={String(r)}>{r}x</option>
+      {/each}
+    </select>
+
+    {#if voices.length > 1}
+      <select
+        class="tts-select voice-select"
+        aria-label="朗读音色"
+        value={tts.voiceURI}
+        onchange={(e) => onChangeVoice((e.currentTarget as HTMLSelectElement).value)}
+      >
+        {#each voices as v (v.voiceURI)}
+          <option value={v.voiceURI}>{v.name}</option>
+        {/each}
+      </select>
+    {/if}
+
+    <button
+      type="button"
+      class="tts-btn stop"
+      aria-label="停止朗读"
+      title="停止朗读"
+      onclick={onStop}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+      </svg>
+    </button>
+  </div>
+{/if}
+
+<style>
+  .tts-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 115;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 36px;
+    padding: 0 8px 0 12px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-paper) 92%, transparent);
+    backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-popover, 0 10px 30px rgba(0, 0, 0, 0.18));
+    color: var(--text-primary);
+    max-width: calc(100vw - 24px);
+  }
+
+  .tts-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--text-accent);
+    flex-shrink: 0;
+  }
+
+  .tts-dot.is-paused {
+    background: var(--text-muted);
+  }
+
+  .tts-progress {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .tts-sep {
+    width: 1px;
+    height: 14px;
+    background: color-mix(in srgb, var(--text-muted) 26%, transparent);
+    margin: 0 2px;
+  }
+
+  .tts-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .tts-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .tts-btn.primary {
+    background: var(--bg-pill);
+    color: var(--text-primary);
+  }
+
+  .tts-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .tts-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .tts-select {
+    height: 24px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    font-size: 11px;
+    padding: 0 6px;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .voice-select {
+    max-width: 132px;
+  }
+
+  @media print {
+    .tts-bar {
+      display: none !important;
+    }
+  }
+</style>

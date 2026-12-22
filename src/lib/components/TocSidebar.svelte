@@ -1,26 +1,39 @@
 <script lang="ts">
   import AnnotationsPanel from './AnnotationsPanel.svelte';
-  import type { Annotation, DocumentFormat, HighlightColor, TocItem } from '../types';
+  import BookmarksPanel from './BookmarksPanel.svelte';
+  import type {
+    Annotation,
+    BookmarkEntry,
+    DocumentFormat,
+    HighlightColor,
+    RightSidebarTab,
+    TocItem,
+  } from '../types';
 
   interface Props {
     toc: TocItem[];
     activeHeadingId: string | null;
     activeSectionIndex?: number | null;
-    activeTab?: 'toc' | 'annotations';
+    activeTab?: RightSidebarTab;
     documentPath?: string | null;
     documentFormat?: DocumentFormat;
     currentPdfPage?: number;
     annotations?: Annotation[];
+    bookmarks?: BookmarkEntry[];
+    defaultBookmarkLabel?: string;
     activeAnnotationId?: string | null;
     orphanedAnnotationIds?: Set<string>;
     exportBusy?: boolean;
     overlay?: boolean;
     onClose?: () => void;
-    onChangeTab?: (tab: 'toc' | 'annotations') => void;
+    onChangeTab?: (tab: RightSidebarTab) => void;
     onJump: (item: TocItem) => void;
     onJumpAnnotation?: (ann: Annotation) => void;
     onUpdateAnnotation?: (id: string, color: HighlightColor | null, note: string | null) => void;
     onDeleteAnnotation?: (id: string) => void;
+    onAddBookmark?: (customLabel?: string) => void;
+    onJumpBookmark?: (bm: BookmarkEntry) => void;
+    onDeleteBookmark?: (id: string) => void;
     onCreatePdfPageNote?: (
       page: number,
       color: HighlightColor,
@@ -39,6 +52,8 @@
     documentFormat = 'markdown',
     currentPdfPage = 1,
     annotations = [],
+    bookmarks = [],
+    defaultBookmarkLabel = '书签',
     activeAnnotationId = null,
     orphanedAnnotationIds = new Set<string>(),
     exportBusy = false,
@@ -49,6 +64,9 @@
     onJumpAnnotation,
     onUpdateAnnotation,
     onDeleteAnnotation,
+    onAddBookmark,
+    onJumpBookmark,
+    onDeleteBookmark,
     onCreatePdfPageNote,
     onCopyAnnotationsMarkdown,
     onSaveAnnotationsMarkdown,
@@ -91,6 +109,16 @@
       >
         批注 <span class="count">{annotations.length}</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="tab-btn"
+        class:active={activeTab === 'bookmarks'}
+        aria-selected={activeTab === 'bookmarks'}
+        onclick={() => onChangeTab?.('bookmarks')}
+      >
+        书签 <span class="count">{bookmarks.length}</span>
+      </button>
     </div>
     <div class="header-actions">
       {#if overlay && onClose}
@@ -118,6 +146,16 @@
       {onCreatePdfPageNote}
       onCopyMarkdown={() => onCopyAnnotationsMarkdown?.()}
       onSaveMarkdown={() => onSaveAnnotationsMarkdown?.()}
+    />
+  {:else if activeTab === 'bookmarks'}
+    <BookmarksPanel
+      {documentPath}
+      {documentFormat}
+      {bookmarks}
+      defaultLabel={defaultBookmarkLabel}
+      {onAddBookmark}
+      {onJumpBookmark}
+      {onDeleteBookmark}
     />
   {:else}
     <div class="toc-scroll" bind:this={scrollEl}>
@@ -206,17 +244,18 @@
 
   .tab-btn {
     height: 23px;
-    padding: 0 10px;
+    padding: 0 7px;
     border: none;
     border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
+    white-space: nowrap;
     transition: background-color 0.12s ease, color 0.12s ease;
   }
 

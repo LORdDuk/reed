@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,15 @@ const MAX_RECENT_FILES: usize = 15;
 pub const MAX_FAVORITE_FILES: usize = 50;
 const MAX_SAVED_POSITIONS: usize = 1_000;
 pub const MAX_OPENED_WORKSPACES: usize = 20;
+pub const MAX_BOOKMARKS_PER_DOC: usize = 100;
+const MAX_BOOKMARK_DOCS: usize = 500;
+const MAX_BOOKMARK_LABEL_CHARS: usize = 80;
+pub const MAX_TAGS_PER_BOOK: usize = 10;
+pub const MAX_TAG_CHARS: usize = 24;
+const MAX_TAGGED_BOOKS: usize = 1_000;
+const MAX_READING_STATS_DAYS: usize = 90;
+const MAX_READING_STATS_DOCS: usize = 1_000;
+pub const MAX_READING_DELTA_SECONDS: u64 = 120;
 
 /// Reader color theme options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -70,6 +79,16 @@ pub enum ReadingLayout {
     Scroll,
     Paged,
     Dual,
+}
+
+/// Optional Chinese script conversion mode applied non-destructively at render time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChineseVariant {
+    #[default]
+    Original,
+    Simplified,
+    Traditional,
 }
 
 fn default_paragraph_spacing() -> f64 {
@@ -154,6 +173,12 @@ pub struct ReaderPreferences {
     pub custom_font_family: String,
     #[serde(default)]
     pub reading_layout: ReadingLayout,
+    #[serde(default)]
+    pub paragraph_indent: bool,
+    #[serde(default)]
+    pub cjk_spacing: bool,
+    #[serde(default)]
+    pub chinese_variant: ChineseVariant,
 }
 
 impl Default for ReaderPreferences {
@@ -166,6 +191,9 @@ impl Default for ReaderPreferences {
             font_family: FontFamilyPreset::System,
             custom_font_family: String::new(),
             reading_layout: ReadingLayout::Scroll,
+            paragraph_indent: false,
+            cjk_spacing: false,
+            chinese_variant: ChineseVariant::Original,
         }
     }
 }
@@ -193,6 +221,9 @@ impl ReaderPreferences {
             font_family: self.font_family,
             custom_font_family,
             reading_layout: self.reading_layout,
+            paragraph_indent: self.paragraph_indent,
+            cjk_spacing: self.cjk_spacing,
+            chinese_variant: self.chinese_variant,
         }
     }
 }
@@ -319,6 +350,37 @@ impl WindowPreferences {
     }
 }
 
+/// Saved lightweight bookmark pointing to a reading position inside a document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkEntry {
+    pub id: String,
+    pub label: String,
+    pub scroll_top: f64,
+    pub scroll_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_number: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_offset_ratio: Option<f64>,
+    pub created_at: u64,
+}
+
+/// Purely local reading duration statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingStats {
+    #[serde(default)]
+    pub total_seconds: u64,
+    #[serde(default)]
+    pub daily_seconds: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub document_seconds: HashMap<String, u64>,
+}
+
 /// Full JSON-persisted reader state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -345,6 +407,12 @@ pub struct PersistedState {
     #[serde(default)]
     pub favorite_files: Vec<FavoriteEntry>,
     pub positions: HashMap<String, ReadingPosition>,
+    #[serde(default)]
+    pub bookmarks: HashMap<String, Vec<BookmarkEntry>>,
+    #[serde(default)]
+    pub book_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub reading_stats: ReadingStats,
 }
 
 impl Default for PersistedState {
@@ -364,6 +432,9 @@ impl Default for PersistedState {
             recent_files: Vec::new(),
             favorite_files: Vec::new(),
             positions: HashMap::new(),
+            bookmarks: HashMap::new(),
+            book_tags: HashMap::new(),
+            reading_stats: ReadingStats::default(),
         }
     }
 }
@@ -549,6 +620,11 @@ impl PersistedState {
         self.recent_files.retain(|entry| !matches(&entry.path));
         self.favorite_files.retain(|entry| !matches(&entry.path));
         self.positions.retain(|k, _| !matches_lexical(k));
+        self.bookmarks.retain(|k, _| !matches_lexical(k));
+        self.book_tags.retain(|k, _| !matches_lexical(k));
+        self.reading_stats
+            .document_seconds
+            .retain(|k, _| !matches_lexical(k));
         self.opened_targets
             .retain(|t| !(t.kind == WorkspaceKind::SingleFile && matches(&t.path)));
         if self
@@ -671,7 +747,74 @@ impl PersistedState {
             self.positions.remove(&new_canonical_key);
         }
         if let Some(pos) = best_pos {
-            self.positions.insert(new_canonical_key, pos);
+            self.positions.insert(new_canonical_key.clone(), pos);
+        }
+
+        // Migrate bookmarks, evicting any stale orphan at destination.
+        let matching_bm_keys: Vec<String> = self
+            .bookmarks
+            .keys()
+            .filter(|k| matches_old_lexical(k))
+            .cloned()
+            .collect();
+        let mut moved_bookmarks: Vec<BookmarkEntry> = Vec::new();
+        for key in matching_bm_keys {
+            if let Some(list) = self.bookmarks.remove(&key) {
+                moved_bookmarks.extend(list);
+            }
+        }
+        if new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key {
+            self.bookmarks.remove(&new_canonical_key);
+        }
+        if !moved_bookmarks.is_empty() {
+            let deduped = dedup_and_bound_bookmarks(moved_bookmarks);
+            if !deduped.is_empty() {
+                self.bookmarks.insert(new_canonical_key.clone(), deduped);
+            }
+        }
+
+        // Migrate book tags, evicting any stale orphan at destination.
+        let matching_tag_keys: Vec<String> = self
+            .book_tags
+            .keys()
+            .filter(|k| matches_old_lexical(k))
+            .cloned()
+            .collect();
+        let mut moved_tags: Vec<String> = Vec::new();
+        for key in matching_tag_keys {
+            if let Some(tags) = self.book_tags.remove(&key) {
+                moved_tags.extend(tags);
+            }
+        }
+        if new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key {
+            self.book_tags.remove(&new_canonical_key);
+        }
+        let cleaned_tags = sanitize_book_tags(&moved_tags);
+        if !cleaned_tags.is_empty() {
+            self.book_tags.insert(new_canonical_key.clone(), cleaned_tags);
+        }
+
+        // Migrate per-document reading time, evicting any stale orphan at destination.
+        let matching_stat_keys: Vec<String> = self
+            .reading_stats
+            .document_seconds
+            .keys()
+            .filter(|k| matches_old_lexical(k))
+            .cloned()
+            .collect();
+        let mut moved_seconds = 0u64;
+        for key in matching_stat_keys {
+            if let Some(secs) = self.reading_stats.document_seconds.remove(&key) {
+                moved_seconds = moved_seconds.saturating_add(secs);
+            }
+        }
+        if new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key {
+            self.reading_stats.document_seconds.remove(&new_canonical_key);
+        }
+        if moved_seconds > 0 {
+            self.reading_stats
+                .document_seconds
+                .insert(new_canonical_key.clone(), moved_seconds);
         }
 
         if self
@@ -876,6 +1019,167 @@ impl PersistedState {
             .cloned()
     }
 
+    pub fn get_bookmarks(&self, path: &str) -> Vec<BookmarkEntry> {
+        let canonical_key = persisted_path_compare_key(path);
+        if let Some(list) = self.bookmarks.get(&canonical_key) {
+            return list.clone();
+        }
+        let raw_key = path_compare_key(path);
+        if raw_key != canonical_key {
+            if let Some(list) = self.bookmarks.get(&raw_key) {
+                return list.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn add_bookmark(&mut self, path: &str, entry: BookmarkEntry) -> Vec<BookmarkEntry> {
+        let key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        let mut list = self.bookmarks.remove(&key).unwrap_or_default();
+        if raw_key != key {
+            if let Some(legacy) = self.bookmarks.remove(&raw_key) {
+                list.extend(legacy);
+            }
+        }
+        let mut sanitized = sanitize_bookmark_entry(entry);
+        if sanitized.created_at == 0 {
+            sanitized.created_at = unix_timestamp_secs();
+        }
+        if sanitized.id.is_empty() {
+            sanitized.id = format!("bm-{}-{}", sanitized.created_at, list.len() + 1);
+        }
+        list.retain(|existing| existing.id != sanitized.id);
+        list.push(sanitized);
+        let bounded = dedup_and_bound_bookmarks(list);
+        self.bookmarks.insert(key, bounded.clone());
+        self.prune_bookmarks();
+        bounded
+    }
+
+    pub fn delete_bookmark(&mut self, path: &str, id: &str) -> Vec<BookmarkEntry> {
+        let key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        let mut list = self.bookmarks.remove(&key).unwrap_or_default();
+        if raw_key != key {
+            if let Some(legacy) = self.bookmarks.remove(&raw_key) {
+                list.extend(legacy);
+            }
+        }
+        list.retain(|entry| entry.id != id);
+        let bounded = dedup_and_bound_bookmarks(list);
+        if !bounded.is_empty() {
+            self.bookmarks.insert(key, bounded.clone());
+        }
+        bounded
+    }
+
+    fn prune_bookmarks(&mut self) {
+        if self.bookmarks.len() <= MAX_BOOKMARK_DOCS {
+            return;
+        }
+        let mut docs_by_age: Vec<(u64, String)> = self
+            .bookmarks
+            .iter()
+            .map(|(k, entries)| {
+                let newest = entries.iter().map(|e| e.created_at).max().unwrap_or(0);
+                (newest, k.clone())
+            })
+            .collect();
+        docs_by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let excess = self.bookmarks.len() - MAX_BOOKMARK_DOCS;
+        for (_, key) in docs_by_age.into_iter().take(excess) {
+            self.bookmarks.remove(&key);
+        }
+    }
+
+    pub fn set_book_tags(&mut self, path: &str, tags: &[String]) -> Vec<String> {
+        let key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        if raw_key != key {
+            self.book_tags.remove(&raw_key);
+        }
+        let cleaned = sanitize_book_tags(tags);
+        if cleaned.is_empty() {
+            self.book_tags.remove(&key);
+            return Vec::new();
+        }
+        self.book_tags.insert(key, cleaned.clone());
+        self.prune_book_tags();
+        cleaned
+    }
+
+    fn prune_book_tags(&mut self) {
+        if self.book_tags.len() <= MAX_TAGGED_BOOKS {
+            return;
+        }
+        let mut keys: Vec<String> = self.book_tags.keys().cloned().collect();
+        keys.sort();
+        let excess = self.book_tags.len() - MAX_TAGGED_BOOKS;
+        for key in keys.into_iter().take(excess) {
+            self.book_tags.remove(&key);
+        }
+    }
+
+    pub fn record_reading_time(&mut self, path: &str, date_key: &str, delta_seconds: u64) {
+        if delta_seconds == 0 {
+            return;
+        }
+        let clamped = delta_seconds.min(MAX_READING_DELTA_SECONDS);
+        self.reading_stats.total_seconds = self.reading_stats.total_seconds.saturating_add(clamped);
+        if is_valid_date_key(date_key) {
+            let entry = self
+                .reading_stats
+                .daily_seconds
+                .entry(date_key.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(clamped);
+        }
+        let key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        if raw_key != key {
+            if let Some(legacy) = self.reading_stats.document_seconds.remove(&raw_key) {
+                let target = self
+                    .reading_stats
+                    .document_seconds
+                    .entry(key.clone())
+                    .or_insert(0);
+                *target = target.saturating_add(legacy);
+            }
+        }
+        let doc_entry = self
+            .reading_stats
+            .document_seconds
+            .entry(key)
+            .or_insert(0);
+        *doc_entry = doc_entry.saturating_add(clamped);
+        self.prune_reading_stats();
+    }
+
+    fn prune_reading_stats(&mut self) {
+        while self.reading_stats.daily_seconds.len() > MAX_READING_STATS_DAYS {
+            let oldest_key = self.reading_stats.daily_seconds.keys().next().cloned();
+            if let Some(key) = oldest_key {
+                self.reading_stats.daily_seconds.remove(&key);
+            } else {
+                break;
+            }
+        }
+        if self.reading_stats.document_seconds.len() > MAX_READING_STATS_DOCS {
+            let mut by_secs: Vec<(u64, String)> = self
+                .reading_stats
+                .document_seconds
+                .iter()
+                .map(|(k, &v)| (v, k.clone()))
+                .collect();
+            by_secs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let excess = self.reading_stats.document_seconds.len() - MAX_READING_STATS_DOCS;
+            for (_, key) in by_secs.into_iter().take(excess) {
+                self.reading_stats.document_seconds.remove(&key);
+            }
+        }
+    }
+
     pub fn migrate_and_deduplicate(&mut self) {
         self.preferences = std::mem::take(&mut self.preferences).sanitized();
 
@@ -1020,7 +1324,189 @@ impl PersistedState {
         self.window_preferences = self.window_preferences.clone().sanitized();
         self.positions = merged_positions;
         self.prune_positions();
+
+        let mut merged_bookmarks: HashMap<String, Vec<BookmarkEntry>> =
+            HashMap::with_capacity(self.bookmarks.len());
+        for (raw_key, entries) in self.bookmarks.drain() {
+            let normalized_key = persisted_path_compare_key(&raw_key);
+            let slot = merged_bookmarks.entry(normalized_key).or_default();
+            slot.extend(entries);
+        }
+        self.bookmarks = merged_bookmarks
+            .into_iter()
+            .filter_map(|(k, entries)| {
+                let cleaned = dedup_and_bound_bookmarks(entries);
+                (!cleaned.is_empty()).then_some((k, cleaned))
+            })
+            .collect();
+        self.prune_bookmarks();
+
+        let mut merged_tags: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(self.book_tags.len());
+        for (raw_key, tags) in self.book_tags.drain() {
+            let normalized_key = persisted_path_compare_key(&raw_key);
+            let slot = merged_tags.entry(normalized_key).or_default();
+            slot.extend(tags);
+        }
+        self.book_tags = merged_tags
+            .into_iter()
+            .filter_map(|(k, tags)| {
+                let cleaned = sanitize_book_tags(&tags);
+                (!cleaned.is_empty()).then_some((k, cleaned))
+            })
+            .collect();
+        self.prune_book_tags();
+
+        let mut merged_daily: BTreeMap<String, u64> = BTreeMap::new();
+        for (day, secs) in std::mem::take(&mut self.reading_stats.daily_seconds) {
+            if is_valid_date_key(&day) && secs > 0 {
+                let entry = merged_daily.entry(day).or_insert(0);
+                *entry = entry.saturating_add(secs);
+            }
+        }
+        let mut merged_doc_secs: HashMap<String, u64> = HashMap::new();
+        for (raw_key, secs) in std::mem::take(&mut self.reading_stats.document_seconds) {
+            if secs > 0 {
+                let normalized_key = persisted_path_compare_key(&raw_key);
+                let entry = merged_doc_secs.entry(normalized_key).or_insert(0);
+                *entry = entry.saturating_add(secs);
+            }
+        }
+        self.reading_stats.daily_seconds = merged_daily;
+        self.reading_stats.document_seconds = merged_doc_secs;
+        self.prune_reading_stats();
     }
+}
+
+fn sanitize_bookmark_entry(mut entry: BookmarkEntry) -> BookmarkEntry {
+    entry.id = entry
+        .id
+        .chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+        .take(64)
+        .collect();
+    let cleaned_label: String = entry
+        .label
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let trimmed_label = cleaned_label.trim();
+    entry.label = if trimmed_label.is_empty() {
+        "书签".to_string()
+    } else {
+        trimmed_label
+            .chars()
+            .take(MAX_BOOKMARK_LABEL_CHARS)
+            .collect()
+    };
+    entry.scroll_top = if entry.scroll_top.is_finite() {
+        entry.scroll_top.max(0.0)
+    } else {
+        0.0
+    };
+    entry.scroll_ratio = if entry.scroll_ratio.is_finite() {
+        entry.scroll_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    entry.page_number = entry.page_number.map(|p| p.max(1));
+    entry.page_offset_ratio = entry
+        .page_offset_ratio
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0));
+    entry.heading_id = entry.heading_id.and_then(|raw| {
+        let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(256).collect())
+        }
+    });
+    entry
+}
+
+fn dedup_and_bound_bookmarks(entries: Vec<BookmarkEntry>) -> Vec<BookmarkEntry> {
+    let mut by_id: HashMap<String, BookmarkEntry> = HashMap::new();
+    for raw in entries {
+        let mut bm = sanitize_bookmark_entry(raw);
+        if bm.id.is_empty() {
+            bm.id = format!("bm-{}-{}", bm.created_at, by_id.len() + 1);
+        }
+        match by_id.get(&bm.id) {
+            Some(existing) if existing.created_at >= bm.created_at => {}
+            _ => {
+                by_id.insert(bm.id.clone(), bm);
+            }
+        }
+    }
+    let mut list: Vec<BookmarkEntry> = by_id.into_values().collect();
+    list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    list.truncate(MAX_BOOKMARKS_PER_DOC);
+    list
+}
+
+fn sanitize_book_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in tags {
+        let mut collapsed = String::new();
+        let mut prev_ws = false;
+        let mut count = 0usize;
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !collapsed.is_empty() && !prev_ws {
+                    prev_ws = true;
+                }
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            if prev_ws {
+                if count + 1 > MAX_TAG_CHARS {
+                    break;
+                }
+                collapsed.push(' ');
+                count += 1;
+                prev_ws = false;
+            }
+            if count >= MAX_TAG_CHARS {
+                break;
+            }
+            collapsed.push(ch);
+            count += 1;
+        }
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_TAGS_PER_BOOK {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_valid_date_key(date_key: &str) -> bool {
+    let bytes = date_key.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = date_key[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = date_key[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = date_key[8..10].parse::<u32>() else {
+        return false;
+    };
+    (2000..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
 fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
@@ -1207,6 +1693,10 @@ impl StateStore {
 
     pub fn get_position(&self, path: &str) -> Option<ReadingPosition> {
         self.state.get_position(path)
+    }
+
+    pub fn get_bookmarks(&self, path: &str) -> Vec<BookmarkEntry> {
+        self.state.get_bookmarks(path)
     }
 
     /// Transactionally mutate a cloned state snapshot, persist to disk atomically, and commit in-memory only on success.
@@ -1479,6 +1969,7 @@ mod tests {
                     },
                 ),
             ]),
+            ..PersistedState::default()
         };
 
         fs::write(&state_path, serde_json::to_string(&legacy).unwrap()).unwrap();
@@ -1547,6 +2038,7 @@ mod tests {
                 },
             ],
             positions: HashMap::new(),
+            ..PersistedState::default()
         };
 
         fs::write(&state_path, serde_json::to_string(&legacy).unwrap()).unwrap();
@@ -1973,6 +2465,7 @@ mod tests {
             font_family: FontFamilyPreset::Kai,
             custom_font_family: "  霞鹜文楷\n\"GB; } url(evil) /*Screen*/  ".to_string(),
             reading_layout: ReadingLayout::Dual,
+            ..ReaderPreferences::default()
         };
         let clean = dirty.sanitized();
         assert!((clean.paragraph_spacing - 1.05).abs() < f64::EPSILON);
@@ -2294,5 +2787,96 @@ mod tests {
             updated_at: 1,
         });
         assert_eq!(empty.active_heading_id, None);
+    }
+
+    #[test]
+    fn v140_preferences_bookmarks_tags_and_reading_stats_lifecycle() {
+        // Backward-compatible deserialization of old ReaderPreferences JSON without v1.4 fields.
+        let legacy_json = r#"{"fontSize":16,"lineHeight":1.8,"contentWidth":760}"#;
+        let legacy: ReaderPreferences = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.paragraph_indent);
+        assert!(!legacy.cjk_spacing);
+        assert_eq!(legacy.chinese_variant, ChineseVariant::Original);
+
+        let mut st = PersistedState::default();
+        let src = r"C:\books\src.epub";
+        let dst = r"C:\books\dst.epub";
+
+        // Bookmarks: add, dedup by id, cap at MAX_BOOKMARKS_PER_DOC, rename & delete.
+        for i in 0..(MAX_BOOKMARKS_PER_DOC + 5) {
+            st.add_bookmark(
+                src,
+                BookmarkEntry {
+                    id: format!("bm-{i}"),
+                    label: format!("  书签\x07 {i}  "),
+                    scroll_top: -5.0,
+                    scroll_ratio: 1.5,
+                    section_index: Some(1),
+                    heading_id: Some("h1".to_string()),
+                    page_number: Some(0),
+                    page_offset_ratio: Some(f64::NAN),
+                    created_at: 100 + i as u64,
+                },
+            );
+        }
+        let bms = st.get_bookmarks(src);
+        assert_eq!(bms.len(), MAX_BOOKMARKS_PER_DOC);
+        assert_eq!(bms[0].id, format!("bm-{}", MAX_BOOKMARKS_PER_DOC + 4));
+        assert_eq!(bms[0].scroll_top, 0.0);
+        assert_eq!(bms[0].scroll_ratio, 1.0);
+        assert_eq!(bms[0].page_number, Some(1));
+        assert_eq!(bms[0].page_offset_ratio, None);
+        assert!(!bms[0].label.contains('\x07'));
+
+        let after_del = st.delete_bookmark(src, &bms[0].id);
+        assert_eq!(after_del.len(), MAX_BOOKMARKS_PER_DOC - 1);
+
+        // Tags: sanitize, dedup case-insensitively, cap at MAX_TAGS_PER_BOOK.
+        let raw_tags: Vec<String> = vec![
+            "  Rust  ".to_string(),
+            "rust".to_string(),
+            "  ".to_string(),
+            "\x07架构\t设计".to_string(),
+        ]
+        .into_iter()
+        .chain((0..12).map(|i| format!("Tag{i}")))
+        .collect();
+        let saved_tags = st.set_book_tags(src, &raw_tags);
+        assert_eq!(saved_tags.len(), MAX_TAGS_PER_BOOK);
+        assert_eq!(saved_tags[0], "Rust");
+        assert_eq!(saved_tags[1], "架构 设计");
+
+        // Reading stats: clamp delta > MAX_READING_DELTA_SECONDS, ignore invalid date keys, prune >90 days.
+        st.record_reading_time(src, "2026-12-22", 500);
+        st.record_reading_time(src, "bad-date", 30);
+        assert_eq!(st.reading_stats.total_seconds, MAX_READING_DELTA_SECONDS + 30);
+        assert_eq!(
+            st.reading_stats.daily_seconds.get("2026-12-22").copied(),
+            Some(MAX_READING_DELTA_SECONDS)
+        );
+        assert!(!st.reading_stats.daily_seconds.contains_key("bad-date"));
+        for month in 1..=4 {
+            for day in 1..=28 {
+                st.record_reading_time(src, &format!("2025-{month:02}-{day:02}"), 1);
+            }
+        }
+        assert_eq!(st.reading_stats.daily_seconds.len(), MAX_READING_STATS_DAYS);
+
+        // Rename migrates bookmarks, tags, and per-doc reading seconds while evicting dst orphans.
+        let dst_key = persisted_path_compare_key(dst);
+        st.book_tags.insert(dst_key.clone(), vec!["Orphan".to_string()]);
+        st.rename_file_history(src, dst, "dst.epub", None);
+        assert!(st.get_bookmarks(src).is_empty());
+        assert_eq!(st.get_bookmarks(dst).len(), MAX_BOOKMARKS_PER_DOC - 1);
+        assert_eq!(st.book_tags.get(&dst_key), Some(&saved_tags));
+        assert!(st.reading_stats.document_seconds.get(&dst_key).copied().unwrap_or(0) > 0);
+
+        // Remove clears per-doc records but preserves total historical duration.
+        let total_before = st.reading_stats.total_seconds;
+        st.remove_file_history(dst);
+        assert!(st.get_bookmarks(dst).is_empty());
+        assert!(!st.book_tags.contains_key(&dst_key));
+        assert!(!st.reading_stats.document_seconds.contains_key(&dst_key));
+        assert_eq!(st.reading_stats.total_seconds, total_before);
     }
 }

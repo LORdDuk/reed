@@ -251,6 +251,16 @@
         {/if}
       </div>
       <div class="list-subtitle" title={item.path}>{detailText}</div>
+      {#if item.tags && item.tags.length > 0}
+        <div class="list-tags">
+          {#each item.tags.slice(0, 3) as tag (tag)}
+            <span class="list-tag-pill">#{tag}</span>
+          {/each}
+          {#if item.tags.length > 3}
+            <span class="list-tag-more">+{item.tags.length - 3}</span>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <div class="list-trailing">
@@ -629,6 +639,30 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .list-tags {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+    overflow: hidden;
+  }
+
+  .list-tag-pill {
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .list-tag-more {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .list-trailing {

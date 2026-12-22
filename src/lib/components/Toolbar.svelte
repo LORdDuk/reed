@@ -4,6 +4,7 @@
     AnnotationStorageMode,
     CloseBehavior,
     RawHtmlPolicy,
+    RightSidebarTab,
     ThemeMode,
     ReaderPreferences,
     WindowModePatch,
@@ -18,11 +19,16 @@
     activeDocumentIsPdf?: boolean;
     hasWorkspaces?: boolean;
     annotationCount?: number;
-    rightTab?: 'toc' | 'annotations';
+    rightTab?: RightSidebarTab;
     progress: number;
     theme: ThemeMode;
     preferences: ReaderPreferences;
     windowMode: WindowModeSnapshot;
+    systemFonts?: string[];
+    autoScrollActive?: boolean;
+    autoScrollSpeed?: number;
+    ttsSupported?: boolean;
+    ttsActive?: boolean;
     closeBehavior?: CloseBehavior;
     rawHtmlPolicy?: RawHtmlPolicy;
     annotationStorage?: AnnotationStorageMode;
@@ -59,6 +65,10 @@
     onOpenAppSettings?: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
+    onRequestSystemFonts?: () => void;
+    onToggleAutoScroll?: () => void;
+    onChangeAutoScrollSpeed?: (speed: number) => void;
+    onToggleTts?: () => void;
     onPreviewWindowMode: (patch: WindowModePatch) => void;
     onCommitWindowMode: (patch: WindowModePatch, persistRelaxed?: boolean) => void;
     onResetWindowMode: () => void;
@@ -91,10 +101,15 @@
     annotationStorage = 'app-data',
     backupBusy = false,
     autoCheckUpdates = true,
-    appVersion = '1.3.0',
+    appVersion = '1.4.0',
     updateAvailableVersion,
     checkingUpdate = false,
     trayAvailable = true,
+    systemFonts = [],
+    autoScrollActive = false,
+    autoScrollSpeed = 3,
+    ttsSupported = false,
+    ttsActive = false,
     showFiles,
     showToc,
     canGoBack = false,
@@ -122,6 +137,10 @@
     onOpenAppSettings,
     onChangeTheme,
     onChangePreferences,
+    onRequestSystemFonts,
+    onToggleAutoScroll,
+    onChangeAutoScrollSpeed,
+    onToggleTts,
     onPreviewWindowMode,
     onCommitWindowMode,
     onResetWindowMode,
@@ -339,6 +358,16 @@
             {disabled}
             {onChangeTheme}
             {onChangePreferences}
+            {systemFonts}
+            {onRequestSystemFonts}
+            {autoScrollActive}
+            {autoScrollSpeed}
+            {onToggleAutoScroll}
+            {onChangeAutoScrollSpeed}
+            {ttsSupported}
+            {ttsActive}
+            {onToggleTts}
+            isPdf={activeDocumentIsPdf}
             {onToggleFocusMode}
             {onPreviewWindowMode}
             {onCommitWindowMode}

@@ -719,7 +719,7 @@ pub fn parse_epub_file(
     Ok(doc)
 }
 
-/// Serve a strictly scoped embedded image from inside an opened container book (EPUB or DOCX).
+/// Serve a strictly scoped embedded image from inside an opened container book (EPUB, DOCX, PPTX, or MOBI).
 pub fn read_scoped_book_asset(
     scope: &WorkspaceScope,
     request_path: &str,
@@ -727,7 +727,7 @@ pub fn read_scoped_book_asset(
     read_scoped_book_asset_with_limit(scope, request_path, MAX_ASSET_BYTES)
 }
 
-/// Serve a scoped embedded container image (EPUB or DOCX) with a custom uncompressed size guard.
+/// Serve a scoped embedded container image (EPUB, DOCX, PPTX, or MOBI) with a custom uncompressed size guard.
 pub fn read_scoped_book_asset_with_limit(
     scope: &WorkspaceScope,
     request_path: &str,
@@ -740,6 +740,13 @@ pub fn read_scoped_book_asset_with_limit(
         }
         Some(DocumentFormat::Docx) => {
             crate::docx::read_docx_archive_asset_with_limit(
+                &canonical_book,
+                &normalized_entry,
+                max_bytes,
+            )
+        }
+        Some(DocumentFormat::Pptx) => {
+            crate::pptx::read_pptx_archive_asset_with_limit(
                 &canonical_book,
                 &normalized_entry,
                 max_bytes,

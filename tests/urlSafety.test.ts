@@ -19,14 +19,18 @@ describe('urlSafety', () => {
     expect(validateSafeExternalUrl('https://mdasset.localhost./image.png')).toBeNull();
     expect(validateSafeExternalUrl('http://bookasset.localhost/ch1.png')).toBeNull();
     expect(validateSafeExternalUrl('https://pdfdoc.localhost./doc.pdf')).toBeNull();
+    expect(validateSafeExternalUrl('https://tauri.localhost/index.html')).toBeNull();
   });
 
-  it('rejects dangerous schemes, control chars, and overly long URLs', () => {
+  it('allows single quotes inside RFC 3986 URLs and rejects overly long URLs', () => {
+    expect(validateSafeExternalUrl("https://en.wikipedia.org/wiki/O'Brien")).toBe(
+      "https://en.wikipedia.org/wiki/O'Brien",
+    );
     expect(validateSafeExternalUrl('javascript:alert(1)')).toBeNull();
     expect(validateSafeExternalUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
     expect(validateSafeExternalUrl('file:///C:/Windows/System32/calc.exe')).toBeNull();
     expect(validateSafeExternalUrl('https://example.com/a b')).toBeNull();
-    expect(validateSafeExternalUrl('https://example.com/' + 'a'.repeat(2050))).toBeNull();
+    expect(validateSafeExternalUrl('https://example.com/' + 'a'.repeat(4100))).toBeNull();
     expect(validateSafeExternalUrl('mailto:   ')).toBeNull();
   });
 

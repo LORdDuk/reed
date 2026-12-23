@@ -17,7 +17,9 @@ use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
 use crate::mobi::{parse_mobi_file, MAX_MOBI_BYTES};
 use crate::pdf::{parse_pdf_metadata, MAX_PDF_BYTES};
 use crate::plaintext::{parse_plain_text_bytes, MAX_TXT_BYTES};
+use crate::pptx::{parse_pptx_file, MAX_PPTX_BYTES};
 use crate::tabular::{parse_tabular_bytes, MAX_TABULAR_BYTES};
+use crate::xlsx::{parse_xlsx_file, MAX_XLSX_BYTES};
 
 pub const MAX_SCAN_DEPTH: usize = 12;
 pub const MAX_SCAN_FILES: usize = 5_000;
@@ -271,7 +273,7 @@ pub fn open_target_with_limit(
     )
 }
 
-fn read_file_bounded(path: &Path, limit_bytes: u64) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn read_file_bounded(path: &Path, limit_bytes: u64) -> Result<Vec<u8>, CoreError> {
     let file = fs::File::open(path)?;
     let size_bytes = file.metadata()?.len();
     if size_bytes > limit_bytes {
@@ -335,7 +337,7 @@ pub fn open_target_with_limits(
     if resolved.is_file() {
         let Some(format) = DocumentFormat::from_path(&resolved) else {
             return Err(CoreError::InvalidPath(format!(
-                "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .epub / .mobi / .azw3 / .pdf): {root_path}"
+                "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .xlsx / .pptx / .epub / .mobi / .azw3 / .pdf): {root_path}"
             )));
         };
 
@@ -453,7 +455,7 @@ fn read_document_in_scope_internal(
 
     let Some(format) = DocumentFormat::from_path(&resolved) else {
         return Err(CoreError::InvalidPath(format!(
-            "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .epub / .mobi / .azw3 / .pdf): {}",
+            "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .xlsx / .pptx / .epub / .mobi / .azw3 / .pdf): {}",
             normalize_display_path(&resolved)
         )));
     };
@@ -468,6 +470,8 @@ fn read_document_in_scope_internal(
         DocumentFormat::Tabular => MAX_TABULAR_BYTES,
         DocumentFormat::Html => MAX_HTML_BYTES,
         DocumentFormat::Docx => MAX_DOCX_BYTES,
+        DocumentFormat::Xlsx => MAX_XLSX_BYTES,
+        DocumentFormat::Pptx => MAX_PPTX_BYTES,
         DocumentFormat::Epub => MAX_EPUB_BYTES,
         DocumentFormat::Mobi => MAX_MOBI_BYTES,
         DocumentFormat::Pdf => MAX_PDF_BYTES,
@@ -493,6 +497,8 @@ fn read_document_in_scope_internal(
             parse_html_bytes_with_scope(&bytes, Some(&resolved), Some(scope.asset_root()))
         }
         DocumentFormat::Docx => parse_docx_file(&resolved, section_index, Some(scope.asset_root())),
+        DocumentFormat::Xlsx => parse_xlsx_file(&resolved, section_index),
+        DocumentFormat::Pptx => parse_pptx_file(&resolved, section_index, Some(scope.asset_root())),
         DocumentFormat::Epub => parse_epub_file(&resolved, section_index, Some(scope.asset_root())),
         DocumentFormat::Mobi => parse_mobi_file(&resolved, section_index, Some(scope.asset_root())),
         DocumentFormat::Pdf => parse_pdf_metadata(&resolved, Some(scope.asset_root())),

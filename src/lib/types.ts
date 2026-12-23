@@ -22,6 +22,8 @@ export type DocumentFormat =
   | 'tabular'
   | 'html'
   | 'docx'
+  | 'xlsx'
+  | 'pptx'
   | 'epub'
   | 'mobi'
   | 'pdf';
@@ -291,6 +293,7 @@ export interface BootstrapPayload {
   annotationStorage: AnnotationStorageMode;
   autoCheckUpdates: boolean;
   rememberWindowBounds?: boolean;
+  dictionaryInfo?: DictionaryInfo | null;
   appVersion: string;
   installKind: InstallKind;
   platform?: string;
@@ -431,4 +434,54 @@ export interface Annotation {
   note: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export type BacklinkKind = 'relative-link' | 'wikilink';
+
+export interface BacklinkEntry {
+  sourcePath: string;
+  sourceTitle: string;
+  sourceFileName: string;
+  workspaceRoot: string;
+  workspaceName: string;
+  relativePath: string;
+  line: number;
+  snippet: string;
+  linkKind: BacklinkKind;
+}
+
+export interface BacklinksResponse {
+  targetPath: string;
+  items: BacklinkEntry[];
+  searchedFiles: number;
+  truncated: boolean;
+}
+
+export type DictionaryFormat = 'stardict' | 'tsv' | 'json';
+
+export interface DictionaryInfo {
+  name: string;
+  path: string;
+  format: DictionaryFormat;
+  entryCount: number;
+}
+
+export interface DictionaryEntry {
+  word: string;
+  phonetic?: string | null;
+  definition: string;
+}
+
+export interface DictionaryLookupResponse {
+  configured: boolean;
+  dictionaryName?: string | null;
+  query: string;
+  entries: DictionaryEntry[];
+  suggestions: string[];
+}
+
+export interface PdfExtractPagePayload {
+  widthPt: number;
+  heightPt: number;
+  jpegBase64: string;
 }

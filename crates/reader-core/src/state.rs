@@ -482,6 +482,8 @@ pub struct PersistedState {
     pub book_tags: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub reading_stats: ReadingStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictionary_path: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -506,6 +508,7 @@ impl Default for PersistedState {
             bookmarks: HashMap::new(),
             book_tags: HashMap::new(),
             reading_stats: ReadingStats::default(),
+            dictionary_path: None,
         }
     }
 }
@@ -548,6 +551,12 @@ impl PersistedState {
 
     pub fn set_saved_window_bounds(&mut self, bounds: Option<SavedWindowBounds>) {
         self.saved_window_bounds = bounds.map(SavedWindowBounds::sanitized);
+    }
+
+    pub fn set_dictionary_path(&mut self, path: Option<String>) {
+        self.dictionary_path = path
+            .map(|p| normalize_persisted_path(&p))
+            .filter(|p| !p.is_empty() && !is_unc_path(Path::new(p)));
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -1721,6 +1730,11 @@ impl StateStore {
 
     pub fn set_annotation_storage(&mut self, mode: AnnotationStorageMode) {
         self.state.set_annotation_storage(mode);
+    }
+
+    pub fn set_dictionary_path(&mut self, path: Option<String>) -> Option<String> {
+        self.state.set_dictionary_path(path);
+        self.state.dictionary_path.clone()
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {

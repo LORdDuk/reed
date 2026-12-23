@@ -2,12 +2,13 @@ const INTERNAL_HOSTS = new Set([
   'mdasset.localhost',
   'bookasset.localhost',
   'pdfdoc.localhost',
+  'tauri.localhost',
 ]);
 
 export function validateSafeExternalUrl(rawHref: string): string | null {
   const trimmed = rawHref.trim();
-  if (!trimmed || trimmed.length > 2048) return null;
-  if (/[\u0000-\u0020\u007f"'\\<>]/.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > 4096) return null;
+  if (/[\u0000-\u0020\u007f"\\<>]/.test(trimmed)) return null;
   if (!/^(https?:\/\/|mailto:)/i.test(trimmed)) return null;
 
   try {

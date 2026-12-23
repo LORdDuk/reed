@@ -9,7 +9,7 @@ use crate::dialect::{DialectInfo, RawHtmlPolicy};
 use crate::extensions::DocumentHookPipeline;
 use crate::format::{is_log_file, DocumentFormat};
 use crate::markdown::{compute_stats, DocumentSectionInfo, RenderedDocument, TocItem};
-use crate::workspace::normalize_display_path;
+use crate::workspace::{is_internal_protocol_url, normalize_display_path};
 
 pub const MAX_TXT_BYTES: u64 = 50 * 1024 * 1024;
 pub const TXT_SECTION_THRESHOLD_BYTES: usize = 256 * 1024;
@@ -472,19 +472,261 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
     doc
 }
 
+fn is_log_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Detect canonical log severity level (`"error" | "warn" | "info" | "debug"`) and the byte range
+/// of the matched severity token within the first 180 bytes of a log line.
+pub fn detect_log_level(line: &str) -> Option<(&'static str, usize, usize)> {
+    const TOKENS: &[(&str, &str)] = &[
+        ("CRITICAL", "error"),
+        ("SEVERE", "error"),
+        ("FATAL", "error"),
+        ("PANIC", "error"),
+        ("ERROR", "error"),
+        ("CRIT", "error"),
+        ("ERR", "error"),
+        ("WARNING", "warn"),
+        ("WARN", "warn"),
+        ("WRN", "warn"),
+        ("NOTICE", "info"),
+        ("INFO", "info"),
+        ("INF", "info"),
+        ("VERBOSE", "debug"),
+        ("DEBUG", "debug"),
+        ("TRACE", "debug"),
+        ("DBG", "debug"),
+        ("TRC", "debug"),
+    ];
+
+    let max_bytes = line.len().min(180);
+    let mut scan_end = max_bytes;
+    while scan_end > 0 && !line.is_char_boundary(scan_end) {
+        scan_end -= 1;
+    }
+    let prefix = &line[..scan_end];
+    let bytes = prefix.as_bytes();
+
+    // Support Android logcat single-letter severity prefixes like `E/Tag:` or `12-23 08:00:00.123 E/Tag:`
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        let level = match b {
+            b'E' | b'F' => Some("error"),
+            b'W' => Some("warn"),
+            b'I' => Some("info"),
+            b'D' | b'V' => Some("debug"),
+            _ => None,
+        };
+        if let Some(lvl) = level {
+            if bytes[i + 1] == b'/'
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && bytes.get(i + 2).is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
+            {
+                return Some((lvl, i, i + 1));
+            }
+        }
+        i += 1;
+    }
+
+    // Scan ASCII identifier runs inside the prefix for canonical severity keywords.
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if !bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        while pos < bytes.len() && is_log_ident_char(bytes[pos]) {
+            pos += 1;
+        }
+        let end = pos;
+        // Require non-identifier boundary before and after (already ensured by loop).
+        let before_ok = start == 0 || !is_log_ident_char(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_log_ident_char(bytes[end]);
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let word = &prefix[start..end];
+        for &(needle, canonical) in TOKENS {
+            if word.eq_ignore_ascii_case(needle) {
+                return Some((canonical, start, end));
+            }
+        }
+    }
+
+    None
+}
+
+fn is_stack_trace_continuation(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return true;
+    }
+    trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("at ")
+        || trimmed.starts_with("Traceback ")
+        || trimmed.starts_with("File \"")
+        || trimmed.starts_with("... ")
+}
+
+fn is_url_terminator(ch: char) -> bool {
+    ch.is_ascii_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '<' | '>'
+                | '"'
+                | '`'
+                | '\\'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '、'
+        )
+}
+
+fn trim_url_trailing_punctuation(raw: &str) -> &str {
+    let mut end = raw.len();
+    loop {
+        let slice = &raw[..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+            end -= last.len_utf8();
+            continue;
+        }
+        if matches!(last, ')' | ']' | '}') {
+            let open = match last {
+                ')' => '(',
+                ']' => '[',
+                _ => '{',
+            };
+            let opens = slice.chars().filter(|&c| c == open).count();
+            let closes = slice.chars().filter(|&c| c == last).count();
+            if closes > opens {
+                end -= last.len_utf8();
+                continue;
+            }
+        }
+        break;
+    }
+    &raw[..end]
+}
+
+fn match_http_scheme_at(input: &str, pos: usize) -> bool {
+    let rest = &input[pos..];
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+}
+
+/// Escape plain text as HTML while turning safe `http://` / `https://` URLs into clickable anchors.
+pub(crate) fn escape_html_with_links(input: &str) -> String {
+    if !input.contains("://") {
+        return escape_html(input);
+    }
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    let bytes = input.as_bytes();
+    while pos < bytes.len() {
+        let is_h = bytes[pos] == b'h' || bytes[pos] == b'H';
+        if is_h && match_http_scheme_at(input, pos) {
+            let prev_ok = pos == 0
+                || input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if prev_ok {
+                let mut end = pos;
+                while end < bytes.len() {
+                    let ch = input[end..].chars().next().unwrap();
+                    if is_url_terminator(ch) {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                let candidate = trim_url_trailing_punctuation(&input[pos..end]);
+                if candidate.len() <= 4096
+                    && !is_internal_protocol_url(candidate)
+                    && ammonia::Url::parse(candidate).is_ok_and(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.host_str().is_some_and(|h| !h.is_empty())
+                    })
+                {
+                    out.push_str(&escape_html(&input[last..pos]));
+                    let escaped_url = escape_html(candidate);
+                    let _ = write!(out, "<a href=\"{escaped_url}\">{escaped_url}</a>");
+                    last = pos + candidate.len();
+                    pos = last;
+                    continue;
+                }
+                pos = end;
+                continue;
+            }
+        }
+        let ch_len = input[pos..].chars().next().map_or(1, char::len_utf8);
+        pos += ch_len;
+    }
+    out.push_str(&escape_html(&input[last..]));
+    out
+}
+
 fn render_log_slice_html(slice: &str, base_line_num: usize, out: &mut String) {
     out.push_str("<div class=\"reed-log-view\">\n");
+    let mut prev_level: Option<&'static str> = None;
     for (rel_idx, raw_line) in slice.split('\n').enumerate() {
         let line_num = base_line_num + rel_idx;
-        let _ = writeln!(
-            out,
-            "<div class=\"reed-log-line\" data-sourcepos=\"{line_num}:1-{line_num}:1\"><span class=\"reed-log-ln\" aria-hidden=\"true\">{line_num}</span><span class=\"reed-log-text\">{}</span></div>",
-            if raw_line.is_empty() {
-                "\u{00a0}".to_string()
-            } else {
-                escape_html(raw_line)
+        if let Some(inherited) = prev_level.filter(|lvl| matches!(*lvl, "error" | "warn")) {
+            if is_stack_trace_continuation(raw_line) {
+                let _ = writeln!(
+                    out,
+                    "<div class=\"reed-log-line is-log-cont\" data-log-level=\"{inherited}\" data-sourcepos=\"{line_num}:1-{line_num}:1\"><span class=\"reed-log-ln\" aria-hidden=\"true\">{line_num}</span><span class=\"reed-log-text\">{}</span></div>",
+                    escape_html_with_links(raw_line),
+                );
+                continue;
             }
-        );
+        }
+        if let Some((level, s, e)) = detect_log_level(raw_line) {
+            prev_level = Some(level);
+            let before = escape_html_with_links(&raw_line[..s]);
+            let token = escape_html(&raw_line[s..e]);
+            let after = escape_html_with_links(&raw_line[e..]);
+            let _ = writeln!(
+                out,
+                "<div class=\"reed-log-line\" data-log-level=\"{level}\" data-sourcepos=\"{line_num}:1-{line_num}:1\"><span class=\"reed-log-ln\" aria-hidden=\"true\">{line_num}</span><span class=\"reed-log-text\">{before}<span class=\"reed-log-badge is-{level}\">{token}</span>{after}</span></div>",
+            );
+        } else {
+            prev_level = None;
+            let _ = writeln!(
+                out,
+                "<div class=\"reed-log-line\" data-sourcepos=\"{line_num}:1-{line_num}:1\"><span class=\"reed-log-ln\" aria-hidden=\"true\">{line_num}</span><span class=\"reed-log-text\">{}</span></div>",
+                if raw_line.is_empty() {
+                    "\u{00a0}".to_string()
+                } else {
+                    escape_html_with_links(raw_line)
+                }
+            );
+        }
     }
     out.push_str("</div>\n");
 }
@@ -519,7 +761,7 @@ fn render_slice_html(
                 let _ = writeln!(
                     out,
                     "<p class=\"txt-para\" data-sourcepos=\"{line_num}:1-{line_num}:1\">{}</p>",
-                    escape_html(trimmed)
+                    escape_html_with_links(trimmed)
                 );
             }
         }
@@ -1055,6 +1297,54 @@ mod tests {
         assert!(doc.toc.is_empty());
         assert!(doc.html.contains("reed-log-view"));
         assert!(doc.html.contains("data-sourcepos=\"3:1-3:1\""));
+        assert!(doc.html.contains("data-log-level=\"info\""));
+        assert!(doc.html.contains("data-log-level=\"warn\""));
+        assert!(doc.html.contains("reed-log-badge is-warn"));
         assert!(doc.html.contains("retry ok"));
+    }
+
+    #[test]
+    fn detects_log_levels_with_strict_boundaries_and_stack_trace_inheritance() {
+        assert_eq!(detect_log_level("2026-12-23 [ERROR] boom").map(|x| x.0), Some("error"));
+        assert_eq!(detect_log_level("level=warn msg=slow").map(|x| x.0), Some("warn"));
+        assert_eq!(detect_log_level("{\"level\":\"info\",\"msg\":\"ok\"}").map(|x| x.0), Some("info"));
+        assert_eq!(detect_log_level("E/AndroidRuntime: crash").map(|x| x.0), Some("error"));
+        assert_eq!(detect_log_level("2026-12-23 DEBUG trace id").map(|x| x.0), Some("debug"));
+        // Boundary non-matches
+        assert_eq!(detect_log_level("information error_count warningLabel debugged"), None);
+        // UTF-8 safety around multibyte characters (60 CJK chars = 180 bytes -> boundary falls on char boundary)
+        let zh = format!("{} [ERROR] 故障", "中文".repeat(25));
+        let hit = detect_log_level(&zh).expect("detect level after multibyte chars");
+        assert_eq!(hit.0, "error");
+        assert_eq!(&zh[hit.1..hit.2], "ERROR");
+        // Verify truncation inside a 3-byte UTF-8 character never panics
+        let mid_utf8 = format!("a{} [ERROR] 故障", "中文".repeat(40));
+        assert_eq!(detect_log_level(&mid_utf8), None);
+
+        // Stack trace inherits error level for filtering
+        let log = "2026-12-23 [ERROR] failed\n  at worker::run (main.rs:42)\nCaused by: io error\nplain line\n";
+        let doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/err.log")), None);
+        assert!(doc.html.contains("class=\"reed-log-line is-log-cont\" data-log-level=\"error\" data-sourcepos=\"2:1-2:1\""));
+        assert!(doc.html.contains("class=\"reed-log-line is-log-cont\" data-log-level=\"error\" data-sourcepos=\"3:1-3:1\""));
+        assert!(doc.html.contains("<div class=\"reed-log-line\" data-sourcepos=\"4:1-4:1\">"));
+    }
+
+    #[test]
+    fn auto_linkifies_safe_urls_in_txt_and_log_without_xss_or_internal_hosts() {
+        let txt = concat!(
+            "详见 https://en.wikipedia.org/wiki/Rust_(programming_language)，",
+            "以及 (https://example.com/a?x=1&y=2)。\n",
+            "拦截 http://mdasset.localhost/secret.png 与 <script>alert(1)</script>\n",
+        );
+        let doc = parse_plain_text_bytes(txt.as_bytes(), Some(Path::new("C:/doc/links.txt")), None);
+        assert!(doc.html.contains("<a href=\"https://en.wikipedia.org/wiki/Rust_(programming_language)\">"));
+        assert!(doc.html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\">"));
+        assert!(!doc.html.contains("href=\"http://mdasset.localhost"));
+        assert!(!doc.html.contains("<script>"));
+        assert!(doc.html.contains("&lt;script&gt;"));
+
+        let log = "2026-12-23 [INFO] callback https://github.com/LORdDuk/reed ok\n";
+        let log_doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/url.log")), None);
+        assert!(log_doc.html.contains("<a href=\"https://github.com/LORdDuk/reed\">"));
     }
 }

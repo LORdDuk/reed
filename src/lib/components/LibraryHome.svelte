@@ -221,6 +221,8 @@
     if (['csv', 'tsv'].includes(ext)) return 'tabular';
     if (['html', 'htm'].includes(ext)) return 'html';
     if (ext === 'docx') return 'docx';
+    if (ext === 'xlsx') return 'xlsx';
+    if (ext === 'pptx') return 'pptx';
     if (ext === 'epub') return 'epub';
     if (['mobi', 'azw3'].includes(ext)) return 'mobi';
     if (ext === 'pdf') return 'pdf';
@@ -534,10 +536,14 @@
     }
   }
 
-  // Lazy, concurrency-capped (4) cover fetching for EPUB / MOBI / AZW3 / DOCX with bounded LRU cache
+  // Lazy, concurrency-capped (4) cover fetching for EPUB / MOBI / AZW3 / DOCX / PPTX with bounded LRU cache
   $effect(() => {
     const targets = visibleBooks.filter(
-      (b) => b.format === 'epub' || b.format === 'mobi' || b.format === 'docx',
+      (b) =>
+        b.format === 'epub' ||
+        b.format === 'mobi' ||
+        b.format === 'docx' ||
+        b.format === 'pptx',
     );
     if (targets.length === 0) return;
 

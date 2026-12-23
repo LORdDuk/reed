@@ -4,11 +4,11 @@
 
 # 留白 · Reed
 
-**一款安静、有纸感、以 Rust 为核心的本地多格式阅读器（MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3 / PDF）**
+**一款安静、有纸感、以 Rust 为核心的本地多格式阅读器（MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3 / PDF）**
 
-*A quiet, paper-like local reader for Markdown, MDX, TXT/LOG, CSV/TSV, HTML, DOCX, EPUB, MOBI/AZW3, and PDF built on a Rust core.*
+*A quiet, paper-like local reader for Markdown, MDX, TXT/LOG, CSV/TSV, HTML, DOCX, XLSX, PPTX, EPUB, MOBI/AZW3, and PDF built on a Rust core.*
 
-[![Version](https://img.shields.io/badge/version-v1.4.1-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.5.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -37,12 +37,14 @@
 ## 核心特性
 
 ### 阅读体验与界面布局
-- **全格式本地阅读与富文档渲染（12 种扩展名 / 8 大格式）**：支持打开文件、整个本地文档目录、**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档：
+- **全格式本地阅读与富文档渲染（14 种扩展名 / 10 大格式）**：支持打开文件、整个本地文档目录、**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档：
   - **Markdown / MDX**（`.md` / `.markdown` / `.mdown` / `.mkd` / `.mdx`，上限 `10 MiB`）：YAML Frontmatter 元信息卡片、GitHub Alerts 提示块、LaTeX 数学公式（按需懒加载 KaTeX）、Mermaid 图表（懒加载 + 主题联动 + 灯箱放大 + **安全 SVG/PNG 导出**）、26+ 语言代码块高亮/复制/横向溢出提示、多图灯箱左右切换、外链确认打开、预计阅读时长统计，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；
   - **纯文本 / 日志**（`.txt` / `.log`，上限 `50 MiB`）：UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、章节 TOC 提取与超长文档按章分页；
   - **表格**（`.csv` / `.tsv`，上限 `20 MiB`）：RFC 4180 流式解析、多行引用转义、按页分段展示与表头冻结；
   - **离线网页**（`.html` / `.htm`，上限 `16 MiB`）：编码嗅探、`ammonia` HTML5 严格白名单消毒与相对图片安全重写（外部编辑禁止用浏览器直开本地 HTML）；
   - **Word 文档**（`.docx`，上限 `50 MiB`）：纯 Rust 解析段落样式、列表、多表头/合并表格、脚注、内部书签跳转、**真实封面提取**与内嵌图片（按 `H1` 自动分页）；
+  - **Excel 表格**（`.xlsx`，上限 `50 MiB`）：纯 Rust 解析多工作表、共享字符串（忽略 `<rPh>` 注音）、1900/1904 日期与百分比格式、合并单元格与超链接，复用排序/筛选/单元格复制工具栏；
+  - **PowerPoint 演示文稿**（`.pptx`，上限 `80 MiB`）：纯 Rust 将幻灯片渲染为柔和卡片（标题、列表、表格、SmartArt 文本、内嵌图片、跨页/外链跳转与可折叠演讲者备注），支持提取缩略图封面；
   - **EPUB 电子书**（`.epub`，上限 `100 MiB`）：EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒、**真实封面提取**与内嵌插图渲染；
   - **MOBI / AZW3 电子书**（`.mobi` / `.azw3`，上限 `80 MiB`）：支持 PalmDOC / HUFF-CDIC 解压与复合 KF8 电子书解析、真实封面与内嵌插图渲染（含 BMP 嗅探与 `rec/` 回退）；
   - **PDF 固定版式文档**（`.pdf`，上限 `200 MiB`）：基于 HTTP `Range` 分片流的按需渲染、CJK CMap 字体兼容、可复制文本层、缩放/旋转/夜间柔和反色及书签目录联动。
@@ -54,7 +56,7 @@
   - **窗口置顶**（`Alt+T`）与**鼠标穿透锁定**（`Ctrl+Alt+L` 全局热键，或托盘右键解锁）：锁定后保留顶部可拖拽手柄（`LockedDragHandle`）与快捷菜单，兼顾摸鱼/对照阅读与随时拖动调整位置。
 - **文内查找与工作区全文检索**：
   - `Ctrl+F` **文内查找**：基于 CSS Custom Highlight API（无损 DOM），支持全部文本/电子书/表格/PDF 格式、`Aa` 区分大小写与 `F3 / Shift+F3` 步进。
-  - `Ctrl+Shift+F` **工作区全文检索**：跨所有已打开工作区检索 `MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3` 正文，支持大小写、格式芯片与文件夹/子目录范围筛选、LRU 缓存、实时取消、Unicode 安全折叠与章节/行号直达。
+  - `Ctrl+Shift+F` **工作区全文检索**：跨所有已打开工作区检索 `MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3` 正文，支持大小写、格式芯片与文件夹/子目录范围筛选、LRU 缓存、实时取消、Unicode 安全折叠与章节/行号直达。
 - **非侵入式侧车批注与高亮（`Ctrl+Shift+A`，支持 PDF）**：
   - 支持**应用数据目录**（`<app_data_dir>/annotations/<sha256>.json`）与**工作区便携同步模式**（`<root>/.reed/annotations/<sha256>.json`，便于随 Git/网盘跨设备同步，写时自动从应用目录迁入并拒绝符号链接）；
   - 支持 Markdown / TXT / EPUB 划词悬浮条快速四色高亮（暖黄 / 苔绿 / 靛蓝 / 绛粉）与 **PDF 文本层划词摘录 + 页级批注**，右侧栏 **`目录 | 批注`** 双标签管理（按颜色筛选、跳回原文/页码、孤立标记提示、内联编辑）；
@@ -76,14 +78,14 @@
 
 ## 下载与使用
 
-> 当前桌面端发布版本为 **v1.4.1 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
+> 当前桌面端发布版本为 **v1.5.0 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_1.4.1_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
-| `reed-v1.4.1-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_1.5.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v1.5.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 | `reed-android-aarch64-apk`（大版本 / Actions Artifact） | Android `arm64-v8a` 测试签名 APK | 移动端体验沉浸纸感触控阅读与 SAF 文档导入 |
 
 ### 常用快捷键
@@ -97,6 +99,7 @@
 | `Ctrl + F` | 当前文档内查找（含 PDF） |
 | `Ctrl + Shift + F` | 工作区全文搜索（11 种文本/表格/电子书格式） |
 | `Ctrl + Shift + A` / `Ctrl + Shift + B` | 打开或切换右侧批注栏 / 为当前位置添加书签 |
+| `Ctrl + Shift + D` | 划词离线查词（StarDict / TSV / JSON 本地词库） |
 | `Alt + S` | 开启/暂停自动滚屏阅读 |
 | `← / → / PgUp / PgDn` | 分页/双栏模式翻页（PDF 同步支持） |
 | `Ctrl + B` / `Ctrl + \` | 展开/收起左侧文件栏 / 开启或关闭双文档分屏对照 |
@@ -238,7 +241,7 @@ npx tauri android init --ci
 npx tauri android build --apk --target aarch64
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.4.1_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.5.0_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
@@ -266,6 +269,7 @@ npx tauri android build --apk --target aarch64
 - [x] **v1.3.1**：终审遗留项稳固收口——`validate_exported_svg` 升级严格元素/命名空间/CSS/PI 白名单、Mermaid SVG 改为惰性 `DOMParser` 解析净化后入 DOM、已删除文档关闭/隐藏至托盘不再误报保存错误、书架首页搜索框中文输入法 `Escape` 防误清空、新增持久化排序菜单（最近阅读 / 名称 / 进度 / 格式）与最近记录单项移出/失效清理，并将 GitHub Actions 升至 Node 24 主版本
 - [x] **v1.4.0**：阅读功能与书架体验进阶——新增位置书签（`Ctrl+Shift+B`、`目录 | 批注 | 书签` 三标签）、书架标签管理（`#tag` 筛选/编辑弹窗）与阅读状态筛选（未读 / 在读 / 已读）、本地阅读统计（今日 / 近 7 天 / 累计，90 天日度记录）、DOCX 真实封面按需提取、Windows 注册表系统字体枚举与搜索、首行两字缩进与中英盘古间距、离线繁简转换、自动滚屏（`Alt+S`）及系统 `speechSynthesis` 离线听书
 - [x] **v1.4.1**：设置体验与窗口细节打磨——设置页「检查更新」改为弹窗内联交互（展示检查中、最新状态、错误提示及新版本说明/下载进度，下载期防误关；侧栏/阅读设置改为轻提示）；新增**界面字体与字号设置（12–18px）**（系统/无衬线/衬线/楷体 + 本机字体搜索 + 全局 `--ui-font-scale` 独立缩放）、**记住窗口大小与位置**（含多显示器安全恢复与一键重置默认尺寸）、重设计右上角**圆角柔光窗口控制按钮**（柔和关闭悬停态与统一 16px 描边图标），并包含 Windows 8.3 短路径删除态展开修复
+- [x] **v1.5.0**：知识联动与专业格式精修——接入 **`[[双链]]` 解析跳转与工作区反向链接**（`目录` 栏底部折叠反链抽屉 + `目录` 关键词筛选）、**LOG 日志级别着色/筛选（含堆栈跟踪继承）与 Tail 实时跟踪**、**CSV/TSV 表头点击排序（数字+中文）/列筛选/单元格快捷复制**、**PDF 页面缩略图抽屉（按需懒渲染）与页面范围提取导出（纯 Rust JPEG-to-PDF 原子写入）**，以及**纯本地离线查词**（支持 StarDict `.ifo/.idx/.dict/.dict.dz` dictzip 随机解压及 TSV/JSON 词库、`Ctrl+Shift+D` 与「存为批注」）
 
 ---
 

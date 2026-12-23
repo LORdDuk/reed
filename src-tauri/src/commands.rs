@@ -3,20 +3,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use reader_core::{
-    canonical_display_path, canonicalize_local_path, contains_file, decode_base64_standard,
-    encode_base64_standard, export_annotations_markdown as render_annotations_markdown,
-    extract_docx_cover_image, extract_epub_cover_image, extract_mobi_cover_image,
-    inspect_relative_markdown, is_supported_document_file, is_unc_path, normalize_display_path,
+    build_pdf_from_jpeg_pages, canonical_display_path, canonicalize_local_path, contains_file,
+    decode_base64_standard, encode_base64_standard,
+    export_annotations_markdown as render_annotations_markdown, extract_docx_cover_image,
+    extract_epub_cover_image, extract_mobi_cover_image, extract_pptx_cover_image, find_backlinks,
+    inspect_relative_markdown,
+    is_supported_document_file, is_unc_path, load_local_dictionary, normalize_display_path,
     open_target, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    read_document_in_scope_at_section, reject_symlink_components_under, strip_prefix_components,
-    validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor, AnnotationStorageMode, BookmarkEntry,
-    CloseBehavior, DocumentFormat, FavoriteEntry, FileAnnotationStore, HighlightColor,
-    PageOrientation, PaperSize, PdfExportOptions, PortableBackupBundle, PortableDocumentBackup,
-    RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats, RecentEntry,
-    RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode, WorkspaceKind,
-    WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget,
-    BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES,
-    MAX_OPENED_WORKSPACES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
+    read_document_in_scope_at_section, reject_symlink_components_under, resolve_wikilink_target,
+    strip_prefix_components, validate_exported_svg, write_safe_export_file, Annotation,
+    AnnotationAnchor, AnnotationStorageMode, BacklinksResponse, BookmarkEntry, CloseBehavior,
+    DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
+    HighlightColor, PageOrientation, PaperSize, PdfExportOptions, PdfExportStage, PdfRasterPage,
+    PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
+    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
+    SearchOptions, ThemeMode, WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope,
+    WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION,
+    MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES,
+    MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
+    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -50,6 +55,8 @@ pub struct BootstrapPayload {
     pub annotation_storage: AnnotationStorageMode,
     pub auto_check_updates: bool,
     pub remember_window_bounds: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictionary_info: Option<DictionaryInfo>,
     pub app_version: String,
     pub install_kind: crate::updater::InstallKind,
     pub platform: String,
@@ -514,6 +521,10 @@ pub(crate) fn get_book_cover_impl(
             extract_docx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
                 .map_err(|_| OPAQUE_COVER_ERR.to_string())?
         }
+        Some(DocumentFormat::Pptx) => {
+            extract_pptx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+                .map_err(|_| OPAQUE_COVER_ERR.to_string())?
+        }
         _ => None,
     };
 
@@ -943,6 +954,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                     state,
                     opened.document.as_ref().and_then(|d| d.path.as_deref()),
                 );
+                let dictionary_info = resolve_bootstrap_dictionary_info(state);
                 return Ok(BootstrapPayload {
                     session_epoch: stamp.session_epoch,
                     theme,
@@ -953,6 +965,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                     annotation_storage,
                     auto_check_updates,
                     remember_window_bounds,
+                    dictionary_info,
                     app_version,
                     install_kind,
                     platform,
@@ -997,6 +1010,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                         state,
                         opened.document.as_ref().and_then(|d| d.path.as_deref()),
                     );
+                    let dictionary_info = resolve_bootstrap_dictionary_info(state);
                     return Ok(BootstrapPayload {
                         session_epoch: stamp.session_epoch,
                         theme,
@@ -1007,6 +1021,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                         annotation_storage,
                         auto_check_updates,
                         remember_window_bounds,
+                        dictionary_info,
                         app_version,
                         install_kind,
                         platform,
@@ -1128,6 +1143,12 @@ pub(crate) fn bootstrap_session_with_stamp(
                 .and_then(|d| d.path.as_deref())
                 .map(|p| session.store.get_bookmarks(p))
                 .unwrap_or_default();
+            let dictionary_path_opt = session.store.state().dictionary_path.clone();
+            drop(session);
+            let dictionary_info = dictionary_path_opt
+                .as_deref()
+                .and_then(|p| load_or_get_dictionary(state, Path::new(p)).ok())
+                .map(|d| d.info().clone());
 
             return Ok(BootstrapPayload {
                 session_epoch: stamp.session_epoch,
@@ -1139,6 +1160,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                 annotation_storage,
                 auto_check_updates,
                 remember_window_bounds,
+                dictionary_info,
                 app_version,
                 install_kind,
                 platform,
@@ -1164,6 +1186,7 @@ pub(crate) fn bootstrap_session_with_stamp(
     state.clear_active_workspace_if_current(stamp);
     let (book_tags, reading_stats, active_bookmarks) =
         collect_bootstrap_v140_fields(state, None);
+    let dictionary_info = resolve_bootstrap_dictionary_info(state);
     Ok(BootstrapPayload {
         session_epoch: stamp.session_epoch,
         theme,
@@ -1174,6 +1197,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         annotation_storage,
         auto_check_updates,
         remember_window_bounds,
+        dictionary_info,
         app_version,
         install_kind,
         platform,
@@ -1207,12 +1231,15 @@ pub async fn pick_workspace_file(
         .dialog()
         .file()
         .add_filter(
-            "支持的文档 (MD / HTML / DOCX / 表格 / TXT / EPUB / MOBI / AZW3 / PDF)",
+            "支持的文档 (MD / HTML / Office / 表格 / TXT / EPUB / MOBI / AZW3 / PDF)",
             reader_core::ALL_SUPPORTED_EXTENSIONS,
         )
         .add_filter("Markdown / MDX", &["md", "markdown", "mdown", "mkd", "mdx"])
         .add_filter("电子书 (EPUB / MOBI / AZW3)", &["epub", "mobi", "azw3"])
+        .add_filter("Office 文档 (DOCX / XLSX / PPTX)", &["docx", "xlsx", "pptx"])
         .add_filter("Word 文档 (DOCX)", &["docx"])
+        .add_filter("Excel 表格 (XLSX / CSV / TSV)", &["xlsx", "csv", "tsv"])
+        .add_filter("PowerPoint 演示文稿 (PPTX)", &["pptx"])
         .add_filter("HTML 离线网页", &["html", "htm"])
         .add_filter("表格 (CSV / TSV)", &["csv", "tsv"])
         .add_filter("纯文本 / 日志 (TXT / LOG)", &["txt", "log"])
@@ -1548,15 +1575,21 @@ pub async fn read_markdown_file(
 pub async fn refresh_active_document(
     path: String,
     section_index: Option<usize>,
+    tail_to_end: Option<bool>,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RenderedDocument, String> {
+    let effective_section = if tail_to_end.unwrap_or(false) {
+        Some(usize::MAX)
+    } else {
+        section_index
+    };
     let stamp = state.register_request(session_epoch, request_seq);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        refresh_active_document_with_stamp(&path, section_index, stamp, &state)
+        refresh_active_document_with_stamp(&path, effective_section, stamp, &state)
     })
     .await
 }
@@ -2600,12 +2633,12 @@ pub async fn reset_window_bounds(app: AppHandle) -> Result<(), String> {
 
 pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
+    if trimmed.is_empty() || trimmed.len() > 4096 {
         return Err("External URL is empty or too long.".to_string());
     }
     if trimmed
         .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '<' | '>'))
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\\' | '<' | '>'))
     {
         return Err("External URL contains invalid characters.".to_string());
     }
@@ -2645,13 +2678,7 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     run_blocking(move || {
         #[cfg(windows)]
         {
-            let result = shell_execute_verb_on_path("open", &valid);
-            if result <= 32 {
-                return Err(format!(
-                    "Failed to open URL in system browser (ShellExecute code {result})."
-                ));
-            }
-            Ok(())
+            open_windows_external_url(&valid)
         }
 
         #[cfg(target_os = "macos")]
@@ -5651,6 +5678,68 @@ fn is_windows_default_handler_reed(canonical: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn open_windows_external_url(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let run_shell_exec = |verb: Option<&str>, target: &str| -> isize {
+        let verb_wide: Option<Vec<u16>> =
+            verb.map(|v| v.encode_utf16().chain(std::iter::once(0)).collect());
+        let target_wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let hr = unsafe {
+            CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32)
+        };
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                target_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        };
+        if hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        res
+    };
+
+    // 1. Prefer NULL verb (Windows recommended default protocol handler).
+    let url_owned = url.to_string();
+    let null_res = std::thread::spawn({
+        let u = url_owned.clone();
+        move || run_shell_exec(None, &u)
+    })
+    .join()
+    .unwrap_or(0);
+    if null_res > 32 {
+        return Ok(());
+    }
+
+    // 2. Fallback to explicit "open" verb.
+    let open_res = shell_execute_verb_on_path("open", url);
+    if open_res > 32 {
+        return Ok(());
+    }
+
+    // 3. Final safe fallback: hand URL directly to explorer.exe (no cmd shell interpolation).
+    if let Ok(mut child) = std::process::Command::new("explorer.exe").arg(url).spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
+
+    Err(format!(
+        "Failed to open URL in system browser (ShellExecute codes {null_res}/{open_res})."
+    ))
+}
+
+#[cfg(windows)]
 fn shell_execute_verb_on_path(verb: &str, display_path: &str) -> isize {
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -5785,6 +5874,8 @@ pub async fn open_in_external_editor(path: String, app: AppHandle) -> Result<(),
                     spawn_known_windows_text_editor(&display_path)
                 }
                 DocumentFormat::Docx
+                | DocumentFormat::Xlsx
+                | DocumentFormat::Pptx
                 | DocumentFormat::Epub
                 | DocumentFormat::Mobi
                 | DocumentFormat::Pdf => {
@@ -7243,6 +7334,11 @@ mod tests {
             validate_external_url("mailto:reader@example.com").unwrap(),
             "mailto:reader@example.com"
         );
+        assert_eq!(
+            validate_external_url("https://en.wikipedia.org/wiki/O'Brien").unwrap(),
+            "https://en.wikipedia.org/wiki/O'Brien"
+        );
+        assert!(validate_external_url(&format!("https://example.com/{}", "a".repeat(4100))).is_err());
 
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
@@ -9205,4 +9301,550 @@ mod tests {
         let expanded = expand_windows_short_path(&short_doc).unwrap();
         assert!(paths_equal(&expanded, &expected_long));
     }
+
+    #[test]
+    fn v150_wikilink_backlinks_extract_and_dictionary_commands() {
+        let temp = TempDir::new().unwrap();
+        let note_a = temp.path().join("alpha.md");
+        let note_b = temp.path().join("beta.md");
+        let dict_file = temp.path().join("mini.tsv");
+        let pdf_file = temp.path().join("sample.pdf");
+        let out_pdf = temp.path().join("extracted.pdf");
+        fs::write(&note_a, "# Alpha\nJump to [[beta#Intro|Beta Intro]].\n").unwrap();
+        fs::write(&note_b, "# Beta\n## Intro\nHello.\n").unwrap();
+        fs::write(&dict_file, "reed\t/riːd/\t芦苇；留白阅读器\n").unwrap();
+        fs::write(&pdf_file, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(temp.path(), Some(&normalize_display_path(&note_a)), &state)
+            .unwrap();
+
+        // Wikilink resolution
+        let stamp = state.register_request(None, None);
+        let res = open_wikilink_with_stamp(
+            &normalize_display_path(&note_a),
+            "beta#Intro",
+            stamp,
+            &state,
+        )
+        .unwrap();
+        match res {
+            RelativeOpenResponse::Opened {
+                document, fragment, ..
+            } => {
+                assert_eq!(document.title, "Beta");
+                assert_eq!(fragment.as_deref(), Some("Intro"));
+            }
+            _ => panic!("expected Opened response for wikilink"),
+        }
+
+        // Backlinks lookup
+        let bl = list_backlinks_impl(&normalize_display_path(&note_b), &state).unwrap();
+        assert_eq!(bl.items.len(), 1);
+        assert_eq!(bl.items[0].source_title, "Alpha");
+
+        // Dictionary unconfigured -> configured -> lookup -> clear
+        let unconf = lookup_dictionary_impl("reed", &state).unwrap();
+        assert!(!unconf.configured);
+        let loaded = set_dictionary_file_impl(&dict_file, &state).unwrap();
+        assert_eq!(loaded.entry_count, 1);
+        let hit = lookup_dictionary_impl("reed", &state).unwrap();
+        assert!(hit.configured);
+        assert_eq!(hit.entries.len(), 1);
+        assert_eq!(hit.entries[0].definition, "芦苇；留白阅读器");
+        clear_dictionary_impl(&state).unwrap();
+        let after_clear = lookup_dictionary_impl("reed", &state).unwrap();
+        assert!(!after_clear.configured);
+
+        // Extracted PDF pages authorization + stale token rejection
+        let open_pdf = read_markdown_file_impl(&normalize_display_path(&pdf_file), &state).unwrap();
+        assert_eq!(open_pdf.document.format, DocumentFormat::Pdf);
+        let epoch = state.current_session_epoch();
+        let tok = state.authorize_pdf_export(out_pdf.clone(), pdf_file.clone(), epoch);
+        let mini_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x02, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        let payload = vec![PdfExtractPagePayload {
+            width_pt: 595.28,
+            height_pt: 841.89,
+            jpeg_base64: encode_base64_standard(&mini_jpeg),
+        }];
+        let saved = export_extracted_pdf_pages_impl(tok, &payload, &state).unwrap();
+        assert!(paths_equal(Path::new(&saved), &out_pdf));
+        assert!(fs::read(&out_pdf).unwrap().starts_with(b"%PDF-1.4\n"));
+        // Consumed token must fail on replay
+        assert!(export_extracted_pdf_pages_impl(tok, &payload, &state).is_err());
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfExtractPagePayload {
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub jpeg_base64: String,
+}
+
+fn load_or_get_dictionary(
+    state: &AppState,
+    path: &Path,
+) -> Result<std::sync::Arc<reader_core::LoadedDictionary>, String> {
+    if is_unc_path(path) {
+        return Err("不支持网络 (UNC) 词典路径。".to_string());
+    }
+    let sym = fs::symlink_metadata(path).map_err(|_| "词典文件不存在或无法访问。".to_string())?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err("不支持符号链接或非文件词典路径。".to_string());
+    }
+    let canonical = canonicalize_local_path(path).map_err(|e| e.to_string())?;
+    if is_unc_path(&canonical) {
+        return Err("不支持网络 (UNC) 词典路径。".to_string());
+    }
+    let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    let size_bytes = meta.len();
+    let modified = meta.modified().ok();
+    if let Some(cached) = state.get_cached_dictionary(&canonical, size_bytes, modified) {
+        return Ok(cached);
+    }
+    let loaded = std::sync::Arc::new(load_local_dictionary(&canonical).map_err(|e| e.to_string())?);
+    state.set_cached_dictionary(crate::state::CachedDictionary {
+        canonical_path: canonical,
+        size_bytes,
+        modified,
+        loaded: std::sync::Arc::clone(&loaded),
+    });
+    Ok(loaded)
+}
+
+fn resolve_bootstrap_dictionary_info(state: &AppState) -> Option<DictionaryInfo> {
+    let dict_path = state
+        .session
+        .lock()
+        .ok()
+        .and_then(|s| s.store.state().dictionary_path.clone())?;
+    load_or_get_dictionary(state, Path::new(&dict_path))
+        .ok()
+        .map(|d| d.info().clone())
+}
+
+pub(crate) fn open_wikilink_with_stamp(
+    base_path: &str,
+    wikilink_target: &str,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<RelativeOpenResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    let canonical_base = resolve_scoped_local_path(
+        Path::new(base_path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: false,
+            allow_favorite: false,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        session
+            .workspaces
+            .iter()
+            .map(|w| (w.scope.clone(), w.snapshot.clone()))
+            .collect()
+    };
+    if ws_pairs.is_empty() {
+        return Err("No active workspace is open.".to_string());
+    }
+    match resolve_wikilink_target(&canonical_base, wikilink_target, &ws_pairs)
+        .map_err(|err| err.to_string())?
+    {
+        WikilinkResolution::SameDocument { fragment } => {
+            let active = state
+                .find_workspace_for_document(&canonical_base)
+                .or_else(|| state.get_active_workspace())
+                .ok_or_else(|| "No active workspace is open.".to_string())?;
+            let dialect = state.current_dialect();
+            let document = read_document_in_scope_at_section(
+                &canonical_base,
+                None,
+                &active.scope,
+                &dialect,
+            )
+            .map_err(|err| err.to_string())?;
+            let (position, recent_files) = record_document_open(state, &document, &active, stamp)?;
+            Ok(RelativeOpenResponse::Opened {
+                workspace: active.snapshot,
+                document: Box::new(document),
+                position,
+                recent_files,
+                fragment: Some(fragment),
+            })
+        }
+        WikilinkResolution::InWorkspace { path, fragment, .. } => {
+            let target_ws = state
+                .find_workspace_for_document(&path)
+                .or_else(|| state.get_active_workspace())
+                .ok_or_else(|| "No active workspace contains the target document.".to_string())?;
+            let saved_section = if fragment.is_some() {
+                None
+            } else {
+                saved_section_for_path(state, &path)
+            };
+            let dialect = state.current_dialect();
+            let document =
+                read_document_in_scope_at_section(&path, saved_section, &target_ws.scope, &dialect)
+                    .map_err(|err| err.to_string())?;
+            let (position, recent_files) =
+                record_document_open(state, &document, &target_ws, stamp)?;
+            Ok(RelativeOpenResponse::Opened {
+                workspace: target_ws.snapshot,
+                document: Box::new(document),
+                position,
+                recent_files,
+                fragment,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn open_wikilink(
+    base_path: String,
+    wikilink_target: String,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RelativeOpenResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = open_wikilink_with_stamp(&base_path, &wikilink_target, stamp, &state)?;
+        if let RelativeOpenResponse::Opened { ref document, .. } = res {
+            sync_watcher_from_state(&app, &state, document.path.as_deref());
+        }
+        Ok(res)
+    })
+    .await
+}
+
+fn list_backlinks_impl(path: &str, state: &AppState) -> Result<BacklinksResponse, String> {
+    let canonical = resolve_scoped_local_path(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: false,
+            allow_favorite: false,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        session
+            .workspaces
+            .iter()
+            .map(|w| (w.scope.clone(), w.snapshot.clone()))
+            .collect()
+    };
+    find_backlinks(&canonical, &ws_pairs).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_backlinks(
+    path: String,
+    session_epoch: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BacklinksResponse, String> {
+    if let Some(ep) = session_epoch {
+        if ep != state.current_session_epoch() {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+    }
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        list_backlinks_impl(&path, &state)
+    })
+    .await
+}
+
+#[cfg(any(windows, test))]
+fn ensure_active_pdf_document(state: &AppState) -> Result<PathBuf, String> {
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    let Some(doc_path) = session.active_document_path.clone() else {
+        return Err("当前没有打开的 PDF 文档。".to_string());
+    };
+    if session.active_format != Some(DocumentFormat::Pdf) {
+        return Err("只有 PDF 文档支持页面提取导出。".to_string());
+    }
+    Ok(doc_path)
+}
+
+#[tauri::command]
+pub async fn pick_pdf_extract_target(
+    doc_title: Option<String>,
+    range_label: Option<String>,
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<u64>, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (doc_title, range_label, window, app);
+        return Err("当前平台暂不支持 PDF 页面提取导出。".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        use tauri_plugin_dialog::{DialogExt, FilePath};
+
+        let (default_name, source_doc_path, session_epoch) = {
+            let app_clone = app.clone();
+            run_blocking(move || {
+                let state = app_clone.state::<AppState>();
+                if state.is_pdf_export_in_progress() {
+                    return Err("正在导出 PDF，请等待当前任务完成。".to_string());
+                }
+                let active_path = ensure_active_pdf_document(&state)?;
+                let epoch = state.current_session_epoch();
+                let suffix = range_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("-p{}", s.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', ' '], "")))
+                    .unwrap_or_else(|| "-pages".to_string());
+                let raw_base = doc_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| active_path.file_stem().and_then(|s| s.to_str()))
+                    .unwrap_or("document");
+                let combined = format!("{raw_base}{suffix}");
+                let default_name = sanitize_pdf_export_file_name(Some(&combined), Some(&active_path));
+                Ok((default_name, active_path, epoch))
+            })
+            .await?
+        };
+
+        let dialog = app
+            .dialog()
+            .file()
+            .set_title("提取页面并保存为 PDF")
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .set_parent(&window);
+
+        let picked = run_blocking(move || Ok(dialog.blocking_save_file())).await?;
+        let Some(picked_path) = picked else {
+            app.state::<AppState>().clear_pending_pdf_export();
+            return Ok(None);
+        };
+
+        let dest = match picked_path {
+            FilePath::Path(p) => p,
+            FilePath::Url(_) => {
+                app.state::<AppState>().clear_pending_pdf_export();
+                return Err("不支持导出到该目标位置。".to_string());
+            }
+        };
+
+        run_blocking(move || {
+            let state = app.state::<AppState>();
+            let current_doc = ensure_active_pdf_document(&state).inspect_err(|_| {
+                state.clear_pending_pdf_export();
+            })?;
+            if !paths_equal(&current_doc, &source_doc_path)
+                || state.current_session_epoch() != session_epoch
+            {
+                state.clear_pending_pdf_export();
+                return Err("当前打开的 PDF 已变更，请重新选择保存位置。".to_string());
+            }
+            let safe_dest = reader_core::validate_pdf_export_path(&dest).map_err(|err| {
+                state.clear_pending_pdf_export();
+                map_pdf_export_validation_error(err)
+            })?;
+            let token = state.authorize_pdf_export(safe_dest, source_doc_path, session_epoch);
+            Ok(Some(token))
+        })
+        .await
+    }
+}
+
+fn export_extracted_pdf_pages_impl(
+    token: u64,
+    pages: &[PdfExtractPagePayload],
+    state: &AppState,
+) -> Result<String, String> {
+    let _guard = state
+        .try_begin_pdf_export()
+        .ok_or_else(|| "正在导出 PDF，请等待当前任务完成。".to_string())?;
+    let authorized = state
+        .take_authorized_pdf_export(token)
+        .ok_or_else(|| "PDF 导出授权已失效，请重新选择保存位置。".to_string())?;
+    if authorized.session_epoch != state.current_session_epoch() {
+        return Err("会话状态已刷新，请重新选择 PDF 保存位置。".to_string());
+    }
+    #[cfg(any(windows, test))]
+    {
+        let current_doc = ensure_active_pdf_document(state)?;
+        if !paths_equal(&current_doc, &authorized.source_doc_path) {
+            return Err("当前文档已切换，已取消导出以免写入错误文件。".to_string());
+        }
+    }
+    if pages.is_empty() || pages.len() > MAX_PDF_EXTRACT_PAGES {
+        return Err(format!("单次提取页数必须在 1–{MAX_PDF_EXTRACT_PAGES} 页之间。"));
+    }
+
+    let max_b64_len = MAX_PDF_EXTRACT_PAGE_JPEG_BYTES.div_ceil(3) * 4 + 64;
+    let mut total_decoded = 0usize;
+    let mut raster_pages = Vec::with_capacity(pages.len());
+    for page in pages {
+        if page.jpeg_base64.len() > max_b64_len {
+            return Err("单页图像数据超出限制。".to_string());
+        }
+        let jpeg_bytes = decode_base64_standard(&page.jpeg_base64)
+            .map_err(|err| format!("页面图像解码失败：{err}"))?;
+        if jpeg_bytes.len() > MAX_PDF_EXTRACT_PAGE_JPEG_BYTES {
+            return Err("单页图像大小超出限制。".to_string());
+        }
+        total_decoded = total_decoded.saturating_add(jpeg_bytes.len());
+        if total_decoded > MAX_PDF_EXTRACT_TOTAL_BYTES {
+            return Err("提取页面总数据量超出 64 MiB 上限。".to_string());
+        }
+        raster_pages.push(PdfRasterPage {
+            width_pt: page.width_pt,
+            height_pt: page.height_pt,
+            jpeg_bytes,
+        });
+    }
+
+    let pdf_bytes = build_pdf_from_jpeg_pages(&raster_pages).map_err(|e| e.to_string())?;
+    let stage = PdfExportStage::prepare(&authorized.dest_path)
+        .map_err(map_pdf_export_validation_error)?;
+    fs::write(stage.temp_path(), &pdf_bytes)
+        .map_err(|err| format!("写入临时 PDF 文件失败：{err}"))?;
+    let committed = stage.commit().map_err(|e| e.to_string())?;
+    Ok(normalize_display_path(&committed))
+}
+
+#[tauri::command]
+pub async fn export_extracted_pdf_pages(
+    token: u64,
+    pages: Vec<PdfExtractPagePayload>,
+    app: AppHandle,
+) -> Result<String, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        export_extracted_pdf_pages_impl(token, &pages, &state)
+    })
+    .await
+}
+
+#[cfg(any(desktop, test))]
+fn set_dictionary_file_impl(path: &Path, state: &AppState) -> Result<DictionaryInfo, String> {
+    state.clear_dictionary_cache();
+    let loaded = load_or_get_dictionary(state, path)?;
+    let info = loaded.info().clone();
+    let canonical_str = info.path.clone();
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|s| {
+            s.set_dictionary_path(Some(canonical_str));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn pick_dictionary_file(
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<DictionaryInfo>, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (window, app);
+        return Err("移动端暂不支持导入本地离线词典。".to_string());
+    }
+
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::{DialogExt, FilePath};
+
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("选择本地离线词典（StarDict / TSV / JSON）")
+            .add_filter("离线词典 (ifo, tsv, txt, json)", &["ifo", "tsv", "txt", "json"]);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            dialog = dialog.set_parent(&window);
+        }
+
+        let picked = run_blocking(move || Ok(dialog.blocking_pick_file())).await?;
+        let Some(FilePath::Path(path)) = picked else {
+            return Ok(None);
+        };
+        run_blocking(move || {
+            let state = app.state::<AppState>();
+            let info = set_dictionary_file_impl(&path, &state)?;
+            Ok(Some(info))
+        })
+        .await
+    }
+}
+
+fn clear_dictionary_impl(state: &AppState) -> Result<(), String> {
+    state.clear_dictionary_cache();
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|s| {
+            s.set_dictionary_path(None);
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn clear_dictionary(app: AppHandle) -> Result<(), String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        clear_dictionary_impl(&state)
+    })
+    .await
+}
+
+fn lookup_dictionary_impl(term: &str, state: &AppState) -> Result<DictionaryLookupResponse, String> {
+    let configured_path = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        session.store.state().dictionary_path.clone()
+    };
+    let Some(dict_path) = configured_path else {
+        return Ok(DictionaryLookupResponse {
+            configured: false,
+            dictionary_name: None,
+            query: term.trim().to_string(),
+            entries: Vec::new(),
+            suggestions: Vec::new(),
+        });
+    };
+    let loaded = load_or_get_dictionary(state, Path::new(&dict_path))?;
+    Ok(loaded.lookup(term))
+}
+
+#[tauri::command]
+pub async fn lookup_dictionary(
+    term: String,
+    app: AppHandle,
+) -> Result<DictionaryLookupResponse, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        lookup_dictionary_impl(&term, &state)
+    })
+    .await
 }

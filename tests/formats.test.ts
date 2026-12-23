@@ -16,6 +16,8 @@ describe('formats helpers', () => {
     expect(getFormatBadge('tabular', 'data.TSV')).toEqual({ label: 'TSV', tone: 'is-tabular' });
     expect(getFormatBadge('html', 'article.htm')).toEqual({ label: 'HTML', tone: 'is-html' });
     expect(getFormatBadge('docx', 'spec.DOCX')).toEqual({ label: 'DOCX', tone: 'is-docx' });
+    expect(getFormatBadge('xlsx', 'report.XLSX')).toEqual({ label: 'XLSX', tone: 'is-xlsx' });
+    expect(getFormatBadge('pptx', 'deck.PPTX')).toEqual({ label: 'PPTX', tone: 'is-pptx' });
     expect(getFormatBadge('epub', 'book.epub')).toEqual({ label: 'EPUB', tone: 'is-epub' });
     expect(getFormatBadge('mobi', 'novel.mobi')).toEqual({ label: 'MOBI', tone: 'is-mobi' });
     expect(getFormatBadge('mobi', 'novel.AZW3')).toEqual({ label: 'AZW3', tone: 'is-mobi' });
@@ -44,6 +46,10 @@ describe('formats helpers', () => {
       'page.HTM',
       'spec.docx',
       'spec.DOCX',
+      'report.xlsx',
+      'report.XLSX',
+      'deck.pptx',
+      'deck.PPTX',
       'book.epub',
       'novel.mobi',
       'novel.AZW3',

@@ -1,5 +1,7 @@
 pub mod annotations;
+pub mod backlinks;
 pub mod dialect;
+pub mod dictionary;
 pub mod docx;
 pub mod epub;
 pub mod error;
@@ -10,10 +12,12 @@ pub mod markdown;
 pub mod mobi;
 pub mod pdf;
 pub mod plaintext;
+pub mod pptx;
 pub mod search;
 pub mod state;
 pub mod tabular;
 pub mod workspace;
+pub mod xlsx;
 
 pub use annotations::{
     export_annotations_markdown, Annotation, DocumentAnnotations, FileAnnotationStore,
@@ -21,7 +25,16 @@ pub use annotations::{
     BACKUP_SCHEMA_VERSION, MAX_ANNOTATIONS_PER_DOC, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS,
     MAX_SIDECAR_BYTES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
+pub use backlinks::{
+    find_backlinks, resolve_wikilink_target, BacklinkEntry, BacklinkKind, BacklinksResponse,
+    WikilinkResolution, MAX_BACKLINKS_PER_FILE, MAX_BACKLINK_ITEMS, MAX_BACKLINK_SCAN_BYTES,
+    MAX_BACKLINK_SCAN_FILES,
+};
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
+pub use dictionary::{
+    load_local_dictionary, DictionaryEntry, DictionaryFormat, DictionaryInfo,
+    DictionaryLookupResponse, LoadedDictionary, MAX_DICTIONARY_QUERY_CHARS,
+};
 pub use docx::{
     extract_docx_cover_image, parse_docx_file, sniff_zip_book_extension, MAX_DOCX_BYTES,
     MAX_DOCX_ENTRIES, MAX_DOCX_XML_BYTES,
@@ -39,10 +52,11 @@ pub use extensions::{
 };
 pub use format::{
     is_azw3_file, is_docx_file, is_epub_file, is_html_file, is_log_file, is_markdown_file,
-    is_mdx_file, is_mobi_file, is_pdf_file, is_supported_document_file, is_tabular_file,
-    is_tsv_file, is_txt_file, DocumentFormat, ALL_SUPPORTED_EXTENSIONS, DOCX_EXTENSIONS,
-    EPUB_EXTENSIONS, HTML_EXTENSIONS, MARKDOWN_EXTENSIONS, MOBI_EXTENSIONS, PDF_EXTENSIONS,
-    TABULAR_EXTENSIONS, TXT_EXTENSIONS,
+    is_mdx_file, is_mobi_file, is_pdf_file, is_pptx_file, is_supported_document_file,
+    is_tabular_file, is_tsv_file, is_txt_file, is_xlsx_file, DocumentFormat,
+    ALL_SUPPORTED_EXTENSIONS, DOCX_EXTENSIONS, EPUB_EXTENSIONS, HTML_EXTENSIONS,
+    MARKDOWN_EXTENSIONS, MOBI_EXTENSIONS, PDF_EXTENSIONS, PPTX_EXTENSIONS, TABULAR_EXTENSIONS,
+    TXT_EXTENSIONS, XLSX_EXTENSIONS,
 };
 pub use html::{
     decode_html_bytes, parse_html_bytes_with_scope, MAX_HTML_BYTES, MAX_HTML_DATA_IMAGE_LEN,
@@ -56,13 +70,20 @@ pub use mobi::{
     MAX_MOBI_TEXT_BYTES,
 };
 pub use pdf::{
-    parse_http_range_header, parse_pdf_metadata, pdf_doc_url, read_scoped_pdf_slice,
-    validate_pdf_export_path, PdfExportStage, PdfRangeRequest, ScopedPdfSlice, MAX_PDF_BYTES,
-    MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES, PDF_PROTOCOL_SCHEME,
+    build_pdf_from_jpeg_pages, parse_http_range_header, parse_jpeg_dimensions,
+    parse_pdf_metadata, parse_pdf_page_ranges, pdf_doc_url, read_scoped_pdf_slice,
+    validate_pdf_export_path, PdfExportStage, PdfRangeRequest, PdfRasterPage, ScopedPdfSlice,
+    MAX_PDF_BYTES, MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES,
+    MAX_PDF_EXTRACT_TOTAL_BYTES, MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES,
+    PDF_PROTOCOL_SCHEME,
 };
 pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,
     TXT_SECTION_THRESHOLD_BYTES,
+};
+pub use pptx::{
+    extract_pptx_cover_image, parse_pptx_file, MAX_PPTX_BYTES, MAX_PPTX_ENTRIES, MAX_PPTX_SLIDES,
+    MAX_PPTX_XML_BYTES, PPTX_SLIDES_PER_SECTION,
 };
 pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, WorkspaceSearchResponse};
 pub use state::{
@@ -91,4 +112,8 @@ pub use workspace::{
     RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode,
     WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES,
     MAX_EXPORT_MEDIA_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
+};
+pub use xlsx::{
+    parse_xlsx_file, MAX_XLSX_BYTES, MAX_XLSX_COLUMNS, MAX_XLSX_ENTRIES, MAX_XLSX_ROWS_PER_SHEET,
+    MAX_XLSX_SHEETS, MAX_XLSX_XML_BYTES, XLSX_ROWS_PER_SECTION,
 };

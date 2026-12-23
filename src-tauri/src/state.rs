@@ -135,6 +135,14 @@ impl Drop for PdfExportGuard {
     }
 }
 
+/// Cached local offline dictionary validated against canonical path, byte size, and mtime.
+pub struct CachedDictionary {
+    pub canonical_path: PathBuf,
+    pub size_bytes: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub loaded: Arc<reader_core::LoadedDictionary>,
+}
+
 /// Resolved backend action when the user requests to close the main window.
 #[cfg(any(desktop, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +177,7 @@ pub struct AppState {
     #[cfg(any(windows, test))]
     pdf_export_token_seq: AtomicU64,
     pending_pdf_export: Mutex<Option<(u64, AuthorizedPdfExport)>>,
+    dictionary_cache: Mutex<Option<CachedDictionary>>,
     #[cfg(any(desktop, test))]
     last_window_bounds: Mutex<Option<reader_core::SavedWindowBounds>>,
 }
@@ -209,6 +218,7 @@ impl AppState {
             #[cfg(any(windows, test))]
             pdf_export_token_seq: AtomicU64::new(0),
             pending_pdf_export: Mutex::new(None),
+            dictionary_cache: Mutex::new(None),
             #[cfg(any(desktop, test))]
             last_window_bounds: Mutex::new(initial_window_bounds),
         }
@@ -262,6 +272,44 @@ impl AppState {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         *guard = None;
+    }
+
+    pub fn clear_dictionary_cache(&self) {
+        let mut guard = self
+            .dictionary_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = None;
+    }
+
+    pub fn get_cached_dictionary(
+        &self,
+        canonical_path: &Path,
+        size_bytes: u64,
+        modified: Option<std::time::SystemTime>,
+    ) -> Option<Arc<reader_core::LoadedDictionary>> {
+        let guard = self
+            .dictionary_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.as_ref().and_then(|entry| {
+            if paths_equal(&entry.canonical_path, canonical_path)
+                && entry.size_bytes == size_bytes
+                && entry.modified == modified
+            {
+                Some(Arc::clone(&entry.loaded))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn set_cached_dictionary(&self, entry: CachedDictionary) {
+        let mut guard = self
+            .dictionary_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = Some(entry);
     }
 
     pub fn take_authorized_pdf_export(&self, token: u64) -> Option<AuthorizedPdfExport> {

@@ -7,7 +7,7 @@ use crate::markdown::{
     compute_reading_minutes, compute_stats, DocumentSectionInfo, DocumentStats, RenderedDocument,
     TocItem,
 };
-use crate::plaintext::{decode_text_bytes, TxtSearchSection};
+use crate::plaintext::{decode_text_bytes, escape_html_with_links, TxtSearchSection};
 use crate::workspace::normalize_display_path;
 
 pub const MAX_TABULAR_BYTES: u64 = 20 * 1024 * 1024;
@@ -297,8 +297,12 @@ pub fn parse_tabular_bytes(
 
         html.push_str("<div class=\"reed-tabular-wrap\">\n<table class=\"reed-tabular-table\">\n<thead><tr data-sourcepos=\"1:1-1:1\">");
         html.push_str("<th class=\"reed-row-num\" scope=\"col\" aria-hidden=\"true\">#</th>");
-        for col in &table.header {
-            let _ = write!(html, "<th scope=\"col\">{}</th>", escape_html_text(col));
+        for (col_idx, col) in table.header.iter().enumerate() {
+            let _ = write!(
+                html,
+                "<th scope=\"col\" data-col-index=\"{col_idx}\">{}</th>",
+                escape_html_text(col)
+            );
         }
         html.push_str("</tr></thead>\n<tbody>\n");
 
@@ -307,14 +311,22 @@ pub fn parse_tabular_bytes(
             let logical_line = display_row_num + 1;
             let _ = write!(
                 html,
-                "<tr data-sourcepos=\"{logical_line}:1-{logical_line}:1\"><td class=\"reed-row-num\" aria-hidden=\"true\">{display_row_num}</td>",
+                "<tr data-sourcepos=\"{logical_line}:1-{logical_line}:1\" data-row-index=\"{offset}\"><td class=\"reed-row-num\" aria-hidden=\"true\">{display_row_num}</td>",
             );
             for col_idx in 0..table.col_count {
                 let cell = row.cells.get(col_idx).map(String::as_str).unwrap_or("");
                 if cell.contains('\n') {
-                    let _ = write!(html, "<td>{}</td>", escape_html_multiline(cell));
+                    let _ = write!(
+                        html,
+                        "<td data-col-index=\"{col_idx}\">{}</td>",
+                        escape_html_multiline_with_links(cell)
+                    );
                 } else {
-                    let _ = write!(html, "<td>{}</td>", escape_html_text(cell));
+                    let _ = write!(
+                        html,
+                        "<td data-col-index=\"{col_idx}\">{}</td>",
+                        escape_html_with_links(cell)
+                    );
                 }
             }
             html.push_str("</tr>\n");
@@ -462,9 +474,12 @@ fn escape_html_text(input: &str) -> String {
     out
 }
 
-fn escape_html_multiline(input: &str) -> String {
-    let escaped = escape_html_text(input);
-    escaped.replace('\n', "<br>")
+fn escape_html_multiline_with_links(input: &str) -> String {
+    input
+        .split('\n')
+        .map(escape_html_with_links)
+        .collect::<Vec<_>>()
+        .join("<br>")
 }
 
 #[cfg(test)]
@@ -543,6 +558,27 @@ mod tests {
     fn escapes_html_injection_in_cells() {
         let csv = "col\n\"<script>alert(1)</script>\"\n";
         let doc = parse_tabular_bytes(csv.as_bytes(), Some(Path::new("C:/data/xss.csv")), None);
+        assert!(!doc.html.contains("<script>"));
+        assert!(doc.html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn emits_col_and_row_indices_for_interactive_sorting_and_filtering() {
+        let csv = "name,score\nAlice,95\nBob,80\n";
+        let doc = parse_tabular_bytes(csv.as_bytes(), Some(Path::new("C:/data/s.csv")), None);
+        assert!(doc.html.contains("<th scope=\"col\" data-col-index=\"0\">name</th>"));
+        assert!(doc.html.contains("<th scope=\"col\" data-col-index=\"1\">score</th>"));
+        assert!(doc.html.contains("data-row-index=\"0\""));
+        assert!(doc.html.contains("data-row-index=\"1\""));
+        assert!(doc.html.contains("<td data-col-index=\"1\">95</td>"));
+    }
+
+    #[test]
+    fn auto_linkifies_urls_in_cells_and_escapes_html() {
+        let csv = "name,url\nReed,https://github.com/LORdDuk/reed\nXSS,\"<script>x</script> https://example.com\"\n";
+        let doc = parse_tabular_bytes(csv.as_bytes(), Some(Path::new("C:/data/links.csv")), None);
+        assert!(doc.html.contains("<a href=\"https://github.com/LORdDuk/reed\">"));
+        assert!(doc.html.contains("<a href=\"https://example.com\">"));
         assert!(!doc.html.contains("<script>"));
         assert!(doc.html.contains("&lt;script&gt;"));
     }

@@ -808,7 +808,7 @@ pub fn extract_docx_cover_image(
     }))
 }
 
-/// Sniff an extensionless ZIP archive on disk to distinguish `.docx` from `.epub`.
+/// Sniff an extensionless ZIP archive on disk to distinguish `.docx` / `.xlsx` / `.pptx` / `.epub`.
 pub fn sniff_zip_book_extension(path: &Path) -> &'static str {
     let Ok(file) = fs::File::open(path) else {
         return "epub";
@@ -819,12 +819,27 @@ pub fn sniff_zip_book_extension(path: &Path) -> &'static str {
     if archive.len() > MAX_DOCX_ENTRIES {
         return "epub";
     }
+    let mut has_xlsx = false;
+    let mut has_pptx = false;
     for name in archive.file_names() {
-        if normalize_docx_zip_path(name).eq_ignore_ascii_case("word/document.xml") {
+        let norm = normalize_docx_zip_path(name);
+        if norm.eq_ignore_ascii_case("word/document.xml") {
             return "docx";
         }
+        if norm.eq_ignore_ascii_case("xl/workbook.xml") {
+            has_xlsx = true;
+        }
+        if norm.eq_ignore_ascii_case("ppt/presentation.xml") {
+            has_pptx = true;
+        }
     }
-    "epub"
+    if has_xlsx {
+        "xlsx"
+    } else if has_pptx {
+        "pptx"
+    } else {
+        "epub"
+    }
 }
 
 fn split_blocks_into_sections(
@@ -1038,6 +1053,93 @@ fn render_paragraph(p: Node<'_, '_>, ctx: &mut RenderContext, depth: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn extract_docx_field_hyperlink(instr: &str) -> Option<String> {
+    let trimmed = instr.trim();
+    if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("HYPERLINK") {
+        return None;
+    }
+    let after = &trimmed[9..];
+    if !after.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let mut rest = after.trim_start();
+    let is_local_anchor = if rest.starts_with(r"\l") || rest.starts_with(r"\L") {
+        let next = rest.get(2..);
+        if next.and_then(|s| s.chars().next()).is_some_and(char::is_whitespace) {
+            rest = next.unwrap_or("").trim_start();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let raw_target = if let Some(inner) = rest.strip_prefix('"') {
+        inner.split_once('"').map(|(t, _)| t.trim())?
+    } else {
+        rest.split_whitespace().next()?.trim()
+    };
+    if raw_target.is_empty() {
+        return None;
+    }
+    if is_local_anchor {
+        return make_docx_bookmark_id(raw_target).map(|id| format!("#{id}"));
+    }
+    is_allowed_external_href(raw_target).then(|| raw_target.to_string())
+}
+
+fn inspect_run_fld_char(run: Node<'_, '_>) -> (Option<&'static str>, Option<String>) {
+    let mut fld_type: Option<&'static str> = None;
+    let mut instr = String::new();
+    for ch in run.children().filter(Node::is_element) {
+        if tag_is(ch, "fldChar") {
+            match attr_local(ch, "fldCharType") {
+                Some("begin") => fld_type = Some("begin"),
+                Some("separate") => fld_type = Some("separate"),
+                Some("end") => fld_type = Some("end"),
+                _ => {}
+            }
+        } else if tag_is(ch, "instrText") {
+            if let Some(txt) = ch.text() {
+                instr.push_str(txt);
+            }
+        }
+    }
+    (fld_type, (!instr.is_empty()).then_some(instr))
+}
+
+#[derive(Default)]
+struct ComplexFieldState {
+    depth: usize,
+    phase: u8,
+    instr: String,
+    disp_html: String,
+    disp_plain: String,
+}
+
+fn flush_complex_field(
+    state: &mut ComplexFieldState,
+    in_hyperlink: bool,
+    html: &mut String,
+    plain: &mut String,
+) {
+    if !state.disp_html.is_empty() {
+        if !in_hyperlink {
+            if let Some(target) = extract_docx_field_hyperlink(&state.instr) {
+                let _ = write!(html, "<a href=\"{}\">{}</a>", escape_html(&target), state.disp_html);
+            } else {
+                html.push_str(&state.disp_html);
+            }
+        } else {
+            html.push_str(&state.disp_html);
+        }
+        plain.push_str(&state.disp_plain);
+    }
+    *state = ComplexFieldState::default();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_inline_children(
     parent: Node<'_, '_>,
     ctx: &mut RenderContext,
@@ -1052,13 +1154,67 @@ fn render_inline_children(
     if depth >= MAX_DOCX_NESTING_DEPTH {
         return;
     }
+    let mut field = ComplexFieldState::default();
     for child in parent.children().filter(Node::is_element) {
         if tag_is(child, "pPr") || tag_is(child, "del") || tag_is(child, "moveFrom") {
             continue;
         }
         if tag_is(child, "r") {
-            render_run(child, ctx, html, plain, fn_ids, page_break, depth + 1);
+            let (fld_kind, instr_chunk) = inspect_run_fld_char(child);
+            if let Some(kind) = fld_kind {
+                match kind {
+                    "begin" => {
+                        field.depth += 1;
+                        if field.depth == 1 {
+                            field.phase = 1;
+                            field.instr.clear();
+                            field.disp_html.clear();
+                            field.disp_plain.clear();
+                            if let Some(chunk) = instr_chunk {
+                                field.instr.push_str(&chunk);
+                            }
+                            continue;
+                        }
+                    }
+                    "separate" => {
+                        if field.depth == 1 && field.phase == 1 {
+                            field.phase = 2;
+                            continue;
+                        }
+                    }
+                    "end" if field.depth > 0 => {
+                        field.depth -= 1;
+                        if field.depth == 0 {
+                            flush_complex_field(&mut field, in_hyperlink, html, plain);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if field.depth == 1 && field.phase == 1 {
+                if let Some(chunk) = instr_chunk {
+                    field.instr.push_str(&chunk);
+                }
+                continue;
+            }
+            if field.depth >= 1 && field.phase == 2 {
+                render_run(
+                    child,
+                    ctx,
+                    &mut field.disp_html,
+                    &mut field.disp_plain,
+                    fn_ids,
+                    page_break,
+                    depth + 1,
+                );
+            } else {
+                render_run(child, ctx, html, plain, fn_ids, page_break, depth + 1);
+            }
         } else if tag_is(child, "hyperlink") {
+            if field.depth >= 1 && field.phase == 2 {
+                flush_complex_field(&mut field, in_hyperlink, html, plain);
+            }
             let mut inner_html = String::new();
             let mut inner_plain = String::new();
             render_inline_children(
@@ -1090,10 +1246,34 @@ fn render_inline_children(
                 }
             }
             plain.push_str(&inner_plain);
+        } else if tag_is(child, "fldSimple") {
+            let mut inner_html = String::new();
+            let mut inner_plain = String::new();
+            let simple_href = if !in_hyperlink {
+                attr_local(child, "instr").and_then(extract_docx_field_hyperlink)
+            } else {
+                None
+            };
+            render_inline_children(
+                child,
+                ctx,
+                &mut inner_html,
+                &mut inner_plain,
+                fn_ids,
+                bm_ids,
+                page_break,
+                depth + 1,
+                in_hyperlink || simple_href.is_some(),
+            );
+            if let Some(target) = simple_href {
+                let _ = write!(html, "<a href=\"{}\">{inner_html}</a>", escape_html(&target));
+            } else {
+                html.push_str(&inner_html);
+            }
+            plain.push_str(&inner_plain);
         } else if tag_is(child, "ins")
             || tag_is(child, "smartTag")
             || tag_is(child, "moveTo")
-            || tag_is(child, "fldSimple")
         {
             render_inline_children(
                 child,
@@ -1171,6 +1351,9 @@ fn render_inline_children(
                 }
             }
         }
+    }
+    if field.phase == 2 && !field.disp_html.is_empty() {
+        flush_complex_field(&mut field, in_hyperlink, html, plain);
     }
 }
 
@@ -2407,6 +2590,42 @@ mod tests {
             .html
             .contains("href=\"#reed-epub-sec:1:docx-bm-_Toc123\""));
         assert!(sec0.html.contains("href=\"#docx-bm-here\""));
+    }
+
+    #[test]
+    fn parses_fld_simple_and_complex_field_hyperlinks_safely() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:fldSimple w:instr=' HYPERLINK "https://example.com/simple" '>
+        <w:r><w:t>SimpleLink</w:t></w:r>
+      </w:fldSimple>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> HYPERLINK "https://github.com/LORdDuk/reed" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>ComplexLink</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr='HYPERLINK "javascript:alert(1)"'>
+        <w:r><w:t>BadFieldLink</w:t></w:r>
+      </w:fldSimple>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("fields.docx");
+        write_zip_entries(&path, &[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = parse_docx_file(&path, None, None).unwrap();
+        assert!(doc.html.contains("href=\"https://example.com/simple\""));
+        assert!(doc.html.contains("SimpleLink"));
+        assert!(doc.html.contains("href=\"https://github.com/LORdDuk/reed\""));
+        assert!(doc.html.contains("ComplexLink"));
+        assert!(!doc.html.contains("javascript:alert(1)"));
+        assert!(doc.html.contains("BadFieldLink"));
     }
 
     #[test]

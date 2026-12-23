@@ -70,6 +70,8 @@
     { id: 'tabular', label: '表格' },
     { id: 'html', label: 'HTML' },
     { id: 'docx', label: 'DOCX' },
+    { id: 'xlsx', label: 'XLSX' },
+    { id: 'pptx', label: 'PPTX' },
     { id: 'epub', label: 'EPUB' },
     { id: 'mobi', label: 'MOBI' },
   ];
@@ -159,6 +161,12 @@
     }
     if (hit.format === 'tabular' && hit.sectionIndex != null) {
       return `第 ${hit.sectionIndex + 1} 页 · 行 ${hit.line}`;
+    }
+    if (hit.format === 'xlsx') {
+      return hit.sectionTitle ? `${hit.sectionTitle} · 行 ${hit.line}` : `行 ${hit.line}`;
+    }
+    if (hit.format === 'pptx') {
+      return hit.sectionTitle ? hit.sectionTitle : `行 ${hit.line}`;
     }
     if (hit.sectionIndex != null) {
       return `第 ${hit.sectionIndex + 1} 节 · 行 ${hit.line}`;

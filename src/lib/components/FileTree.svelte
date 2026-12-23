@@ -1204,6 +1204,16 @@
     background: color-mix(in srgb, var(--badge-docx, #2b5ca8) 12%, transparent);
   }
 
+  .format-badge.is-xlsx {
+    color: var(--badge-xlsx, #1b7a4b);
+    background: color-mix(in srgb, var(--badge-xlsx, #1b7a4b) 12%, transparent);
+  }
+
+  .format-badge.is-pptx {
+    color: var(--badge-pptx, #b84b2c);
+    background: color-mix(in srgb, var(--badge-pptx, #b84b2c) 12%, transparent);
+  }
+
   .format-badge.is-tabular {
     color: var(--badge-tabular, #1d6f63);
     background: color-mix(in srgb, var(--badge-tabular, #1d6f63) 12%, transparent);

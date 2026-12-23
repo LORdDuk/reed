@@ -15,7 +15,9 @@ use crate::format::DocumentFormat;
 use crate::html::{extract_html_searchable_text, MAX_HTML_BYTES};
 use crate::mobi::{extract_mobi_searchable_sections, MAX_MOBI_SEARCH_BYTES};
 use crate::plaintext::extract_txt_searchable_sections;
+use crate::pptx::{extract_pptx_searchable_sections, MAX_PPTX_SEARCH_BYTES};
 use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
+use crate::xlsx::{extract_xlsx_searchable_sections, MAX_XLSX_SEARCH_BYTES};
 use crate::workspace::{
     canonical_display_path, canonicalize_local_path, is_unc_path, normalize_display_path,
     open_target, path_compare_key, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
@@ -357,6 +359,8 @@ impl WorkspaceSearchEngine {
                     DocumentFormat::Tabular => MAX_TABULAR_SEARCH_BYTES,
                     DocumentFormat::Html => MAX_HTML_SEARCH_BYTES,
                     DocumentFormat::Docx => MAX_DOCX_SEARCH_BYTES,
+                    DocumentFormat::Xlsx => MAX_XLSX_SEARCH_BYTES,
+                    DocumentFormat::Pptx => MAX_PPTX_SEARCH_BYTES,
                     DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
                     DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
                     DocumentFormat::Pdf => continue,
@@ -553,6 +557,8 @@ impl SearchEngine for WorkspaceSearchEngine {
                 DocumentFormat::Tabular => MAX_TABULAR_SEARCH_BYTES,
                 DocumentFormat::Html => MAX_HTML_SEARCH_BYTES,
                 DocumentFormat::Docx => MAX_DOCX_SEARCH_BYTES,
+                DocumentFormat::Xlsx => MAX_XLSX_SEARCH_BYTES,
+                DocumentFormat::Pptx => MAX_PPTX_SEARCH_BYTES,
                 DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
                 DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
                 DocumentFormat::Pdf => continue,
@@ -782,6 +788,56 @@ where
                 extract_docx_searchable_sections(canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = docx_sections
+                .into_iter()
+                .map(|s| {
+                    byte_size = byte_size.saturating_add(s.text.len());
+                    IndexedSection {
+                        section_index: s.section_index,
+                        section_title: s.title,
+                        start_line: s.start_line,
+                        text: s.text,
+                    }
+                })
+                .collect();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
+        DocumentFormat::Xlsx => {
+            let (title, xlsx_sections, raw_bytes) =
+                extract_xlsx_searchable_sections(canonical, is_cancelled)?;
+            let mut byte_size = 0usize;
+            let sections = xlsx_sections
+                .into_iter()
+                .map(|s| {
+                    byte_size = byte_size.saturating_add(s.text.len());
+                    IndexedSection {
+                        section_index: s.section_index,
+                        section_title: s.title,
+                        start_line: s.start_line,
+                        text: s.text,
+                    }
+                })
+                .collect();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
+        DocumentFormat::Pptx => {
+            let (title, pptx_sections, raw_bytes) =
+                extract_pptx_searchable_sections(canonical, is_cancelled)?;
+            let mut byte_size = 0usize;
+            let sections = pptx_sections
                 .into_iter()
                 .map(|s| {
                     byte_size = byte_size.saturating_add(s.text.len());
@@ -1602,5 +1658,93 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
             .unwrap();
         assert_eq!(res.matched_files, 1);
         assert_eq!(res.total_hits, 1);
+    }
+
+    #[test]
+    fn searches_xlsx_and_pptx_and_respects_format_filters() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let write_zip = |p: &Path, entries: &[(&str, &[u8])]| {
+            let f = File::create(p).unwrap();
+            let mut w = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (k, v) in entries {
+                w.start_file(*k, opts).unwrap();
+                w.write_all(v).unwrap();
+            }
+            w.finish().unwrap();
+        };
+
+        let xlsx_path = temp.path().join("metrics.xlsx");
+        write_zip(
+            &xlsx_path,
+            &[
+                (
+                    "xl/workbook.xml",
+                    br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    br#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><v>Key</v></c></row><row r="2"><c r="A2" t="str"><v>batchtwo_xlsx_needle</v></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+        );
+
+        let pptx_path = temp.path().join("talk.pptx");
+        write_zip(
+            &pptx_path,
+            &[
+                (
+                    "ppt/presentation.xml",
+                    br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="1" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide1.xml",
+                    br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>batchtwo_pptx_needle</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+            ],
+        );
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+
+        let rx = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "batchtwo_xlsx_needle".into(),
+                    format_filter: Some(DocumentFormat::Xlsx),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(rx.matched_files, 1);
+        assert_eq!(rx.total_hits, 1);
+
+        let rp = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "batchtwo_pptx_needle".into(),
+                    format_filter: Some(DocumentFormat::Pptx),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(rp.matched_files, 1);
+        assert_eq!(rp.total_hits, 1);
     }
 }

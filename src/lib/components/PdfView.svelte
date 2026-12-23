@@ -19,10 +19,12 @@
   } from '../findInDocument';
   import { HIGHLIGHT_COLORS } from '../annotations';
   import { isCenterTapZone } from '../platform';
+  import { validateSafeExternalUrl } from '../urlSafety';
   import type {
     Annotation,
     AnnotationAnchor,
     HighlightColor,
+    PdfExtractPagePayload,
     ReadingPosition,
     RenderedDocument,
     TocItem,
@@ -57,6 +59,9 @@
       color: HighlightColor,
       note: string,
     ) => Promise<Annotation | null> | void;
+    onLookupDictionary?: (term: string, rect: DOMRect, anchor?: AnnotationAnchor | null) => void;
+    onRequestExternalUrl?: (url: string) => void;
+    onOpenExtractPages?: (currentPage: number, totalPages: number) => void;
     onDocumentReady?: () => void;
     onReaderContextMenu?: (
       event: MouseEvent,
@@ -98,6 +103,9 @@
     onOutlineLoaded,
     onCurrentPageChange,
     onCreateAnnotation,
+    onLookupDictionary,
+    onRequestExternalUrl,
+    onOpenExtractPages,
     onDocumentReady,
     onReaderContextMenu,
   }: Props = $props();
@@ -168,9 +176,239 @@
   let pdfSelectionPill = $state<{
     x: number;
     y: number;
+    rect: DOMRect;
     anchor: AnnotationAnchor;
   } | null>(null);
   let pdfMouseUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Thumbnail drawer state (v1.5.0)
+  const MAX_RENDERED_THUMBS = 32;
+  let showThumbs = $state(false);
+  let thumbScrollEl = $state<HTMLDivElement | null>(null);
+  let thumbObserver: IntersectionObserver | null = null;
+  const thumbCanvasEls = new Map<number, HTMLCanvasElement>();
+  const thumbItemEls = new Map<number, HTMLButtonElement>();
+  const visibleThumbPages = new Set<number>();
+  const renderedThumbPages = new Set<number>();
+  let thumbQueueRunning = false;
+  let thumbEpoch = 0;
+
+  function clearThumbState() {
+    thumbEpoch += 1;
+    if (thumbObserver) {
+      thumbObserver.disconnect();
+      thumbObserver = null;
+    }
+    visibleThumbPages.clear();
+    for (const pageNum of renderedThumbPages) {
+      const c = thumbCanvasEls.get(pageNum);
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+      }
+    }
+    renderedThumbPages.clear();
+    thumbQueueRunning = false;
+  }
+
+  function registerThumbItem(node: HTMLButtonElement, pageNum: number) {
+    thumbItemEls.set(pageNum, node);
+    thumbObserver?.observe(node);
+    return {
+      destroy() {
+        thumbObserver?.unobserve(node);
+        thumbItemEls.delete(pageNum);
+      },
+    };
+  }
+
+  function registerThumbCanvas(node: HTMLCanvasElement, pageNum: number) {
+    thumbCanvasEls.set(pageNum, node);
+    return {
+      destroy() {
+        node.width = 0;
+        node.height = 0;
+        renderedThumbPages.delete(pageNum);
+        thumbCanvasEls.delete(pageNum);
+      },
+    };
+  }
+
+  function pumpThumbQueue() {
+    if (thumbQueueRunning || !showThumbs || !pdfDoc) return;
+    thumbQueueRunning = true;
+    const myEpoch = thumbEpoch;
+    const myDoc = pdfDoc;
+    void (async () => {
+      try {
+        while (showThumbs && myEpoch === thumbEpoch && pdfDoc === myDoc) {
+          let nextPage: number | null = null;
+          for (const p of visibleThumbPages) {
+            if (!renderedThumbPages.has(p) && thumbCanvasEls.has(p)) {
+              nextPage = p;
+              break;
+            }
+          }
+          if (nextPage === null) break;
+          const canvas = thumbCanvasEls.get(nextPage);
+          if (!canvas) continue;
+          let tempProxy: PDFPageProxy | null = null;
+          try {
+            const page = pageProxies.get(nextPage) ?? (tempProxy = await myDoc.getPage(nextPage));
+            if (myEpoch !== thumbEpoch || pdfDoc !== myDoc || !showThumbs) break;
+            const vpBase = page.getViewport({ scale: 1, rotation: userRotation });
+            const targetW = 108;
+            const scale = targetW / Math.max(1, vpBase.width);
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const vp = page.getViewport({ scale: scale * dpr, rotation: userRotation });
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            canvas.style.width = `${targetW}px`;
+            canvas.style.height = `${Math.max(1, Math.round(vpBase.height * scale))}px`;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              await page.render({ canvasContext: ctx, viewport: vp }).promise;
+              renderedThumbPages.add(nextPage);
+            }
+            // Evict distant rendered thumbnails when cap exceeded
+            if (renderedThumbPages.size > MAX_RENDERED_THUMBS) {
+              const candidates = Array.from(renderedThumbPages)
+                .filter((p) => !visibleThumbPages.has(p))
+                .sort((a, b) => Math.abs(b - currentPage) - Math.abs(a - currentPage));
+              while (renderedThumbPages.size > MAX_RENDERED_THUMBS && candidates.length > 0) {
+                const evict = candidates.shift()!;
+                const c = thumbCanvasEls.get(evict);
+                if (c) {
+                  c.width = 0;
+                  c.height = 0;
+                }
+                renderedThumbPages.delete(evict);
+              }
+            }
+          } catch {
+            // Skip individual thumbnail error
+          } finally {
+            if (tempProxy && !pageProxies.has(nextPage)) {
+              try {
+                tempProxy.cleanup();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      } finally {
+        if (myEpoch === thumbEpoch) {
+          thumbQueueRunning = false;
+        }
+      }
+    })();
+  }
+
+  $effect(() => {
+    const active = showThumbs && !pdfLoading && totalPages > 0;
+    const rot = userRotation;
+    void rot;
+    const rootEl = thumbScrollEl;
+    if (!active || !rootEl) {
+      clearThumbState();
+      return;
+    }
+    clearThumbState();
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const p = Number.parseInt((entry.target as HTMLElement).dataset.thumbPage ?? '', 10);
+          if (Number.isNaN(p)) continue;
+          if (entry.isIntersecting) visibleThumbPages.add(p);
+          else visibleThumbPages.delete(p);
+        }
+        pumpThumbQueue();
+      },
+      { root: rootEl, rootMargin: '160px 0px', threshold: 0.01 },
+    );
+    thumbObserver = obs;
+    for (const [, el] of thumbItemEls) {
+      obs.observe(el);
+    }
+    return () => {
+      clearThumbState();
+    };
+  });
+
+  $effect(() => {
+    if (!showThumbs) return;
+    const btn = thumbItemEls.get(currentPage);
+    btn?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
+
+  export async function renderPagesForExtract(
+    pageNumbers: number[],
+    scale: number,
+    onProgress: (done: number, total: number) => void,
+    isCancelled: () => boolean,
+  ): Promise<PdfExtractPagePayload[]> {
+    const docProxy = pdfDoc;
+    if (!docProxy) {
+      throw new Error('PDF 文档尚未加载完成。');
+    }
+    const results: PdfExtractPagePayload[] = [];
+    const total = pageNumbers.length;
+    for (let i = 0; i < total; i += 1) {
+      if (isCancelled()) {
+        throw new Error('已取消页面提取。');
+      }
+      const pageNum = pageNumbers[i];
+      let tempProxy: PDFPageProxy | null = null;
+      let canvas: HTMLCanvasElement | null = null;
+      try {
+        const page = pageProxies.get(pageNum) ?? (tempProxy = await docProxy.getPage(pageNum));
+        const vp1 = page.getViewport({ scale: 1, rotation: userRotation });
+        const clampedScale = Math.min(3.5, Math.max(1.0, scale));
+        const vp = page.getViewport({ scale: clampedScale, rotation: userRotation });
+        canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('无法创建离屏画布上下文。');
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        if (isCancelled()) {
+          throw new Error('已取消页面提取。');
+        }
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        const commaIdx = dataUrl.indexOf(',');
+        const jpegBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+        if (!jpegBase64) {
+          throw new Error(`第 ${pageNum} 页图像编码失败。`);
+        }
+        results.push({
+          widthPt: vp1.width,
+          heightPt: vp1.height,
+          jpegBase64,
+        });
+        onProgress(i + 1, total);
+      } finally {
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        if (tempProxy && !pageProxies.has(pageNum)) {
+          try {
+            tempProxy.cleanup();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return results;
+  }
 
   export function getCurrentPage(): number {
     return currentPage;
@@ -236,7 +474,7 @@
         rect.top > 52
           ? Math.max(12, rect.top - 42)
           : Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - 48));
-      pdfSelectionPill = { x, y, anchor };
+      pdfSelectionPill = { x, y, rect, anchor };
     }, 12);
   }
 
@@ -685,6 +923,10 @@
     if (textEl) {
       textEl.replaceChildren();
     }
+    const linkEl = linkEls.get(pageNum);
+    if (linkEl) {
+      linkEl.replaceChildren();
+    }
   }
 
   function resetAllPageTasks() {
@@ -707,6 +949,7 @@
       clearFind();
     }
     pdfSelectionPill = null;
+    clearThumbState();
     pageTextCache.clear();
     visiblePages.clear();
     outlineTargets.clear();
@@ -792,6 +1035,107 @@
         textEls.delete(pageNum);
       },
     };
+  }
+
+  const linkEls = new Map<number, HTMLDivElement>();
+
+  function registerLinkLayer(node: HTMLDivElement, pageNum: number) {
+    linkEls.set(pageNum, node);
+    return {
+      destroy() {
+        node.replaceChildren();
+        linkEls.delete(pageNum);
+      },
+    };
+  }
+
+  async function renderPdfLinkLayer(
+    page: PDFPageProxy,
+    pageNum: number,
+    viewport: ReturnType<PDFPageProxy['getViewport']>,
+    epoch: number,
+  ): Promise<void> {
+    const linkEl = linkEls.get(pageNum);
+    if (!linkEl || !pdfDoc || epoch !== renderEpoch) return;
+    try {
+      const annotations = await page.getAnnotations({ intent: 'display' });
+      if (epoch !== renderEpoch || !pdfDoc || linkEls.get(pageNum) !== linkEl) return;
+      linkEl.replaceChildren();
+      const docProxy = pdfDoc;
+      for (const ann of annotations) {
+        if (ann.subtype !== 'Link' || !Array.isArray(ann.rect) || ann.rect.length < 4) continue;
+        const rawUrl = typeof ann.url === 'string'
+          ? ann.url
+          : typeof ann.unsafeUrl === 'string'
+            ? ann.unsafeUrl
+            : null;
+        const safeUrl = rawUrl ? validateSafeExternalUrl(rawUrl) : null;
+        const hasDest = ann.dest != null;
+        if (!safeUrl && !hasDest) continue;
+
+        const rect = viewport.convertToViewportRectangle(ann.rect);
+        const left = Math.min(rect[0], rect[2]);
+        const top = Math.min(rect[1], rect[3]);
+        const width = Math.abs(rect[2] - rect[0]);
+        const height = Math.abs(rect[3] - rect[1]);
+        if (!Number.isFinite(left) || !Number.isFinite(top) || width < 2 || height < 2) continue;
+
+        if (safeUrl) {
+          const anchor = document.createElement('a');
+          anchor.className = 'pdf-link-hotspot';
+          anchor.href = safeUrl;
+          anchor.title = safeUrl;
+          anchor.setAttribute('aria-label', `外部链接：${safeUrl}`);
+          anchor.style.left = `${left}px`;
+          anchor.style.top = `${top}px`;
+          anchor.style.width = `${width}px`;
+          anchor.style.height = `${height}px`;
+          anchor.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const sel = window.getSelection();
+            if (sel && !sel.isCollapsed) return;
+            onRequestExternalUrl?.(safeUrl);
+          });
+          linkEl.appendChild(anchor);
+        } else if (hasDest) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'pdf-link-hotspot is-internal';
+          btn.title = '跳转至文档内部位置';
+          btn.setAttribute('aria-label', '跳转至文档内部位置');
+          btn.style.left = `${left}px`;
+          btn.style.top = `${top}px`;
+          btn.style.width = `${width}px`;
+          btn.style.height = `${height}px`;
+          const destVal = ann.dest;
+          btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const sel = window.getSelection();
+            if (sel && !sel.isCollapsed) return;
+            void (async () => {
+              try {
+                const resolved =
+                  typeof destVal === 'string' ? await docProxy.getDestination(destVal) : destVal;
+                if (!Array.isArray(resolved) || resolved.length === 0) return;
+                const ref = resolved[0];
+                if (!ref || typeof ref !== 'object') return;
+                const pageIdx = await docProxy.getPageIndex(ref as Parameters<typeof docProxy.getPageIndex>[0]);
+                if (pdfDoc === docProxy) {
+                  jumpToPage(pageIdx + 1);
+                }
+              } catch {
+                // Ignore malformed internal link destination
+              }
+            })();
+          });
+          linkEl.appendChild(btn);
+        }
+      }
+    } catch {
+      // Ignore transient annotation read errors
+    }
   }
 
   function computeDesiredRenderSet(): number[] {
@@ -919,6 +1263,7 @@
       await textLayer.render();
 
       if (epoch === renderEpoch) {
+        void renderPdfLinkLayer(page, pageNum, viewport, epoch);
         renderedKeys.set(pageNum, finalRenderKey);
         if (activeFindQuery && pdfFindMatches.length > 0) {
           applyPdfFindHighlights();
@@ -1827,6 +2172,16 @@
       <button
         type="button"
         class="ctrl-btn text-btn"
+        class:active={showThumbs}
+        disabled={pdfLoading || totalPages === 0}
+        onclick={() => (showThumbs = !showThumbs)}
+        title="显示或隐藏页面缩略图"
+      >
+        缩略图
+      </button>
+      <button
+        type="button"
+        class="ctrl-btn text-btn"
         class:active={dualPage && totalPages >= 2}
         disabled={pdfLoading || totalPages < 2}
         onclick={toggleDualPage}
@@ -1853,8 +2208,44 @@
       >
         反色
       </button>
+      {#if !isSecondary && !mobileMode && onOpenExtractPages}
+        <button
+          type="button"
+          class="ctrl-btn text-btn"
+          disabled={pdfLoading || totalPages === 0}
+          onclick={() => onOpenExtractPages?.(currentPage, totalPages)}
+          title="提取指定页码并另存为新 PDF"
+        >
+          提取页面
+        </button>
+      {/if}
     </div>
   </div>
+
+  <div class="pdf-stage">
+    {#if showThumbs && !pdfLoading && totalPages > 0}
+      <aside class="pdf-thumb-drawer" aria-label="页面缩略图">
+        <div class="pdf-thumb-scroll" bind:this={thumbScrollEl}>
+          {#each pageMetas as _, idx (idx)}
+            {@const pNum = idx + 1}
+            <button
+              type="button"
+              class="pdf-thumb-item"
+              class:active={currentPage === pNum}
+              data-thumb-page={pNum}
+              use:registerThumbItem={pNum}
+              onclick={() => jumpToPage(pNum)}
+              aria-label={`跳转到第 ${pNum} 页`}
+            >
+              <div class="pdf-thumb-frame">
+                <canvas class="pdf-thumb-canvas" use:registerThumbCanvas={pNum}></canvas>
+              </div>
+              <span class="pdf-thumb-num">{pNum}</span>
+            </button>
+          {/each}
+        </div>
+      </aside>
+    {/if}
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -1914,11 +2305,13 @@
             <div class="pdf-page-sheet" style={`width:${dims.width}px;height:${dims.height}px`}>
               <canvas class="pdf-canvas" use:registerCanvas={pageNum}></canvas>
               <div class="textLayer" use:registerTextLayer={pageNum}></div>
+              <div class="pdf-link-layer" use:registerLinkLayer={pageNum}></div>
             </div>
           </div>
         {/each}
       </div>
     {/if}
+  </div>
   </div>
 
   {#if pdfSelectionPill}
@@ -1938,6 +2331,20 @@
           onclick={() => handleQuickPdfAnnotate(col.id)}
         ></button>
       {/each}
+      {#if !isSecondary && onLookupDictionary && pdfSelectionPill.anchor.exact.length <= 80}
+        <button
+          type="button"
+          class="pdf-sel-action"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => {
+            const p = pdfSelectionPill;
+            pdfSelectionPill = null;
+            if (p) onLookupDictionary(p.anchor.exact, p.rect, p.anchor);
+          }}
+        >
+          查词
+        </button>
+      {/if}
       <button
         type="button"
         class="pdf-sel-close"
@@ -2049,6 +2456,79 @@
     text-align: center;
   }
 
+  .pdf-stage {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .pdf-thumb-drawer {
+    width: 144px;
+    flex-shrink: 0;
+    background: var(--surface-sidebar-bg, var(--bg-sidebar));
+    border-right: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .pdf-thumb-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .pdf-thumb-item {
+    width: 100%;
+    padding: 6px;
+    border: 1.5px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .pdf-thumb-item:hover {
+    background: var(--bg-hover);
+  }
+
+  .pdf-thumb-item.active {
+    background: var(--bg-active);
+    border-color: var(--text-accent);
+  }
+
+  .pdf-thumb-frame {
+    width: 108px;
+    min-height: 60px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pdf-thumb-canvas {
+    display: block;
+  }
+
+  .pdf-thumb-num {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
   .pdf-scroll {
     position: relative;
     flex: 1;
@@ -2138,6 +2618,30 @@
     background: rgba(47, 94, 158, 0.28);
   }
 
+  .pdf-link-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  :global(.pdf-link-hotspot) {
+    position: absolute;
+    pointer-events: auto;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    padding: 0;
+    border-radius: 3px;
+    transition: background-color 0.12s ease;
+  }
+
+  :global(.pdf-link-hotspot:hover),
+  :global(.pdf-link-hotspot:focus-visible) {
+    background: color-mix(in srgb, var(--text-accent) 16%, transparent);
+    outline: 1px solid color-mix(in srgb, var(--text-accent) 45%, transparent);
+  }
+
   .pdf-sel-pill {
     position: fixed;
     z-index: 110;
@@ -2172,6 +2676,22 @@
   }
   .pdf-sel-dot.dot-pink {
     background: #de92a4;
+  }
+
+  .pdf-sel-action {
+    height: 22px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    cursor: pointer;
+  }
+
+  .pdf-sel-action:hover {
+    background: var(--bg-hover);
+    color: var(--text-accent);
   }
 
   .pdf-sel-close {

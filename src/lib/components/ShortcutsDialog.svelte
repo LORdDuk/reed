@@ -32,6 +32,7 @@
         { keys: 'F3 / Shift + F3', desc: '下一个 / 上一个匹配项' },
         { keys: 'Ctrl + Shift + A', desc: '打开或切换右侧批注笔记栏' },
         { keys: 'Ctrl + Shift + B', desc: '添加或查看当前文档书签' },
+        { keys: 'Ctrl + Shift + D', desc: '划词离线查词' },
         { keys: 'Alt + S', desc: '开启 / 暂停自动滚屏' },
         { keys: 'Ctrl + \\', desc: '开启或关闭双文档分屏对照' },
         { keys: 'Ctrl + D', desc: '收藏 / 取消收藏当前文档' },

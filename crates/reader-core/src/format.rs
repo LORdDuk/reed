@@ -7,12 +7,14 @@ pub const TXT_EXTENSIONS: &[&str] = &["txt", "log"];
 pub const TABULAR_EXTENSIONS: &[&str] = &["csv", "tsv"];
 pub const HTML_EXTENSIONS: &[&str] = &["html", "htm"];
 pub const DOCX_EXTENSIONS: &[&str] = &["docx"];
+pub const XLSX_EXTENSIONS: &[&str] = &["xlsx"];
+pub const PPTX_EXTENSIONS: &[&str] = &["pptx"];
 pub const EPUB_EXTENSIONS: &[&str] = &["epub"];
 pub const MOBI_EXTENSIONS: &[&str] = &["mobi", "azw3"];
 pub const PDF_EXTENSIONS: &[&str] = &["pdf"];
 pub const ALL_SUPPORTED_EXTENSIONS: &[&str] = &[
     "md", "markdown", "mdown", "mkd", "mdx", "txt", "log", "csv", "tsv", "html", "htm", "docx",
-    "epub", "mobi", "azw3", "pdf",
+    "xlsx", "pptx", "epub", "mobi", "azw3", "pdf",
 ];
 
 /// Supported document format kinds routed through `reader-core`.
@@ -25,6 +27,8 @@ pub enum DocumentFormat {
     Tabular,
     Html,
     Docx,
+    Xlsx,
+    Pptx,
     Epub,
     Mobi,
     Pdf,
@@ -63,6 +67,18 @@ impl DocumentFormat {
         {
             return Some(Self::Docx);
         }
+        if XLSX_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Xlsx);
+        }
+        if PPTX_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Pptx);
+        }
         if EPUB_EXTENSIONS
             .iter()
             .any(|supported| ext.eq_ignore_ascii_case(supported))
@@ -91,6 +107,8 @@ impl DocumentFormat {
             Self::Tabular => "CSV/TSV",
             Self::Html => "HTML",
             Self::Docx => "DOCX",
+            Self::Xlsx => "XLSX",
+            Self::Pptx => "PPTX",
             Self::Epub => "EPUB",
             Self::Mobi => "MOBI/AZW3",
             Self::Pdf => "PDF",
@@ -152,6 +170,16 @@ pub fn is_docx_file(path: &Path) -> bool {
     matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Docx))
 }
 
+/// Return true if `path` has a supported Excel (`.xlsx`) extension.
+pub fn is_xlsx_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Xlsx))
+}
+
+/// Return true if `path` has a supported PowerPoint (`.pptx`) extension.
+pub fn is_pptx_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Pptx))
+}
+
 /// Return true if `path` has a supported EPUB (`.epub`) extension.
 pub fn is_epub_file(path: &Path) -> bool {
     matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Epub))
@@ -194,6 +222,10 @@ mod tests {
         assert_eq!(DocumentFormat::from_path(Path::new("page.HTM")), Some(DocumentFormat::Html));
         assert_eq!(DocumentFormat::from_path(Path::new("doc.DOCX")), Some(DocumentFormat::Docx));
         assert!(is_docx_file(Path::new("doc.docx")));
+        assert_eq!(DocumentFormat::from_path(Path::new("sheet.XLSX")), Some(DocumentFormat::Xlsx));
+        assert!(is_xlsx_file(Path::new("sheet.xlsx")));
+        assert_eq!(DocumentFormat::from_path(Path::new("deck.PPTX")), Some(DocumentFormat::Pptx));
+        assert!(is_pptx_file(Path::new("deck.pptx")));
         assert_eq!(DocumentFormat::from_path(Path::new("book.mobi")), Some(DocumentFormat::Mobi));
         assert_eq!(DocumentFormat::from_path(Path::new("book.AZW3")), Some(DocumentFormat::Mobi));
         assert!(is_mobi_file(Path::new("book.mobi")));
@@ -202,6 +234,8 @@ mod tests {
         assert!(DocumentFormat::Markdown.supports_relative_local_assets());
         assert!(DocumentFormat::Html.supports_relative_local_assets());
         assert!(!DocumentFormat::Docx.supports_relative_local_assets());
+        assert!(!DocumentFormat::Xlsx.supports_relative_local_assets());
+        assert!(!DocumentFormat::Pptx.supports_relative_local_assets());
         assert!(!DocumentFormat::PlainText.supports_relative_local_assets());
         assert!(!DocumentFormat::Tabular.supports_relative_local_assets());
         assert!(!DocumentFormat::Epub.supports_relative_local_assets());

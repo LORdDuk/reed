@@ -110,11 +110,19 @@
       <line x1="9" y1="8" x2="14.5" y2="8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
       <line x1="9" y1="11.5" x2="13" y2="11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
     </svg>
-  {:else if item.format === 'tabular'}
+  {:else if item.format === 'tabular' || item.format === 'xlsx'}
     <svg class="doc-svg" viewBox="0 0 24 24" aria-hidden="true">
       <rect x="4" y="4.5" width="16" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.5" />
       <line x1="4" y1="9.5" x2="20" y2="9.5" stroke="currentColor" stroke-width="1.4" />
       <line x1="10" y1="9.5" x2="10" y2="19.5" stroke="currentColor" stroke-width="1.4" />
+    </svg>
+  {:else if item.format === 'pptx'}
+    <svg class="doc-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3.5" y="4.5" width="17" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5" />
+      <line x1="8" y1="20" x2="16" y2="20" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <line x1="12" y1="16.5" x2="12" y2="20" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <line x1="7.5" y1="9" x2="13.5" y2="9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <line x1="7.5" y1="12.5" x2="11.5" y2="12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
     </svg>
   {:else}
     <svg class="doc-svg" viewBox="0 0 24 24" aria-hidden="true">

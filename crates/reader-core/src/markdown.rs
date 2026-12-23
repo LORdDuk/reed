@@ -410,6 +410,7 @@ fn sanitize_markdown_html(
             "a",
             [
                 "href",
+                "data-wikilink",
                 "aria-hidden",
                 "aria-describedby",
                 "data-footnote-ref",
@@ -458,6 +459,14 @@ fn sanitize_markdown_html(
                     return None;
                 }
                 return Some(Cow::Borrowed(trimmed));
+            }
+
+            if element == "a" && attribute == "data-wikilink" {
+                return if value == "true" {
+                    Some(Cow::Borrowed("true"))
+                } else {
+                    None
+                };
             }
 
             if element == "a" && attribute == "href" {
@@ -1429,5 +1438,29 @@ custom_key: hello world\n\
         assert!(!doc2.html.contains("Badge"));
         assert_eq!(doc2.toc[0].title, "Multi Heading");
         assert_eq!(doc2.toc[0].line, 7);
+    }
+
+    #[test]
+    fn parses_and_sanitizes_wikilinks_safely() {
+        let md = concat!(
+            "See [[02-architecture]] and [[02-architecture#核心架构|架构说明]] and [[#本地标题]].\n\n",
+            "Inline `[[not-a-link]]` stays literal.\n\n",
+            "```\n[[fenced-not-a-link]]\n```\n\n",
+            "Bad: [[javascript:alert(1)]] and [[//evil.com/x]].\n",
+        );
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse wikilinks");
+        assert!(doc.dialect.extensions.contains(&"wikilinks".to_string()));
+        assert!(doc.html.contains("href=\"02-architecture\""));
+        assert!(doc.html.contains("data-wikilink=\"true\""));
+        assert!(doc.html.contains(">架构说明</a>"));
+        // comrak percent-encodes non-ASCII characters inside href via escape_href()
+        assert!(
+            doc.html.contains("href=\"#本地标题\"")
+                || doc.html.contains("href=\"#%E6%9C%AC%E5%9C%B0%E6%A0%87%E9%A2%98\"")
+        );
+        assert!(doc.html.contains("[[not-a-link]]</code>"));
+        assert!(doc.html.contains("[[fenced-not-a-link]]"));
+        assert!(!doc.html.contains("href=\"javascript:"));
+        assert!(!doc.html.contains("href=\"//evil.com"));
     }
 }

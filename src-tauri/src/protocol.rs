@@ -22,7 +22,7 @@ pub fn handle_mdasset_request(
     build_asset_response(read_scoped_asset(scope.asset_root(), rel_path))
 }
 
-/// Serve strictly scoped embedded images from within container books (EPUB / DOCX / MOBI / AZW3) for `bookasset`.
+/// Serve strictly scoped embedded images from within container books (EPUB / DOCX / PPTX / MOBI / AZW3) for `bookasset`.
 pub fn handle_bookasset_request(
     scope: Option<WorkspaceScope>,
     method: &Method,
@@ -593,6 +593,56 @@ mod tests {
             &format!("/{hex}/word/document.xml"),
         );
         assert_eq!(blocked_xml.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bookasset_serves_pptx_media_images_and_blocks_xml_or_svg() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("slides");
+        fs::create_dir_all(&docs).unwrap();
+        let pptx_path = docs.join("talk.pptx");
+        let file = fs::File::create(&pptx_path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("ppt/presentation.xml", opts).unwrap();
+        writer.write_all(b"<p:presentation/>").unwrap();
+        writer.start_file("ppt/media/chart.png", opts).unwrap();
+        writer.write_all(b"\x89PNG\r\n\x1a\nPPTXOK").unwrap();
+        writer.start_file("ppt/media/vec.svg", opts).unwrap();
+        writer.write_all(b"<svg/>").unwrap();
+        writer.finish().unwrap();
+
+        let scope = WorkspaceScope::Folder {
+            root: reader_core::canonical_display_path(&docs),
+        };
+        let hex: String = "talk.pptx".bytes().map(|b| format!("{b:02x}")).collect();
+
+        let ok = handle_bookasset_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{hex}/ppt/media/chart.png"),
+        );
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert!(ok.body().starts_with(b"\x89PNG"));
+
+        let blocked_xml = handle_bookasset_request(
+            Some(scope.clone()),
+            &Method::GET,
+            &format!("/{hex}/ppt/presentation.xml"),
+        );
+        assert_eq!(blocked_xml.status(), StatusCode::FORBIDDEN);
+
+        let blocked_svg = handle_bookasset_request(
+            Some(scope),
+            &Method::GET,
+            &format!("/{hex}/ppt/media/vec.svg"),
+        );
+        assert_eq!(blocked_svg.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]

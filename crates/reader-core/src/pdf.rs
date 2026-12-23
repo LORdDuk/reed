@@ -14,7 +14,251 @@ use crate::workspace::{
 pub const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
 pub const MAX_PDF_RANGE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_PDF_FULL_GET_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_PDF_EXTRACT_PAGES: usize = 50;
+pub const MAX_PDF_EXTRACT_PAGE_JPEG_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PDF_EXTRACT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const PDF_PROTOCOL_SCHEME: &str = "pdfdoc";
+
+/// Single rasterized JPEG page passed to `build_pdf_from_jpeg_pages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfRasterPage {
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+/// Parse a user-supplied page range specification like `"1-3, 5, 8-10"` (supporting ASCII/CJK commas
+/// and semicolons) into deduplicated 1-based page numbers preserving first-seen order.
+pub fn parse_pdf_page_ranges(spec: &str, total_pages: u32) -> Result<Vec<u32>, CoreError> {
+    if total_pages == 0 {
+        return Err(CoreError::Render("当前 PDF 没有可提取的页面。".to_string()));
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Render("请输入要提取的页码范围，例如 1-3, 5。".to_string()));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut pages = Vec::new();
+    for raw_part in trimmed.split([',', '，', ';', '；']) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let normalized_part = part.replace(['–', '—', '～', '~'], "-");
+        if let Some((a_raw, b_raw)) = normalized_part.split_once('-') {
+            if b_raw.contains('-') {
+                return Err(CoreError::Render(format!("无效页码范围：{part}")));
+            }
+            let start: u32 = a_raw
+                .trim()
+                .parse()
+                .map_err(|_| CoreError::Render(format!("无效起始页码：{part}")))?;
+            let end: u32 = b_raw
+                .trim()
+                .parse()
+                .map_err(|_| CoreError::Render(format!("无效结束页码：{part}")))?;
+            if start == 0 || end == 0 || start > end || end > total_pages {
+                return Err(CoreError::Render(format!(
+                    "页码范围 {part} 超出有效范围（1–{total_pages}）。"
+                )));
+            }
+            for p in start..=end {
+                if seen.insert(p) {
+                    if pages.len() >= MAX_PDF_EXTRACT_PAGES {
+                        return Err(CoreError::Render(format!(
+                            "单次最多提取 {MAX_PDF_EXTRACT_PAGES} 页。"
+                        )));
+                    }
+                    pages.push(p);
+                }
+            }
+        } else {
+            let page: u32 = normalized_part
+                .parse()
+                .map_err(|_| CoreError::Render(format!("无效页码：{part}")))?;
+            if page == 0 || page > total_pages {
+                return Err(CoreError::Render(format!(
+                    "页码 {page} 超出有效范围（1–{total_pages}）。"
+                )));
+            }
+            if seen.insert(page) {
+                if pages.len() >= MAX_PDF_EXTRACT_PAGES {
+                    return Err(CoreError::Render(format!(
+                        "单次最多提取 {MAX_PDF_EXTRACT_PAGES} 页。"
+                    )));
+                }
+                pages.push(page);
+            }
+        }
+    }
+
+    if pages.is_empty() {
+        return Err(CoreError::Render("未解析到任何有效页码。".to_string()));
+    }
+    Ok(pages)
+}
+
+/// Extract `(width, height)` in pixels from a JPEG byte stream by walking SOF markers safely.
+pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), CoreError> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err(CoreError::Render("无效的 JPEG 图像数据（缺少 SOI 文件头）。".to_string()));
+    }
+    let mut pos = 2usize;
+    while pos + 1 < jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            return Err(CoreError::Render("无效的 JPEG 标记结构。".to_string()));
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            break;
+        }
+        let marker = jpeg[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > jpeg.len() {
+            return Err(CoreError::Render("JPEG 标记长度截断。".to_string()));
+        }
+        let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > jpeg.len() {
+            return Err(CoreError::Render("JPEG 段长度越界。".to_string()));
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if seg_len < 7 {
+                return Err(CoreError::Render("JPEG SOF 段长度不足。".to_string()));
+            }
+            let height = u16::from_be_bytes([jpeg[pos + 3], jpeg[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]) as u32;
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return Err(CoreError::Render(format!(
+                    "JPEG 尺寸超出安全范围：{width}x{height}"
+                )));
+            }
+            return Ok((width, height));
+        }
+        pos += seg_len;
+    }
+    Err(CoreError::Render("JPEG 图像中未找到有效尺寸信息。".to_string()))
+}
+
+/// Build a standards-compliant PDF 1.4 document embedding each raster JPEG page as a DCTDecode XObject.
+pub fn build_pdf_from_jpeg_pages(pages: &[PdfRasterPage]) -> Result<Vec<u8>, CoreError> {
+    use std::fmt::Write as _;
+
+    if pages.is_empty() {
+        return Err(CoreError::Render("请至少选择一页进行提取。".to_string()));
+    }
+    if pages.len() > MAX_PDF_EXTRACT_PAGES {
+        return Err(CoreError::Render(format!(
+            "单次最多提取 {MAX_PDF_EXTRACT_PAGES} 页。"
+        )));
+    }
+
+    let mut total_jpeg_bytes = 0usize;
+    let mut validated: Vec<(u32, u32, f64, f64, &[u8])> = Vec::with_capacity(pages.len());
+    for page in pages {
+        if !page.width_pt.is_finite()
+            || !page.height_pt.is_finite()
+            || page.width_pt < 10.0
+            || page.height_pt < 10.0
+            || page.width_pt > 14_400.0
+            || page.height_pt > 14_400.0
+        {
+            return Err(CoreError::Render("PDF 页面尺寸无效。".to_string()));
+        }
+        if page.jpeg_bytes.is_empty() || page.jpeg_bytes.len() > MAX_PDF_EXTRACT_PAGE_JPEG_BYTES {
+            return Err(CoreError::Render("单页图像大小超出限制。".to_string()));
+        }
+        total_jpeg_bytes = total_jpeg_bytes.saturating_add(page.jpeg_bytes.len());
+        if total_jpeg_bytes > MAX_PDF_EXTRACT_TOTAL_BYTES {
+            return Err(CoreError::Render("提取页面总数据量超出 64 MiB 上限。".to_string()));
+        }
+        let (px_w, px_h) = parse_jpeg_dimensions(&page.jpeg_bytes)?;
+        validated.push((px_w, px_h, page.width_pt, page.height_pt, &page.jpeg_bytes));
+    }
+
+    let total_objs = 2 + validated.len() * 3;
+    let mut offsets: Vec<usize> = vec![0; total_objs + 1];
+    let mut out: Vec<u8> = Vec::with_capacity(total_jpeg_bytes + validated.len() * 512 + 256);
+    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut kids = String::new();
+    for i in 0..validated.len() {
+        let page_obj = 3 + i * 3;
+        if i > 0 {
+            kids.push(' ');
+        }
+        let _ = write!(kids, "{page_obj} 0 R");
+    }
+
+    // Object 1: Catalog
+    offsets[1] = out.len();
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    // Object 2: Pages
+    offsets[2] = out.len();
+    let pages_obj = format!(
+        "2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {} >>\nendobj\n",
+        validated.len()
+    );
+    out.extend_from_slice(pages_obj.as_bytes());
+
+    for (i, &(px_w, px_h, w_pt, h_pt, jpeg)) in validated.iter().enumerate() {
+        let base = 3 + i * 3;
+        let img_obj = base + 1;
+        let content_obj = base + 2;
+
+        // Page object
+        offsets[base] = out.len();
+        let page_str = format!(
+            "{base} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt:.2} {h_pt:.2}] /Resources << /XObject << /Im0 {img_obj} 0 R >> >> /Contents {content_obj} 0 R >>\nendobj\n"
+        );
+        out.extend_from_slice(page_str.as_bytes());
+
+        // Image XObject
+        offsets[img_obj] = out.len();
+        let img_hdr = format!(
+            "{img_obj} 0 obj\n<< /Type /XObject /Subtype /Image /Width {px_w} /Height {px_h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg.len()
+        );
+        out.extend_from_slice(img_hdr.as_bytes());
+        out.extend_from_slice(jpeg);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Content stream
+        let content_stream = format!("q {w_pt:.2} 0 0 {h_pt:.2} 0 0 cm /Im0 Do Q\n");
+        offsets[content_obj] = out.len();
+        let content_str = format!(
+            "{content_obj} 0 obj\n<< /Length {} >>\nstream\n{content_stream}endstream\nendobj\n",
+            content_stream.len()
+        );
+        out.extend_from_slice(content_str.as_bytes());
+    }
+
+    let xref_offset = out.len();
+    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", total_objs + 1);
+    for off in offsets.iter().skip(1) {
+        let _ = writeln!(xref, "{off:010} 00000 n ");
+    }
+    let _ = write!(
+        xref,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        total_objs + 1
+    );
+    out.extend_from_slice(xref.as_bytes());
+    Ok(out)
+}
 
 /// Parsed HTTP `Range` request or `HEAD` / full-GET mode for streaming scoped PDF bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -922,5 +1166,62 @@ mod tests {
         assert!(matches!(empty_stage.commit(), Err(CoreError::Render(_))));
         assert!(!empty_tmp.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"%PDF-1.7\n%hello\n%%EOF\n");
+    }
+
+    #[test]
+    fn parses_pdf_page_ranges_with_dedupe_and_bounds() {
+        assert_eq!(parse_pdf_page_ranges("1-3, 5, 2-4，8", 10).unwrap(), vec![1, 2, 3, 5, 4, 8]);
+        assert_eq!(parse_pdf_page_ranges("2～3; 6", 6).unwrap(), vec![2, 3, 6]);
+        assert!(parse_pdf_page_ranges("", 10).is_err());
+        assert!(parse_pdf_page_ranges("0", 10).is_err());
+        assert!(parse_pdf_page_ranges("11", 10).is_err());
+        assert!(parse_pdf_page_ranges("5-2", 10).is_err());
+        assert!(parse_pdf_page_ranges("1-51", 100).is_err());
+        assert!(parse_pdf_page_ranges("abc", 10).is_err());
+    }
+
+    #[test]
+    fn builds_valid_pdf_from_jpeg_pages_with_exact_xref_offsets() {
+        // Minimal valid JPEG SOI + SOF0 (width=2, height=1) + EOI
+        let mini_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x02, 0x03, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00, 0x03, 0x11, 0x00, // SOF0
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(parse_jpeg_dimensions(&mini_jpeg).unwrap(), (2, 1));
+        assert!(parse_jpeg_dimensions(b"not-a-jpeg").is_err());
+
+        let pdf = build_pdf_from_jpeg_pages(&[
+            PdfRasterPage {
+                width_pt: 595.28,
+                height_pt: 841.89,
+                jpeg_bytes: mini_jpeg.clone(),
+            },
+            PdfRasterPage {
+                width_pt: 612.0,
+                height_pt: 792.0,
+                jpeg_bytes: mini_jpeg,
+            },
+        ])
+        .unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Count 2"));
+        assert!(text.contains("/Width 2 /Height 1"));
+
+        // Verify every object offset in xref points to `<id> 0 obj`
+        let xref_pos = text.rfind("xref\n").unwrap();
+        let xref_lines: Vec<&str> = text[xref_pos..].lines().collect();
+        for (obj_id, line) in xref_lines.iter().skip(3).take(8).enumerate() {
+            let offset_str = &line[..10];
+            let off: usize = offset_str.parse().unwrap();
+            let expected = format!("{} 0 obj", obj_id + 1);
+            assert_eq!(
+                std::str::from_utf8(&pdf[off..off + expected.len()]).unwrap(),
+                expected
+            );
+        }
     }
 }

@@ -9,6 +9,8 @@ export interface FormatBadgeInfo {
     | 'is-tabular'
     | 'is-html'
     | 'is-docx'
+    | 'is-xlsx'
+    | 'is-pptx'
     | 'is-epub'
     | 'is-mobi'
     | 'is-pdf';
@@ -27,6 +29,8 @@ export const SUPPORTED_DOCUMENT_EXTENSIONS = [
   'html',
   'htm',
   'docx',
+  'xlsx',
+  'pptx',
   'epub',
   'mobi',
   'azw3',
@@ -69,6 +73,10 @@ export function getFormatBadge(
       return { label: 'HTML', tone: 'is-html' };
     case 'docx':
       return { label: 'DOCX', tone: 'is-docx' };
+    case 'xlsx':
+      return { label: 'XLSX', tone: 'is-xlsx' };
+    case 'pptx':
+      return { label: 'PPTX', tone: 'is-pptx' };
     case 'epub':
       return { label: 'EPUB', tone: 'is-epub' };
     case 'mobi':

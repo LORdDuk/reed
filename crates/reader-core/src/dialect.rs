@@ -66,6 +66,7 @@ impl MarkdownDialect {
         // Enable frontmatter metadata extraction and GitHub-style alerts (`> [!NOTE]`, etc.).
         options.extension.front_matter_delimiter = Some("---".to_owned());
         options.extension.alerts = true;
+        options.extension.wikilinks_title_after_pipe = true;
 
         // Enable LaTeX `$...$` / `$$...$$` / ``$`...`$`` / ```` ```math ```` when `math` is active.
         options.extension.math_dollars = self.math;
@@ -90,6 +91,7 @@ impl MarkdownDialect {
             "sourcepos".to_string(),
             "front-matter".to_string(),
             "alerts".to_string(),
+            "wikilinks".to_string(),
         ];
         if self.math {
             extensions.push("math".to_string());

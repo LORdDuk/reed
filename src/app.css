@@ -35,6 +35,8 @@
   --badge-md: #2E6F5E;
   --badge-html: #B45309;
   --badge-docx: #2B5CA8;
+  --badge-xlsx: #1B7A4B;
+  --badge-pptx: #B84B2C;
   --badge-tabular: #1D6F63;
   --badge-mobi: #8C5A2B;
   --alert-note: #2F5E9E;
@@ -89,6 +91,8 @@
   --badge-md: #366B56;
   --badge-html: #A65214;
   --badge-docx: #2F588F;
+  --badge-xlsx: #2B6D4E;
+  --badge-pptx: #A64D2A;
   --badge-tabular: #266A5D;
   --badge-mobi: #855326;
   --alert-note: #385E8A;
@@ -143,6 +147,8 @@
   --badge-md: #6FB39C;
   --badge-html: #E5A94C;
   --badge-docx: #7AA8E8;
+  --badge-xlsx: #63C492;
+  --badge-pptx: #EA8F6F;
   --badge-tabular: #5CC2B3;
   --badge-mobi: #DBA36A;
   --alert-note: #7FA7DB;
@@ -730,7 +736,178 @@ a:focus-visible {
   text-align: justify;
 }
 
+/* Wikilinks (`[[doc]]`) */
+.md-prose a[data-wikilink="true"] {
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+}
+
+.md-prose .reed-line-flash {
+  border-radius: 6px;
+  animation: reed-line-flash-anim 1.6s ease-out;
+}
+
+@keyframes reed-line-flash-anim {
+  0% {
+    background-color: color-mix(in srgb, var(--text-accent) 24%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.is-filtered-out {
+  display: none !important;
+}
+
 /* Monospace Log Viewer (.log) */
+.reed-log-toolbar,
+.reed-tabular-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
+  background: var(--surface-section-bar, color-mix(in srgb, var(--bg-paper) 82%, var(--bg-sidebar)));
+  flex-shrink: 0;
+}
+
+.reed-log-toolbar .rt-chips,
+.reed-tabular-toolbar .rt-chips,
+.reed-log-toolbar .rt-right,
+.reed-tabular-toolbar .rt-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.reed-log-toolbar .rt-chip,
+.reed-tabular-toolbar .rt-chip {
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: var(--bg-pill);
+  color: var(--text-secondary);
+  font-size: calc(11.5px * var(--ui-font-scale, 1));
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.reed-log-toolbar .rt-chip:hover,
+.reed-tabular-toolbar .rt-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.reed-log-toolbar .rt-chip.active,
+.reed-tabular-toolbar .rt-chip.active {
+  background: var(--bg-active);
+  color: var(--text-accent);
+  font-weight: 600;
+}
+
+.reed-log-toolbar .rt-chip.is-error.active {
+  background: color-mix(in srgb, #dc2626 16%, transparent);
+  color: #dc2626;
+}
+
+.reed-log-toolbar .rt-chip.is-warn.active {
+  background: color-mix(in srgb, #d97706 18%, transparent);
+  color: #b45309;
+}
+
+.reed-log-toolbar .rt-chip.is-info.active {
+  background: color-mix(in srgb, #2563eb 14%, transparent);
+  color: #2563eb;
+}
+
+.reed-log-toolbar .rt-search-wrap,
+.reed-tabular-toolbar .rt-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.reed-log-toolbar .rt-search,
+.reed-tabular-toolbar .rt-search {
+  width: 168px;
+  height: 24px;
+  padding: 0 22px 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  font-size: calc(11.5px * var(--ui-font-scale, 1));
+  outline: none;
+}
+
+.reed-log-toolbar .rt-search:focus,
+.reed-tabular-toolbar .rt-search:focus {
+  box-shadow: 0 0 0 1.5px var(--text-accent);
+}
+
+.reed-log-toolbar .rt-clear,
+.reed-tabular-toolbar .rt-clear {
+  position: absolute;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: calc(12px * var(--ui-font-scale, 1));
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.reed-tabular-toolbar .rt-select {
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  font-size: calc(11.5px * var(--ui-font-scale, 1));
+  outline: none;
+  cursor: pointer;
+}
+
+.reed-log-toolbar .rt-count,
+.reed-tabular-toolbar .rt-count {
+  font-size: calc(11px * var(--ui-font-scale, 1));
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reed-log-toolbar .rt-tail-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.45;
+}
+
+.reed-log-toolbar .rt-chip.is-tail.active .rt-tail-dot {
+  background: #16a34a;
+  opacity: 1;
+  animation: reed-tail-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes reed-tail-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
 .md-prose.is-log .reed-log-view {
   font-family: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.84em;
@@ -751,6 +928,53 @@ a:focus-visible {
 
 .md-prose.is-log .reed-log-line:hover {
   background: var(--bg-hover);
+}
+
+.md-prose.is-log .reed-log-line[data-log-level="error"] {
+  background: color-mix(in srgb, #dc2626 7%, transparent);
+}
+
+.md-prose.is-log .reed-log-line[data-log-level="warn"] {
+  background: color-mix(in srgb, #d97706 6%, transparent);
+}
+
+.md-prose.is-log .reed-log-badge {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.md-prose.is-log .reed-log-badge.is-error {
+  color: #dc2626;
+  background: color-mix(in srgb, #dc2626 14%, transparent);
+}
+
+.md-prose.is-log .reed-log-badge.is-warn {
+  color: #b45309;
+  background: color-mix(in srgb, #d97706 16%, transparent);
+}
+
+.md-prose.is-log .reed-log-badge.is-info {
+  color: #2563eb;
+  background: color-mix(in srgb, #2563eb 11%, transparent);
+}
+
+.md-prose.is-log .reed-log-badge.is-debug {
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 12%, transparent);
+}
+
+:root[data-theme="dark"] .md-prose.is-log .reed-log-badge.is-error {
+  color: #f87171;
+}
+
+:root[data-theme="dark"] .md-prose.is-log .reed-log-badge.is-warn {
+  color: #fbbf24;
+}
+
+:root[data-theme="dark"] .md-prose.is-log .reed-log-badge.is-info {
+  color: #60a5fa;
 }
 
 .md-prose.is-log .reed-log-ln {
@@ -828,6 +1052,31 @@ a:focus-visible {
   white-space: nowrap;
 }
 
+.md-prose.is-tabular .reed-tabular-table thead th[data-col-index] {
+  cursor: pointer;
+  user-select: none;
+}
+
+.md-prose.is-tabular .reed-tabular-table thead th[data-col-index]:hover {
+  background: var(--bg-hover);
+}
+
+.md-prose.is-tabular .reed-tabular-table thead th[data-sort="asc"]::after {
+  content: ' ↑';
+  color: var(--text-accent);
+}
+
+.md-prose.is-tabular .reed-tabular-table thead th[data-sort="desc"]::after {
+  content: ' ↓';
+  color: var(--text-accent);
+}
+
+.md-prose.is-tabular .reed-tabular-table td.is-active-cell {
+  outline: 2px solid color-mix(in srgb, var(--text-accent) 70%, transparent);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--text-accent) 8%, transparent);
+}
+
 .md-prose.is-tabular .reed-tabular-table tbody tr:nth-child(even) {
   background: var(--table-stripe);
 }
@@ -839,6 +1088,183 @@ a:focus-visible {
   background: color-mix(in srgb, var(--surface-section-bar, var(--bg-section-bar)) 55%, transparent);
   min-width: 40px;
   white-space: nowrap;
+}
+
+.md-prose.is-tabular .reed-tabular-table td.reed-merged-vcont {
+  border-top-color: transparent;
+}
+
+/* Excel XLSX Sheet Switcher Strip */
+.md-prose.is-xlsx .reed-xlsx-sheets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.md-prose.is-xlsx .reed-xlsx-sheet-tab {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 0.8em;
+  line-height: 1.4;
+  text-decoration: none;
+  color: var(--text-secondary);
+  background: var(--bg-pill);
+  border: 1px solid transparent;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.md-prose.is-xlsx .reed-xlsx-sheet-tab:hover {
+  background: var(--bg-pill-hover);
+  color: var(--text-primary);
+}
+
+.md-prose.is-xlsx .reed-xlsx-sheet-tab.is-active {
+  background: var(--bg-seg-active);
+  color: var(--badge-xlsx, var(--text-accent));
+  border-color: color-mix(in srgb, var(--badge-xlsx, var(--text-accent)) 35%, var(--border-subtle));
+  font-weight: 600;
+}
+
+/* PowerPoint PPTX Slide Cards */
+.md-prose.is-pptx .pptx-section-anchor {
+  display: block;
+  height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.md-prose.is-pptx .pptx-book-meta {
+  font-size: 0.84em;
+  color: var(--text-muted);
+  margin: 0 0 1.2em;
+  letter-spacing: 0.02em;
+}
+
+.md-prose.is-pptx .reed-pptx-slide {
+  margin: 0 0 1.6em;
+  padding: 1.25em 1.4em;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--surface-paper-bg, var(--bg-paper)) 96%, var(--bg-section-bar));
+}
+
+.md-prose.is-pptx .reed-pptx-slide-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 0.9em;
+  padding-bottom: 0.65em;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.md-prose.is-pptx .reed-pptx-slide-num {
+  font-size: 0.7em;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  color: var(--badge-pptx, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.md-prose.is-pptx .reed-pptx-slide-title {
+  margin: 0;
+  padding: 0;
+  border: none;
+  font-size: 1.28em;
+  line-height: 1.35;
+}
+
+.md-prose.is-pptx .reed-pptx-slide-body > :first-child {
+  margin-top: 0;
+}
+
+.md-prose.is-pptx .reed-pptx-slide-body > :last-child {
+  margin-bottom: 0;
+}
+
+.md-prose.is-pptx .pptx-subtitle {
+  color: var(--text-secondary);
+  font-size: 1.02em;
+}
+
+.md-prose.is-pptx .pptx-empty-slide {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.md-prose.is-pptx .pptx-figure {
+  margin: 1em auto;
+  text-align: center;
+}
+
+.md-prose.is-pptx .pptx-figure img {
+  max-width: 100%;
+  border-radius: var(--radius-sm);
+}
+
+.md-prose.is-pptx .reed-pptx-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.md-prose.is-pptx .reed-pptx-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 0.9em;
+}
+
+.md-prose.is-pptx .reed-pptx-table-wrap th,
+.md-prose.is-pptx .reed-pptx-table-wrap td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  vertical-align: top;
+}
+
+.md-prose.is-pptx .reed-pptx-table-wrap th:last-child,
+.md-prose.is-pptx .reed-pptx-table-wrap td:last-child {
+  border-right: none;
+}
+
+.md-prose.is-pptx .reed-pptx-table-wrap tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-prose.is-pptx .reed-pptx-table-wrap thead th {
+  background: var(--surface-section-bar, var(--bg-section-bar));
+  font-weight: 600;
+}
+
+.md-prose.is-pptx .reed-pptx-notes {
+  margin-top: 1.1em;
+  padding: 0.65em 0.9em;
+  border-radius: var(--radius-sm);
+  background: var(--surface-section-bar, var(--bg-section-bar));
+  font-size: 0.88em;
+  color: var(--text-secondary);
+}
+
+.md-prose.is-pptx .reed-pptx-notes summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.md-prose.is-pptx .reed-pptx-notes-body {
+  margin-top: 0.5em;
+}
+
+.md-prose.is-pptx .reed-pptx-notes-body > :last-child {
+  margin-bottom: 0;
 }
 
 /* Safe Offline HTML Typography */
@@ -1807,6 +2233,9 @@ a:focus-visible {
   }
 
   .md-prose .reed-code-block.has-scroll-right::after,
+  .reed-log-toolbar,
+  .reed-tabular-toolbar,
+  .md-prose.is-xlsx .reed-xlsx-sheets,
   [data-tip]::after {
     display: none !important;
   }
@@ -1819,9 +2248,15 @@ a:focus-visible {
   }
 
   .md-prose.is-tabular .reed-tabular-wrap,
-  .md-prose.is-docx .reed-docx-table-wrap {
+  .md-prose.is-docx .reed-docx-table-wrap,
+  .md-prose.is-pptx .reed-pptx-table-wrap {
     overflow: visible !important;
     border: none !important;
+  }
+
+  .md-prose.is-pptx .reed-pptx-slide {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 
   .md-prose img,

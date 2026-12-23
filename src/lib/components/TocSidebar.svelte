@@ -3,6 +3,7 @@
   import BookmarksPanel from './BookmarksPanel.svelte';
   import type {
     Annotation,
+    BacklinkEntry,
     BookmarkEntry,
     DocumentFormat,
     HighlightColor,
@@ -20,6 +21,8 @@
     currentPdfPage?: number;
     annotations?: Annotation[];
     bookmarks?: BookmarkEntry[];
+    backlinks?: BacklinkEntry[];
+    backlinksLoading?: boolean;
     defaultBookmarkLabel?: string;
     activeAnnotationId?: string | null;
     orphanedAnnotationIds?: Set<string>;
@@ -28,6 +31,7 @@
     onClose?: () => void;
     onChangeTab?: (tab: RightSidebarTab) => void;
     onJump: (item: TocItem) => void;
+    onOpenBacklink?: (entry: BacklinkEntry) => void;
     onJumpAnnotation?: (ann: Annotation) => void;
     onUpdateAnnotation?: (id: string, color: HighlightColor | null, note: string | null) => void;
     onDeleteAnnotation?: (id: string) => void;
@@ -53,6 +57,8 @@
     currentPdfPage = 1,
     annotations = [],
     bookmarks = [],
+    backlinks = [],
+    backlinksLoading = false,
     defaultBookmarkLabel = '书签',
     activeAnnotationId = null,
     orphanedAnnotationIds = new Set<string>(),
@@ -61,6 +67,7 @@
     onClose,
     onChangeTab,
     onJump,
+    onOpenBacklink,
     onJumpAnnotation,
     onUpdateAnnotation,
     onDeleteAnnotation,
@@ -73,6 +80,31 @@
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
+  let tocFilter = $state('');
+  let backlinksExpanded = $state(false);
+  let prevFilterDocKey = '';
+  let prevBacklinksCount = 0;
+
+  $effect(() => {
+    const key = documentPath ?? '';
+    if (key !== prevFilterDocKey) {
+      prevFilterDocKey = key;
+      tocFilter = '';
+      backlinksExpanded = backlinks.length > 0;
+      prevBacklinksCount = backlinks.length;
+    } else if (backlinks.length > 0 && prevBacklinksCount === 0) {
+      backlinksExpanded = true;
+      prevBacklinksCount = backlinks.length;
+    } else {
+      prevBacklinksCount = backlinks.length;
+    }
+  });
+
+  const filteredToc = $derived.by(() => {
+    const q = tocFilter.trim().toLowerCase();
+    if (!q) return toc;
+    return toc.filter((item) => item.title.toLowerCase().includes(q));
+  });
 
   $effect(() => {
     if (activeTab !== 'toc') return;
@@ -158,10 +190,46 @@
       {onDeleteBookmark}
     />
   {:else}
+    {#if toc.length > 0}
+      <div class="toc-filter-wrap">
+        <input
+          type="text"
+          class="toc-filter-input"
+          bind:value={tocFilter}
+          placeholder="筛选目录..."
+          aria-label="筛选目录"
+          data-escape-local="true"
+          onkeydown={(e) => {
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Escape' && tocFilter) {
+              e.preventDefault();
+              e.stopPropagation();
+              tocFilter = '';
+            }
+          }}
+        />
+        {#if tocFilter}
+          <button
+            type="button"
+            class="toc-filter-clear"
+            aria-label="清空目录筛选"
+            onclick={() => (tocFilter = '')}
+          >
+            ×
+          </button>
+        {/if}
+      </div>
+      {#if tocFilter.trim()}
+        <div class="toc-filter-meta">匹配 {filteredToc.length} / {toc.length}</div>
+      {/if}
+    {/if}
+
     <div class="toc-scroll" bind:this={scrollEl}>
-      {#if toc.length > 0}
+      {#if toc.length === 0}
+        <p class="toc-empty">当前文档没有标题。</p>
+      {:else if filteredToc.length > 0}
         <ul class="toc-list">
-          {#each toc as item, idx (`${item.sectionIndex ?? 'doc'}-${item.id}-${idx}`)}
+          {#each filteredToc as item, idx (`${item.sectionIndex ?? 'doc'}-${item.id}-${idx}`)}
             <li>
               <button
                 type="button"
@@ -183,9 +251,57 @@
           {/each}
         </ul>
       {:else}
-        <p class="toc-empty">当前文档没有标题。</p>
+        <p class="toc-empty">未找到匹配的目录项。</p>
       {/if}
     </div>
+
+    {#if documentPath}
+      <section class="backlinks-dock" aria-label="反向链接">
+        <button
+          type="button"
+          class="backlinks-toggle"
+          aria-expanded={backlinksExpanded}
+          onclick={() => (backlinksExpanded = !backlinksExpanded)}
+        >
+          <span>反链</span>
+          <span class="bl-meta">
+            {#if backlinksLoading}
+              扫描中…
+            {:else}
+              {backlinks.length}
+            {/if}
+            <span class="bl-caret">{backlinksExpanded ? '▾' : '▸'}</span>
+          </span>
+        </button>
+        {#if backlinksExpanded}
+          <div class="backlinks-list">
+            {#if backlinksLoading && backlinks.length === 0}
+              <p class="bl-empty">正在检索引用文档…</p>
+            {:else if backlinks.length === 0}
+              <p class="bl-empty">暂无其他文档引用此篇。</p>
+            {:else}
+              {#each backlinks as entry, bIdx (`${entry.sourcePath}:${entry.line}:${bIdx}`)}
+                <button
+                  type="button"
+                  class="bl-item"
+                  onclick={() => onOpenBacklink?.(entry)}
+                  title={`${entry.relativePath}:${entry.line}`}
+                >
+                  <div class="bl-item-head">
+                    <span class="bl-title">{entry.sourceTitle}</span>
+                    <span class="bl-badge">{entry.linkKind === 'wikilink' ? '双链' : '引用'}</span>
+                  </div>
+                  <div class="bl-path">{entry.relativePath}:{entry.line}</div>
+                  {#if entry.snippet}
+                    <div class="bl-snippet">{entry.snippet}</div>
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </div>
+        {/if}
+      </section>
+    {/if}
   {/if}
 </aside>
 
@@ -361,5 +477,175 @@
     margin: 14px 12px;
     font-size: calc(12.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
+  }
+
+  .toc-filter-wrap {
+    position: relative;
+    padding: 2px 8px 6px;
+    flex-shrink: 0;
+  }
+
+  .toc-filter-input {
+    width: 100%;
+    height: 27px;
+    padding: 0 24px 0 9px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    outline: none;
+    box-sizing: border-box;
+  }
+
+  .toc-filter-input:focus {
+    box-shadow: 0 0 0 1.5px var(--text-accent);
+  }
+
+  .toc-filter-clear {
+    position: absolute;
+    right: 12px;
+    top: 4px;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .toc-filter-clear:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .toc-filter-meta {
+    padding: 0 12px 4px;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .backlinks-dock {
+    border-top: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    max-height: 42%;
+    min-height: 0;
+  }
+
+  .backlinks-toggle {
+    height: 32px;
+    padding: 0 12px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .backlinks-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .bl-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .bl-caret {
+    font-size: calc(10px * var(--ui-font-scale, 1));
+  }
+
+  .backlinks-list {
+    overflow-y: auto;
+    padding: 2px 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bl-empty {
+    margin: 6px 8px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+  }
+
+  .bl-item {
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .bl-item:hover {
+    background: var(--bg-hover);
+  }
+
+  .bl-item-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bl-title {
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .bl-badge {
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-muted);
+    font-size: calc(10px * var(--ui-font-scale, 1));
+    flex-shrink: 0;
+  }
+
+  .bl-path {
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .bl-snippet {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
 </style>

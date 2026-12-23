@@ -39,7 +39,7 @@
   interface Props {
     document: RenderedDocument | null;
     initialPosition: ReadingPosition | null;
-    pendingJumpTarget?: { id: string; token: number } | null;
+    pendingJumpTarget?: { id?: string | null; line?: number | null; token: number } | null;
     annotations?: Annotation[];
     activeAnnotationId?: string | null;
     theme: ThemeMode;
@@ -52,6 +52,11 @@
     mobileMode?: boolean;
     isSecondary?: boolean;
     busy?: boolean;
+    logTailEnabled?: boolean;
+    logTailPaused?: boolean;
+    onToggleLogTail?: () => void;
+    onResumeLogTail?: () => void;
+    onLogScrollAwayFromBottom?: () => void;
     onPendingJumpHandled?: (token: number) => void;
     onTapCenter?: () => void;
     onUserManualScroll?: () => void;
@@ -61,6 +66,9 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenRelativeFile?: (relativeHref: string) => void;
+    onOpenWikilink?: (target: string) => void;
+    onLookupDictionary?: (term: string, rect: DOMRect, anchor?: AnnotationAnchor | null) => void;
+    onRequestExternalUrl?: (url: string) => void;
     onOpenExternalUrl: (url: string) => Promise<void>;
     onExportMermaidDiagram?: (
       format: 'svg' | 'png',
@@ -108,6 +116,11 @@
     mobileMode = false,
     isSecondary = false,
     busy = false,
+    logTailEnabled = false,
+    logTailPaused = false,
+    onToggleLogTail,
+    onResumeLogTail,
+    onLogScrollAwayFromBottom,
     onPendingJumpHandled,
     onTapCenter,
     onUserManualScroll,
@@ -117,6 +130,9 @@
     onOpenFile,
     onOpenFolder,
     onOpenRelativeFile,
+    onOpenWikilink,
+    onLookupDictionary,
+    onRequestExternalUrl,
     onOpenExternalUrl,
     onExportMermaidDiagram,
     onSelectSection,
@@ -193,6 +209,26 @@
   let lastAppliedActiveId: string | null = null;
   let pagedMeasureToken = 0;
   let restoreScrollToken = 0;
+
+  // LOG & Tabular interactive state (v1.5.0)
+  const isLogDoc = $derived(Boolean(doc && doc.format === 'plain-text' && isLogFileName(doc.fileName)));
+  const isTabularDoc = $derived(
+    Boolean(doc && (doc.format === 'tabular' || doc.format === 'xlsx')),
+  );
+  let logLevelFilter = $state<'all' | 'error' | 'warn' | 'info' | 'debug'>('all');
+  let logKeyword = $state('');
+  let logCounts = $state({ total: 0, error: 0, warn: 0, info: 0, debug: 0, visible: 0 });
+
+  let tabColFilter = $state<number | 'all'>('all');
+  let tabKeyword = $state('');
+  let tabHeaders = $state<{ index: number; label: string }[]>([]);
+  let tabSortCol = $state<number | null>(null);
+  let tabSortDir = $state<'none' | 'asc' | 'desc'>('none');
+  let tabCounts = $state({ total: 0, visible: 0 });
+  let activeCellText = $state<string | null>(null);
+  let activeCellEl: HTMLTableCellElement | null = null;
+  let flashTimer: ReturnType<typeof setTimeout> | null = null;
+  let prevInteractiveDocKey = '';
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -844,8 +880,54 @@
         ? CSS.escape(id)
         : id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     const anchor = articleEl.querySelector<HTMLElement>(`[id="${escaped}"]`);
-    if (!anchor) return null;
-    return (anchor.closest('h1, h2, h3, h4, h5, h6') as HTMLElement | null) ?? anchor;
+    if (anchor) {
+      return (anchor.closest('h1, h2, h3, h4, h5, h6') as HTMLElement | null) ?? anchor;
+    }
+    // Fallback: match heading text for wikilink fragments like `[[doc#核心架构]]`
+    const normalizedNeedle = id.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (!normalizedNeedle) return null;
+    const headings = Array.from(articleEl.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'));
+    for (const h of headings) {
+      const txt = (h.textContent ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+      if (txt === normalizedNeedle) {
+        return h;
+      }
+    }
+    return null;
+  }
+
+  export function scrollToBottom(): void {
+    if (!viewportEl || isPaginated || printing) return;
+    suppressScrollUntil = Date.now() + 180;
+    viewportEl.scrollTop = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+    const current = computeCurrentState();
+    onProgressChange(current.scrollRatio);
+    onActiveHeadingChange(current.activeHeadingId);
+  }
+
+  export function jumpToSourceLine(line: number, instant = false): void {
+    if (!articleEl || !viewportEl || !Number.isFinite(line) || line < 1) return;
+    const el = findElementForSourceLine(articleEl, Math.round(line));
+    if (!el) return;
+    restoreScrollToken += 1;
+    clearPendingTimers();
+    openAncestorDetails(el);
+    if (isPaginated && trackEl) {
+      scrollTargetToView(el);
+    } else if (instant) {
+      suppressScrollUntil = Date.now() + 260;
+      el.scrollIntoView({ behavior: 'auto', block: 'center' });
+    } else {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    el.classList.remove('reed-line-flash');
+    void (el as HTMLElement).offsetWidth;
+    el.classList.add('reed-line-flash');
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      el.classList.remove('reed-line-flash');
+      flashTimer = null;
+    }, 1800);
   }
 
   function computeCurrentState(): {
@@ -1146,11 +1228,16 @@
         const jump = isSecondary ? null : untrack(() => pendingJumpTarget);
         if (jump) {
           onPendingJumpHandled?.(jump.token);
-          if (resolveHeadingElement(jump.id)) {
+          if (jump.id && resolveHeadingElement(jump.id)) {
             if (viewportEl) {
               viewportEl.scrollTop = 0;
             }
             jumpToHeading(jump.id, true);
+            if (!isSecondary) onRenderReady?.();
+            return;
+          }
+          if (jump.line && jump.line >= 1) {
+            jumpToSourceLine(jump.line, true);
             if (!isSecondary) onRenderReady?.();
             return;
           }
@@ -1449,6 +1536,12 @@
     }
 
     const docPath = doc.path;
+    if (logTailEnabled && !logTailPaused) {
+      const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+      if (maxScroll - viewportEl.scrollTop > 48) {
+        onLogScrollAwayFromBottom?.();
+      }
+    }
     if (!docPath) return;
 
     if (saveTimer) clearTimeout(saveTimer);
@@ -1506,9 +1599,226 @@
     showNotice(ok ? '已复制链接到剪贴板' : '复制链接失败，请手动复制');
   }
 
-  function handleLinkNavigation(rawHref: string) {
+  function resetInteractiveFiltersIfDocChanged(currentDoc: RenderedDocument | null) {
+    const key = `${currentDoc?.path ?? ''}|${currentDoc?.section?.index ?? ''}`;
+    if (key !== prevInteractiveDocKey) {
+      prevInteractiveDocKey = key;
+      logLevelFilter = 'all';
+      logKeyword = '';
+      tabColFilter = 'all';
+      tabKeyword = '';
+      tabSortCol = null;
+      tabSortDir = 'none';
+      activeCellText = null;
+      if (activeCellEl) {
+        activeCellEl.classList.remove('is-active-cell');
+        activeCellEl = null;
+      }
+    }
+  }
+
+  $effect(() => {
+    const currentDoc = doc;
+    resetInteractiveFiltersIfDocChanged(currentDoc);
+    const el = articleEl;
+    if (!currentDoc || renderReadyForDoc !== currentDoc || !el || !isLogDoc) {
+      logCounts = { total: 0, error: 0, warn: 0, info: 0, debug: 0, visible: 0 };
+      return;
+    }
+    const level = logLevelFilter;
+    const kw = logKeyword.trim().toLowerCase();
+    const lines = Array.from(el.querySelectorAll<HTMLElement>('.reed-log-line'));
+    let errC = 0;
+    let warnC = 0;
+    let infoC = 0;
+    let debugC = 0;
+    let visC = 0;
+    for (const line of lines) {
+      const lvl = line.dataset.logLevel ?? '';
+      if (lvl === 'error') errC += 1;
+      else if (lvl === 'warn') warnC += 1;
+      else if (lvl === 'info') infoC += 1;
+      else if (lvl === 'debug') debugC += 1;
+
+      const matchLvl = level === 'all' || lvl === level;
+      const matchKw = !kw || (line.textContent ?? '').toLowerCase().includes(kw);
+      const show = matchLvl && matchKw;
+      line.classList.toggle('is-filtered-out', !show);
+      if (show) visC += 1;
+    }
+    logCounts = {
+      total: lines.length,
+      error: errC,
+      warn: warnC,
+      info: infoC,
+      debug: debugC,
+      visible: visC,
+    };
+    if (isPaginated && !printing) {
+      scheduleMeasureSpreads(false);
+    }
+  });
+
+  function getRowCellTextForCol(row: HTMLTableRowElement, colIdx: number): string {
+    const direct = row.querySelector<HTMLTableCellElement>(`td[data-col-index="${colIdx}"]`);
+    if (direct) return direct.textContent?.trim() ?? '';
+    for (const td of Array.from(row.querySelectorAll<HTMLTableCellElement>('td[data-col-span]'))) {
+      const start = Number.parseInt(td.dataset.colIndex ?? '-1', 10);
+      const span = Number.parseInt(td.dataset.colSpan ?? '1', 10);
+      if (start >= 0 && span > 1 && colIdx >= start && colIdx < start + span) {
+        return td.textContent?.trim() ?? '';
+      }
+    }
+    return '';
+  }
+
+  function applyTabularSortAndFilter() {
+    if (!articleEl || !isTabularDoc) return;
+    const table = articleEl.querySelector<HTMLTableElement>('table.reed-tabular-table');
+    if (!table) return;
+    const ths = Array.from(table.querySelectorAll<HTMLTableCellElement>('thead th[data-col-index]'));
+    tabHeaders = ths.map((th) => ({
+      index: Number.parseInt(th.dataset.colIndex ?? '0', 10),
+      label: (th.textContent ?? '').trim(),
+    }));
+    for (const th of ths) {
+      const idx = Number.parseInt(th.dataset.colIndex ?? '-1', 10);
+      if (tabSortCol === idx && tabSortDir !== 'none') {
+        th.dataset.sort = tabSortDir;
+        th.setAttribute('aria-sort', tabSortDir === 'asc' ? 'ascending' : 'descending');
+      } else {
+        delete th.dataset.sort;
+        th.setAttribute('aria-sort', 'none');
+      }
+    }
+
+    const tbody = table.querySelector('tbody');
+    if (!tbody) return;
+    const rows = Array.from(tbody.querySelectorAll<HTMLTableRowElement>('tr'));
+
+    const numPattern = /^[+-]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?%?$/;
+    const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+    rows.sort((a, b) => {
+      if (tabSortCol === null || tabSortDir === 'none') {
+        return (
+          Number.parseInt(a.dataset.rowIndex ?? '0', 10) -
+          Number.parseInt(b.dataset.rowIndex ?? '0', 10)
+        );
+      }
+      const cellA = getRowCellTextForCol(a, tabSortCol);
+      const cellB = getRowCellTextForCol(b, tabSortCol);
+      if (!cellA && !cellB) return 0;
+      if (!cellA) return 1;
+      if (!cellB) return -1;
+      const pctA = cellA.endsWith('%');
+      const pctB = cellB.endsWith('%');
+      let cmp: number;
+      if (pctA === pctB && numPattern.test(cellA) && numPattern.test(cellB)) {
+        const numA = Number(cellA.replace(/[,%]/g, ''));
+        const numB = Number(cellB.replace(/[,%]/g, ''));
+        cmp = Number.isFinite(numA) && Number.isFinite(numB) ? numA - numB : collator.compare(cellA, cellB);
+      } else {
+        cmp = collator.compare(cellA, cellB);
+      }
+      return tabSortDir === 'asc' ? cmp : -cmp;
+    });
+    for (const row of rows) {
+      tbody.appendChild(row);
+    }
+
+    const kw = tabKeyword.trim().toLowerCase();
+    const colFilter = tabColFilter;
+    let visC = 0;
+    for (const row of rows) {
+      let show = true;
+      if (kw) {
+        if (colFilter === 'all') {
+          show = Array.from(row.querySelectorAll<HTMLTableCellElement>('td[data-col-index]')).some(
+            (td) => (td.textContent ?? '').toLowerCase().includes(kw),
+          );
+        } else {
+          show = getRowCellTextForCol(row, colFilter).toLowerCase().includes(kw);
+        }
+      }
+      row.classList.toggle('is-filtered-out', !show);
+      if (show) visC += 1;
+    }
+    tabCounts = { total: rows.length, visible: visC };
+    if (isPaginated && !printing) {
+      scheduleMeasureSpreads(false);
+    }
+  }
+
+  $effect(() => {
+    const currentDoc = doc;
+    const el = articleEl;
+    void tabColFilter;
+    void tabKeyword;
+    void tabSortCol;
+    void tabSortDir;
+    if (!currentDoc || renderReadyForDoc !== currentDoc || !el || !isTabularDoc) {
+      tabHeaders = [];
+      tabCounts = { total: 0, visible: 0 };
+      return;
+    }
+    applyTabularSortAndFilter();
+  });
+
+  function resetTabularSort() {
+    tabSortCol = null;
+    tabSortDir = 'none';
+  }
+
+  function handleTabularCopyKey(event: KeyboardEvent) {
+    if (!isTabularDoc || !activeCellText) return;
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c') {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        const target = event.target as HTMLElement | null;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+          return;
+        }
+        event.preventDefault();
+        void copyTextToClipboard(activeCellText).then((ok) => {
+          showNotice(ok ? '已复制单元格内容' : '复制单元格失败');
+        });
+      }
+    }
+  }
+
+  $effect(() => {
+    if (!isTabularDoc) return;
+    window.addEventListener('keydown', handleTabularCopyKey);
+    return () => {
+      window.removeEventListener('keydown', handleTabularCopyKey);
+      if (flashTimer) {
+        clearTimeout(flashTimer);
+        flashTimer = null;
+      }
+    };
+  });
+
+  function handleLinkNavigation(rawHref: string, isWikilink = false) {
     const href = rawHref.trim();
     if (!href) return;
+
+    if (isWikilink) {
+      if (href.startsWith('#')) {
+        const rawId = href.slice(1);
+        let id = rawId;
+        try {
+          id = decodeURIComponent(rawId);
+        } catch {
+          // keep literal
+        }
+        jumpToHeading(id);
+        return;
+      }
+      if (onOpenWikilink) {
+        onOpenWikilink(href);
+        return;
+      }
+    }
 
     if (href.startsWith('#reed-epub-sec:')) {
       const rest = href.slice('#reed-epub-sec:'.length);
@@ -1566,7 +1876,11 @@
 
     const safeExternal = validateSafeExternalUrl(href);
     if (safeExternal) {
-      showExternalPrompt(safeExternal);
+      if (onRequestExternalUrl) {
+        onRequestExternalUrl(safeExternal);
+      } else {
+        showExternalPrompt(safeExternal);
+      }
       return;
     }
 
@@ -1577,6 +1891,41 @@
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest('a') as HTMLAnchorElement | null;
     if (!anchor) {
+      if (isTabularDoc) {
+        const th = target?.closest('thead th[data-col-index]') as HTMLTableCellElement | null;
+        if (th) {
+          const idx = Number.parseInt(th.dataset.colIndex ?? '', 10);
+          if (!Number.isNaN(idx)) {
+            if (tabSortCol !== idx) {
+              tabSortCol = idx;
+              tabSortDir = 'asc';
+            } else if (tabSortDir === 'asc') {
+              tabSortDir = 'desc';
+            } else {
+              tabSortCol = null;
+              tabSortDir = 'none';
+            }
+          }
+          return;
+        }
+        const td = target?.closest('tbody td[data-col-index]') as HTMLTableCellElement | null;
+        if (td) {
+          if (activeCellEl && activeCellEl !== td) {
+            activeCellEl.classList.remove('is-active-cell');
+          }
+          td.classList.add('is-active-cell');
+          activeCellEl = td;
+          const cellVal = td.textContent ?? '';
+          activeCellText = cellVal;
+          if (event.altKey) {
+            event.preventDefault();
+            void copyTextToClipboard(cellVal).then((ok) => {
+              showNotice(ok ? '已复制单元格内容' : '复制单元格失败');
+            });
+          }
+          return;
+        }
+      }
       const img = target?.closest('img') as HTMLImageElement | null;
       if (img && img.currentSrc) {
         openLightboxWithGallery(
@@ -1618,7 +1967,7 @@
     const href = anchor.getAttribute('href');
     if (href === null) return;
     event.preventDefault();
-    handleLinkNavigation(href);
+    handleLinkNavigation(href, anchor.getAttribute('data-wikilink') === 'true');
   }
 
   function handleArticleAuxClick(event: MouseEvent) {
@@ -1629,7 +1978,7 @@
     if (href === null) return;
     event.preventDefault();
     if (event.button === 1) {
-      handleLinkNavigation(href);
+      handleLinkNavigation(href, anchor.getAttribute('data-wikilink') === 'true');
     }
   }
 
@@ -1716,6 +2065,133 @@
     </div>
   {:else if linkNotice}
     <div class="link-notice" role="status">{linkNotice}</div>
+  {/if}
+
+  {#if isLogDoc && !printing && doc}
+    <div class="reed-log-toolbar" role="toolbar" aria-label="日志筛选与跟踪">
+      <div class="rt-chips">
+        <button type="button" class="rt-chip" class:active={logLevelFilter === 'all'} onclick={() => (logLevelFilter = 'all')}>
+          全部 {logCounts.total}
+        </button>
+        <button type="button" class="rt-chip is-error" class:active={logLevelFilter === 'error'} onclick={() => (logLevelFilter = 'error')}>
+          ERROR {logCounts.error}
+        </button>
+        <button type="button" class="rt-chip is-warn" class:active={logLevelFilter === 'warn'} onclick={() => (logLevelFilter = 'warn')}>
+          WARN {logCounts.warn}
+        </button>
+        <button type="button" class="rt-chip is-info" class:active={logLevelFilter === 'info'} onclick={() => (logLevelFilter = 'info')}>
+          INFO {logCounts.info}
+        </button>
+        <button type="button" class="rt-chip is-debug" class:active={logLevelFilter === 'debug'} onclick={() => (logLevelFilter = 'debug')}>
+          DEBUG {logCounts.debug}
+        </button>
+      </div>
+      <div class="rt-right">
+        <div class="rt-search-wrap">
+          <input
+            type="text"
+            class="rt-search"
+            bind:value={logKeyword}
+            placeholder="过滤日志关键词..."
+            aria-label="过滤日志关键词"
+            data-escape-local="true"
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape' && logKeyword) {
+                e.preventDefault();
+                e.stopPropagation();
+                logKeyword = '';
+              }
+            }}
+          />
+          {#if logKeyword}
+            <button type="button" class="rt-clear" aria-label="清空日志过滤" onclick={() => (logKeyword = '')}>×</button>
+          {/if}
+        </div>
+        <span class="rt-count">{logCounts.visible} / {logCounts.total} 行</span>
+        {#if !isSecondary && !mobileMode && onToggleLogTail}
+          <button
+            type="button"
+            class="rt-chip is-tail"
+            class:active={logTailEnabled}
+            onclick={() => onToggleLogTail?.()}
+            title="监听文件新增日志并自动滚至底部"
+          >
+            <span class="rt-tail-dot" aria-hidden="true"></span>
+            Tail 跟踪
+          </button>
+          {#if logTailEnabled && logTailPaused && onResumeLogTail}
+            <button type="button" class="rt-chip" onclick={() => onResumeLogTail?.()}>
+              ↓ 恢复底部
+            </button>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  {:else if isTabularDoc && !printing && doc}
+    <div class="reed-tabular-toolbar" role="toolbar" aria-label="表格排序与筛选">
+      <div class="rt-chips">
+        <select
+          class="rt-select"
+          aria-label="筛选列"
+          value={tabColFilter === 'all' ? 'all' : String(tabColFilter)}
+          onchange={(e) => {
+            const val = (e.currentTarget as HTMLSelectElement).value;
+            tabColFilter = val === 'all' ? 'all' : Number.parseInt(val, 10);
+          }}
+        >
+          <option value="all">全部列</option>
+          {#each tabHeaders as h (h.index)}
+            <option value={String(h.index)}>{h.label || `列 ${h.index + 1}`}</option>
+          {/each}
+        </select>
+        <div class="rt-search-wrap">
+          <input
+            type="text"
+            class="rt-search"
+            bind:value={tabKeyword}
+            placeholder="筛选当前页..."
+            aria-label="筛选表格当前页"
+            data-escape-local="true"
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape' && tabKeyword) {
+                e.preventDefault();
+                e.stopPropagation();
+                tabKeyword = '';
+              }
+            }}
+          />
+          {#if tabKeyword}
+            <button type="button" class="rt-clear" aria-label="清空表格筛选" onclick={() => (tabKeyword = '')}>×</button>
+          {/if}
+        </div>
+        <span class="rt-count">{tabCounts.visible} / {tabCounts.total} 行</span>
+      </div>
+      <div class="rt-right">
+        {#if tabSortCol !== null && tabSortDir !== 'none'}
+          <button type="button" class="rt-chip active" onclick={resetTabularSort} title="恢复原始行顺序">
+            已按列排序 {tabSortDir === 'asc' ? '↑' : '↓'} · 重置
+          </button>
+        {/if}
+        {#if activeCellText !== null}
+          <button
+            type="button"
+            class="rt-chip"
+            onclick={() => {
+              if (activeCellText !== null) {
+                void copyTextToClipboard(activeCellText).then((ok) => {
+                  showNotice(ok ? '已复制单元格内容' : '复制单元格失败');
+                });
+              }
+            }}
+            title={`复制单元格：${activeCellText}`}
+          >
+            复制单元格
+          </button>
+        {/if}
+      </div>
+    </div>
   {/if}
 
   {#if doc}
@@ -1831,9 +2307,11 @@
               class="md-prose"
               class:is-txt={doc.format === 'plain-text' && !isLogFileName(doc.fileName)}
               class:is-log={doc.format === 'plain-text' && isLogFileName(doc.fileName)}
-              class:is-tabular={doc.format === 'tabular'}
+              class:is-tabular={doc.format === 'tabular' || doc.format === 'xlsx'}
+              class:is-xlsx={doc.format === 'xlsx'}
               class:is-html={doc.format === 'html'}
               class:is-docx={doc.format === 'docx'}
+              class:is-pptx={doc.format === 'pptx'}
               class:is-epub={doc.format === 'epub'}
               class:is-mobi={doc.format === 'mobi'}
               bind:this={articleEl}
@@ -1852,7 +2330,7 @@
             {@const unitLabel =
               doc.format === 'epub' || doc.format === 'mobi'
                 ? '章'
-                : doc.format === 'tabular'
+                : doc.format === 'tabular' || doc.format === 'xlsx' || doc.format === 'pptx'
                   ? '页'
                   : '节'}
             <nav class="section-pager" aria-label="章节翻页">
@@ -1886,7 +2364,7 @@
       {@const unitLabel =
         doc.format === 'epub' || doc.format === 'mobi'
           ? '章'
-          : doc.format === 'tabular'
+          : doc.format === 'tabular' || doc.format === 'xlsx' || doc.format === 'pptx'
             ? '页'
             : '节'}
       {@const atFirst = currentSpreadIndex <= 0}
@@ -1954,6 +2432,21 @@
         ></button>
       {/each}
       <span class="pill-sep" aria-hidden="true"></span>
+      {#if !isSecondary && onLookupDictionary && pill.text.trim().length > 0 && pill.text.trim().length <= 80}
+        <button
+          type="button"
+          class="pill-action"
+          onclick={() => {
+            const term = pill.text.trim();
+            const rect = pill.rect;
+            const anchor = pill.anchor;
+            selectionPill = null;
+            onLookupDictionary(term, rect, anchor);
+          }}
+        >
+          查词
+        </button>
+      {/if}
       <button type="button" class="pill-action" onclick={openComposerFromPill}>批注</button>
       <button
         type="button"

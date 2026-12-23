@@ -15,6 +15,7 @@
   import type {
     AnnotationStorageMode,
     CloseBehavior,
+    DictionaryInfo,
     FontFamilyPreset,
     RawHtmlPolicy,
     ReaderPreferences,
@@ -48,11 +49,14 @@
     allowCloseWhileInstalling?: boolean;
     trayAvailable: boolean;
     readingStats?: ReadingStats | null;
+    dictionaryInfo?: DictionaryInfo | null;
     disabled?: boolean;
     onClose: () => void;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences?: (next: ReaderPreferences) => void;
     onRequestSystemFonts?: () => void;
+    onPickDictionary?: () => void;
+    onClearDictionary?: () => void;
     onChangeRememberWindowBounds?: (enabled: boolean) => void;
     onResetWindowBounds?: () => void;
     onChangeCloseBehavior: (behavior: CloseBehavior) => void;
@@ -88,11 +92,14 @@
     allowCloseWhileInstalling = false,
     trayAvailable,
     readingStats = null,
+    dictionaryInfo = null,
     disabled = false,
     onClose,
     onChangeTheme,
     onChangePreferences,
     onRequestSystemFonts,
+    onPickDictionary,
+    onClearDictionary,
     onChangeRememberWindowBounds,
     onResetWindowBounds,
     onChangeCloseBehavior,
@@ -571,6 +578,41 @@
               </button>
             </div>
           </div>
+
+          {#if onPickDictionary}
+            <div class="sm-row">
+              <div>
+                <div class="sm-row-title">离线词典</div>
+                <div class="sm-row-hint" title={dictionaryInfo?.path ?? ''}>
+                  {#if dictionaryInfo}
+                    {dictionaryInfo.name} · {dictionaryInfo.entryCount.toLocaleString()} 词条（{dictionaryInfo.format.toUpperCase()}）
+                  {:else}
+                    支持 StarDict (.ifo) 或 TSV / TXT / JSON 本地词库
+                  {/if}
+                </div>
+              </div>
+              <div class="sm-btn-pair">
+                <button
+                  type="button"
+                  class="sm-action-btn"
+                  {disabled}
+                  onclick={() => onPickDictionary()}
+                >
+                  {dictionaryInfo ? '更换' : '选择词典'}
+                </button>
+                {#if dictionaryInfo && onClearDictionary}
+                  <button
+                    type="button"
+                    class="sm-action-btn"
+                    {disabled}
+                    onclick={() => onClearDictionary()}
+                  >
+                    移除
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/if}
         </section>
 
         <section class="sm-section">

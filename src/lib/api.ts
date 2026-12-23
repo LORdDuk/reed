@@ -4,6 +4,7 @@ import type {
   Annotation,
   AnnotationAnchor,
   AnnotationStorageMode,
+  BacklinksResponse,
   BackupExportSummary,
   BackupImportSummary,
   BookCoverResponse,
@@ -11,6 +12,8 @@ import type {
   BootstrapPayload,
   CloseBehavior,
   ConfirmRelativeResponse,
+  DictionaryInfo,
+  DictionaryLookupResponse,
   DocumentFormat,
   FavoriteEntry,
   FileMutationResponse,
@@ -19,6 +22,7 @@ import type {
   OpenTargetResponse,
   PageOrientation,
   PaperSize,
+  PdfExtractPagePayload,
   PruneRecentResponse,
   RawHtmlPolicy,
   ReadFileResponse,
@@ -118,12 +122,38 @@ export function refreshActiveDocument(
   sectionIndex: number | null,
   sessionEpoch?: number,
   requestSeq?: number,
+  tailToEnd = false,
 ): Promise<RenderedDocument> {
   return invoke<RenderedDocument>('refresh_active_document', {
     path,
     sectionIndex,
+    tailToEnd,
     sessionEpoch,
     requestSeq,
+  });
+}
+
+export function openWikilink(
+  basePath: string,
+  wikilinkTarget: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<RelativeOpenResponse> {
+  return invoke<RelativeOpenResponse>('open_wikilink', {
+    basePath,
+    wikilinkTarget,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function listBacklinks(
+  path: string,
+  sessionEpoch?: number,
+): Promise<BacklinksResponse> {
+  return invoke<BacklinksResponse>('list_backlinks', {
+    path,
+    sessionEpoch,
   });
 }
 
@@ -489,4 +519,36 @@ export function exportAuthorizedPdf(params: {
     orientation: params.orientation,
     includeBackgrounds: params.includeBackgrounds,
   });
+}
+
+export function pickPdfExtractTarget(
+  docTitle?: string | null,
+  rangeLabel?: string | null,
+): Promise<number | null> {
+  return invoke<number | null>('pick_pdf_extract_target', {
+    docTitle: docTitle ?? null,
+    rangeLabel: rangeLabel ?? null,
+  });
+}
+
+export function exportExtractedPdfPages(
+  token: number,
+  pages: PdfExtractPagePayload[],
+): Promise<string> {
+  return invoke<string>('export_extracted_pdf_pages', {
+    token,
+    pages,
+  });
+}
+
+export function pickDictionaryFile(): Promise<DictionaryInfo | null> {
+  return invoke<DictionaryInfo | null>('pick_dictionary_file');
+}
+
+export function clearDictionary(): Promise<void> {
+  return invoke<void>('clear_dictionary');
+}
+
+export function lookupDictionary(term: string): Promise<DictionaryLookupResponse> {
+  return invoke<DictionaryLookupResponse>('lookup_dictionary', { term });
 }

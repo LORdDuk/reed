@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reader_core::{
     is_supported_document_file, normalize_display_path, MAX_DOCX_BYTES, MAX_DOCUMENT_BYTES,
-    MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES, MAX_PDF_BYTES, MAX_TABULAR_BYTES,
-    MAX_TXT_BYTES,
+    MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES, MAX_PDF_BYTES, MAX_PPTX_BYTES,
+    MAX_TABULAR_BYTES, MAX_TXT_BYTES, MAX_XLSX_BYTES,
 };
 #[cfg(mobile)]
 use reader_core::MAX_OPENED_WORKSPACES;
@@ -27,6 +27,8 @@ pub fn max_import_bytes_for_ext(ext: &str) -> u64 {
         "csv" | "tsv" => MAX_TABULAR_BYTES,
         "html" | "htm" => MAX_HTML_BYTES,
         "docx" => MAX_DOCX_BYTES,
+        "xlsx" => MAX_XLSX_BYTES,
+        "pptx" => MAX_PPTX_BYTES,
         "epub" => MAX_EPUB_BYTES,
         "mobi" | "azw3" => MAX_MOBI_BYTES,
         "pdf" => MAX_PDF_BYTES,
@@ -123,7 +125,7 @@ fn infer_extension_from_magic(header: &[u8]) -> Result<&'static str, String> {
     } else if header.get(60..68) == Some(b"BOOKMOBI") {
         Ok("mobi")
     } else if header.contains(&0u8) {
-        Err("不支持的二进制文件格式（仅支持 MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3 / PDF）。".to_string())
+        Err("不支持的二进制文件格式（仅支持 MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3 / PDF）。".to_string())
     } else {
         Ok("md")
     }
@@ -189,7 +191,7 @@ fn extract_imported_file_name_with_meta(
         }
         Some(ext) => {
             return Err(format!(
-                "不支持导入 .{ext} 格式（仅支持 MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3 / PDF）。"
+                "不支持导入 .{ext} 格式（仅支持 MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3 / PDF）。"
             ));
         }
         None => {
@@ -322,15 +324,23 @@ pub fn stage_stream_into_library<R: Read>(
         .sync_all()
         .map_err(|err| format!("同步导入文件失败：{err}"))?;
 
-    if inferred_zip && reader_core::sniff_zip_book_extension(temp.path()) == "docx" {
-        if written > MAX_DOCX_BYTES {
-            return Err(format!(
-                "文件体积超过当前格式上限（{} MiB）。",
-                MAX_DOCX_BYTES / (1024 * 1024)
-            ));
-        }
-        if let Some(stem) = file_name.strip_suffix(".epub") {
-            file_name = format!("{stem}.docx");
+    if inferred_zip {
+        let sniffed = reader_core::sniff_zip_book_extension(temp.path());
+        if matches!(sniffed, "docx" | "xlsx" | "pptx") {
+            let cap = match sniffed {
+                "docx" => MAX_DOCX_BYTES,
+                "xlsx" => MAX_XLSX_BYTES,
+                _ => MAX_PPTX_BYTES,
+            };
+            if written > cap {
+                return Err(format!(
+                    "文件体积超过当前格式上限（{} MiB）。",
+                    cap / (1024 * 1024)
+                ));
+            }
+            if let Some(stem) = file_name.strip_suffix(".epub") {
+                file_name = format!("{stem}.{sniffed}");
+            }
         }
     }
 
@@ -549,10 +559,24 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let lib = temp.path().join("library");
         let docx_bytes = make_zip("word/document.xml", b"<w:document/>");
+        let xlsx_bytes = make_zip("xl/workbook.xml", b"<workbook/>");
+        let pptx_bytes = make_zip("ppt/presentation.xml", b"<p:presentation/>");
         let epub_bytes = make_zip("META-INF/container.xml", b"<container/>");
 
         let p_docx = stage_stream_into_library(
             io::Cursor::new(docx_bytes),
+            &lib,
+            "content://provider/document/42",
+        )
+        .unwrap();
+        let p_xlsx = stage_stream_into_library(
+            io::Cursor::new(xlsx_bytes),
+            &lib,
+            "content://provider/document/42",
+        )
+        .unwrap();
+        let p_pptx = stage_stream_into_library(
+            io::Cursor::new(pptx_bytes),
             &lib,
             "content://provider/document/42",
         )
@@ -565,6 +589,8 @@ mod tests {
         .unwrap();
 
         assert!(p_docx.ends_with("42.docx"), "expected .docx, got {p_docx:?}");
+        assert!(p_xlsx.ends_with("42.xlsx"), "expected .xlsx, got {p_xlsx:?}");
+        assert!(p_pptx.ends_with("42.pptx"), "expected .pptx, got {p_pptx:?}");
         assert!(p_epub.ends_with("42.epub"), "expected .epub, got {p_epub:?}");
     }
 

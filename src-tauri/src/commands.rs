@@ -9305,18 +9305,19 @@ mod tests {
     #[test]
     fn v150_wikilink_backlinks_extract_and_dictionary_commands() {
         let temp = TempDir::new().unwrap();
-        let note_a = temp.path().join("alpha.md");
-        let note_b = temp.path().join("beta.md");
-        let dict_file = temp.path().join("mini.tsv");
-        let pdf_file = temp.path().join("sample.pdf");
-        let out_pdf = temp.path().join("extracted.pdf");
+        let root = canonical_display_path(temp.path());
+        let note_a = root.join("alpha.md");
+        let note_b = root.join("beta.md");
+        let dict_file = root.join("mini.tsv");
+        let pdf_file = root.join("sample.pdf");
+        let out_pdf = root.join("extracted.pdf");
         fs::write(&note_a, "# Alpha\nJump to [[beta#Intro|Beta Intro]].\n").unwrap();
         fs::write(&note_b, "# Beta\n## Intro\nHello.\n").unwrap();
         fs::write(&dict_file, "reed\t/riːd/\t芦苇；留白阅读器\n").unwrap();
         fs::write(&pdf_file, b"%PDF-1.4\n%%EOF\n").unwrap();
 
-        let state = AppState::new(temp.path().join("state.json"));
-        open_workspace_internal(temp.path(), Some(&normalize_display_path(&note_a)), &state)
+        let state = AppState::new(root.join("state.json"));
+        open_workspace_internal(&root, Some(&normalize_display_path(&note_a)), &state)
             .unwrap();
 
         // Wikilink resolution

@@ -763,7 +763,7 @@ pub fn find_backlinks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::open_target;
+    use crate::workspace::{canonical_display_path, open_target};
     use tempfile::TempDir;
 
     fn make_workspace(dir: &Path) -> Vec<(WorkspaceScope, WorkspaceSnapshot)> {
@@ -788,7 +788,7 @@ mod tests {
 
         match resolve_wikilink_target(&note_a, "arch#Design|架构", &ws).unwrap() {
             WikilinkResolution::InWorkspace { path, fragment, .. } => {
-                assert!(paths_equal(&path, &note_b));
+                assert!(paths_equal(&path, &canonical_display_path(&note_b)));
                 assert_eq!(fragment.as_deref(), Some("Design"));
             }
             _ => panic!("expected in-workspace resolution"),
@@ -803,7 +803,7 @@ mod tests {
 
         match resolve_wikilink_target(&note_a, "manual.pdf", &ws).unwrap() {
             WikilinkResolution::InWorkspace { path, .. } => {
-                assert!(paths_equal(&path, &pdf_c));
+                assert!(paths_equal(&path, &canonical_display_path(&pdf_c)));
             }
             _ => panic!("expected pdf resolution"),
         }

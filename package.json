@@ -1,13 +1,14 @@
 {
   "name": "reed",
   "private": true,
-  "version": "1.5.0",
+  "version": "1.5.1",
   "type": "module",
   "scripts": {
     "sync:pdfjs": "node scripts/sync-pdfjs-assets.mjs",
     "predev": "npm run sync:pdfjs",
     "prebuild": "npm run sync:pdfjs",
     "dev": "vite",
+    "clean": "node scripts/clean.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",

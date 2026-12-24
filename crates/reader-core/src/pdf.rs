@@ -27,6 +27,25 @@ pub struct PdfRasterPage {
     pub jpeg_bytes: Vec<u8>,
 }
 
+/// Image geometry and colour layout extracted from a JPEG frame header.
+#[derive(Debug, Clone, Copy)]
+struct JpegInfo {
+    width: u32,
+    height: u32,
+    components: u8,
+    adobe_transform: Option<u8>,
+}
+
+struct ValidatedRasterPage<'a> {
+    px_w: u32,
+    px_h: u32,
+    w_pt: f64,
+    h_pt: f64,
+    jpeg: &'a [u8],
+    components: u8,
+    adobe_transform: Option<u8>,
+}
+
 /// Parse a user-supplied page range specification like `"1-3, 5, 8-10"` (supporting ASCII/CJK commas
 /// and semicolons) into deduplicated 1-based page numbers preserving first-seen order.
 pub fn parse_pdf_page_ranges(spec: &str, total_pages: u32) -> Result<Vec<u32>, CoreError> {
@@ -99,12 +118,15 @@ pub fn parse_pdf_page_ranges(spec: &str, total_pages: u32) -> Result<Vec<u32>, C
     Ok(pages)
 }
 
-/// Extract `(width, height)` in pixels from a JPEG byte stream by walking SOF markers safely.
-pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), CoreError> {
+/// Walk JPEG markers, accepting only DCTDecode-compatible frames (SOF0/SOF1/SOF2) with 1, 3, or
+/// 4 components, and collect the Adobe APP14 transform code when present.
+fn parse_jpeg_info(jpeg: &[u8]) -> Result<JpegInfo, CoreError> {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return Err(CoreError::Render("无效的 JPEG 图像数据（缺少 SOI 文件头）。".to_string()));
     }
     let mut pos = 2usize;
+    let mut adobe_transform: Option<u8> = None;
+    let mut frame: Option<(u32, u32, u8)> = None;
     while pos + 1 < jpeg.len() {
         if jpeg[pos] != 0xFF {
             return Err(CoreError::Render("无效的 JPEG 标记结构。".to_string()));
@@ -130,26 +152,67 @@ pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), CoreError> {
         if seg_len < 2 || pos + seg_len > jpeg.len() {
             return Err(CoreError::Render("JPEG 段长度越界。".to_string()));
         }
-        let is_sof = matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        );
-        if is_sof {
-            if seg_len < 7 {
-                return Err(CoreError::Render("JPEG SOF 段长度不足。".to_string()));
+        // Adobe APP14 marker: "Adobe" + version(2) + flags0(2) + flags1(2) + transform(1).
+        if marker == 0xEE && seg_len >= 14 && jpeg[pos + 2..pos + 7].eq_ignore_ascii_case(b"Adobe")
+        {
+            adobe_transform = Some(jpeg[pos + 13]);
+        }
+        match marker {
+            // Baseline DCT, extended sequential DCT, progressive DCT.
+            0xC0..=0xC2 => {
+                if seg_len < 8 {
+                    return Err(CoreError::Render("JPEG SOF 段长度不足。".to_string()));
+                }
+                let height = u16::from_be_bytes([jpeg[pos + 3], jpeg[pos + 4]]) as u32;
+                let width = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]) as u32;
+                let components = jpeg[pos + 7];
+                if !matches!(components, 1 | 3 | 4) {
+                    return Err(CoreError::Render(format!(
+                        "不支持的 JPEG 分量数：{components}（仅支持灰度、RGB、CMYK）"
+                    )));
+                }
+                // SOF payload is 6 fixed bytes after the length field + 3 bytes per component.
+                let required_len = 8 + 3 * components as usize;
+                if seg_len < required_len {
+                    return Err(CoreError::Render("JPEG SOF 段长度不足。".to_string()));
+                }
+                if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                    return Err(CoreError::Render(format!(
+                        "JPEG 尺寸超出安全范围：{width}x{height}"
+                    )));
+                }
+                if frame.is_none() {
+                    frame = Some((width, height, components));
+                }
             }
-            let height = u16::from_be_bytes([jpeg[pos + 3], jpeg[pos + 4]]) as u32;
-            let width = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]) as u32;
-            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            // Lossless, hierarchical, arithmetic and differential SOF variants cannot be decoded
+            // by PDF DCTDecode.
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 return Err(CoreError::Render(format!(
-                    "JPEG 尺寸超出安全范围：{width}x{height}"
+                    "不支持的 JPEG SOF 标记 0xFF{marker:02X}（DCTDecode 仅支持 SOF0/SOF1/SOF2）"
                 )));
             }
-            return Ok((width, height));
+            _ => {}
         }
         pos += seg_len;
     }
-    Err(CoreError::Render("JPEG 图像中未找到有效尺寸信息。".to_string()))
+    match frame {
+        Some((width, height, components)) => Ok(JpegInfo {
+            width,
+            height,
+            components,
+            adobe_transform,
+        }),
+        None => Err(CoreError::Render(
+            "JPEG 图像中未找到有效尺寸信息。".to_string(),
+        )),
+    }
+}
+
+/// Extract `(width, height)` in pixels from a JPEG byte stream by walking SOF markers safely.
+/// Only DCTDecode-compatible SOF0/SOF1/SOF2 streams with 1, 3, or 4 components are accepted.
+pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), CoreError> {
+    parse_jpeg_info(jpeg).map(|info| (info.width, info.height))
 }
 
 /// Build a standards-compliant PDF 1.4 document embedding each raster JPEG page as a DCTDecode XObject.
@@ -166,7 +229,7 @@ pub fn build_pdf_from_jpeg_pages(pages: &[PdfRasterPage]) -> Result<Vec<u8>, Cor
     }
 
     let mut total_jpeg_bytes = 0usize;
-    let mut validated: Vec<(u32, u32, f64, f64, &[u8])> = Vec::with_capacity(pages.len());
+    let mut validated: Vec<ValidatedRasterPage<'_>> = Vec::with_capacity(pages.len());
     for page in pages {
         if !page.width_pt.is_finite()
             || !page.height_pt.is_finite()
@@ -184,8 +247,16 @@ pub fn build_pdf_from_jpeg_pages(pages: &[PdfRasterPage]) -> Result<Vec<u8>, Cor
         if total_jpeg_bytes > MAX_PDF_EXTRACT_TOTAL_BYTES {
             return Err(CoreError::Render("提取页面总数据量超出 64 MiB 上限。".to_string()));
         }
-        let (px_w, px_h) = parse_jpeg_dimensions(&page.jpeg_bytes)?;
-        validated.push((px_w, px_h, page.width_pt, page.height_pt, &page.jpeg_bytes));
+        let info = parse_jpeg_info(&page.jpeg_bytes)?;
+        validated.push(ValidatedRasterPage {
+            px_w: info.width,
+            px_h: info.height,
+            w_pt: page.width_pt,
+            h_pt: page.height_pt,
+            jpeg: &page.jpeg_bytes,
+            components: info.components,
+            adobe_transform: info.adobe_transform,
+        });
     }
 
     let total_objs = 2 + validated.len() * 3;
@@ -214,7 +285,30 @@ pub fn build_pdf_from_jpeg_pages(pages: &[PdfRasterPage]) -> Result<Vec<u8>, Cor
     );
     out.extend_from_slice(pages_obj.as_bytes());
 
-    for (i, &(px_w, px_h, w_pt, h_pt, jpeg)) in validated.iter().enumerate() {
+    for (i, page) in validated.iter().enumerate() {
+        let (px_w, px_h, w_pt, h_pt, jpeg) =
+            (page.px_w, page.px_h, page.w_pt, page.h_pt, page.jpeg);
+        // Map JPEG component count to the matching PDF Device colour space. Adobe CMYK JPEGs
+        // store inverted samples (transform 0 = CMYK, 2 = YCCK); PDF DCTDecode passes the
+        // decoded components through unchanged, so undo the inversion with a Decode array.
+        let (color_space, invert_cmyk) = match page.components {
+            1 => ("/DeviceGray", false),
+            3 => ("/DeviceRGB", false),
+            4 => (
+                "/DeviceCMYK",
+                matches!(page.adobe_transform, Some(0) | Some(2)),
+            ),
+            other => {
+                return Err(CoreError::Render(format!(
+                    "不支持的 JPEG 分量数：{other}（仅支持灰度、RGB、CMYK）"
+                )));
+            }
+        };
+        let decode = if invert_cmyk {
+            " /Decode [1 0 1 0 1 0 1 0]"
+        } else {
+            ""
+        };
         let base = 3 + i * 3;
         let img_obj = base + 1;
         let content_obj = base + 2;
@@ -229,7 +323,7 @@ pub fn build_pdf_from_jpeg_pages(pages: &[PdfRasterPage]) -> Result<Vec<u8>, Cor
         // Image XObject
         offsets[img_obj] = out.len();
         let img_hdr = format!(
-            "{img_obj} 0 obj\n<< /Type /XObject /Subtype /Image /Width {px_w} /Height {px_h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            "{img_obj} 0 obj\n<< /Type /XObject /Subtype /Image /Width {px_w} /Height {px_h} /ColorSpace {color_space}{decode} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
             jpeg.len()
         );
         out.extend_from_slice(img_hdr.as_bytes());
@@ -294,7 +388,16 @@ pub fn parse_pdf_metadata(
     pdf_path: &Path,
     asset_root: Option<&Path>,
 ) -> Result<RenderedDocument, CoreError> {
-    let size_bytes = fs::metadata(pdf_path)?.len();
+    let file = fs::File::open(pdf_path)?;
+    parse_pdf_metadata_from_file(file, pdf_path, asset_root)
+}
+
+pub(crate) fn parse_pdf_metadata_from_file(
+    mut file: fs::File,
+    pdf_path: &Path,
+    asset_root: Option<&Path>,
+) -> Result<RenderedDocument, CoreError> {
+    let size_bytes = file.metadata()?.len();
     if size_bytes > MAX_PDF_BYTES {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(pdf_path),
@@ -303,7 +406,6 @@ pub fn parse_pdf_metadata(
         });
     }
 
-    let mut file = fs::File::open(pdf_path)?;
     ensure_pdf_magic(&mut file)?;
 
     let pdf_hex = compute_relative_hex(pdf_path, asset_root);
@@ -467,7 +569,7 @@ pub(crate) fn read_scoped_pdf_slice_with_full_limit(
         return Err(CoreError::OutOfScope(normalize_display_path(&canonical_pdf)));
     }
 
-    let mut file = fs::File::open(&canonical_pdf)?;
+    let mut file = crate::workspace::open_verified_canonical_file(&canonical_pdf)?;
     let total_size = file.metadata()?.len();
     if total_size > MAX_PDF_BYTES {
         return Err(CoreError::FileTooLarge {
@@ -1223,5 +1325,130 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn build_test_jpeg(
+        sof_marker: u8,
+        width: u16,
+        height: u16,
+        components: u8,
+        adobe_transform: Option<u8>,
+    ) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        if let Some(transform) = adobe_transform {
+            let mut payload = b"Adobe".to_vec();
+            payload.extend_from_slice(&[0x00, 0x64]);
+            payload.extend_from_slice(&[0x00, 0x00]);
+            payload.extend_from_slice(&[0x00, 0x00]);
+            payload.push(transform);
+            let seg_len = (payload.len() + 2) as u16;
+            jpeg.extend_from_slice(&[0xFF, 0xEE]);
+            jpeg.extend_from_slice(&seg_len.to_be_bytes());
+            jpeg.extend_from_slice(&payload);
+        }
+        let mut sof = vec![0x08];
+        sof.extend_from_slice(&height.to_be_bytes());
+        sof.extend_from_slice(&width.to_be_bytes());
+        sof.push(components);
+        for c in 0..components {
+            sof.extend_from_slice(&[c + 1, 0x11, 0x00]);
+        }
+        let seg_len = (sof.len() + 2) as u16;
+        jpeg.extend_from_slice(&[0xFF, sof_marker]);
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(&sof);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    fn raster_page(jpeg_bytes: Vec<u8>) -> PdfRasterPage {
+        PdfRasterPage {
+            width_pt: 100.0,
+            height_pt: 50.0,
+            jpeg_bytes,
+        }
+    }
+
+    #[test]
+    fn jpeg_sof_validation_and_color_spaces_for_gray_rgb_cmyk() {
+        // Grayscale SOF0 -> DeviceGray, no Decode array.
+        let gray = build_test_jpeg(0xC0, 4, 2, 1, None);
+        assert_eq!(parse_jpeg_dimensions(&gray).unwrap(), (4, 2));
+        let pdf = build_pdf_from_jpeg_pages(&[raster_page(gray)]).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/ColorSpace /DeviceGray /BitsPerComponent 8"));
+        assert!(!text.contains("/DeviceRGB"));
+        assert!(!text.contains("/Decode"));
+
+        // RGB SOF1 (extended sequential) / SOF2 (progressive) -> DeviceRGB, no Decode array.
+        for marker in [0xC1u8, 0xC2u8] {
+            let rgb = build_test_jpeg(marker, 3, 2, 3, None);
+            assert_eq!(parse_jpeg_dimensions(&rgb).unwrap(), (3, 2));
+            let pdf = build_pdf_from_jpeg_pages(&[raster_page(rgb)]).unwrap();
+            let text = String::from_utf8_lossy(&pdf);
+            assert!(text.contains("/ColorSpace /DeviceRGB /BitsPerComponent 8"));
+            assert!(!text.contains("/Decode"));
+            assert!(!text.contains("/DeviceCMYK"));
+        }
+
+        // Adobe CMYK (SOF0 + APP14 transform 0) -> DeviceCMYK + inverted Decode array.
+        let cmyk = build_test_jpeg(0xC0, 2, 2, 4, Some(0));
+        assert_eq!(parse_jpeg_dimensions(&cmyk).unwrap(), (2, 2));
+        let pdf = build_pdf_from_jpeg_pages(&[raster_page(cmyk)]).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains(
+            "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /BitsPerComponent 8"
+        ));
+        assert!(!text.contains("/DeviceRGB"));
+        assert!(!text.contains("/DeviceGray"));
+
+        // Non-Adobe CMYK stays DeviceCMYK without forcing inversion.
+        let raw_cmyk = build_test_jpeg(0xC1, 2, 2, 4, None);
+        let pdf = build_pdf_from_jpeg_pages(&[raster_page(raw_cmyk)]).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/ColorSpace /DeviceCMYK /BitsPerComponent 8"));
+        assert!(!text.contains("/Decode"));
+
+        // APP14 after SOF is still honoured (marker walk continues until SOS/EOI).
+        let mut late_adobe = build_test_jpeg(0xC0, 2, 2, 4, None);
+        let eoi_at = late_adobe.len() - 2;
+        let mut app14 = vec![0xFF, 0xEE, 0x00, 0x0E];
+        app14.extend_from_slice(b"Adobe");
+        app14.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        late_adobe.splice(eoi_at..eoi_at, app14);
+        let pdf = build_pdf_from_jpeg_pages(&[raster_page(late_adobe)]).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains(
+            "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /BitsPerComponent 8"
+        ));
+
+        // Lossless / hierarchical / arithmetic SOF variants are rejected outright.
+        for marker in [
+            0xC3u8, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+        ] {
+            let bad = build_test_jpeg(marker, 2, 2, 3, None);
+            assert!(
+                parse_jpeg_dimensions(&bad).is_err(),
+                "SOF 0x{marker:02X} must be rejected"
+            );
+            assert!(build_pdf_from_jpeg_pages(&[raster_page(bad)]).is_err());
+        }
+
+        // Unsupported component counts are rejected.
+        for nf in [0u8, 2, 5] {
+            let bad = build_test_jpeg(0xC0, 2, 2, nf, None);
+            assert!(
+                parse_jpeg_dimensions(&bad).is_err(),
+                "Nf={nf} must be rejected"
+            );
+        }
+
+        // SOF segment length must cover 8 + 3*Nf bytes.
+        let mut truncated = build_test_jpeg(0xC0, 2, 2, 3, None);
+        truncated[4] = 0;
+        truncated[5] = 8;
+        truncated.drain(6 + 8..6 + 17);
+        assert!(parse_jpeg_dimensions(&truncated).is_err());
+        assert!(build_pdf_from_jpeg_pages(&[raster_page(truncated)]).is_err());
     }
 }

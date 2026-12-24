@@ -476,6 +476,42 @@ fn is_log_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Byte ranges of `http(s)://...` URL candidates inside `prefix`, using the same termination and
+/// boundary rules as [`escape_html_with_links`]. Used to keep severity detection out of URLs.
+fn url_spans_in_prefix(prefix: &str) -> Vec<(usize, usize)> {
+    let bytes = prefix.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let is_h = bytes[pos] == b'h' || bytes[pos] == b'H';
+        if is_h && match_http_scheme_at(prefix, pos) {
+            let prev_ok = pos == 0
+                || prefix[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if prev_ok {
+                let mut end = pos;
+                while end < bytes.len() {
+                    let Some(ch) = prefix[end..].chars().next() else {
+                        break;
+                    };
+                    if is_url_terminator(ch) {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                spans.push((pos, end));
+                pos = end.max(pos + 1);
+                continue;
+            }
+        }
+        let ch_len = prefix[pos..].chars().next().map_or(1, char::len_utf8);
+        pos += ch_len;
+    }
+    spans
+}
+
 /// Detect canonical log severity level (`"error" | "warn" | "info" | "debug"`) and the byte range
 /// of the matched severity token within the first 180 bytes of a log line.
 pub fn detect_log_level(line: &str) -> Option<(&'static str, usize, usize)> {
@@ -508,9 +544,11 @@ pub fn detect_log_level(line: &str) -> Option<(&'static str, usize, usize)> {
     let prefix = &line[..scan_end];
     let bytes = prefix.as_bytes();
 
-    // Support Android logcat single-letter severity prefixes like `E/Tag:` or `12-23 08:00:00.123 E/Tag:`
+    // Support Android logcat single-letter severity prefixes like `E/Tag:` or
+    // `12-23 08:00:00.123 E/Tag(123):`. Require a logcat-shaped tag followed by `:` or `(`
+    // so prose such as `I/O ...` or `W/O ...` is not mistaken for a severity prefix.
     let mut i = 0usize;
-    while i + 1 < bytes.len() {
+    while i + 2 < bytes.len() {
         let b = bytes[i];
         let level = match b {
             b'E' | b'F' => Some("error"),
@@ -519,11 +557,21 @@ pub fn detect_log_level(line: &str) -> Option<(&'static str, usize, usize)> {
             b'D' | b'V' => Some("debug"),
             _ => None,
         };
-        if let Some(lvl) = level {
-            if bytes[i + 1] == b'/'
-                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-                && bytes.get(i + 2).is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
+        let boundary_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'[' | b'(');
+        if let Some(lvl) = level.filter(|_| boundary_ok && bytes[i + 1] == b'/') {
+            let tag_start = i + 2;
+            let mut tag_end = tag_start;
+            while tag_end < bytes.len()
+                && (bytes[tag_end].is_ascii_alphanumeric()
+                    || matches!(bytes[tag_end], b'_' | b'.' | b'-' | b'$'))
             {
+                tag_end += 1;
+            }
+            let tag = &prefix[tag_start..tag_end];
+            let followed_ok = matches!(bytes.get(tag_end), Some(&b':') | Some(&b'('));
+            // `I/O:` / `W/O:` style abbreviations are not logcat tags.
+            let not_io = !tag.eq_ignore_ascii_case("O");
+            if !tag.is_empty() && followed_ok && not_io {
                 return Some((lvl, i, i + 1));
             }
         }
@@ -531,7 +579,9 @@ pub fn detect_log_level(line: &str) -> Option<(&'static str, usize, usize)> {
     }
 
     // Scan ASCII identifier runs inside the prefix for canonical severity keywords.
+    let url_spans = url_spans_in_prefix(prefix);
     let mut pos = 0usize;
+    let mut first_case_insensitive: Option<(&'static str, usize, usize)> = None;
     while pos < bytes.len() {
         if !bytes[pos].is_ascii_alphabetic() {
             pos += 1;
@@ -548,15 +598,42 @@ pub fn detect_log_level(line: &str) -> Option<(&'static str, usize, usize)> {
         if !before_ok || !after_ok {
             continue;
         }
+        // Skip tokens inside URLs and obvious filesystem/route path segments such as
+        // `/api/error/500` or `C:\logs\warn\app.log`.
+        if url_spans
+            .iter()
+            .any(|&(span_start, span_end)| start < span_end && end > span_start)
+        {
+            continue;
+        }
+        let touches_path_separator =
+            |idx: usize| matches!(bytes.get(idx), Some(b'/') | Some(b'\\'));
+        if (start > 0 && touches_path_separator(start - 1)) || touches_path_separator(end) {
+            continue;
+        }
         let word = &prefix[start..end];
         for &(needle, canonical) in TOKENS {
             if word.eq_ignore_ascii_case(needle) {
-                return Some((canonical, start, end));
+                let bracketed = start > 0
+                    && end < bytes.len()
+                    && matches!(
+                        (bytes[start - 1], bytes[end]),
+                        (b'[', b']') | (b'(', b')') | (b'{', b'}')
+                    );
+                // Prefer an uppercase canonical token (e.g. `[ERROR]`, `DEBUG`) or a bracketed
+                // token over a lowercase prose word such as "error" appearing earlier.
+                if word == needle || bracketed {
+                    return Some((canonical, start, end));
+                }
+                if first_case_insensitive.is_none() {
+                    first_case_insensitive = Some((canonical, start, end));
+                }
+                break;
             }
         }
     }
 
-    None
+    first_case_insensitive
 }
 
 fn is_stack_trace_continuation(line: &str) -> bool {
@@ -604,26 +681,39 @@ fn is_url_terminator(ch: char) -> bool {
 }
 
 fn trim_url_trailing_punctuation(raw: &str) -> &str {
+    // Count bracket pairs once, then strip the suffix while updating the counts. This keeps the
+    // trimming linear in the URL length (the previous implementation rescanned the whole prefix
+    // for every trailing bracket, which was quadratic on inputs like `https://x/)))...`).
+    let mut opens = [0usize; 3];
+    let mut closes = [0usize; 3];
+    for &b in raw.as_bytes() {
+        match b {
+            b'(' => opens[0] = opens[0].saturating_add(1),
+            b')' => closes[0] = closes[0].saturating_add(1),
+            b'[' => opens[1] = opens[1].saturating_add(1),
+            b']' => closes[1] = closes[1].saturating_add(1),
+            b'{' => opens[2] = opens[2].saturating_add(1),
+            b'}' => closes[2] = closes[2].saturating_add(1),
+            _ => {}
+        }
+    }
     let mut end = raw.len();
-    loop {
-        let slice = &raw[..end];
-        let Some(last) = slice.chars().next_back() else {
-            break;
-        };
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
-            end -= last.len_utf8();
+    while end > 0 {
+        let last = raw.as_bytes()[end - 1];
+        if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?') {
+            end -= 1;
             continue;
         }
-        if matches!(last, ')' | ']' | '}') {
-            let open = match last {
-                ')' => '(',
-                ']' => '[',
-                _ => '{',
-            };
-            let opens = slice.chars().filter(|&c| c == open).count();
-            let closes = slice.chars().filter(|&c| c == last).count();
-            if closes > opens {
-                end -= last.len_utf8();
+        let bracket = match last {
+            b')' => Some(0),
+            b']' => Some(1),
+            b'}' => Some(2),
+            _ => None,
+        };
+        if let Some(kind) = bracket {
+            if closes[kind] > opens[kind] {
+                closes[kind] -= 1;
+                end -= 1;
                 continue;
             }
         }
@@ -1346,5 +1436,120 @@ mod tests {
         let log = "2026-12-23 [INFO] callback https://github.com/LORdDuk/reed ok\n";
         let log_doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/url.log")), None);
         assert!(log_doc.html.contains("<a href=\"https://github.com/LORdDuk/reed\">"));
+    }
+
+    #[test]
+    fn trims_long_url_punctuation_linearly_and_bounds_link_length() {
+        // Regression for the O(n^2) bracket rescan: a huge run of trailing `)` must be trimmed
+        // in linear time and still produce the base link.
+        let mut line = String::from("see https://example.com/");
+        line.push_str(&")".repeat(200_000));
+        line.push_str(" tail\n");
+        let doc = parse_plain_text_bytes(line.as_bytes(), Some(Path::new("C:/doc/long.txt")), None);
+        assert!(doc
+            .html
+            .contains("<a href=\"https://example.com/\">https://example.com/</a>"));
+        assert!(doc.html.contains("tail"));
+
+        // Trailing punctuation rules match the original semantics.
+        assert_eq!(
+            trim_url_trailing_punctuation("https://example.com/x)."),
+            "https://example.com/x"
+        );
+        assert_eq!(
+            trim_url_trailing_punctuation("https://example.com/(x)"),
+            "https://example.com/(x)"
+        );
+        assert_eq!(
+            trim_url_trailing_punctuation("https://example.com/x))"),
+            "https://example.com/x"
+        );
+        assert_eq!(
+            trim_url_trailing_punctuation("https://example.com/a(b)c]"),
+            "https://example.com/a(b)c"
+        );
+
+        // Balanced parentheses inside the URL survive while excess trailing brackets are dropped.
+        let mut balanced = String::from("(https://example.com/a(b)c)");
+        balanced.push_str(&"]".repeat(4096));
+        let html = escape_html_with_links(&balanced);
+        assert!(html.contains(
+            "<a href=\"https://example.com/a(b)c\">https://example.com/a(b)c</a>"
+        ));
+
+        // URLs above the 4096-byte cap are not linkified.
+        let long = format!("https://example.com/{}", "a".repeat(5000));
+        assert!(!escape_html_with_links(&long).contains("<a href="));
+    }
+
+    #[test]
+    fn log_level_detection_ignores_io_prefix_and_tokens_inside_urls_or_paths() {
+        // `I/O` is not an Android logcat prefix; `[ERROR]` must win.
+        let io_err = "2026-12-23 I/O error while reading [ERROR] disk";
+        let hit = detect_log_level(io_err).expect("detect error");
+        assert_eq!(hit.0, "error");
+        assert_eq!(&io_err[hit.1..hit.2], "ERROR");
+
+        let io_warn = "I/O [WARN] slow storage";
+        let hit = detect_log_level(io_warn).expect("detect warn");
+        assert_eq!(hit.0, "warn");
+        assert_eq!(&io_warn[hit.1..hit.2], "WARN");
+
+        // `I/O` / `I/O:` abbreviations and plain prose must not be classified.
+        assert_eq!(detect_log_level("I/O: retry scheduled"), None);
+        assert_eq!(detect_log_level("W/O any issues at all"), None);
+        // Real logcat prefixes still work.
+        assert_eq!(
+            detect_log_level("I/ActivityManager: start proc").map(|x| x.0),
+            Some("info")
+        );
+        assert_eq!(
+            detect_log_level("12-23 08:00:00.123 E/AndroidRuntime(1234): crash").map(|x| x.0),
+            Some("error")
+        );
+
+        // Severity words inside URLs or path segments are ignored.
+        assert_eq!(detect_log_level("GET https://example.com/error/500 ok"), None);
+        assert_eq!(detect_log_level("GET /api/error/500 done"), None);
+        assert_eq!(detect_log_level("open C:\\logs\\warn\\app.log ok"), None);
+        // A URL before the real token does not shadow it.
+        let url_first = "see https://example.com/error/500 [ERROR] failed";
+        let hit = detect_log_level(url_first).expect("detect error after url");
+        assert_eq!(hit.0, "error");
+        assert_eq!(&url_first[hit.1..hit.2], "ERROR");
+        // Lowercase field values still work as a fallback when no uppercase token exists.
+        assert_eq!(
+            detect_log_level("warn https://example.com/error/500").map(|x| x.0),
+            Some("warn")
+        );
+    }
+
+    #[test]
+    fn log_rendering_keeps_urls_containing_level_words_intact() {
+        let log = concat!(
+            "2026-12-23 [ERROR] GET https://example.com/error/500 failed\n",
+            "2026-12-23 [INFO] fetch https://example.com/info/warn/debug ok\n",
+            "I/O [ERROR] disk timeout\n",
+            "GET https://example.com/error/only\n",
+        );
+        let doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/err.log")), None);
+        assert!(doc.html.contains(
+            "<a href=\"https://example.com/error/500\">https://example.com/error/500</a>"
+        ));
+        assert!(doc.html.contains(
+            "<a href=\"https://example.com/info/warn/debug\">https://example.com/info/warn/debug</a>"
+        ));
+        assert!(doc.html.contains("reed-log-badge is-error\">ERROR</span>"));
+        assert!(doc.html.contains("data-log-level=\"error\" data-sourcepos=\"1:1-1:1\""));
+        assert!(doc.html.contains("data-log-level=\"info\" data-sourcepos=\"2:1-2:1\""));
+        assert!(doc.html.contains("data-log-level=\"error\" data-sourcepos=\"3:1-3:1\""));
+        // `I/O [ERROR]` is an error line, never an info line.
+        assert!(!doc.html.contains("data-log-level=\"info\" data-sourcepos=\"3:1-3:1\""));
+        assert!(!doc.html.contains("data-log-level=\"info\" data-sourcepos=\"1:1-1:1\""));
+        // The URL-only line has no badge and stays a complete link.
+        assert!(!doc.html.contains("data-log-level=\"info\" data-sourcepos=\"4:1-4:1\""));
+        assert!(doc.html.contains(
+            "<a href=\"https://example.com/error/only\">https://example.com/error/only</a>"
+        ));
     }
 }

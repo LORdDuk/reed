@@ -4,11 +4,11 @@
 
 # 留白 · Reed
 
-**一款安静、有纸感、以 Rust 为核心的本地多格式阅读器（MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3 / PDF）**
+**一款安静、纸感、隐私优先的本地多格式阅读器：Markdown、文本文档、表格、Office、电子书与 PDF，基于 Rust + Tauri 2 + Svelte 5。**
 
-*A quiet, paper-like local reader for Markdown, MDX, TXT/LOG, CSV/TSV, HTML, DOCX, XLSX, PPTX, EPUB, MOBI/AZW3, and PDF built on a Rust core.*
+*A quiet, paper-like offline reader for Markdown, text and spreadsheets, Office files, ebooks, and PDFs, powered by Rust + Tauri 2 + Svelte 5.*
 
-[![Version](https://img.shields.io/badge/version-v1.5.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.5.1-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -26,6 +26,8 @@
 
 **留白（Reed）** 想做的是一件更克制的事——**把注意力还给文字本身**（**留白**，是让正文与空间呼吸；**Reed**，既是 *read* 的谐音，也是古代造纸的芦苇）：
 
+从长篇 Markdown 到工作簿和 PDF，Reed 尽量让阅读留在本地、让版心服务于内容：表格优先使用可用阅读宽度，超宽时仍可横向浏览；普通文档则保留适合长文阅读的版心。
+
 - **二阶书架首页与去卡片化无边框层次**：启动进入安静的书架首页（`LibraryHome`，默认详细信息列表视图、支持网格切换与 EPUB/MOBI 真实封面按需提取），点击文档进入专注阅读页（`Alt+Home` 返回）；全界面弱化边框与阴影，以柔和底色色块区分模块，聚合设置弹窗（`AppSettingsModal`）与阅读设置三标签面板（`ReaderSettingsPopover`），让正文字体与留白成为视觉中心。
 - **纸面层次、自定义字体与低干扰排版**：浅色、暖纸护眼、深色、系统自适应与专注模式配合字号、行距、**段距（`0.50`–`2.00em`）**、版心宽度、**字体预设（无衬线 / 衬线 / 楷体 / 等宽）、本机系统字体枚举与搜索选择**、**首行两字缩进、中英盘古间距、离线繁简转换**调节；支持**无边框沉浸模式（`Alt+B`）、背景透明 / 全部透明（含低透明度柔光护字）、窗口置顶（`Alt+T`）与窗口穿透锁定（`Ctrl+Alt+L`）**。
 - **宽屏双栏翻页与原生 PDF 导出**：重排格式（Markdown / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3）支持**滚动 / 翻页 / 双栏**三种阅读模式（宽屏自动双栏、窄屏自动回退单栏翻页，支持键盘与滚轮翻页及跨章节衔接），PDF 支持**双页并排**浏览；内置基于 Windows WebView2 `PrintToPdf` 的**原生 PDF 导出与 `@media print` 纸面打印样式**（`Ctrl+Shift+P`）。
@@ -40,10 +42,10 @@
 - **全格式本地阅读与富文档渲染（14 种扩展名 / 10 大格式）**：支持打开文件、整个本地文档目录、**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档：
   - **Markdown / MDX**（`.md` / `.markdown` / `.mdown` / `.mkd` / `.mdx`，上限 `10 MiB`）：YAML Frontmatter 元信息卡片、GitHub Alerts 提示块、LaTeX 数学公式（按需懒加载 KaTeX）、Mermaid 图表（懒加载 + 主题联动 + 灯箱放大 + **安全 SVG/PNG 导出**）、26+ 语言代码块高亮/复制/横向溢出提示、多图灯箱左右切换、外链确认打开、预计阅读时长统计，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；
   - **纯文本 / 日志**（`.txt` / `.log`，上限 `50 MiB`）：UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、章节 TOC 提取与超长文档按章分页；
-  - **表格**（`.csv` / `.tsv`，上限 `20 MiB`）：RFC 4180 流式解析、多行引用转义、按页分段展示与表头冻结；
+  - **表格**（`.csv` / `.tsv`，上限 `20 MiB`）：RFC 4180 流式解析、多行引用转义、按页分段展示与表头冻结；滚动模式下使用宽版阅读区，超宽表格可横向滚动；
   - **离线网页**（`.html` / `.htm`，上限 `16 MiB`）：编码嗅探、`ammonia` HTML5 严格白名单消毒与相对图片安全重写（外部编辑禁止用浏览器直开本地 HTML）；
   - **Word 文档**（`.docx`，上限 `50 MiB`）：纯 Rust 解析段落样式、列表、多表头/合并表格、脚注、内部书签跳转、**真实封面提取**与内嵌图片（按 `H1` 自动分页）；
-  - **Excel 表格**（`.xlsx`，上限 `50 MiB`）：纯 Rust 解析多工作表、共享字符串（忽略 `<rPh>` 注音）、1900/1904 日期与百分比格式、合并单元格与超链接，复用排序/筛选/单元格复制工具栏；
+  - **Excel 表格**（`.xlsx`，上限 `50 MiB`）：纯 Rust 解析多工作表、共享字符串（忽略 `<rPh>` 注音）、1900/1904 日期与百分比格式、合并单元格与超链接，复用排序/筛选/单元格复制工具栏；表格版心跟随可用阅读区宽度，超宽列仍可横向滚动；
   - **PowerPoint 演示文稿**（`.pptx`，上限 `80 MiB`）：纯 Rust 将幻灯片渲染为柔和卡片（标题、列表、表格、SmartArt 文本、内嵌图片、跨页/外链跳转与可折叠演讲者备注），支持提取缩略图封面；
   - **EPUB 电子书**（`.epub`，上限 `100 MiB`）：EPUB 3 (`nav.xhtml`) 与 EPUB 2 (`toc.ncx`) 目录抽取、HTML5 消毒、**真实封面提取**与内嵌插图渲染；
   - **MOBI / AZW3 电子书**（`.mobi` / `.azw3`，上限 `80 MiB`）：支持 PalmDOC / HUFF-CDIC 解压与复合 KF8 电子书解析、真实封面与内嵌插图渲染（含 BMP 嗅探与 `rec/` 回退）；
@@ -71,21 +73,21 @@
 
 ### 安全性、稳定性与性能约束
 - **事务化工作区切换与持久化**：状态文件、批注侧车与 Markdown 导出均采用 `NamedTempFile::persist` 原子替换策略，配合后端请求序号校验避免并发竞态；损坏或不可读的批注侧车拒绝覆盖写，防止数据丢失。
-- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`），开启「安全内嵌 HTML」时统一经 `ammonia` HTML5 白名单清洗；仅通过受限自定义协议加载授权工作区资源（`mdasset://`、`bookasset://`、`pdfdoc://`），不开放全局 `file://` 权限；所有文件操作、检索、批注与导出均通过统一 `resolve_scoped_local_path` 与有界读取 `read_file_bounded` 严拒忽略目录、UNC/网络路径、TOCTOU 与符号链接绕过，导出 SVG 经 `roxmltree` 严格校验，应用内更新器仅允许 GitHub 官方 HTTPS 域名与 `128 MiB` 上限。
+- **严格沙箱与受限本地资源加载**：默认禁用原始 HTML 渲染（`RawHtmlPolicy::Omit`），开启「安全内嵌 HTML」时统一经 `ammonia` HTML5 白名单清洗；仅通过受限自定义协议加载授权工作区资源（`mdasset://`、`bookasset://`、`pdfdoc://`），不开放全局 `file://` 权限；文档、搜索、解析器与内嵌资源读取在范围校验后复用已验证文件句柄，配合有界读取严拒忽略目录、UNC/网络路径、路径替换竞态与符号链接绕过；导出 SVG 经 `roxmltree` 严格校验，应用内更新器仅允许 GitHub 官方 HTTPS 域名与 `128 MiB` 上限。
 - **明确的读取、扫描与解压上限**：针对超大仓库、巨型文档与压缩包提供防卡死、虚拟化分页卸载、EPUB 累计原始解压字节预算及防 ZIP 炸弹保护。
 
 ---
 
 ## 下载与使用
 
-> 当前桌面端发布版本为 **v1.5.0 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
+> 当前桌面端发布版本为 **v1.5.1 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_1.5.0_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
-| `reed-v1.5.0-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_1.5.1_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v1.5.1-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 | `reed-android-aarch64-apk`（大版本 / Actions Artifact） | Android `arm64-v8a` 测试签名 APK | 移动端体验沉浸纸感触控阅读与 SAF 文档导入 |
 
 ### 常用快捷键
@@ -206,7 +208,7 @@ reed/
 
 ### 环境要求
 - **Node.js**（建议 22 LTS 或以上）与 `npm`
-- **Rust 工具链**（`rustc` / `cargo`，需搭配可用的 Windows 链接器；开发调试与当前 CI/打包配置同样兼容 MinGW GNU 工具链，见 [`src-tauri/Cargo.toml`](./src-tauri/Cargo.toml) 中桌面端 `rlib` 配置说明）
+- **Rust 工具链**（`rustc` / `cargo`，需搭配可用的 Windows 链接器；本地开发支持 MinGW GNU 工具链，GitHub Actions CI 与 Release 使用 MSVC 工具链，见 [`src-tauri/Cargo.toml`](./src-tauri/Cargo.toml) 中桌面端 `rlib` 配置说明）
 - **Microsoft Edge WebView2 Runtime**（Windows 10/11 通常已预装）
 
 ### 常用命令
@@ -218,6 +220,9 @@ npm ci
 # 2. 启动桌面开发窗口（热重载）
 npm run tauri dev
 
+# 清理可再生成的 Rust/Vite/PDF.js 产物（不会删除 node_modules/ 或 release/）
+npm run clean
+
 # 3. 一键执行完整本地门禁（svelte-check、测试类型检查、Vitest 前端/组件测试、构建、Clippy、Rust 单元测试）
 npm run verify
 
@@ -225,11 +230,11 @@ npm run verify
 npm run verify:fast   # 跳过 vite build，加速开发迭代
 npm run check         # svelte-check
 npm run check:tests   # tsc -p tsconfig.test.json --noEmit
-npm test              # Vitest + happy-dom（50 项前端与 Svelte 5 组件测试）
+npm test              # Vitest + happy-dom（前端与 Svelte 5 组件测试）
 npm run test:watch    # Vitest 监听模式
 npm run lint:rust     # cargo clippy --workspace --all-targets --locked -- -D warnings（自动探测本地 Rust/MinGW）
 npm run fmt:rust      # cargo fmt --all -- --check
-npm run test:rust     # cargo test --workspace --locked（219 项 Rust 单元测试）
+npm run test:rust     # cargo test --workspace --locked（Rust 单元与集成测试）
 
 # 4. 打包 Windows 安装程序与独立可执行文件
 npx tauri build --bundles nsis -- --locked
@@ -241,7 +246,7 @@ npx tauri android init --ci
 npx tauri android build --apk --target aarch64
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.5.0_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.5.1_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 
@@ -270,6 +275,7 @@ npx tauri android build --apk --target aarch64
 - [x] **v1.4.0**：阅读功能与书架体验进阶——新增位置书签（`Ctrl+Shift+B`、`目录 | 批注 | 书签` 三标签）、书架标签管理（`#tag` 筛选/编辑弹窗）与阅读状态筛选（未读 / 在读 / 已读）、本地阅读统计（今日 / 近 7 天 / 累计，90 天日度记录）、DOCX 真实封面按需提取、Windows 注册表系统字体枚举与搜索、首行两字缩进与中英盘古间距、离线繁简转换、自动滚屏（`Alt+S`）及系统 `speechSynthesis` 离线听书
 - [x] **v1.4.1**：设置体验与窗口细节打磨——设置页「检查更新」改为弹窗内联交互（展示检查中、最新状态、错误提示及新版本说明/下载进度，下载期防误关；侧栏/阅读设置改为轻提示）；新增**界面字体与字号设置（12–18px）**（系统/无衬线/衬线/楷体 + 本机字体搜索 + 全局 `--ui-font-scale` 独立缩放）、**记住窗口大小与位置**（含多显示器安全恢复与一键重置默认尺寸）、重设计右上角**圆角柔光窗口控制按钮**（柔和关闭悬停态与统一 16px 描边图标），并包含 Windows 8.3 短路径删除态展开修复
 - [x] **v1.5.0**：知识联动与专业格式精修——接入 **`[[双链]]` 解析跳转与工作区反向链接**（`目录` 栏底部折叠反链抽屉 + `目录` 关键词筛选）、**LOG 日志级别着色/筛选（含堆栈跟踪继承）与 Tail 实时跟踪**、**CSV/TSV 表头点击排序（数字+中文）/列筛选/单元格快捷复制**、**PDF 页面缩略图抽屉（按需懒渲染）与页面范围提取导出（纯 Rust JPEG-to-PDF 原子写入）**，以及**纯本地离线查词**（支持 StarDict `.ifo/.idx/.dict/.dict.dz` dictzip 随机解压及 TSV/JSON 词库、`Ctrl+Shift+D` 与「存为批注」）
+- [x] **v1.5.1**：安全与稳定性维护更新——文档、搜索、容器解析及内嵌资源统一复用范围校验后的文件句柄，降低路径替换竞态风险；补强 DOCX/XLSX/PPTX/EPUB/MOBI/PDF 的边界校验、搜索缓存与异常输入回归测试；完善 PDF 提取/旋转、词典与反链交互；XLSX/CSV/TSV 滚动阅读改用宽版版心，超宽表格仍可横向滚动，并新增可再生成产物清理命令 `npm run clean`。
 
 ---
 

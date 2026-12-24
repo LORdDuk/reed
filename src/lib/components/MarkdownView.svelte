@@ -151,7 +151,6 @@
   let sentinelEl = $state<HTMLSpanElement | null>(null);
   let articleEl = $state<HTMLElement | null>(null);
   let linkNotice = $state<string | null>(null);
-  let externalPromptUrl = $state<string | null>(null);
   let lightboxMedia = $state<LightboxMedia | null>(null);
   let lightboxGallery = $state<LightboxMedia[]>([]);
   let lightboxIndex = $state(0);
@@ -202,13 +201,20 @@
   } | null>(null);
   let popoverNoteEl = $state<HTMLTextAreaElement | null>(null);
   let annotationRanges = new Map<string, Range>();
-  let renderReadyForDoc = $state<RenderedDocument | null>(null);
+  // Use raw state: `RenderedDocument` objects come from external (possibly non-proxied)
+  // sources and are compared by identity in several effects. Deep `$state` proxies
+  // would break `renderReadyForDoc === doc` and silently skip those effects.
+  let renderReadyForDoc = $state.raw<RenderedDocument | null>(null);
   let mouseUpTimer: ReturnType<typeof setTimeout> | null = null;
   let lastAppliedArticleEl: HTMLElement | null = null;
   let lastAppliedAnnotationsRef: Annotation[] | null = null;
   let lastAppliedActiveId: string | null = null;
   let pagedMeasureToken = 0;
   let restoreScrollToken = 0;
+  // The document for which a pending "scroll to end" request (LOG tail) should be
+  // honored once its render pipeline finishes. Keyed by identity so a stale request
+  // can never force a later, different document to the bottom.
+  let pendingBottomDoc: RenderedDocument | null = null;
 
   // LOG & Tabular interactive state (v1.5.0)
   const isLogDoc = $derived(Boolean(doc && doc.format === 'plain-text' && isLogFileName(doc.fileName)));
@@ -229,11 +235,11 @@
   let activeCellEl: HTMLTableCellElement | null = null;
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let prevInteractiveDocKey = '';
+  let prevInteractiveArticleEl: HTMLElement | null = null;
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
-  let externalTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressScrollUntil = 0;
   let renderedForTheme: ThemeMode | null = null;
   let themeRenderToken = 0;
@@ -896,13 +902,33 @@
     return null;
   }
 
-  export function scrollToBottom(): void {
-    if (!viewportEl || isPaginated || printing) return;
+  function applyScrollToBottom(): void {
+    if (!viewportEl || !doc || printing) return;
+    if (isPaginated) {
+      if (!trackEl) return;
+      const myToken = ++restoreScrollToken;
+      void (async () => {
+        const ok = await syncPagedLayoutAndMeasure(false);
+        if (!ok || myToken !== restoreScrollToken || !trackEl || !isPaginated || !doc) return;
+        goToSpread(Math.max(0, totalSpreads - 1), true);
+      })();
+      return;
+    }
     suppressScrollUntil = Date.now() + 180;
     viewportEl.scrollTop = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
     const current = computeCurrentState();
     onProgressChange(current.scrollRatio);
     onActiveHeadingChange(current.activeHeadingId);
+  }
+
+  export function scrollToBottom(): void {
+    if (!doc || printing) return;
+    // Remember the intent for this document so a still-running render pipeline
+    // consumes it after the render settles instead of resetting to the top.
+    pendingBottomDoc = doc;
+    if (renderReadyForDoc === doc) {
+      applyScrollToBottom();
+    }
   }
 
   export function jumpToSourceLine(line: number, instant = false): void {
@@ -1073,7 +1099,7 @@
     }
   }
 
-  function restoreScrollPosition(pos: ReadingPosition | null): Promise<void> {
+  function restoreScrollPosition(pos: ReadingPosition | null, toBottom = false): Promise<void> {
     if (!viewportEl || !doc) return Promise.resolve();
 
     clearPendingTimers();
@@ -1088,7 +1114,9 @@
       return (async () => {
         const ok = await syncPagedLayoutAndMeasure(false);
         if (!ok || myRestore !== restoreScrollToken || !trackEl || !isPaginated || !doc) return;
-        if (pos && sameSection && pos.scrollRatio > 0 && totalSpreads > 1) {
+        if (toBottom) {
+          currentSpreadIndex = Math.max(0, totalSpreads - 1);
+        } else if (pos && sameSection && pos.scrollRatio > 0 && totalSpreads > 1) {
           currentSpreadIndex = Math.min(
             totalSpreads - 1,
             Math.max(0, Math.round(pos.scrollRatio * (totalSpreads - 1))),
@@ -1099,13 +1127,15 @@
         lastRatioBeforeLayout = totalSpreads > 1 ? currentSpreadIndex / (totalSpreads - 1) : 0;
         const current = computeCurrentState();
         onProgressChange(current.scrollRatio);
-        onActiveHeadingChange(pos?.activeHeadingId ?? current.activeHeadingId);
+        onActiveHeadingChange(toBottom ? current.activeHeadingId : (pos?.activeHeadingId ?? current.activeHeadingId));
       })();
     }
 
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
 
-    if (pos && sameSection) {
+    if (toBottom) {
+      viewportEl.scrollTop = maxScroll;
+    } else if (pos && sameSection) {
       if (maxScroll > 0 && pos.scrollRatio > 0) {
         viewportEl.scrollTop = pos.scrollRatio * maxScroll;
       } else if (pos.scrollTop > 0) {
@@ -1119,7 +1149,7 @@
 
     const current = computeCurrentState();
     onProgressChange(current.scrollRatio);
-    onActiveHeadingChange(pos?.activeHeadingId ?? current.activeHeadingId);
+    onActiveHeadingChange(toBottom ? current.activeHeadingId : (pos?.activeHeadingId ?? current.activeHeadingId));
     return Promise.resolve();
   }
 
@@ -1130,7 +1160,6 @@
     const activeTheme = untrack(() => theme);
 
     clearPendingTimers();
-    externalPromptUrl = null;
     lightboxMedia = null;
     lightboxGallery = [];
     lightboxIndex = 0;
@@ -1138,14 +1167,12 @@
     closeAnnotationOverlays();
     annotationRanges = new Map();
     renderReadyForDoc = null;
+    if (pendingBottomDoc && pendingBottomDoc !== currentDoc) {
+      pendingBottomDoc = null;
+    }
     lastAppliedArticleEl = null;
     lastAppliedAnnotationsRef = null;
     lastAppliedActiveId = null;
-    if (externalTimer) {
-      clearTimeout(externalTimer);
-      externalTimer = null;
-    }
-
     if (!currentDoc) {
       suppressScrollUntil = 0;
       renderedForTheme = null;
@@ -1162,9 +1189,10 @@
     const cleanups: (() => void)[] = [];
     renderedForTheme = activeTheme;
     (async () => {
-      await tick();
-      if (cancelled || !articleEl) return;
-      await runRenderPipeline(articleEl, currentDoc, {
+      try {
+        await tick();
+        if (cancelled || !articleEl) return;
+        await runRenderPipeline(articleEl, currentDoc, {
         isCancelled: () => cancelled,
         theme: activeTheme,
         chineseVariant: activeVariant,
@@ -1187,8 +1215,8 @@
         onCleanup: (fn) => {
           cleanups.push(fn);
         },
-      });
-      if (cancelled || !articleEl) return;
+        });
+        if (cancelled || !articleEl) return;
 
       const latestTheme = untrack(() => theme);
       if (latestTheme !== activeTheme) {
@@ -1222,32 +1250,48 @@
         }
       }
 
-      renderReadyForDoc = currentDoc;
-      requestAnimationFrame(() => {
-        if (cancelled) return;
-        const jump = isSecondary ? null : untrack(() => pendingJumpTarget);
-        if (jump) {
-          onPendingJumpHandled?.(jump.token);
-          if (jump.id && resolveHeadingElement(jump.id)) {
-            if (viewportEl) {
-              viewportEl.scrollTop = 0;
+        renderReadyForDoc = currentDoc;
+        requestAnimationFrame(() => {
+          if (cancelled) {
+            if (!Number.isFinite(suppressScrollUntil)) suppressScrollUntil = 0;
+            return;
+          }
+          // Any jump/restore path must leave a finite suppression window behind.
+          if (!Number.isFinite(suppressScrollUntil)) {
+            suppressScrollUntil = Date.now() + 180;
+          }
+          const jump = isSecondary ? null : untrack(() => pendingJumpTarget);
+          if (jump) {
+            onPendingJumpHandled?.(jump.token);
+            if (jump.id && resolveHeadingElement(jump.id)) {
+              if (viewportEl) {
+                viewportEl.scrollTop = 0;
+              }
+              jumpToHeading(jump.id, true);
+              if (!isSecondary) onRenderReady?.();
+              return;
             }
-            jumpToHeading(jump.id, true);
-            if (!isSecondary) onRenderReady?.();
-            return;
+            if (jump.line && jump.line >= 1) {
+              jumpToSourceLine(jump.line, true);
+              if (!isSecondary) onRenderReady?.();
+              return;
+            }
           }
-          if (jump.line && jump.line >= 1) {
-            jumpToSourceLine(jump.line, true);
-            if (!isSecondary) onRenderReady?.();
-            return;
-          }
-        }
-        void restoreScrollPosition(pos).then(() => {
-          if (!cancelled && !isSecondary) {
-            onRenderReady?.();
-          }
+          const wantBottom = pendingBottomDoc === currentDoc;
+          if (wantBottom) pendingBottomDoc = null;
+          void restoreScrollPosition(pos, wantBottom).then(() => {
+            if (!cancelled && !isSecondary) {
+              onRenderReady?.();
+            }
+          });
         });
-      });
+      } finally {
+        // Never leave the scroll suppression locked at Infinity, even when the
+        // pipeline exits early or a jump target cannot be resolved.
+        if (!Number.isFinite(suppressScrollUntil)) {
+          suppressScrollUntil = Date.now() + 180;
+        }
+      }
     })();
 
     return () => {
@@ -1261,6 +1305,34 @@
       suppressScrollUntil = 0;
       for (const cleanup of cleanups) {
         cleanup();
+      }
+    };
+  });
+
+  // PPTX speaker notes are `<details>` blocks inside the rendered HTML. `toggle`
+  // does not bubble, so bind directly to each notes element and re-measure spreads
+  // after it expands/collapses in paged/dual layout.
+  $effect(() => {
+    const el = articleEl;
+    const readyDoc = renderReadyForDoc;
+    if (!el || !readyDoc || readyDoc !== doc) return;
+    const notesEls = Array.from(
+      el.querySelectorAll<HTMLDetailsElement>('details.reed-pptx-notes'),
+    );
+    const onToggle = () => {
+      if (!isPaginated || printing) return;
+      void tick().then(() => {
+        if (isPaginated && !printing) {
+          scheduleMeasureSpreads(true);
+        }
+      });
+    };
+    for (const notesEl of notesEls) {
+      notesEl.addEventListener('toggle', onToggle);
+    }
+    return () => {
+      for (const notesEl of notesEls) {
+        notesEl.removeEventListener('toggle', onToggle);
       }
     };
   });
@@ -1491,7 +1563,6 @@
         window.removeEventListener('keydown', onDocKeyDown, true);
         window.removeEventListener('mousedown', onDocMouseDown);
         if (noticeTimer) clearTimeout(noticeTimer);
-        if (externalTimer) clearTimeout(externalTimer);
       };
     }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1520,7 +1591,6 @@
       window.removeEventListener('mousedown', onDocMouseDown);
       mq.removeEventListener('change', onSchemeChange);
       if (noticeTimer) clearTimeout(noticeTimer);
-      if (externalTimer) clearTimeout(externalTimer);
     };
   });
 
@@ -1560,11 +1630,6 @@
   }
 
   function showNotice(text: string) {
-    externalPromptUrl = null;
-    if (externalTimer) {
-      clearTimeout(externalTimer);
-      externalTimer = null;
-    }
     linkNotice = text;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = setTimeout(() => {
@@ -1572,36 +1637,31 @@
     }, 2800);
   }
 
-  function showExternalPrompt(url: string) {
-    linkNotice = null;
-    if (noticeTimer) {
-      clearTimeout(noticeTimer);
-      noticeTimer = null;
+  function clearActiveTableCell() {
+    if (activeCellEl) {
+      activeCellEl.classList.remove('is-active-cell');
+      activeCellEl = null;
     }
-    externalPromptUrl = url;
-    if (externalTimer) clearTimeout(externalTimer);
-    externalTimer = setTimeout(() => {
-      externalPromptUrl = null;
-      externalTimer = null;
-    }, 8000);
+    activeCellText = null;
   }
 
-  function closeExternalPrompt() {
-    externalPromptUrl = null;
-    if (externalTimer) {
-      clearTimeout(externalTimer);
-      externalTimer = null;
+  function setActiveTableCell(td: HTMLTableCellElement) {
+    if (activeCellEl && activeCellEl !== td) {
+      activeCellEl.classList.remove('is-active-cell');
     }
+    td.classList.add('is-active-cell');
+    activeCellEl = td;
+    activeCellText = td.textContent ?? '';
   }
 
-  async function copyExternalUrl(url: string) {
-    const ok = await copyTextToClipboard(url);
-    showNotice(ok ? '已复制链接到剪贴板' : '复制链接失败，请手动复制');
-  }
-
-  function resetInteractiveFiltersIfDocChanged(currentDoc: RenderedDocument | null) {
+  function resetInteractiveFiltersIfDocChanged(
+    currentDoc: RenderedDocument | null,
+    article: HTMLElement | null,
+  ) {
     const key = `${currentDoc?.path ?? ''}|${currentDoc?.section?.index ?? ''}`;
-    if (key !== prevInteractiveDocKey) {
+    const docChanged = key !== prevInteractiveDocKey;
+    const articleChanged = article !== prevInteractiveArticleEl;
+    if (docChanged) {
       prevInteractiveDocKey = key;
       logLevelFilter = 'all';
       logKeyword = '';
@@ -1609,18 +1669,19 @@
       tabKeyword = '';
       tabSortCol = null;
       tabSortDir = 'none';
-      activeCellText = null;
-      if (activeCellEl) {
-        activeCellEl.classList.remove('is-active-cell');
-        activeCellEl = null;
-      }
+      clearActiveTableCell();
+    } else if (articleChanged) {
+      // In-place refresh / re-render replaced the table DOM: the old active cell
+      // node is detached, so drop the selection instead of keeping a stale pointer.
+      clearActiveTableCell();
     }
+    prevInteractiveArticleEl = article;
   }
 
   $effect(() => {
     const currentDoc = doc;
-    resetInteractiveFiltersIfDocChanged(currentDoc);
     const el = articleEl;
+    resetInteractiveFiltersIfDocChanged(currentDoc, el);
     if (!currentDoc || renderReadyForDoc !== currentDoc || !el || !isLogDoc) {
       logCounts = { total: 0, error: 0, warn: 0, info: 0, debug: 0, visible: 0 };
       return;
@@ -1677,10 +1738,23 @@
     const table = articleEl.querySelector<HTMLTableElement>('table.reed-tabular-table');
     if (!table) return;
     const ths = Array.from(table.querySelectorAll<HTMLTableCellElement>('thead th[data-col-index]'));
-    tabHeaders = ths.map((th) => ({
+    const headers = ths.map((th) => ({
       index: Number.parseInt(th.dataset.colIndex ?? '0', 10),
       label: (th.textContent ?? '').trim(),
     }));
+    tabHeaders = headers;
+    // Drop an active cell whose node is no longer part of the live table.
+    if (activeCellEl && (!articleEl.contains(activeCellEl) || !activeCellEl.isConnected)) {
+      clearActiveTableCell();
+    }
+    const headerIndexes = new Set(headers.map((h) => h.index));
+    if (tabColFilter !== 'all' && !headerIndexes.has(tabColFilter)) {
+      tabColFilter = 'all';
+    }
+    if (tabSortCol !== null && !headerIndexes.has(tabSortCol)) {
+      tabSortCol = null;
+      tabSortDir = 'none';
+    }
     for (const th of ths) {
       const idx = Number.parseInt(th.dataset.colIndex ?? '-1', 10);
       if (tabSortCol === idx && tabSortDir !== 'none') {
@@ -1743,6 +1817,16 @@
       row.classList.toggle('is-filtered-out', !show);
       if (show) visC += 1;
     }
+    if (activeCellEl) {
+      const activeRow = activeCellEl.closest('tr');
+      if (
+        !activeRow ||
+        activeRow.parentElement !== tbody ||
+        activeRow.classList.contains('is-filtered-out')
+      ) {
+        clearActiveTableCell();
+      }
+    }
     tabCounts = { total: rows.length, visible: visC };
     if (isPaginated && !printing) {
       scheduleMeasureSpreads(false);
@@ -1759,6 +1843,9 @@
     if (!currentDoc || renderReadyForDoc !== currentDoc || !el || !isTabularDoc) {
       tabHeaders = [];
       tabCounts = { total: 0, visible: 0 };
+      if (activeCellEl && (!activeCellEl.isConnected || !el?.contains(activeCellEl))) {
+        clearActiveTableCell();
+      }
       return;
     }
     applyTabularSortAndFilter();
@@ -1818,6 +1905,19 @@
         onOpenWikilink(href);
         return;
       }
+      // No wikilink handler in this pane: never misreport a bare `[[note]]`
+      // target as a restricted external link.
+      const wikilinkPathPart = href.split('#')[0].split('?')[0];
+      if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href) || href.startsWith('//')) {
+        showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
+        return;
+      }
+      if (isSupportedDocumentPath(wikilinkPathPart)) {
+        onOpenRelativeFile?.(href);
+        return;
+      }
+      showNotice(`当前视图暂不支持打开双链：${href}`);
+      return;
     }
 
     if (href.startsWith('#reed-epub-sec:')) {
@@ -1879,7 +1979,7 @@
       if (onRequestExternalUrl) {
         onRequestExternalUrl(safeExternal);
       } else {
-        showExternalPrompt(safeExternal);
+        void onOpenExternalUrl(safeExternal);
       }
       return;
     }
@@ -1910,20 +2010,15 @@
         }
         const td = target?.closest('tbody td[data-col-index]') as HTMLTableCellElement | null;
         if (td) {
-          if (activeCellEl && activeCellEl !== td) {
-            activeCellEl.classList.remove('is-active-cell');
-          }
-          td.classList.add('is-active-cell');
-          activeCellEl = td;
-          const cellVal = td.textContent ?? '';
-          activeCellText = cellVal;
+          setActiveTableCell(td);
           if (event.altKey) {
             event.preventDefault();
-            void copyTextToClipboard(cellVal).then((ok) => {
+            void copyTextToClipboard(td.textContent ?? '').then((ok) => {
               showNotice(ok ? '已复制单元格内容' : '复制单元格失败');
             });
           }
-          return;
+          // Do not return here: an annotation highlight inside a table cell must
+          // still be able to open its edit popover below.
         }
       }
       const img = target?.closest('img') as HTMLImageElement | null;
@@ -2031,39 +2126,7 @@
 </script>
 
 <main class="reader-pane" class:focus-mode={focusMode} aria-busy={busy} bind:this={paneEl}>
-  {#if externalPromptUrl}
-    {@const pendingUrl = externalPromptUrl}
-    <div class="link-notice is-external" role="status">
-      <span class="notice-url" title={pendingUrl}>外链：{pendingUrl}</span>
-      <div class="notice-actions">
-        <button
-          type="button"
-          class="notice-btn primary"
-          onclick={() => {
-            closeExternalPrompt();
-            void onOpenExternalUrl(pendingUrl);
-          }}
-        >
-          在浏览器打开
-        </button>
-        <button
-          type="button"
-          class="notice-btn"
-          onclick={() => void copyExternalUrl(pendingUrl)}
-        >
-          复制
-        </button>
-        <button
-          type="button"
-          class="notice-btn icon"
-          onclick={closeExternalPrompt}
-          aria-label="关闭外链提示"
-        >
-          ×
-        </button>
-      </div>
-    </div>
-  {:else if linkNotice}
+  {#if linkNotice}
     <div class="link-notice" role="status">{linkNotice}</div>
   {/if}
 
@@ -2211,6 +2274,7 @@
     >
       <div
         class={isPaginated ? 'paged-stage' : 'reader-container'}
+        class:is-wide-tabular={!isPaginated && (doc.format === 'xlsx' || doc.format === 'tabular')}
         style={isPaginated ? `width: ${stageWidth}px; height: ${stageHeight}px;` : undefined}
         onscroll={handlePagedScrollReset}
       >
@@ -2599,6 +2663,14 @@
     transition: max-width 0.18s ease, padding 0.18s ease;
   }
 
+  /* Spreadsheet-like documents benefit from the whole reader pane instead of
+     the narrow editorial measure used for prose. The table still scrolls when
+     its intrinsic width exceeds the available window. */
+  .reader-container.is-wide-tabular {
+    width: 100%;
+    max-width: none;
+  }
+
   .reader-pane.focus-mode {
     background: transparent;
   }
@@ -2786,57 +2858,6 @@
     color: var(--text-secondary);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-popover);
-  }
-
-  .link-notice.is-external {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    white-space: normal;
-  }
-
-  .notice-url {
-    min-width: 0;
-    max-width: 250px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .notice-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .notice-btn {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 5px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-sidebar);
-    color: var(--text-primary);
-    font-size: calc(11.5px * var(--ui-font-scale, 1));
-    cursor: pointer;
-  }
-
-  .notice-btn.primary {
-    background: var(--bg-active);
-    color: var(--text-accent);
-    border-color: color-mix(in srgb, var(--text-accent) 42%, var(--border-subtle));
-    font-weight: 500;
-  }
-
-  .notice-btn.icon {
-    padding: 0 6px;
-    border-color: transparent;
-    background: transparent;
-    color: var(--text-muted);
-  }
-
-  .notice-btn:hover {
-    background: var(--bg-hover);
   }
 
   .ann-float-pill {

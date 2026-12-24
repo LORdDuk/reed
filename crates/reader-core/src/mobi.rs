@@ -113,7 +113,41 @@ pub(crate) fn parse_mobi_file_with_threshold(
     section_threshold_bytes: usize,
     chunk_target_bytes: usize,
 ) -> Result<RenderedDocument, CoreError> {
-    let mut file = fs::File::open(mobi_path)?;
+    let file = fs::File::open(mobi_path)?;
+    parse_mobi_from_file_with_threshold(
+        file,
+        mobi_path,
+        requested_section,
+        asset_root,
+        section_threshold_bytes,
+        chunk_target_bytes,
+    )
+}
+
+pub(crate) fn parse_mobi_from_file(
+    file: fs::File,
+    mobi_path: &Path,
+    requested_section: Option<usize>,
+    asset_root: Option<&Path>,
+) -> Result<RenderedDocument, CoreError> {
+    parse_mobi_from_file_with_threshold(
+        file,
+        mobi_path,
+        requested_section,
+        asset_root,
+        MOBI_SECTION_THRESHOLD_BYTES,
+        MOBI_CHUNK_TARGET_BYTES,
+    )
+}
+
+fn parse_mobi_from_file_with_threshold(
+    mut file: fs::File,
+    mobi_path: &Path,
+    requested_section: Option<usize>,
+    asset_root: Option<&Path>,
+    section_threshold_bytes: usize,
+    chunk_target_bytes: usize,
+) -> Result<RenderedDocument, CoreError> {
     let size_bytes = file.metadata()?.len();
     if size_bytes > MAX_MOBI_BYTES {
         return Err(CoreError::FileTooLarge {
@@ -339,7 +373,20 @@ pub(crate) fn parse_mobi_file_with_threshold(
 }
 
 /// Extract searchable chapter plain text from a `.mobi` / `.azw3` ebook with bounded memory and cancellation.
+#[cfg(test)]
 pub(crate) fn extract_mobi_searchable_sections<F>(
+    mobi_path: &Path,
+    is_cancelled: &F,
+) -> Result<(String, Vec<MobiSearchSection>, u64), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let file = fs::File::open(mobi_path)?;
+    extract_mobi_searchable_sections_from_file(file, mobi_path, is_cancelled)
+}
+
+pub(crate) fn extract_mobi_searchable_sections_from_file<F>(
+    mut file: fs::File,
     mobi_path: &Path,
     is_cancelled: &F,
 ) -> Result<(String, Vec<MobiSearchSection>, u64), CoreError>
@@ -349,7 +396,6 @@ where
     if is_cancelled() {
         return Err(CoreError::Cancelled);
     }
-    let mut file = fs::File::open(mobi_path)?;
     let size_bytes = file.metadata()?.len();
     if size_bytes > MAX_MOBI_SEARCH_BYTES {
         return Err(CoreError::FileTooLarge {
@@ -414,7 +460,7 @@ pub fn extract_mobi_cover_image(
     if !is_mobi_file(mobi_path) {
         return Ok(None);
     }
-    let mut file = fs::File::open(mobi_path)?;
+    let mut file = crate::workspace::open_verified_canonical_file(mobi_path)?;
     let size_bytes = file.metadata()?.len();
     if size_bytes > MAX_MOBI_BYTES {
         return Err(CoreError::FileTooLarge {
@@ -531,7 +577,7 @@ pub(crate) fn read_mobi_archive_asset_with_limit(
         CoreError::OutOfScope(format!("Disallowed MOBI asset entry: {normalized_entry}"))
     })?;
 
-    let mut file = fs::File::open(canonical_mobi)?;
+    let mut file = crate::workspace::open_verified_canonical_file(canonical_mobi)?;
     let size_bytes = file.metadata()?.len();
     if size_bytes > MAX_MOBI_BYTES {
         return Err(CoreError::FileTooLarge {

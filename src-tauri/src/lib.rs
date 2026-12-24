@@ -393,6 +393,7 @@ pub fn run() {
             commands::export_extracted_pdf_pages,
             commands::pick_dictionary_file,
             commands::clear_dictionary,
+            commands::get_dictionary_info,
             commands::lookup_dictionary,
             commands::close_workspace_root,
             commands::remove_recent_file,

@@ -1,5 +1,7 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -7,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::format::{is_markdown_file, is_supported_document_file};
 use crate::workspace::{
-    canonicalize_local_path, has_url_scheme, is_unc_path, normalize_display_path,
-    path_compare_key, paths_equal, percent_decode_str, read_file_bounded,
-    reject_symlink_components_under, strip_prefix_components, WorkspaceKind, WorkspaceNode,
-    WorkspaceScope, WorkspaceSnapshot, MAX_DOCUMENT_BYTES,
+    canonicalize_local_path, has_url_scheme, is_unc_path, normalize_display_path, path_compare_key,
+    path_lookup_key, paths_equal, percent_decode_str, reject_symlink_components_under,
+    strip_prefix_components, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
+    MAX_DOCUMENT_BYTES,
 };
 
 pub const MAX_BACKLINK_SCAN_FILES: usize = 1_500;
@@ -18,6 +20,91 @@ pub const MAX_BACKLINK_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BACKLINK_ITEMS: usize = 200;
 pub const MAX_BACKLINKS_PER_FILE: usize = 3;
 pub const MAX_SNIPPET_CHARS: usize = 140;
+
+/// Read a backlink source through one open handle and make sure that handle still names the
+/// canonical in-scope file after opening. This closes the path-check/open replacement window on
+/// filesystems that expose stable file identities.
+fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let canonical_before = canonicalize_local_path(path).ok()?;
+    if !paths_equal(&canonical_before, path) {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > max_bytes {
+        return None;
+    }
+
+    let canonical_after_open = canonicalize_local_path(path).ok()?;
+    if !paths_equal(&canonical_after_open, path) {
+        return None;
+    }
+    let path_file_after_open = fs::File::open(path).ok()?;
+    if !same_file_identity(&file, &path_file_after_open) {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(opened.len().min(1024 * 1024) as usize);
+    (&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+
+    let after_read = file.metadata().ok()?;
+    let canonical_after_read = canonicalize_local_path(path).ok()?;
+    let path_file_after_read = fs::File::open(path).ok()?;
+    if !paths_equal(&canonical_after_read, path)
+        || !same_file_identity(&file, &path_file_after_read)
+        || opened.len() != after_read.len()
+        || opened.modified().ok() != after_read.modified().ok()
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &fs::File, right: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (left.metadata(), right.metadata()) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file_identity(left: &fs::File, right: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut left_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let mut right_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let left_ok = unsafe { GetFileInformationByHandle(left.as_raw_handle(), &mut left_info) };
+    let right_ok = unsafe { GetFileInformationByHandle(right.as_raw_handle(), &mut right_info) };
+    left_ok != 0
+        && right_ok != 0
+        && left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
+        && left_info.nFileIndexHigh == right_info.nFileIndexHigh
+        && left_info.nFileIndexLow == right_info.nFileIndexLow
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file_identity(left: &fs::File, right: &fs::File) -> bool {
+    match (left.metadata(), right.metadata()) {
+        (Ok(left), Ok(right)) => {
+            left.is_file()
+                && right.is_file()
+                && left.len() == right.len()
+                && left.modified().ok() == right.modified().ok()
+                && left.created().ok() == right.created().ok()
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -65,6 +152,7 @@ pub enum WikilinkResolution {
 struct IndexedDoc {
     path: PathBuf,
     path_key: String,
+    lookup_key: String,
     file_name_lower: String,
     stem_lower: String,
     relative_posix: String,
@@ -75,9 +163,7 @@ struct IndexedDoc {
     workspace_name: String,
 }
 
-fn collect_workspace_docs(
-    workspaces: &[(WorkspaceScope, WorkspaceSnapshot)],
-) -> Vec<IndexedDoc> {
+fn collect_workspace_docs(workspaces: &[(WorkspaceScope, WorkspaceSnapshot)]) -> Vec<IndexedDoc> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (ws_index, (_scope, snap)) in workspaces.iter().enumerate() {
@@ -94,17 +180,19 @@ fn collect_workspace_docs(
             if is_unc_path(&p) || !is_supported_document_file(&p) {
                 continue;
             }
-            let key = path_compare_key(&normalize_display_path(&p));
+            let display_path = normalize_display_path(&p);
+            let key = path_compare_key(&display_path);
             if !seen.insert(key.clone()) {
                 continue;
             }
+            let lookup_key = path_lookup_key(&display_path);
             let file_name_lower = p
                 .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .map(|s| s.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             let stem_lower = p
                 .file_stem()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .map(|s| s.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             let relative_posix = if snap.kind == WorkspaceKind::Folder {
                 strip_prefix_components(&p, &ws_root)
@@ -113,10 +201,11 @@ fn collect_workspace_docs(
             } else {
                 node.name.clone()
             };
-            let relative_lower = relative_posix.to_ascii_lowercase();
+            let relative_lower = relative_posix.to_lowercase();
             out.push(IndexedDoc {
                 path: p.clone(),
                 path_key: key,
+                lookup_key,
                 file_name_lower,
                 stem_lower,
                 relative_posix,
@@ -177,10 +266,12 @@ fn split_wikilink_raw(raw: &str) -> Result<(String, Option<String>), CoreError> 
     if clean_path.starts_with('/') || is_windows_drive_like(&clean_path) {
         return Err(CoreError::OutOfScope(clean_path));
     }
-    if Path::new(&clean_path)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-    {
+    if Path::new(&clean_path).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
         return Err(CoreError::OutOfScope(clean_path));
     }
     Ok((clean_path, fragment))
@@ -226,17 +317,25 @@ fn pick_best_doc_match<'a>(
     clean_path: &str,
     docs: &'a [IndexedDoc],
 ) -> Option<&'a IndexedDoc> {
-    let variants_lower: Vec<String> = candidate_target_variants(clean_path)
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let variants = candidate_target_variants(clean_path);
+    let variants_lower: Vec<String> = variants.iter().map(|s| s.to_lowercase()).collect();
 
-    // 1. Exact relative path from base_file.parent()
+    // 1. Relative path from base_file.parent(). Prefer an exact-case match (so case-sensitive
+    //    filesystems pick the literal file first), then fall back to the case-insensitive lookup
+    //    key so mixed-case relative links resolve on Linux/macOS as they do on Windows.
     if let Some(base_dir) = base_file.parent() {
-        for variant in &variants_lower {
+        for variant in &variants {
             if let Some(joined) = lexical_join_relative(base_dir, variant) {
                 let key = path_compare_key(&normalize_display_path(&joined));
                 if let Some(found) = docs.iter().find(|d| d.path_key == key) {
+                    return Some(found);
+                }
+            }
+        }
+        for variant in &variants_lower {
+            if let Some(joined) = lexical_join_relative(base_dir, variant) {
+                let key = path_lookup_key(&normalize_display_path(&joined));
+                if let Some(found) = docs.iter().find(|d| d.lookup_key == key) {
                     return Some(found);
                 }
             }
@@ -256,7 +355,7 @@ fn pick_best_doc_match<'a>(
         return ws_rel_matches.into_iter().next();
     }
 
-    let needle_lower = clean_path.trim_start_matches("./").to_ascii_lowercase();
+    let needle_lower = clean_path.trim_start_matches("./").to_lowercase();
     let has_slash = needle_lower.contains('/');
 
     // 3. Exact filename match
@@ -314,8 +413,14 @@ pub fn resolve_wikilink_target(
     }
 
     let docs = collect_workspace_docs(workspaces);
-    let base_key = path_compare_key(&normalize_display_path(base_file));
-    let base_ws_index = docs.iter().find(|d| d.path_key == base_key).map(|d| d.ws_index);
+    let base_display = normalize_display_path(base_file);
+    let base_key = path_compare_key(&base_display);
+    let base_lookup_key = path_lookup_key(&base_display);
+    let base_ws_index = docs
+        .iter()
+        .find(|d| d.path_key == base_key)
+        .or_else(|| docs.iter().find(|d| d.lookup_key == base_lookup_key))
+        .map(|d| d.ws_index);
 
     let Some(matched) = pick_best_doc_match(base_file, base_ws_index, &clean_path, &docs) else {
         return Err(CoreError::NotFound(format!("未找到双链目标：{clean_path}")));
@@ -323,9 +428,11 @@ pub fn resolve_wikilink_target(
 
     let (scope, snap) = &workspaces[matched.ws_index];
     if snap.kind == WorkspaceKind::Folder {
-        if let Some(rel) = strip_prefix_components(&matched.path, Path::new(&snap.root_path)) {
-            reject_symlink_components_under(Path::new(&snap.root_path), &rel)?;
-        }
+        // Fail closed: a document that is not strictly under the snapshot root is never resolved.
+        let Some(rel) = strip_prefix_components(&matched.path, Path::new(&snap.root_path)) else {
+            return Err(CoreError::OutOfScope(normalize_display_path(&matched.path)));
+        };
+        reject_symlink_components_under(Path::new(&snap.root_path), &rel)?;
     } else if fs::symlink_metadata(&matched.path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(CoreError::OutOfScope(normalize_display_path(&matched.path)));
     }
@@ -353,7 +460,43 @@ fn truncate_snippet(raw: &str) -> String {
     }
 }
 
+/// Strip a leading UTF-8 BOM so a first-line `---` frontmatter marker or `# heading` is still
+/// recognized when a document was saved with a BOM.
+fn strip_leading_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Return `(fence_char, fence_len)` when `line` opens a CommonMark code fence.
+///
+/// A backtick fence's info string may not contain a backtick; a line such as
+/// ```` ```code``` ```` or ```` ```[[target]]``` ```` is an inline code span, not a fence opener.
+fn fence_open_marker(line: &str) -> Option<(char, usize)> {
+    let rest = line.trim_start();
+    let first = rest.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &rest[count..];
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+/// A closing fence must use the same character, be at least as long as the opener, and carry
+/// nothing but trailing whitespace after the marker run.
+fn fence_close_matches(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let rest = line.trim_start();
+    let count = rest.chars().take_while(|&c| c == fence_char).count();
+    count >= fence_len && rest[count..].trim().is_empty()
+}
+
 fn extract_title_from_markdown(text: &str, fallback: &str) -> String {
+    let text = strip_leading_bom(text);
     let mut in_frontmatter = false;
     let mut first = true;
     let mut in_fence: Option<(char, usize)> = None;
@@ -372,18 +515,14 @@ fn extract_title_from_markdown(text: &str, fallback: &str) -> String {
             continue;
         }
         if let Some((fc, flen)) = in_fence {
-            let count = t.chars().take_while(|&c| c == fc).count();
-            if count >= flen && t[count * fc.len_utf8()..].trim().is_empty() {
+            if fence_close_matches(line, fc, flen) {
                 in_fence = None;
             }
             continue;
         }
-        if let Some(fc) = t.chars().next().filter(|&c| c == '`' || c == '~') {
-            let count = t.chars().take_while(|&c| c == fc).count();
-            if count >= 3 {
-                in_fence = Some((fc, count));
-                continue;
-            }
+        if let Some((fc, flen)) = fence_open_marker(line) {
+            in_fence = Some((fc, flen));
+            continue;
         }
         if let Some(rest) = t.strip_prefix("# ") {
             let heading = rest.trim();
@@ -395,52 +534,76 @@ fn extract_title_from_markdown(text: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
-fn strip_inline_code_spans(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
+/// Replace inline code spans with a single space. A span opens with a backtick run and closes
+/// with the next backtick run of exactly the same length; runs without a matching closer stay
+/// literal. Runs and their next-equal-length successors are precomputed so the scan is linear
+/// even for long lines full of backticks.
+fn strip_inline_code_spans(line: &str) -> Cow<'_, str> {
+    if !line.as_bytes().contains(&b'`') {
+        return Cow::Borrowed(line);
+    }
     let bytes = line.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let tick_start = i;
+            let start = i;
             while i < bytes.len() && bytes[i] == b'`' {
                 i += 1;
             }
-            let tick_len = i - tick_start;
-            let mut found_end = None;
-            let mut j = i;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    let run_start = j;
-                    while j < bytes.len() && bytes[j] == b'`' {
-                        j += 1;
-                    }
-                    if j - run_start == tick_len {
-                        found_end = Some(j);
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            if let Some(end_idx) = found_end {
-                out.push(' ');
-                i = end_idx;
-                continue;
-            }
-            out.push_str(&line[tick_start..i]);
+            runs.push((start, i - start));
         } else {
-            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(&line[i..i + ch_len]);
-            i += ch_len;
+            i += 1;
         }
     }
-    out
+    let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut last_for_len: HashMap<usize, usize> = HashMap::new();
+    for run_idx in (0..runs.len()).rev() {
+        let len = runs[run_idx].1;
+        next_same[run_idx] = last_for_len.get(&len).copied();
+        last_for_len.insert(len, run_idx);
+    }
+
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    let mut run_idx = 0usize;
+    while run_idx < runs.len() {
+        let (run_start, run_len) = runs[run_idx];
+        out.push_str(&line[cursor..run_start]);
+        if let Some(close_idx) = next_same[run_idx] {
+            out.push(' ');
+            cursor = runs[close_idx].0 + runs[close_idx].1;
+            run_idx = close_idx + 1;
+        } else {
+            out.push_str(&line[run_start..run_start + run_len]);
+            cursor = run_start + run_len;
+            run_idx += 1;
+        }
+    }
+    out.push_str(&line[cursor..]);
+    Cow::Owned(out)
 }
 
 fn extract_wikilinks_from_line(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
+    if bytes.len() < 5 {
+        return out;
+    }
+    // Positions of every `]]` (overlapping positions included, matching `str::find("]]")`).
+    let mut closes: Vec<usize> = Vec::new();
+    let mut k = 0usize;
+    while k + 1 < bytes.len() {
+        if bytes[k] == b']' && bytes[k + 1] == b']' {
+            closes.push(k);
+        }
+        k += 1;
+    }
+    if closes.is_empty() {
+        return out;
+    }
     let mut i = 0usize;
+    let mut close_cursor = 0usize;
     while i + 1 < bytes.len() {
         if bytes[i] == b'[' && bytes[i + 1] == b'[' {
             // Skip embeds like `![[image.png]]`
@@ -449,14 +612,20 @@ fn extract_wikilinks_from_line(line: &str) -> Vec<&str> {
                 continue;
             }
             let start = i + 2;
-            if let Some(rel_end) = line[start..].find("]]") {
-                let inner = &line[start..start + rel_end];
-                if !inner.is_empty() && !inner.contains('[') && !inner.contains('\n') {
-                    out.push(inner);
-                }
-                i = start + rel_end + 2;
-                continue;
+            while close_cursor < closes.len() && closes[close_cursor] < start {
+                close_cursor += 1;
             }
+            let Some(&close) = closes.get(close_cursor) else {
+                // No `]]` exists at or after `start`; later `[[` positions are also past every
+                // closer, so nothing further can match.
+                break;
+            };
+            let inner = &line[start..close];
+            if !inner.is_empty() && !inner.contains('[') && !inner.contains('\n') {
+                out.push(inner);
+            }
+            i = close + 2;
+            continue;
         }
         i += 1;
     }
@@ -483,65 +652,123 @@ fn extract_markdown_link_dests_from_line(line: &str) -> Vec<String> {
         }
     }
 
-    // Inline links: `[label](dest)` (ignoring images `![alt](dest)`)
+    // Inline links: `[label](dest)` (ignoring images `![alt](dest)`).
+    // Everything below is a single forward pass or a precomputed table lookup so adversarial
+    // single lines (unclosed `[`, unbalanced `](`, missing `>`) stay linear instead of
+    // rescanning to the end of the line for every bracket.
     let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len < 4 || !line.contains("](") {
+        return out;
+    }
+
+    // Positions of unescaped `](` pairs, applying the scanner's backslash-pair skipping.
+    let mut mids: Vec<usize> = Vec::new();
+    let mut j = 0usize;
+    while j + 1 < len {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b']' && bytes[j + 1] == b'(' {
+            mids.push(j);
+        }
+        j += 1;
+    }
+    if mids.is_empty() {
+        return out;
+    }
+
+    let mut newlines: Vec<usize> = Vec::new();
+    let mut gts: Vec<usize> = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            newlines.push(idx);
+        } else if b == b'>' {
+            gts.push(idx);
+        }
+    }
+
+    // `stop_at[k]` is the index of the `)` or whitespace that terminates a bare destination
+    // starting at `k` (parentheses nest), or `NO_STOP` when it is unterminated. Computed right
+    // to left: `)` stops; `(` jumps to its matching `)` and continues after it; whitespace
+    // stops; any other char inherits the answer from the next char.
+    const NO_STOP: usize = usize::MAX;
+    let mut stop_at: Vec<usize> = vec![NO_STOP; len + 1];
+    let mut close_stack: Vec<usize> = Vec::new();
+    let mut k = len;
+    while k > 0 {
+        k -= 1;
+        if !line.is_char_boundary(k) {
+            stop_at[k] = stop_at[k + 1];
+            continue;
+        }
+        let ch = line[k..].chars().next().unwrap_or('\0');
+        if ch == ')' {
+            close_stack.push(k);
+            stop_at[k] = k;
+        } else if ch == '(' {
+            stop_at[k] = match close_stack.pop() {
+                Some(close) => stop_at[close + 1],
+                None => NO_STOP,
+            };
+        } else if ch.is_whitespace() {
+            stop_at[k] = k;
+        } else {
+            stop_at[k] = stop_at[k + ch.len_utf8()];
+        }
+    }
+
     let mut i = 0usize;
-    while i < bytes.len() {
+    let mut mid_cursor = 0usize;
+    let mut nl_cursor = 0usize;
+    let mut gt_cursor = 0usize;
+    while i < len {
         if bytes[i] == b'[' {
             if i > 0 && bytes[i - 1] == b'!' {
                 i += 1;
                 continue;
             }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if i + 1 < len && bytes[i + 1] == b'[' {
                 i += 2;
                 continue;
             }
-            let mut j = i + 1;
-            let mut found_mid = None;
-            while j + 1 < bytes.len() {
-                if bytes[j] == b'\\' {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == b']' && bytes[j + 1] == b'(' {
-                    found_mid = Some(j + 2);
-                    break;
-                }
-                if bytes[j] == b'\n' {
-                    break;
-                }
-                j += 1;
+            let search_from = i + 1;
+            while mid_cursor < mids.len() && mids[mid_cursor] < search_from {
+                mid_cursor += 1;
             }
-            if let Some(dest_start) = found_mid {
-                let rest = &line[dest_start..];
-                let dest_opt = if let Some(after_lt) = rest.strip_prefix('<') {
-                    after_lt.split_once('>').map(|(d, _)| (d, d.len() + 2))
-                } else {
-                    let mut depth = 0usize;
-                    let mut end = None;
-                    for (idx, ch) in rest.char_indices() {
-                        if ch == '(' {
-                            depth += 1;
-                        } else if ch == ')' {
-                            if depth == 0 {
-                                end = Some(idx);
-                                break;
-                            }
-                            depth -= 1;
-                        } else if ch.is_whitespace() && depth == 0 {
-                            end = Some(idx);
-                            break;
+            while nl_cursor < newlines.len() && newlines[nl_cursor] < search_from {
+                nl_cursor += 1;
+            }
+            let mid = mids
+                .get(mid_cursor)
+                .copied()
+                .filter(|&mid| newlines.get(nl_cursor).is_none_or(|&nl| mid < nl));
+            if let Some(mid) = mid {
+                let dest_start = mid + 2;
+                if bytes.get(dest_start) == Some(&b'<') {
+                    let after_lt = dest_start + 1;
+                    while gt_cursor < gts.len() && gts[gt_cursor] < after_lt {
+                        gt_cursor += 1;
+                    }
+                    if let Some(&gt) = gts.get(gt_cursor) {
+                        let clean = line[after_lt..gt].trim();
+                        if !clean.is_empty() {
+                            out.push(clean.to_string());
                         }
+                        i = gt + 1;
+                        continue;
                     }
-                    end.map(|e| (&rest[..e], e + 1))
-                };
-                if let Some((dest, consumed)) = dest_opt {
-                    let clean = dest.trim();
-                    if !clean.is_empty() {
-                        out.push(clean.to_string());
+                } else {
+                    let stop = stop_at[dest_start];
+                    if stop != NO_STOP {
+                        let clean = line[dest_start..stop].trim();
+                        if !clean.is_empty() {
+                            out.push(clean.to_string());
+                        }
+                        i = stop + 1;
+                        continue;
                     }
-                    i = dest_start + consumed;
-                    continue;
                 }
             }
         }
@@ -554,7 +781,7 @@ fn extract_markdown_link_dests_from_line(line: &str) -> Vec<String> {
 fn relative_link_matches_target(
     source_file: &Path,
     raw_dest: &str,
-    target_key: &str,
+    target_lookup_key: &str,
 ) -> bool {
     let trimmed = raw_dest.trim();
     if trimmed.is_empty()
@@ -585,18 +812,37 @@ fn relative_link_matches_target(
     let Some(joined) = lexical_join_relative(base_dir, &clean_rel) else {
         return false;
     };
-    path_compare_key(&normalize_display_path(&joined)) == target_key
+    path_lookup_key(&normalize_display_path(&joined)) == target_lookup_key
 }
+
+const CANCELLATION_CHECK_INTERVAL_LINES: usize = 64;
 
 /// Find all Markdown/MDX documents across open workspaces that link to `target_path`
 /// via standard relative links or `[[wikilinks]]`.
-pub fn find_backlinks(
+///
+/// `is_cancelled` is polled before any filesystem access, before/after each document, and every
+/// [`CANCELLATION_CHECK_INTERVAL_LINES`] lines of a document. Once it returns `true`, this
+/// function returns `Ok(None)` immediately and never exposes partial results.
+pub fn find_backlinks_cancellable(
     target_path: &Path,
     workspaces: &[(WorkspaceScope, WorkspaceSnapshot)],
-) -> Result<BacklinksResponse, CoreError> {
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<BacklinksResponse>, CoreError> {
+    if is_cancelled() {
+        return Ok(None);
+    }
     let canonical_target = canonicalize_local_path(target_path)?;
+    if !canonical_target.is_file() {
+        return Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_target,
+        )));
+    }
     let target_display = normalize_display_path(&canonical_target);
     let target_key = path_compare_key(&target_display);
+    let target_lookup_key = path_lookup_key(&target_display);
+    if is_cancelled() {
+        return Ok(None);
+    }
     let docs = collect_workspace_docs(workspaces);
 
     let mut items = Vec::new();
@@ -605,6 +851,9 @@ pub fn find_backlinks(
     let mut truncated = false;
 
     for doc in &docs {
+        if is_cancelled() {
+            return Ok(None);
+        }
         if !doc.is_markdown {
             continue;
         }
@@ -622,10 +871,12 @@ pub fn find_backlinks(
 
         let (scope, snap) = &workspaces[doc.ws_index];
         if snap.kind == WorkspaceKind::Folder {
-            if let Some(rel) = strip_prefix_components(&doc.path, Path::new(&snap.root_path)) {
-                if reject_symlink_components_under(Path::new(&snap.root_path), &rel).is_err() {
-                    continue;
-                }
+            // Fail closed: only documents strictly under the snapshot root are scanned.
+            let Some(rel) = strip_prefix_components(&doc.path, Path::new(&snap.root_path)) else {
+                continue;
+            };
+            if reject_symlink_components_under(Path::new(&snap.root_path), &rel).is_err() {
+                continue;
             }
         } else if fs::symlink_metadata(&doc.path).is_ok_and(|m| m.file_type().is_symlink()) {
             continue;
@@ -633,13 +884,17 @@ pub fn find_backlinks(
         if !scope.allows_markdown(&doc.path) {
             continue;
         }
-        let Ok(bytes) = read_file_bounded(&doc.path, MAX_DOCUMENT_BYTES) else {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let Some(bytes) = read_backlink_file_checked(&doc.path, MAX_DOCUMENT_BYTES) else {
             continue;
         };
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         scanned_bytes = scanned_bytes.saturating_add(text.len() as u64);
+        let text = strip_leading_bom(&text);
         searched_files += 1;
 
         let fallback_title = doc
@@ -655,6 +910,9 @@ pub fn find_backlinks(
         let mut in_fence: Option<(char, usize)> = None;
 
         for (idx, raw_line) in text.lines().enumerate() {
+            if idx % CANCELLATION_CHECK_INTERVAL_LINES == 0 && is_cancelled() {
+                return Ok(None);
+            }
             if hits_in_file >= MAX_BACKLINKS_PER_FILE || items.len() >= MAX_BACKLINK_ITEMS {
                 if items.len() >= MAX_BACKLINK_ITEMS {
                     truncated = true;
@@ -675,18 +933,14 @@ pub fn find_backlinks(
                 continue;
             }
             if let Some((fc, flen)) = in_fence {
-                let count = trimmed.chars().take_while(|&c| c == fc).count();
-                if count >= flen && trimmed[count * fc.len_utf8()..].trim().is_empty() {
+                if fence_close_matches(raw_line, fc, flen) {
                     in_fence = None;
                 }
                 continue;
             }
-            if let Some(fc) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
-                let count = trimmed.chars().take_while(|&c| c == fc).count();
-                if count >= 3 {
-                    in_fence = Some((fc, count));
-                    continue;
-                }
+            if let Some((fc, flen)) = fence_open_marker(raw_line) {
+                in_fence = Some((fc, flen));
+                continue;
             }
 
             if !raw_line.contains('[') {
@@ -694,15 +948,18 @@ pub fn find_backlinks(
             }
 
             let cleaned_line = strip_inline_code_spans(raw_line);
+            let cleaned_line = cleaned_line.as_ref();
             let mut matched_kind: Option<BacklinkKind> = None;
 
-            for raw_wiki in extract_wikilinks_from_line(&cleaned_line) {
+            for raw_wiki in extract_wikilinks_from_line(cleaned_line) {
                 if let Ok((clean_path, _frag)) = split_wikilink_raw(raw_wiki) {
                     if !clean_path.is_empty() {
                         if let Some(resolved_doc) =
                             pick_best_doc_match(&doc.path, Some(doc.ws_index), &clean_path, &docs)
                         {
-                            if resolved_doc.path_key == target_key {
+                            if resolved_doc.path_key == target_key
+                                || resolved_doc.lookup_key == target_lookup_key
+                            {
                                 matched_kind = Some(BacklinkKind::Wikilink);
                                 break;
                             }
@@ -712,8 +969,8 @@ pub fn find_backlinks(
             }
 
             if matched_kind.is_none() {
-                for dest in extract_markdown_link_dests_from_line(&cleaned_line) {
-                    if relative_link_matches_target(&doc.path, &dest, &target_key) {
+                for dest in extract_markdown_link_dests_from_line(cleaned_line) {
+                    if relative_link_matches_target(&doc.path, &dest, &target_lookup_key) {
                         matched_kind = Some(BacklinkKind::RelativeLink);
                         break;
                     }
@@ -722,7 +979,7 @@ pub fn find_backlinks(
 
             if let Some(kind) = matched_kind {
                 let title = source_title
-                    .get_or_insert_with(|| extract_title_from_markdown(&text, &fallback_title))
+                    .get_or_insert_with(|| extract_title_from_markdown(text, &fallback_title))
                     .clone();
                 let source_file_name = doc
                     .path
@@ -743,27 +1000,47 @@ pub fn find_backlinks(
                 hits_in_file += 1;
             }
         }
+        if is_cancelled() {
+            return Ok(None);
+        }
     }
 
+    if is_cancelled() {
+        return Ok(None);
+    }
     items.sort_by(|a, b| {
         a.workspace_name
             .cmp(&b.workspace_name)
             .then_with(|| a.relative_path.cmp(&b.relative_path))
             .then_with(|| a.line.cmp(&b.line))
     });
+    if is_cancelled() {
+        return Ok(None);
+    }
 
-    Ok(BacklinksResponse {
+    Ok(Some(BacklinksResponse {
         target_path: target_display,
         items,
         searched_files,
         truncated,
-    })
+    }))
+}
+
+/// Find all Markdown/MDX documents across open workspaces that link to `target_path`
+/// via standard relative links or `[[wikilinks]]`.
+pub fn find_backlinks(
+    target_path: &Path,
+    workspaces: &[(WorkspaceScope, WorkspaceSnapshot)],
+) -> Result<BacklinksResponse, CoreError> {
+    find_backlinks_cancellable(target_path, workspaces, &|| false)?.ok_or(CoreError::Cancelled)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::workspace::{canonical_display_path, open_target};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn make_workspace(dir: &Path) -> Vec<(WorkspaceScope, WorkspaceSnapshot)> {
@@ -847,10 +1124,375 @@ mod tests {
         assert!(resp
             .items
             .iter()
-            .any(|i| i.link_kind == BacklinkKind::Wikilink && i.source_title == "Wiki Source" && i.line == 5));
+            .any(|i| i.link_kind == BacklinkKind::Wikilink
+                && i.source_title == "Wiki Source"
+                && i.line == 5));
         assert!(resp
             .items
             .iter()
-            .any(|i| i.link_kind == BacklinkKind::RelativeLink && i.source_title == "Rel Source" && i.line == 2));
+            .any(|i| i.link_kind == BacklinkKind::RelativeLink
+                && i.source_title == "Rel Source"
+                && i.line == 2));
+    }
+
+    #[test]
+    fn strip_inline_code_spans_respects_run_lengths_and_keeps_trailing_links() {
+        assert_eq!(strip_inline_code_spans("`a` x").as_ref(), "  x");
+        assert_eq!(strip_inline_code_spans("``a`b`` x").as_ref(), "  x");
+        assert_eq!(
+            strip_inline_code_spans("````a```b```` [[keep]]").as_ref(),
+            "  [[keep]]"
+        );
+        assert_eq!(
+            strip_inline_code_spans("```[[hide]]``` then [[keep]]").as_ref(),
+            "  then [[keep]]"
+        );
+        // No equal-length closing run: ticks stay literal and nothing is swallowed.
+        assert_eq!(
+            strip_inline_code_spans("`a`` [[keep]]").as_ref(),
+            "`a`` [[keep]]"
+        );
+        assert_eq!(
+            strip_inline_code_spans("plain [[keep]]").as_ref(),
+            "plain [[keep]]"
+        );
+        assert_eq!(
+            extract_wikilinks_from_line(&strip_inline_code_spans("```[[hide]]``` then [[keep]]")),
+            vec!["keep"]
+        );
+        // Embeds keep their old semantics: skipped, while normal links still count.
+        assert_eq!(
+            extract_wikilinks_from_line("![[embed]] test [[ok]]"),
+            vec!["ok"]
+        );
+        assert_eq!(extract_wikilinks_from_line("[[a[b]] [[ok]]"), vec!["ok"]);
+        assert!(extract_wikilinks_from_line("[[[nested]]").is_empty());
+        assert_eq!(
+            extract_markdown_link_dests_from_line(
+                "[a](one.md) ![img](skip.png) [b](<two words.md>)"
+            ),
+            vec!["one.md", "two words.md"]
+        );
+        assert_eq!(
+            extract_markdown_link_dests_from_line("[a](one.md \"title\") [b](nested(x).md)"),
+            vec!["one.md", "nested(x).md"]
+        );
+        // Backslash-escaped `](` stays escaped: it neither closes the label nor becomes a link.
+        assert!(extract_markdown_link_dests_from_line(r"[a\](skip)").is_empty());
+        assert_eq!(
+            extract_markdown_link_dests_from_line(r"[a\](skip) [b](real.md)"),
+            vec!["real.md"]
+        );
+        assert_eq!(
+            extract_markdown_link_dests_from_line(r"[a](one.md) [x\](y) [b](two.md)"),
+            vec!["one.md", "two.md"]
+        );
+    }
+
+    #[test]
+    fn scans_pathological_single_lines_in_linear_time() {
+        let started = Instant::now();
+
+        // Unclosed `[[` / `[` / `](` / distinct backtick runs must not degrade to quadratic rescans.
+        let unclosed_wikilinks = "[[a".repeat(50_000);
+        assert!(extract_wikilinks_from_line(&unclosed_wikilinks).is_empty());
+        assert!(extract_markdown_link_dests_from_line(&unclosed_wikilinks).is_empty());
+
+        let unclosed_links = "[a]".repeat(50_000);
+        assert!(extract_wikilinks_from_line(&unclosed_links).is_empty());
+        assert!(extract_markdown_link_dests_from_line(&unclosed_links).is_empty());
+
+        let unbalanced_parens = "[a](b".repeat(50_000);
+        assert!(extract_wikilinks_from_line(&unbalanced_parens).is_empty());
+        assert!(extract_markdown_link_dests_from_line(&unbalanced_parens).is_empty());
+
+        let bracketed = "[a".repeat(100_000);
+        assert!(extract_wikilinks_from_line(&bracketed).is_empty());
+        assert!(extract_markdown_link_dests_from_line(&bracketed).is_empty());
+
+        let unclosed_angles = "[x](<".repeat(50_000);
+        assert!(extract_markdown_link_dests_from_line(&unclosed_angles).is_empty());
+
+        let mut backtick_runs = String::new();
+        for len in 1..=500 {
+            backtick_runs.push_str(&"`".repeat(len));
+            backtick_runs.push('a');
+        }
+        let stripped = strip_inline_code_spans(&backtick_runs);
+        assert_eq!(stripped.len(), backtick_runs.len());
+        assert_eq!(stripped.as_ref(), backtick_runs.as_str());
+
+        // Sanity: valid links are still found in large lines.
+        let mut mixed = "x".repeat(100_000);
+        mixed.push_str(" [[target]] [t](target.md)");
+        assert_eq!(extract_wikilinks_from_line(&mixed), vec!["target"]);
+        assert_eq!(
+            extract_markdown_link_dests_from_line(&mixed),
+            vec!["target.md"]
+        );
+
+        // End-to-end: a pathological single line must not stall backlink scanning of later lines.
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("target.md");
+        fs::write(&target, "# Target\n").unwrap();
+        let mut body = "[a".repeat(100_000);
+        body.push_str("\n[[target]]\n");
+        fs::write(temp.path().join("evil.md"), body).unwrap();
+        let ws = make_workspace(temp.path());
+        let resp = find_backlinks(&target, &ws).unwrap();
+        assert_eq!(resp.items.len(), 1);
+        assert_eq!(resp.items[0].line, 2);
+        assert_eq!(resp.items[0].link_kind, BacklinkKind::Wikilink);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "pathological single-line scanning took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn handles_utf8_bom_and_inline_triple_backtick_fences() {
+        assert_eq!(
+            extract_title_from_markdown("\u{feff}# BOM Title\n", "fallback"),
+            "BOM Title"
+        );
+        assert_eq!(
+            extract_title_from_markdown(
+                "\u{feff}---\ntitle: x\n---\n# After Frontmatter\n",
+                "fallback"
+            ),
+            "After Frontmatter"
+        );
+        // A line that merely starts with three backticks but continues as inline code is not a
+        // fence and must not swallow following headings.
+        assert_eq!(
+            extract_title_from_markdown("```code```\n# Real Title\n", "fallback"),
+            "Real Title"
+        );
+        assert_eq!(
+            extract_title_from_markdown("```[[x]]```\n# Inline Ticks\n", "fallback"),
+            "Inline Ticks"
+        );
+        assert_eq!(
+            extract_title_from_markdown("```rust`bad\n# After Bad Info\n", "fallback"),
+            "After Bad Info"
+        );
+        // Real fences still hide headings inside them.
+        assert_eq!(
+            extract_title_from_markdown(
+                "```rust\n# Not A Heading\n```\n# Real Heading\n",
+                "fallback"
+            ),
+            "Real Heading"
+        );
+        assert_eq!(
+            extract_title_from_markdown("~~~md\n# Hidden\n~~~\n# Tilde Heading\n", "fallback"),
+            "Tilde Heading"
+        );
+
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("target.md");
+        fs::write(&target, "# Target\n").unwrap();
+
+        // BOM before `---` must not disable frontmatter detection (the link-looking frontmatter
+        // line is ignored) and BOM before `# ` must not hide the title.
+        let bom_src = temp.path().join("bom-src.md");
+        fs::write(
+            &bom_src,
+            "\u{feff}---\ntitle: Meta\nlink: [[target]]\n---\n# BOM Heading\n[[target]]\n",
+        )
+        .unwrap();
+
+        let tick_src = temp.path().join("tick-src.md");
+        fs::write(
+            &tick_src,
+            concat!(
+                "# Inline Tick\n",
+                "```[[target]]``` still inline code\n",
+                "```code``` and [[target]] after span\n",
+                "```rust\n",
+                "[[target]] inside fenced block is ignored\n",
+                "```\n",
+                "[[target]] after fence closes\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = make_workspace(temp.path());
+        let resp = find_backlinks(&target, &ws).unwrap();
+
+        let bom: Vec<_> = resp
+            .items
+            .iter()
+            .filter(|i| i.source_file_name == "bom-src.md")
+            .collect();
+        assert_eq!(bom.len(), 1);
+        assert_eq!(bom[0].line, 6);
+        assert_eq!(bom[0].source_title, "BOM Heading");
+
+        let ticks: Vec<_> = resp
+            .items
+            .iter()
+            .filter(|i| i.source_file_name == "tick-src.md")
+            .collect();
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].line, 3);
+        assert_eq!(ticks[1].line, 7);
+        assert_eq!(ticks[0].source_title, "Inline Tick");
+    }
+
+    #[test]
+    fn matches_mixed_case_relative_paths_across_platforms() {
+        let temp = TempDir::new().unwrap();
+        let guide = temp.path().join("docs/notes/Deep/Sub");
+        let other = temp.path().join("docs/other");
+        fs::create_dir_all(&guide).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let target = guide.join("TargetNote.md");
+        let wiki_src = temp.path().join("docs/notes/WikiSrc.md");
+        let rel_src = other.join("RelSrc.md");
+        fs::write(&target, "# Mixed Target\n").unwrap();
+        fs::write(&wiki_src, "# Wiki Src\n[[deep/sub/targetnote]]\n").unwrap();
+        fs::write(
+            &rel_src,
+            "# Rel Src\n[x](../notes/DEEP/Sub/targetnote.MD)\n",
+        )
+        .unwrap();
+
+        let unicode_target = guide.join("Ärger.md");
+        let unicode_src = guide.join("UnicodeSrc.md");
+        fs::write(&unicode_target, "# Ärger\n").unwrap();
+        fs::write(&unicode_src, "# Unicode Src\n[[ärger]]\n[u](ärger.md)\n").unwrap();
+
+        let ws = make_workspace(temp.path());
+
+        match resolve_wikilink_target(&wiki_src, "deep/sub/targetnote", &ws).unwrap() {
+            WikilinkResolution::InWorkspace { path, .. } => {
+                assert!(paths_equal(&path, &canonical_display_path(&target)));
+            }
+            _ => panic!("expected mixed-case relative wikilink to resolve"),
+        }
+
+        let resp = find_backlinks(&target, &ws).unwrap();
+        let wiki = resp
+            .items
+            .iter()
+            .find(|i| i.source_file_name == "WikiSrc.md")
+            .expect("mixed-case wikilink backlink");
+        assert_eq!(wiki.link_kind, BacklinkKind::Wikilink);
+        assert_eq!(wiki.line, 2);
+        let rel = resp
+            .items
+            .iter()
+            .find(|i| i.source_file_name == "RelSrc.md")
+            .expect("mixed-case relative-link backlink");
+        assert_eq!(rel.link_kind, BacklinkKind::RelativeLink);
+        assert_eq!(rel.line, 2);
+
+        // Display paths keep the real on-disk casing.
+        assert_eq!(
+            wiki.relative_path.replace('\\', "/"),
+            "docs/notes/WikiSrc.md"
+        );
+        assert_eq!(rel.relative_path.replace('\\', "/"), "docs/other/RelSrc.md");
+        assert!(wiki.source_path.ends_with("WikiSrc.md"));
+        assert!(wiki.source_path.contains("docs"));
+
+        let unicode_resp = find_backlinks(&unicode_target, &ws).unwrap();
+        assert_eq!(
+            unicode_resp.items.len(),
+            2,
+            "items: {:?}",
+            unicode_resp.items
+        );
+        assert!(unicode_resp
+            .items
+            .iter()
+            .any(|i| i.link_kind == BacklinkKind::Wikilink && i.line == 2));
+        assert!(unicode_resp
+            .items
+            .iter()
+            .any(|i| i.link_kind == BacklinkKind::RelativeLink && i.line == 3));
+        assert!(unicode_resp
+            .items
+            .iter()
+            .all(|i| i.source_path.ends_with("UnicodeSrc.md")));
+    }
+
+    #[test]
+    fn find_backlinks_rejects_invalid_targets_and_fails_closed_outside_snapshot_root() {
+        let temp = TempDir::new().unwrap();
+        let ws_dir = temp.path().join("ws");
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let target = ws_dir.join("target.md");
+        let leak = outside_dir.join("leak.md");
+        fs::write(&target, "# Target\n").unwrap();
+        fs::write(&leak, "# Leak\n[[target]]\n").unwrap();
+
+        // Non-file and UNC targets are rejected just like resolve_wikilink_target does.
+        let dir_err = find_backlinks(&ws_dir, &make_workspace(&ws_dir)).unwrap_err();
+        assert!(matches!(dir_err, CoreError::OutOfScope(_)));
+        let unc_err = find_backlinks(Path::new(r"\\server\share\target.md"), &[]).unwrap_err();
+        assert!(matches!(unc_err, CoreError::OutOfScope(_)));
+        let missing = ws_dir.join("missing.md");
+        let missing_err = find_backlinks(&missing, &[]).unwrap_err();
+        assert!(matches!(missing_err, CoreError::NotFound(_)));
+
+        // Fabricated snapshot narrower than its scope: documents outside `snapshot.root_path`
+        // must be skipped (fail-closed) instead of being scanned.
+        let mut ws = make_workspace(temp.path());
+        ws[0].1.root_path = normalize_display_path(&canonical_display_path(&ws_dir));
+        let resp = find_backlinks(&target, &ws).unwrap();
+        assert!(
+            resp.items.is_empty(),
+            "outside document must not be scanned: {:?}",
+            resp.items
+        );
+    }
+
+    #[test]
+    fn find_backlinks_cancellable_reports_cancellation_without_partial_results() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("target.md");
+        fs::write(&target, "# Target\n").unwrap();
+        for i in 0..4 {
+            let mut body = format!("# Source {i}\n");
+            for j in 0..200 {
+                body.push_str(&format!("line {j} [[target]]\n"));
+            }
+            fs::write(temp.path().join(format!("src-{i}.md")), body).unwrap();
+        }
+        let ws = make_workspace(temp.path());
+
+        // Entry cancellation: must return Ok(None) before touching the filesystem.
+        let calls = AtomicUsize::new(0);
+        let cancelled_at_entry = find_backlinks_cancellable(&target, &ws, &|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        })
+        .unwrap();
+        assert!(cancelled_at_entry.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Cancellation triggered mid-scan (after the entry check) must return Ok(None) and never
+        // expose partial hits.
+        let calls = AtomicUsize::new(0);
+        let cancelled_mid_scan =
+            find_backlinks_cancellable(&target, &ws, &|| calls.fetch_add(1, Ordering::SeqCst) >= 3)
+                .unwrap();
+        assert!(cancelled_mid_scan.is_none());
+        assert!(calls.load(Ordering::SeqCst) > 3);
+
+        // `find_backlinks` delegates to the cancellable path with an always-false predicate.
+        let full = find_backlinks(&target, &ws).unwrap();
+        let direct = find_backlinks_cancellable(&target, &ws, &|| false)
+            .unwrap()
+            .expect("never cancelled");
+        assert_eq!(full, direct);
+        assert_eq!(full.items.len(), 4 * MAX_BACKLINKS_PER_FILE);
+        assert!(!full.truncated);
     }
 }

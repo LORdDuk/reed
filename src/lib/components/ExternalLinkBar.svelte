@@ -4,12 +4,13 @@
 
   interface Props {
     url: string | null;
+    dialogPending?: boolean;
     onConfirm: (url: string) => void;
     onDismiss: () => void;
     onCopied?: (ok: boolean) => void;
   }
 
-  let { url, onConfirm, onDismiss, onCopied }: Props = $props();
+  let { url, dialogPending = false, onConfirm, onDismiss, onCopied }: Props = $props();
 
   let barEl = $state<HTMLDivElement | null>(null);
   let hovering = false;
@@ -28,26 +29,50 @@
 
   function armTimer() {
     clearTimer();
-    if (!url || hovering || focusedInside) return;
+    if (!url || dialogPending || hovering || focusedInside) return;
     dismissTimer = setTimeout(() => {
       dismissTimer = null;
+      if (dialogPending) return;
       onDismiss();
     }, 12000);
   }
 
+  function hasHigherLayer(): boolean {
+    if (typeof document === 'undefined') return false;
+    return (
+      document.querySelector(
+        '[role="dialog"][aria-modal="true"], [data-modal-layer], [role="menu"]',
+      ) !== null
+    );
+  }
+
   $effect(() => {
     const activeUrl = url;
+    const pending = dialogPending;
     if (!activeUrl) {
       clearTimer();
       hovering = false;
       focusedInside = false;
       return;
     }
-    armTimer();
+    if (pending) {
+      clearTimer();
+    } else {
+      armTimer();
+    }
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== 'Escape') return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
+      if (dialogPending || hasHigherLayer()) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (
+        target &&
+        barEl &&
+        !barEl.contains(target) &&
+        target.closest('input, textarea, select, [contenteditable="true"], [data-escape-local]')
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopImmediatePropagation();
       onDismiss();
@@ -60,9 +85,19 @@
   });
 
   async function handleCopy() {
-    if (!url) return;
+    if (!url || dialogPending) return;
     const ok = await copyTextToClipboard(url);
     onCopied?.(ok);
+  }
+
+  function handleConfirm(currentUrl: string) {
+    if (dialogPending) return;
+    onConfirm(currentUrl);
+  }
+
+  function handleDismiss() {
+    if (dialogPending) return;
+    onDismiss();
   }
 </script>
 
@@ -73,6 +108,7 @@
     bind:this={barEl}
     class="ext-link-bar"
     data-popover-layer="external-link"
+    data-dialog-pending={dialogPending ? 'true' : undefined}
     role="region"
     aria-label="确认打开外部链接"
     onmouseenter={() => {
@@ -102,17 +138,28 @@
       <div class="elb-url" title={currentUrl}>{currentUrl}</div>
     </div>
     <div class="elb-actions">
-      <button type="button" class="elb-btn primary" onclick={() => onConfirm(currentUrl)}>
+      <button
+        type="button"
+        class="elb-btn primary"
+        disabled={dialogPending}
+        onclick={() => handleConfirm(currentUrl)}
+      >
         在浏览器打开
       </button>
-      <button type="button" class="elb-btn" onclick={() => void handleCopy()}>
+      <button
+        type="button"
+        class="elb-btn"
+        disabled={dialogPending}
+        onclick={() => void handleCopy()}
+      >
         复制链接
       </button>
       <button
         type="button"
         class="elb-close"
         aria-label="取消并关闭链接提示"
-        onclick={onDismiss}
+        disabled={dialogPending}
+        onclick={handleDismiss}
       >
         ×
       </button>
@@ -237,6 +284,12 @@
     color: var(--text-primary);
   }
 
+  .elb-btn:disabled,
+  .elb-close:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
   @media (max-width: 560px) {
     .ext-link-bar {
       flex-direction: column;
@@ -247,6 +300,12 @@
 
     .elb-actions {
       justify-content: flex-end;
+    }
+  }
+
+  @media print {
+    .ext-link-bar {
+      display: none !important;
     }
   }
 </style>

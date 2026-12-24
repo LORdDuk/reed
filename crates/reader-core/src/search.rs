@@ -1,28 +1,28 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::docx::{extract_docx_searchable_sections, MAX_DOCX_SEARCH_BYTES};
-use crate::epub::{extract_epub_searchable_chapters, MAX_EPUB_SEARCH_BYTES};
+use crate::docx::{extract_docx_searchable_sections_from_file, MAX_DOCX_SEARCH_BYTES};
+use crate::epub::{extract_epub_searchable_chapters_from_file, MAX_EPUB_SEARCH_BYTES};
 use crate::error::CoreError;
 use crate::extensions::{SearchEngine, SearchHit};
 use crate::format::DocumentFormat;
 use crate::html::{extract_html_searchable_text, MAX_HTML_BYTES};
-use crate::mobi::{extract_mobi_searchable_sections, MAX_MOBI_SEARCH_BYTES};
+use crate::mobi::{extract_mobi_searchable_sections_from_file, MAX_MOBI_SEARCH_BYTES};
 use crate::plaintext::extract_txt_searchable_sections;
-use crate::pptx::{extract_pptx_searchable_sections, MAX_PPTX_SEARCH_BYTES};
+use crate::pptx::{extract_pptx_searchable_sections_from_file, MAX_PPTX_SEARCH_BYTES};
 use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
-use crate::xlsx::{extract_xlsx_searchable_sections, MAX_XLSX_SEARCH_BYTES};
+use crate::xlsx::{extract_xlsx_searchable_sections_from_file, MAX_XLSX_SEARCH_BYTES};
 use crate::workspace::{
     canonical_display_path, canonicalize_local_path, is_unc_path, normalize_display_path,
-    open_target, path_compare_key, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    reject_symlink_components_under, strip_prefix_components, WorkspaceKind, WorkspaceNode,
-    WorkspaceScope, WorkspaceSnapshot, MAX_DOCUMENT_BYTES,
+    open_target, open_verified_canonical_file, path_compare_key, path_has_ignored_dir_relative_to,
+    path_is_within, paths_equal, read_file_bounded_from_file, reject_symlink_components_under,
+    strip_prefix_components, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
+    MAX_DOCUMENT_BYTES,
 };
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -114,6 +114,52 @@ struct CacheKey {
     path_key: String,
     size: u64,
     modified: Option<SystemTime>,
+    identity: SearchFileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+enum SearchFileIdentity {
+    Unix {
+        device: u64,
+        inode: u64,
+        change_time_seconds: i64,
+        change_time_nanoseconds: i64,
+    },
+    Windows { volume_serial: u32, file_index: u64 },
+    Fallback { created: Option<SystemTime> },
+}
+
+fn search_file_identity(file: &File) -> Option<SearchFileIdentity> {
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some(SearchFileIdentity::Unix {
+            device: meta.dev(),
+            inode: meta.ino(),
+            change_time_seconds: meta.ctime(),
+            change_time_nanoseconds: meta.ctime_nsec(),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok != 0 {
+            return Some(SearchFileIdentity::Windows {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+            });
+        }
+    }
+    Some(SearchFileIdentity::Fallback {
+        created: meta.created().ok(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -349,7 +395,10 @@ impl WorkspaceSearchEngine {
                     break 'outer;
                 }
 
-                let Ok(meta) = fs::metadata(&canonical) else {
+                let Ok(file) = open_verified_canonical_file(&canonical) else {
+                    continue;
+                };
+                let Ok(meta) = file.metadata() else {
                     continue;
                 };
                 let file_size = meta.len();
@@ -371,10 +420,14 @@ impl WorkspaceSearchEngine {
                 }
 
                 let modified = meta.modified().ok();
+                let Some(identity) = search_file_identity(&file) else {
+                    continue;
+                };
                 let cache_key = CacheKey {
                     path_key: dedup_key,
                     size: file_size,
                     modified,
+                    identity,
                 };
 
                 let cached = self
@@ -392,6 +445,7 @@ impl WorkspaceSearchEngine {
                             continue;
                         }
                         let (extracted, decompressed_bytes) = match extract_document_text(
+                            file,
                             &canonical,
                             format,
                             max_bytes,
@@ -548,7 +602,10 @@ impl SearchEngine for WorkspaceSearchEngine {
             if format == DocumentFormat::Pdf {
                 continue;
             }
-            let Ok(meta) = fs::metadata(&doc_canon) else {
+            let Ok(file) = open_verified_canonical_file(&doc_canon) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
                 continue;
             };
             let max_bytes = match format {
@@ -568,10 +625,14 @@ impl SearchEngine for WorkspaceSearchEngine {
             {
                 continue;
             }
+            let Some(identity) = search_file_identity(&file) else {
+                continue;
+            };
             let key = CacheKey {
                 path_key: path_compare_key(&normalize_display_path(&doc_canon)),
                 size: meta.len(),
                 modified: meta.modified().ok(),
+                identity,
             };
             indexed_files += 1;
             let already_cached = self
@@ -584,9 +645,10 @@ impl SearchEngine for WorkspaceSearchEngine {
             }
             indexed_bytes = indexed_bytes.saturating_add(meta.len());
             if let Ok((doc_text, decompressed_bytes)) =
-                extract_document_text(&doc_canon, format, max_bytes, &|| false)
+                extract_document_text(file, &doc_canon, format, max_bytes, &|| false)
             {
-                indexed_bytes = indexed_bytes.saturating_add(decompressed_bytes.saturating_sub(meta.len()));
+                indexed_bytes =
+                    indexed_bytes.saturating_add(decompressed_bytes.saturating_sub(meta.len()));
                 if let Ok(mut guard) = self.cache.lock() {
                     guard.insert(key, Arc::new(doc_text));
                 }
@@ -648,33 +710,8 @@ fn collect_file_nodes<'a>(nodes: &'a [WorkspaceNode], out: &mut Vec<&'a Workspac
     }
 }
 
-fn read_file_bounded(canonical: &Path, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
-    let file = File::open(canonical)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(CoreError::InvalidPath(normalize_display_path(canonical)));
-    }
-    if meta.len() > max_bytes {
-        return Err(CoreError::FileTooLarge {
-            path: normalize_display_path(canonical),
-            size_bytes: meta.len(),
-            limit_bytes: max_bytes,
-        });
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(CoreError::FileTooLarge {
-            path: normalize_display_path(canonical),
-            size_bytes: bytes.len() as u64,
-            limit_bytes: max_bytes,
-        });
-    }
-    Ok(bytes)
-}
-
 fn extract_document_text<F>(
+    file: File,
     canonical: &Path,
     format: DocumentFormat,
     max_bytes: u64,
@@ -685,7 +722,7 @@ where
 {
     match format {
         DocumentFormat::Markdown => {
-            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let bytes = read_file_bounded_from_file(file, canonical, max_bytes)?;
             let raw_bytes = bytes.len() as u64;
             let text = String::from_utf8(bytes)
                 .map_err(|_| CoreError::NotUtf8(normalize_display_path(canonical)))?;
@@ -712,7 +749,7 @@ where
             ))
         }
         DocumentFormat::PlainText => {
-            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let bytes = read_file_bounded_from_file(file, canonical, max_bytes)?;
             let raw_bytes = bytes.len() as u64;
             let (title, txt_sections) = extract_txt_searchable_sections(&bytes, Some(canonical));
             let mut byte_size = 0usize;
@@ -738,7 +775,7 @@ where
             ))
         }
         DocumentFormat::Tabular => {
-            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let bytes = read_file_bounded_from_file(file, canonical, max_bytes)?;
             let raw_bytes = bytes.len() as u64;
             let (title, tab_sections) =
                 extract_tabular_searchable_sections(&bytes, Some(canonical));
@@ -765,7 +802,7 @@ where
             ))
         }
         DocumentFormat::Html => {
-            let bytes = read_file_bounded(canonical, max_bytes)?;
+            let bytes = read_file_bounded_from_file(file, canonical, max_bytes)?;
             let raw_bytes = bytes.len() as u64;
             let (title, plain_text) = extract_html_searchable_text(&bytes, Some(canonical));
             let byte_size = plain_text.len();
@@ -785,7 +822,7 @@ where
         }
         DocumentFormat::Docx => {
             let (title, docx_sections, raw_bytes) =
-                extract_docx_searchable_sections(canonical, is_cancelled)?;
+                extract_docx_searchable_sections_from_file(file, canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = docx_sections
                 .into_iter()
@@ -810,7 +847,7 @@ where
         }
         DocumentFormat::Xlsx => {
             let (title, xlsx_sections, raw_bytes) =
-                extract_xlsx_searchable_sections(canonical, is_cancelled)?;
+                extract_xlsx_searchable_sections_from_file(file, canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = xlsx_sections
                 .into_iter()
@@ -835,7 +872,7 @@ where
         }
         DocumentFormat::Pptx => {
             let (title, pptx_sections, raw_bytes) =
-                extract_pptx_searchable_sections(canonical, is_cancelled)?;
+                extract_pptx_searchable_sections_from_file(file, canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = pptx_sections
                 .into_iter()
@@ -860,7 +897,7 @@ where
         }
         DocumentFormat::Epub => {
             let (title, chapters, raw_bytes) =
-                extract_epub_searchable_chapters(canonical, is_cancelled)?;
+                extract_epub_searchable_chapters_from_file(file, canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = chapters
                 .into_iter()
@@ -885,7 +922,7 @@ where
         }
         DocumentFormat::Mobi => {
             let (title, mobi_sections, raw_bytes) =
-                extract_mobi_searchable_sections(canonical, is_cancelled)?;
+                extract_mobi_searchable_sections_from_file(file, canonical, is_cancelled)?;
             let mut byte_size = 0usize;
             let sections = mobi_sections
                 .into_iter()
@@ -975,15 +1012,22 @@ where
                 continue;
             }
             let line_no = section.start_line.saturating_add(rel_idx);
-            let spans = find_match_byte_spans(line, query, folded_query, case_sensitive);
-            if spans.is_empty() {
+            let (match_count, first_span) = find_match_count_and_first(
+                line,
+                query,
+                folded_query,
+                case_sensitive,
+            );
+            if match_count == 0 {
                 continue;
             }
-            total_matches = total_matches.saturating_add(spans.len());
+            total_matches = total_matches.saturating_add(match_count);
             matched_lines = matched_lines.saturating_add(1);
 
             if hits.len() < hit_budget {
-                let (m_start, m_end) = spans[0];
+                let Some((m_start, m_end)) = first_span else {
+                    continue;
+                };
                 let (snippet_before, snippet_match, snippet_after) =
                     build_snippet_parts(line, m_start, m_end);
                 let snippet = format!("{snippet_before}{snippet_match}{snippet_after}");
@@ -1027,6 +1071,8 @@ fn fold_for_search(input: &str) -> String {
 
 /// Find non-overlapping `(orig_start_byte, orig_end_byte)` spans in `line` without ever slicing
 /// `line` with byte offsets from a lowercased copy (safe for Unicode length-changing folds like `İ`/`ß`).
+/// The public-to-tests wrapper collects spans; production search uses the bounded summary below.
+#[cfg(test)]
 fn find_match_byte_spans(
     line: &str,
     query: &str,
@@ -1034,8 +1080,44 @@ fn find_match_byte_spans(
     case_sensitive: bool,
 ) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
+    scan_match_byte_spans(line, query, folded_query, case_sensitive, |span| {
+        spans.push(span)
+    });
+    spans
+}
+
+fn find_match_count_and_first(
+    line: &str,
+    query: &str,
+    folded_query: Option<&str>,
+    case_sensitive: bool,
+) -> (usize, Option<(usize, usize)>) {
+    let mut first = None;
+    let count = scan_match_byte_spans(line, query, folded_query, case_sensitive, |span| {
+        if first.is_none() {
+            first = Some(span);
+        }
+    });
+    (count, first)
+}
+
+fn scan_match_byte_spans<F>(
+    line: &str,
+    query: &str,
+    folded_query: Option<&str>,
+    case_sensitive: bool,
+    mut visit: F,
+) -> usize
+where
+    F: FnMut((usize, usize)),
+{
+    let mut count = 0usize;
+    let mut record = |span| {
+        count = count.saturating_add(1);
+        visit(span);
+    };
     if query.is_empty() || line.is_empty() {
-        return spans;
+        return 0;
     }
 
     if case_sensitive || folded_query.is_none() {
@@ -1043,15 +1125,15 @@ fn find_match_byte_spans(
         while let Some(rel) = line[from..].find(query) {
             let start = from + rel;
             let end = start + query.len();
-            spans.push((start, end));
+            record((start, end));
             from = end;
         }
-        return spans;
+        return count;
     }
 
     let needle = folded_query.expect("checked above");
     if needle.is_empty() {
-        return spans;
+        return 0;
     }
 
     // Fast ASCII path avoids allocating `byte_to_orig`.
@@ -1061,15 +1143,15 @@ fn find_match_byte_spans(
         while let Some(rel) = folded[from..].find(needle) {
             let start = from + rel;
             let end = start + needle.len();
-            spans.push((start, end));
+            record((start, end));
             from = end;
         }
-        return spans;
+        return count;
     }
 
     let folded = fold_for_search(line);
     if !folded.contains(needle) {
-        return spans;
+        return 0;
     }
 
     // Streaming O(1)-memory char-boundary cursor for non-ASCII case folding.
@@ -1138,7 +1220,7 @@ fn find_match_byte_spans(
             let o_start = start_cur.o_start;
             let o_end = end_cur.o_end;
             if line.is_char_boundary(o_start) && line.is_char_boundary(o_end) && o_start < o_end {
-                spans.push((o_start, o_end));
+                record((o_start, o_end));
             }
             from = f_end;
         } else {
@@ -1147,7 +1229,7 @@ fn find_match_byte_spans(
         }
     }
 
-    spans
+    count
 }
 
 fn build_snippet_parts(line: &str, m_start: usize, m_end: usize) -> (String, String, String) {

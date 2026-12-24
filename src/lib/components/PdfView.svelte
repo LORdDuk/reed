@@ -1,3 +1,407 @@
+<script module lang="ts">
+  import type { PdfExtractPagePayload as PdfExtractPayload } from '../types';
+
+  export interface ParsedPdfDestination {
+    mode: string | null;
+    named: string | null;
+    ref: { num: number; gen: number } | null;
+    pageIndex: number | null;
+    left: number | null;
+    top: number | null;
+  }
+
+  export interface PdfDestDocumentLike {
+    getDestination(name: string): Promise<unknown>;
+    getPageIndex(ref: unknown): Promise<number>;
+  }
+
+  export interface ResolvedPdfDestTarget {
+    pageNumber: number;
+    mode: string | null;
+    left: number | null;
+    top: number | null;
+  }
+
+  export interface PdfPageBoxLike {
+    rotation: number;
+    viewBoxXMin: number;
+    viewBoxXMax: number;
+    viewBoxYMin: number;
+    viewBoxYMax: number;
+  }
+
+  export interface PdfExtractRenderTaskLike {
+    promise: Promise<void>;
+    cancel?: () => void;
+  }
+
+  export interface PdfExtractViewportLike {
+    width: number;
+    height: number;
+  }
+
+  export interface PdfExtractPageLike {
+    rotate?: number | null;
+    getViewport: (params: { scale?: number; rotation?: number }) => PdfExtractViewportLike;
+    render: (params: { canvasContext: unknown; viewport: unknown }) => PdfExtractRenderTaskLike;
+  }
+
+  export interface PdfExtractCanvasLike {
+    width: number;
+    height: number;
+    getContext: (
+      contextId: '2d',
+    ) => { fillStyle?: string; fillRect?: (x: number, y: number, w: number, h: number) => void } | null;
+    toDataURL: (type?: string, quality?: number) => string;
+  }
+
+  export interface PdfExtractPageLease {
+    page: PdfExtractPageLike;
+    release?: () => void;
+  }
+
+  export interface PdfExtractRenderOptions {
+    pageNumbers: number[];
+    scale: number;
+    userRotation: number;
+    acquirePage: (pageNum: number) => Promise<PdfExtractPageLease>;
+    createCanvas: () => PdfExtractCanvasLike;
+    onProgress: (done: number, total: number) => void;
+    isCancelled: () => boolean;
+    pollIntervalMs?: number;
+  }
+
+  function toFiniteNumber(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+
+  function normalizeQuarterRotation(rotation: unknown): number {
+    const n = typeof rotation === 'number' && Number.isFinite(rotation) ? Math.round(rotation) : 0;
+    return ((n % 360) + 360) % 360;
+  }
+
+  /**
+   * PDF pages may carry a built-in /Rotate (page.rotate). The main canvas combines
+   * it with the user's clockwise rotation, so thumbnails, the page-extract renderer
+   * and every render key must use this exact same effective rotation.
+   */
+  export function effectivePdfRotation(
+    pageRotate: number | null | undefined,
+    userRotation: number,
+  ): number {
+    return (normalizeQuarterRotation(pageRotate) + normalizeQuarterRotation(userRotation)) % 360;
+  }
+
+  /**
+   * Parse the shapes `annotation.dest` / `getDestination()` can take in pdf.js:
+   * a named destination string, a 0-based page index, or an explicit destination
+   * array `[pageRef | pageIndex, { name: 'XYZ' | 'FitH' | ... }, ...args]`
+   * (pdf.js clones the PDF Name into `{ name }`; some producers instead expose
+   * the coordinates directly on the second object).
+   */
+  export function parsePdfDestination(dest: unknown): ParsedPdfDestination | null {
+    if (dest === null || dest === undefined) return null;
+    if (typeof dest === 'string') {
+      const named = dest.trim();
+      return named ? { mode: null, named, ref: null, pageIndex: null, left: null, top: null } : null;
+    }
+    if (typeof dest === 'number') {
+      if (!Number.isFinite(dest)) return null;
+      return { mode: null, named: null, ref: null, pageIndex: Math.trunc(dest), left: null, top: null };
+    }
+    if (Array.isArray(dest)) {
+      if (dest.length === 0) return null;
+      const head = dest[0];
+      let ref: { num: number; gen: number } | null = null;
+      let pageIndex: number | null = null;
+      let named: string | null = null;
+      if (typeof head === 'number' && Number.isFinite(head)) {
+        pageIndex = Math.trunc(head);
+      } else if (typeof head === 'string') {
+        named = head.trim() || null;
+      } else if (head && typeof head === 'object') {
+        const obj = head as Record<string, unknown>;
+        const num = toFiniteNumber(obj.num);
+        if (num !== null) {
+          ref = { num, gen: toFiniteNumber(obj.gen) ?? 0 };
+        } else if (typeof obj.name === 'string' && obj.name.trim()) {
+          named = obj.name.trim();
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+
+      let mode: string | null = null;
+      let left: number | null = null;
+      let top: number | null = null;
+      const second = dest[1];
+      if (typeof second === 'string') {
+        mode = second;
+      } else if (second && typeof second === 'object') {
+        const obj = second as Record<string, unknown>;
+        if (typeof obj.name === 'string') mode = obj.name;
+        left = toFiniteNumber(obj.left);
+        top = toFiniteNumber(obj.top);
+      }
+      const args = dest.slice(2);
+      const arg = (idx: number) => toFiniteNumber(args[idx]);
+      switch ((mode ?? '').toUpperCase()) {
+        case 'XYZ':
+          if (left === null) left = arg(0);
+          if (top === null) top = arg(1);
+          break;
+        case 'FITH':
+        case 'FITBH':
+          if (top === null) top = arg(0);
+          break;
+        case 'FITV':
+        case 'FITBV':
+          if (left === null) left = arg(0);
+          break;
+        case 'FITR':
+          if (left === null) left = arg(0);
+          if (top === null) top = arg(3);
+          break;
+        default:
+          break;
+      }
+      return { mode, named, ref, pageIndex, left, top };
+    }
+    if (typeof dest === 'object') {
+      const obj = dest as Record<string, unknown>;
+      const pageIndex = toFiniteNumber(obj.pageIndex) ?? toFiniteNumber(obj.page);
+      if (pageIndex !== null) {
+        return {
+          mode: null,
+          named: null,
+          ref: null,
+          pageIndex: Math.trunc(pageIndex),
+          left: toFiniteNumber(obj.left),
+          top: toFiniteNumber(obj.top),
+        };
+      }
+      if (typeof obj.name === 'string' && obj.name.trim()) {
+        return {
+          mode: null,
+          named: obj.name.trim(),
+          ref: null,
+          pageIndex: null,
+          left: toFiniteNumber(obj.left),
+          top: toFiniteNumber(obj.top),
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolve a named destination or an indirect page reference into a 1-based page
+   * number plus optional in-page PDF coordinates.
+   */
+  export async function resolvePdfDestinationTarget(
+    docProxy: PdfDestDocumentLike,
+    rawDest: unknown,
+  ): Promise<ResolvedPdfDestTarget | null> {
+    let parsed = parsePdfDestination(rawDest);
+    if (!parsed) return null;
+    if (parsed.pageIndex === null && parsed.ref === null && parsed.named) {
+      let resolved: unknown = null;
+      try {
+        resolved = await docProxy.getDestination(parsed.named);
+      } catch {
+        return null;
+      }
+      const fromName = parsePdfDestination(resolved);
+      if (!fromName || fromName.named) return null;
+      parsed = fromName;
+    }
+    let pageIndex = parsed.pageIndex;
+    if (pageIndex === null && parsed.ref !== null) {
+      try {
+        pageIndex = await docProxy.getPageIndex(parsed.ref);
+      } catch {
+        return null;
+      }
+    }
+    if (pageIndex === null || !Number.isFinite(pageIndex)) return null;
+    const idx = Math.trunc(pageIndex);
+    if (idx < 0) return null;
+    return { pageNumber: idx + 1, mode: parsed.mode, left: parsed.left, top: parsed.top };
+  }
+
+  /**
+   * Convert PDF user-space destination coordinates into a 0..1 vertical offset
+   * within the target page, taking the page's built-in /Rotate and the viewer's
+   * user rotation into account. This mirrors pdf.js PageViewport maths at scale 1:
+   *   rot 0:   viewportY = viewBoxYMax - y
+   *   rot 180: viewportY = y - viewBoxYMin
+   *   rot 90:  viewportY = x - viewBoxXMin
+   *   rot 270: viewportY = viewBoxXMax - x
+   */
+  export function computePdfDestinationVerticalRatio(
+    dest: { mode?: string | null; left?: number | null; top?: number | null },
+    page: PdfPageBoxLike,
+    userRotation: number,
+  ): number {
+    const effective = effectivePdfRotation(page.rotation, userRotation);
+    const spanX = page.viewBoxXMax - page.viewBoxXMin;
+    const spanY = page.viewBoxYMax - page.viewBoxYMin;
+    const left = toFiniteNumber(dest.left);
+    const top = toFiniteNumber(dest.top);
+    const mode = (dest.mode ?? '').toUpperCase();
+    let x: number | null = null;
+    let y: number | null = null;
+    switch (mode) {
+      case 'XYZ':
+        x = left;
+        y = top;
+        break;
+      case 'FITH':
+      case 'FITBH':
+        y = top;
+        break;
+      case 'FITV':
+      case 'FITBV':
+        x = left;
+        break;
+      case 'FITR':
+        x = left;
+        y = top;
+        break;
+      default:
+        // Normalised destination objects without an explicit mode behave like XYZ.
+        x = left;
+        y = top;
+        break;
+    }
+    let ratio = 0;
+    if (effective === 0) {
+      if (y !== null && spanY > 0) ratio = (page.viewBoxYMax - y) / spanY;
+    } else if (effective === 180) {
+      if (y !== null && spanY > 0) ratio = (y - page.viewBoxYMin) / spanY;
+    } else if (effective === 90) {
+      if (x !== null && spanX > 0) ratio = (x - page.viewBoxXMin) / spanX;
+    } else if (effective === 270) {
+      if (x !== null && spanX > 0) ratio = (page.viewBoxXMax - x) / spanX;
+    }
+    if (!Number.isFinite(ratio)) return 0;
+    return Math.min(1, Math.max(0, ratio));
+  }
+
+  /**
+   * Render the requested pages to JPEG payloads for the "extract pages" feature.
+   * Every page uses `page.rotate + userRotation` (identical to the main canvas),
+   * checks `isCancelled` before/after each async step and polls it while pdf.js is
+   * rendering so the active RenderTask is cancelled promptly; once cancelled no
+   * progress is reported and no payloads are returned.
+   */
+  export async function renderPdfPagesForExtract(
+    options: PdfExtractRenderOptions,
+  ): Promise<PdfExtractPayload[]> {
+    const { pageNumbers, scale, userRotation, acquirePage, createCanvas, onProgress, isCancelled } =
+      options;
+    const pollIntervalMs = options.pollIntervalMs ?? 32;
+    const cancelledError = () => new Error('已取消页面提取。');
+    const throwIfCancelled = () => {
+      if (isCancelled()) throw cancelledError();
+    };
+    const results: PdfExtractPayload[] = [];
+    const total = pageNumbers.length;
+    for (let i = 0; i < total; i += 1) {
+      throwIfCancelled();
+      const pageNum = pageNumbers[i];
+      let release: (() => void) | undefined;
+      let canvas: PdfExtractCanvasLike | null = null;
+      let renderTask: PdfExtractRenderTaskLike | null = null;
+      let cancelPoll: ReturnType<typeof setInterval> | null = null;
+      try {
+        const lease = await acquirePage(pageNum);
+        release = lease.release;
+        const page = lease.page;
+        throwIfCancelled();
+        const effectiveRot = effectivePdfRotation(page.rotate, userRotation);
+        const vpBase = page.getViewport({ scale: 1, rotation: effectiveRot });
+        const clampedScale = Math.min(3.5, Math.max(1.0, scale));
+        const vp = page.getViewport({ scale: clampedScale, rotation: effectiveRot });
+        canvas = createCanvas();
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('无法创建离屏画布上下文。');
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect?.(0, 0, canvas.width, canvas.height);
+        throwIfCancelled();
+        const task = page.render({ canvasContext: ctx, viewport: vp });
+        renderTask = task;
+        cancelPoll = setInterval(() => {
+          if (!isCancelled()) return;
+          try {
+            task.cancel?.();
+          } catch {
+            // Ignore already-settled render tasks.
+          }
+        }, pollIntervalMs);
+        try {
+          await task.promise;
+        } catch (err) {
+          if (isCancelled()) throw cancelledError();
+          throw err;
+        } finally {
+          if (cancelPoll !== null) {
+            clearInterval(cancelPoll);
+            cancelPoll = null;
+          }
+          renderTask = null;
+        }
+        // Drop the image as soon as cancellation is observed: before the expensive
+        // synchronous JPEG encoding and again before reporting progress/returning.
+        throwIfCancelled();
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        throwIfCancelled();
+        const commaIdx = dataUrl.indexOf(',');
+        const jpegBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+        if (!jpegBase64) {
+          throw new Error(`第 ${pageNum} 页图像编码失败。`);
+        }
+        results.push({
+          widthPt: vpBase.width,
+          heightPt: vpBase.height,
+          jpegBase64,
+        });
+        onProgress(i + 1, total);
+      } finally {
+        if (cancelPoll !== null) {
+          clearInterval(cancelPoll);
+          cancelPoll = null;
+        }
+        if (renderTask) {
+          try {
+            renderTask.cancel?.();
+          } catch {
+            // Ignore already-settled render tasks.
+          }
+          renderTask = null;
+        }
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        try {
+          release?.();
+        } catch {
+          // Ignore page cleanup errors.
+        }
+      }
+    }
+    throwIfCancelled();
+    return results;
+  }
+</script>
+
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -77,6 +481,8 @@
     widthPt: number;
     heightPt: number;
     rotation: number;
+    viewBoxXMin: number;
+    viewBoxXMax: number;
     viewBoxYMin: number;
     viewBoxYMax: number;
     measured: boolean;
@@ -190,11 +596,39 @@
   const thumbItemEls = new Map<number, HTMLButtonElement>();
   const visibleThumbPages = new Set<number>();
   const renderedThumbPages = new Set<number>();
+  // Cache key per rendered thumbnail: includes the effective rotation so a stale
+  // render can never satisfy a newer rotation. `activeThumbTasks` tracks the
+  // in-flight pdf.js RenderTask per page and `pendingThumbTasks` lets a new queue
+  // wait for a cancelled task to settle before touching the same canvas again.
+  const thumbRenderedKeys = new Map<number, string>();
+  const activeThumbTasks = new Map<number, RenderTask>();
+  const pendingThumbTasks = new Map<number, Promise<void>>();
   let thumbQueueRunning = false;
   let thumbEpoch = 0;
 
+  function cancelThumbRender(pageNum: number) {
+    const task = activeThumbTasks.get(pageNum);
+    if (!task) return;
+    activeThumbTasks.delete(pageNum);
+    try {
+      task.cancel();
+    } catch {
+      // Ignore already-completed cancellation
+    }
+  }
+
+  function cancelAllThumbRenders() {
+    for (const pageNum of Array.from(activeThumbTasks.keys())) {
+      cancelThumbRender(pageNum);
+    }
+    activeThumbTasks.clear();
+  }
+
   function clearThumbState() {
     thumbEpoch += 1;
+    // Invalidate the queue generation and cancel every in-flight thumbnail
+    // RenderTask (rotation change, document reload, drawer close, doc cleanup).
+    cancelAllThumbRenders();
     if (thumbObserver) {
       thumbObserver.disconnect();
       thumbObserver = null;
@@ -208,6 +642,7 @@
       }
     }
     renderedThumbPages.clear();
+    thumbRenderedKeys.clear();
     thumbQueueRunning = false;
   }
 
@@ -226,9 +661,11 @@
     thumbCanvasEls.set(pageNum, node);
     return {
       destroy() {
+        cancelThumbRender(pageNum);
         node.width = 0;
         node.height = 0;
         renderedThumbPages.delete(pageNum);
+        thumbRenderedKeys.delete(pageNum);
         thumbCanvasEls.delete(pageNum);
       },
     };
@@ -239,6 +676,7 @@
     thumbQueueRunning = true;
     const myEpoch = thumbEpoch;
     const myDoc = pdfDoc;
+    const myRotation = userRotation;
     void (async () => {
       try {
         while (showThumbs && myEpoch === thumbEpoch && pdfDoc === myDoc) {
@@ -256,11 +694,29 @@
           try {
             const page = pageProxies.get(nextPage) ?? (tempProxy = await myDoc.getPage(nextPage));
             if (myEpoch !== thumbEpoch || pdfDoc !== myDoc || !showThumbs) break;
-            const vpBase = page.getViewport({ scale: 1, rotation: userRotation });
+            if (thumbCanvasEls.get(nextPage) !== canvas) continue;
+            // If a previous (cancelled) task is still settling on this canvas, wait
+            // for it before starting a new render so two tasks never race.
+            const prior = pendingThumbTasks.get(nextPage);
+            if (prior) {
+              await prior;
+              if (myEpoch !== thumbEpoch || pdfDoc !== myDoc || !showThumbs) break;
+              if (thumbCanvasEls.get(nextPage) !== canvas) continue;
+            }
+            const effectiveRot = effectivePdfRotation(page.rotate, myRotation);
             const targetW = 108;
-            const scale = targetW / Math.max(1, vpBase.width);
             const dpr = Math.min(window.devicePixelRatio || 1, 2);
-            const vp = page.getViewport({ scale: scale * dpr, rotation: userRotation });
+            const renderKey = `${effectiveRot}|${dpr}|${targetW}`;
+            if (renderedThumbPages.has(nextPage) && thumbRenderedKeys.get(nextPage) === renderKey) {
+              continue;
+            }
+            // Anything previously cached for this canvas is now stale.
+            cancelThumbRender(nextPage);
+            renderedThumbPages.delete(nextPage);
+            thumbRenderedKeys.delete(nextPage);
+            const vpBase = page.getViewport({ scale: 1, rotation: effectiveRot });
+            const scale = targetW / Math.max(1, vpBase.width);
+            const vp = page.getViewport({ scale: scale * dpr, rotation: effectiveRot });
             canvas.width = Math.max(1, Math.round(vp.width));
             canvas.height = Math.max(1, Math.round(vp.height));
             canvas.style.width = `${targetW}px`;
@@ -269,8 +725,35 @@
             if (ctx) {
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
-              await page.render({ canvasContext: ctx, viewport: vp }).promise;
+              const task = page.render({ canvasContext: ctx, viewport: vp });
+              activeThumbTasks.set(nextPage, task);
+              const settled: Promise<void> = task.promise.then(
+                () => undefined,
+                () => undefined,
+              );
+              pendingThumbTasks.set(nextPage, settled);
+              let renderedOk = false;
+              try {
+                await task.promise;
+                renderedOk = true;
+              } catch {
+                // Cancelled (rotation/reload/drawer close) or failed: leave the
+                // page unrendered so a later queue can try again.
+                renderedOk = false;
+              } finally {
+                if (activeThumbTasks.get(nextPage) === task) {
+                  activeThumbTasks.delete(nextPage);
+                }
+                if (pendingThumbTasks.get(nextPage) === settled) {
+                  pendingThumbTasks.delete(nextPage);
+                }
+              }
+              if (!renderedOk) continue;
+              // Only the latest generation may publish pixels/cache entries.
+              if (myEpoch !== thumbEpoch || pdfDoc !== myDoc || !showThumbs) break;
+              if (thumbCanvasEls.get(nextPage) !== canvas) continue;
               renderedThumbPages.add(nextPage);
+              thumbRenderedKeys.set(nextPage, renderKey);
             }
             // Evict distant rendered thumbnails when cap exceeded
             if (renderedThumbPages.size > MAX_RENDERED_THUMBS) {
@@ -285,6 +768,7 @@
                   c.height = 0;
                 }
                 renderedThumbPages.delete(evict);
+                thumbRenderedKeys.delete(evict);
               }
             }
           } catch {
@@ -354,60 +838,34 @@
     if (!docProxy) {
       throw new Error('PDF 文档尚未加载完成。');
     }
-    const results: PdfExtractPagePayload[] = [];
-    const total = pageNumbers.length;
-    for (let i = 0; i < total; i += 1) {
-      if (isCancelled()) {
-        throw new Error('已取消页面提取。');
-      }
-      const pageNum = pageNumbers[i];
-      let tempProxy: PDFPageProxy | null = null;
-      let canvas: HTMLCanvasElement | null = null;
-      try {
-        const page = pageProxies.get(pageNum) ?? (tempProxy = await docProxy.getPage(pageNum));
-        const vp1 = page.getViewport({ scale: 1, rotation: userRotation });
-        const clampedScale = Math.min(3.5, Math.max(1.0, scale));
-        const vp = page.getViewport({ scale: clampedScale, rotation: userRotation });
-        canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(vp.width));
-        canvas.height = Math.max(1, Math.round(vp.height));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          throw new Error('无法创建离屏画布上下文。');
+    const activeDoc = docProxy;
+    return renderPdfPagesForExtract({
+      pageNumbers,
+      scale,
+      userRotation,
+      acquirePage: async (pageNum) => {
+        const cached = pageProxies.get(pageNum);
+        if (cached) {
+          return { page: cached as unknown as PdfExtractPageLike };
         }
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: ctx, viewport: vp }).promise;
-        if (isCancelled()) {
-          throw new Error('已取消页面提取。');
-        }
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-        const commaIdx = dataUrl.indexOf(',');
-        const jpegBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-        if (!jpegBase64) {
-          throw new Error(`第 ${pageNum} 页图像编码失败。`);
-        }
-        results.push({
-          widthPt: vp1.width,
-          heightPt: vp1.height,
-          jpegBase64,
-        });
-        onProgress(i + 1, total);
-      } finally {
-        if (canvas) {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
-        if (tempProxy && !pageProxies.has(pageNum)) {
-          try {
-            tempProxy.cleanup();
-          } catch {
-            // ignore
-          }
-        }
-      }
-    }
-    return results;
+        const tempProxy = await activeDoc.getPage(pageNum);
+        return {
+          page: tempProxy as unknown as PdfExtractPageLike,
+          release: () => {
+            if (!pageProxies.has(pageNum)) {
+              try {
+                tempProxy.cleanup();
+              } catch {
+                // ignore
+              }
+            }
+          },
+        };
+      },
+      createCanvas: () => document.createElement('canvas') as unknown as PdfExtractCanvasLike,
+      onProgress,
+      isCancelled,
+    });
   }
 
   export function getCurrentPage(): number {
@@ -755,6 +1213,8 @@
       widthPt: 595,
       heightPt: 842,
       rotation: 0,
+      viewBoxXMin: 0,
+      viewBoxXMax: 595,
       viewBoxYMin: 0,
       viewBoxYMax: 842,
       measured: false,
@@ -790,6 +1250,8 @@
     widthPt: number,
     heightPt: number,
     rotation: number,
+    viewBoxXMin: number,
+    viewBoxXMax: number,
     viewBoxYMin: number,
     viewBoxYMax: number,
   ): Promise<void> {
@@ -801,6 +1263,8 @@
       Math.abs(prevMeta.widthPt - widthPt) > 1 ||
       Math.abs(prevMeta.heightPt - heightPt) > 1 ||
       prevMeta.rotation !== rotation ||
+      Math.abs(prevMeta.viewBoxXMin - viewBoxXMin) > 1 ||
+      Math.abs(prevMeta.viewBoxXMax - viewBoxXMax) > 1 ||
       Math.abs(prevMeta.viewBoxYMin - viewBoxYMin) > 1 ||
       Math.abs(prevMeta.viewBoxYMax - viewBoxYMax) > 1;
 
@@ -818,6 +1282,8 @@
       widthPt,
       heightPt,
       rotation,
+      viewBoxXMin,
+      viewBoxXMax,
       viewBoxYMin,
       viewBoxYMax,
       measured: true,
@@ -853,9 +1319,21 @@
       pageProxies.set(pageNum, page);
       const rawVp = page.getViewport({ scale: 1, rotation: 0 });
       const vb = rawVp.viewBox;
-      const yMin = Array.isArray(vb) && vb.length >= 4 ? vb[1] : 0;
-      const yMax = Array.isArray(vb) && vb.length >= 4 ? vb[3] : rawVp.height;
-      await applyMeasuredPageMeta(pageNum, rawVp.width, rawVp.height, page.rotate, yMin, yMax);
+      const hasBox = Array.isArray(vb) && vb.length >= 4;
+      const xMin = hasBox ? vb[0] : 0;
+      const yMin = hasBox ? vb[1] : 0;
+      const xMax = hasBox ? vb[2] : rawVp.width;
+      const yMax = hasBox ? vb[3] : rawVp.height;
+      await applyMeasuredPageMeta(
+        pageNum,
+        rawVp.width,
+        rawVp.height,
+        page.rotate,
+        xMin,
+        xMax,
+        yMin,
+        yMax,
+      );
     } catch {
       // Ignore measurement errors on aborted loads
     }
@@ -1049,6 +1527,32 @@
     };
   }
 
+  async function jumpToPdfInternalTarget(
+    docProxy: PDFDocumentProxy,
+    target: ResolvedPdfDestTarget,
+    epochAtStart: number,
+  ): Promise<void> {
+    if (totalPages === 0 || !viewportEl) return;
+    if (pdfDoc !== docProxy || loadEpoch !== epochAtStart) return;
+    const pageNum = Math.min(totalPages, Math.max(1, target.pageNumber));
+    // If the destination page was recycled (evicted) while the link destination
+    // was resolving, re-load and re-measure it first, then jump through the normal
+    // page navigation path so the page gets rendered again from its slot.
+    await ensurePageMeta(pageNum);
+    if (pdfDoc !== docProxy || loadEpoch !== epochAtStart) return;
+    let ratio = 0;
+    const meta = pageMetas[pageNum - 1];
+    if (meta && (target.left !== null || target.top !== null)) {
+      const pageRotate = pageProxies.get(pageNum)?.rotate ?? meta.rotation;
+      ratio = computePdfDestinationVerticalRatio(
+        { mode: target.mode, left: target.left, top: target.top },
+        { ...meta, rotation: pageRotate },
+        userRotation,
+      );
+    }
+    jumpToCheckpoint(pageNum, ratio);
+  }
+
   async function renderPdfLinkLayer(
     page: PDFPageProxy,
     pageNum: number,
@@ -1086,16 +1590,42 @@
           anchor.href = safeUrl;
           anchor.title = safeUrl;
           anchor.setAttribute('aria-label', `外部链接：${safeUrl}`);
+          anchor.dataset.pdfLinkUrl = safeUrl;
           anchor.style.left = `${left}px`;
           anchor.style.top = `${top}px`;
           anchor.style.width = `${width}px`;
           anchor.style.height = `${height}px`;
-          anchor.addEventListener('click', (ev) => {
+          const requestOpenExternal = (ev: Event) => {
             ev.preventDefault();
             ev.stopPropagation();
             const sel = window.getSelection();
             if (sel && !sel.isCollapsed) return;
             onRequestExternalUrl?.(safeUrl);
+          };
+          // Left click / keyboard activation always goes through the in-app
+          // confirmation bar; never navigate the WebView directly.
+          anchor.addEventListener('click', requestOpenExternal);
+          // Middle click must not fall through to the WebView's default
+          // "open link in new window" behaviour (which would bypass confirmation).
+          anchor.addEventListener('auxclick', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (ev.button === 1) {
+              const sel = window.getSelection();
+              if (sel && !sel.isCollapsed) return;
+              onRequestExternalUrl?.(safeUrl);
+            }
+          });
+          anchor.addEventListener('mousedown', (ev) => {
+            // Suppress middle-button autoscroll so it does not interfere with the
+            // confirmation flow triggered on auxclick.
+            if (ev.button === 1) ev.preventDefault();
+          });
+          anchor.addEventListener('contextmenu', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const selectionText = window.getSelection()?.toString().trim() ?? '';
+            onReaderContextMenu?.(ev, { selectionText, linkUrl: safeUrl, imageMedia: null });
           });
           linkEl.appendChild(anchor);
         } else if (hasDest) {
@@ -1116,19 +1646,25 @@
             if (sel && !sel.isCollapsed) return;
             void (async () => {
               try {
-                const resolved =
-                  typeof destVal === 'string' ? await docProxy.getDestination(destVal) : destVal;
-                if (!Array.isArray(resolved) || resolved.length === 0) return;
-                const ref = resolved[0];
-                if (!ref || typeof ref !== 'object') return;
-                const pageIdx = await docProxy.getPageIndex(ref as Parameters<typeof docProxy.getPageIndex>[0]);
-                if (pdfDoc === docProxy) {
-                  jumpToPage(pageIdx + 1);
-                }
+                const epochAtStart = loadEpoch;
+                const target = await resolvePdfDestinationTarget(docProxy, destVal);
+                if (!target) return;
+                await jumpToPdfInternalTarget(docProxy, target, epochAtStart);
               } catch {
                 // Ignore malformed internal link destination
               }
             })();
+          });
+          btn.addEventListener('auxclick', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          });
+          btn.addEventListener('contextmenu', (ev) => {
+            if (!onReaderContextMenu) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const selectionText = window.getSelection()?.toString().trim() ?? '';
+            onReaderContextMenu(ev, { selectionText, linkUrl: null, imageMedia: null });
           });
           linkEl.appendChild(btn);
         }
@@ -1187,7 +1723,8 @@
 
     const { scale } = pageDisplaySize(pageNum);
     const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2.5);
-    const renderKey = `${scale.toFixed(4)}|${userRotation}|${dpr.toFixed(2)}`;
+    const metaRotate = pageMetas[pageNum - 1]?.rotation ?? 0;
+    const renderKey = `${scale.toFixed(4)}|${effectivePdfRotation(metaRotate, userRotation)}|${dpr.toFixed(2)}`;
     if (renderedKeys.get(pageNum) === renderKey || queuedPages.get(pageNum) === epoch) {
       return;
     }
@@ -1212,21 +1749,26 @@
 
       const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
       const vb = rawViewport.viewBox;
-      const yMin = Array.isArray(vb) && vb.length >= 4 ? vb[1] : 0;
-      const yMax = Array.isArray(vb) && vb.length >= 4 ? vb[3] : rawViewport.height;
+      const hasBox = Array.isArray(vb) && vb.length >= 4;
+      const xMin = hasBox ? vb[0] : 0;
+      const yMin = hasBox ? vb[1] : 0;
+      const xMax = hasBox ? vb[2] : rawViewport.width;
+      const yMax = hasBox ? vb[3] : rawViewport.height;
       await applyMeasuredPageMeta(
         pageNum,
         rawViewport.width,
         rawViewport.height,
         page.rotate,
+        xMin,
+        xMax,
         yMin,
         yMax,
       );
       if (epoch !== renderEpoch || !pdfDoc) return;
 
       const finalScale = pageDisplaySize(pageNum).scale;
-      const finalRenderKey = `${finalScale.toFixed(4)}|${userRotation}|${dpr.toFixed(2)}`;
-      const effectiveRot = (page.rotate + userRotation) % 360;
+      const effectiveRot = effectivePdfRotation(page.rotate, userRotation);
+      const finalRenderKey = `${finalScale.toFixed(4)}|${effectiveRot}|${dpr.toFixed(2)}`;
       const viewport = page.getViewport({ scale: finalScale, rotation: effectiveRot });
 
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
@@ -1939,12 +2481,17 @@
 
         const vp1 = page1.getViewport({ scale: 1, rotation: 0 });
         const vb1 = vp1.viewBox;
-        const yMin1 = Array.isArray(vb1) && vb1.length >= 4 ? vb1[1] : 0;
-        const yMax1 = Array.isArray(vb1) && vb1.length >= 4 ? vb1[3] : vp1.height;
+        const hasBox1 = Array.isArray(vb1) && vb1.length >= 4;
+        const xMin1 = hasBox1 ? vb1[0] : 0;
+        const yMin1 = hasBox1 ? vb1[1] : 0;
+        const xMax1 = hasBox1 ? vb1[2] : vp1.width;
+        const yMax1 = hasBox1 ? vb1[3] : vp1.height;
         const initialMeta: PageLayoutMeta = {
           widthPt: vp1.width,
           heightPt: vp1.height,
           rotation: page1.rotate,
+          viewBoxXMin: xMin1,
+          viewBoxXMax: xMax1,
           viewBoxYMin: yMin1,
           viewBoxYMax: yMax1,
           measured: false,
@@ -2273,16 +2820,22 @@
     oncontextmenu={(event) => {
       if (pdfSelectionPill) pdfSelectionPill = null;
       if (!onReaderContextMenu) return;
-      const target = event.target as HTMLElement | null;
+      const target = event.target instanceof Element ? event.target : null;
       if (
         target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          (target instanceof HTMLElement && target.isContentEditable))
       ) {
         return;
       }
       event.preventDefault();
       const selectionText = window.getSelection()?.toString().trim() ?? '';
-      onReaderContextMenu(event, { selectionText, linkUrl: null, imageMedia: null });
+      // External link hotspots handle their own contextmenu and stop propagation;
+      // this lookup is a fallback so a PDF link is never reported as plain text.
+      const linkHotspot = target?.closest<HTMLElement>('.pdf-link-hotspot[data-pdf-link-url]');
+      const linkUrl = linkHotspot?.dataset.pdfLinkUrl ?? null;
+      onReaderContextMenu(event, { selectionText, linkUrl, imageMedia: null });
     }}
   >
     {#if pdfError}
@@ -2369,13 +2922,15 @@
   }
 
   .pdf-controls {
-    height: 38px;
-    padding: 0 14px;
+    min-height: 38px;
+    height: auto;
+    padding: 4px 14px;
     border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 6px 10px;
     flex-shrink: 0;
     background: var(--surface-section-bar, color-mix(in srgb, var(--bg-paper) 82%, var(--bg-sidebar)));
   }
@@ -2383,13 +2938,20 @@
   .control-group {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 4px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .ctrl-btn {
-    height: 26px;
+    height: auto;
+    min-height: 26px;
     min-width: 26px;
-    padding: 0 7px;
+    padding: 2px 7px;
+    line-height: 1.25;
+    white-space: nowrap;
+    flex-shrink: 0;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
@@ -2419,21 +2981,27 @@
 
   .text-btn {
     font-size: calc(12px * var(--ui-font-scale, 1));
-    padding: 0 9px;
+    padding: 2px 9px;
   }
 
   .page-jump {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
     font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
   .page-input {
-    width: 38px;
-    height: 24px;
-    padding: 0 4px;
+    width: 3.4em;
+    min-width: 34px;
+    max-width: 64px;
+    height: auto;
+    min-height: 24px;
+    padding: 2px 4px;
+    line-height: 1.2;
     border-radius: 5px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-paper);
@@ -2454,6 +3022,7 @@
     font-variant-numeric: tabular-nums;
     min-width: 36px;
     text-align: center;
+    white-space: nowrap;
   }
 
   .pdf-stage {
@@ -2521,6 +3090,14 @@
 
   .pdf-thumb-canvas {
     display: block;
+  }
+
+  @media print {
+    .pdf-thumb-drawer,
+    .pdf-controls,
+    .pdf-sel-pill {
+      display: none !important;
+    }
   }
 
   .pdf-thumb-num {

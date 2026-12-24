@@ -232,6 +232,8 @@ struct WindowModeInner {
 /// Shared managed state for desktop window modes, lock snapshots, and global hotkey lifecycle.
 pub struct WindowModeState {
     inner: Mutex<WindowModeInner>,
+    /// Serializes preview/persist/apply transactions across UI and system reset commands.
+    pub command_serialization_lock: Mutex<()>,
     #[cfg(desktop)]
     native_apply_lock: Mutex<()>,
     #[cfg(windows)]
@@ -257,6 +259,7 @@ impl WindowModeState {
                 #[cfg(windows)]
                 click_through_monitor: None,
             }),
+            command_serialization_lock: Mutex::new(()),
             #[cfg(desktop)]
             native_apply_lock: Mutex::new(()),
             #[cfg(windows)]
@@ -917,6 +920,10 @@ pub fn reset_window_mode_from_system(app: &AppHandle) {
     let Some(wm_state) = app.try_state::<WindowModeState>() else {
         return;
     };
+    let _transaction = wm_state
+        .command_serialization_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let (snapshot, outcome) = wm_state.reset_all();
     if let Some(app_state) = app.try_state::<crate::state::AppState>() {
         if let Ok(mut session) = app_state.session.lock() {

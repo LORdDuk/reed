@@ -1,3 +1,11 @@
+<script module lang="ts">
+  /** Backend cancels superseded backlink scans with this STALE error. */
+  export function isStaleBacklinksError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /superseded by a newer navigation request|stale|过期|过时|已取消/i.test(msg);
+  }
+</script>
+
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import {
@@ -18,6 +26,7 @@
     exportExtractedPdfPages,
     exportSyncBackup,
     finalizeExit,
+    getDictionaryInfo,
     hideToTray,
     importSyncBackup,
     installAvailableUpdate,
@@ -74,7 +83,10 @@
   import BorderlessHoverBar from './lib/components/BorderlessHoverBar.svelte';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
   import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
-  import DictionaryPopover from './lib/components/DictionaryPopover.svelte';
+  import DictionaryPopover, {
+    clampDictPopoverPosition,
+    type DictPopoverAnchorRect,
+  } from './lib/components/DictionaryPopover.svelte';
   import ExternalLinkBar from './lib/components/ExternalLinkBar.svelte';
   import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
   import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
@@ -297,7 +309,7 @@
   let annotationOpChain: Promise<void> = Promise.resolve();
   let pdfCurrentPage = $state(1);
   let splitOpen = $state(false);
-  let secondaryDocument = $state<RenderedDocument | null>(null);
+  let secondaryDocument = $state.raw<RenderedDocument | null>(null);
   let secondaryInitialPosition = $state<ReadingPosition | null>(null);
   let secondaryLoading = $state(false);
   let secondaryPendingPath: string | null = null;
@@ -356,7 +368,10 @@
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let workspace = $state<WorkspaceSnapshot | null>(null);
   let workspaces = $state<WorkspaceSnapshot[]>([]);
-  let activeDocument = $state<RenderedDocument | null>(null);
+  // Raw state keeps the externally produced document objects un-proxied so identity
+  // comparisons (e.g. MarkdownView's `renderReadyForDoc === doc`, export snapshot checks)
+  // stay reliable. Documents are always replaced wholesale, never mutated in place.
+  let activeDocument = $state.raw<RenderedDocument | null>(null);
   let initialPosition = $state<ReadingPosition | null>(null);
   let favoriteFiles = $state<FavoriteEntry[]>([]);
   let recentFiles = $state<RecentEntry[]>([]);
@@ -447,13 +462,16 @@
   let pdfExtractError = $state<string | null>(null);
   let pdfExtractCancelled = false;
   let pdfExtractRunSeq = 0;
+  let pdfExtractPickPending = $state(false);
   let pdfExtractContext = $state<{ currentPage: number; totalPages: number }>({
     currentPage: 1,
     totalPages: 1,
   });
   let dictionaryInfo = $state<DictionaryInfo | null>(null);
+  let dictInfoSeq = 0;
   let pendingExternalUrl = $state<string | null>(null);
   let dictLookupSeq = 0;
+  let lastDictPopoverSize: { width: number; height: number } | null = null;
   let dictionaryPopover = $state<{
     open: boolean;
     x: number;
@@ -463,6 +481,8 @@
     response: DictionaryLookupResponse | null;
     error: string | null;
     anchor: AnnotationAnchor | null;
+    anchorRect: DictPopoverAnchorRect | null;
+    docPath: string | null;
   }>({
     open: false,
     x: 24,
@@ -472,6 +492,8 @@
     response: null,
     error: null,
     anchor: null,
+    anchorRect: null,
+    docPath: null,
   });
 
   const filesOverlayMode = $derived(viewportWidth < FILES_BREAKPOINT);
@@ -862,6 +884,7 @@
       if (resizingSplit) resizingSplit = false;
       if (resizingSidebar) resizingSidebar = false;
 
+      repositionDictionaryPopover();
       prevWidth = nextWidth;
     };
 
@@ -934,7 +957,11 @@
             window.getSelection()?.rangeCount
               ? window.getSelection()!.getRangeAt(0).getBoundingClientRect()
               : new DOMRect(window.innerWidth / 2 - 170, 96, 0, 0);
-          void openDictionaryLookup(sel, rangeRect, null);
+          const lookupAnchor =
+            activeDocument?.format === 'pdf'
+              ? (pdfView?.extractSelectionPageAnchor() ?? null)
+              : (markdownView?.extractCurrentSelectionAnchor() ?? null);
+          void openDictionaryLookup(sel, rangeRect, lookupAnchor);
           return;
         }
         if (lower === 'd' && !event.shiftKey) {
@@ -1122,7 +1149,12 @@
         mobileSentinelActive = false;
         return;
       }
-      if (mobileSheet !== null) {
+      // Back should dismiss the top transient layer first. The dictionary is a
+      // fixed popover over the reader, so include it in the mobile history stack
+      // instead of allowing Back to skip it and navigate away from the document.
+      if (dictionaryPopover.open) {
+        closeDictionaryPopover();
+      } else if (mobileSheet !== null) {
         mobileSheet = null;
       } else if (findOpen) {
         handleCloseFindBar();
@@ -1286,6 +1318,9 @@
         autoCheckUpdates = payload.autoCheckUpdates;
         rememberWindowBounds = payload.rememberWindowBounds ?? true;
         dictionaryInfo = payload.dictionaryInfo ?? null;
+        // v1.5.0: bootstrap no longer blocks on loading the offline dictionary.
+        // The host resolves it on a background thread; fetch it without blocking startup.
+        void syncDictionaryInfo();
         appVersion = payload.appVersion;
         installKind = payload.installKind;
         hostIsMobile = payload.isMobile === true;
@@ -1465,8 +1500,10 @@
 
   async function refreshBacklinks(docPath: string | null) {
     const mySeq = ++backlinksSeq;
+    // Clear synchronously with the key update so the previous document's backlinks
+    // never flash under the newly opened document while the scan is in flight.
+    documentBacklinks = [];
     if (!docPath) {
-      documentBacklinks = [];
       backlinksLoading = false;
       return;
     }
@@ -1474,9 +1511,12 @@
     try {
       const res = await listBacklinks(docPath, sessionEpoch);
       if (mySeq !== backlinksSeq) return;
-      documentBacklinks = res.items;
-    } catch {
+      documentBacklinks = res.items ?? [];
+    } catch (err) {
       if (mySeq !== backlinksSeq) return;
+      // The backend cancels superseded scans with a STALE error: stay silent and
+      // never let an outdated/failed scan overwrite the newer request's state.
+      if (isStaleBacklinksError(err)) return;
       documentBacklinks = [];
     } finally {
       if (mySeq === backlinksSeq) backlinksLoading = false;
@@ -1491,15 +1531,29 @@
       logTailEnabled = false;
       logTailPaused = false;
       pendingExternalUrl = null;
+      closeDictionaryPopover();
+      if (pdfExtractOpen || pdfExtractBusy || pdfExtractPickPending) {
+        cancelPdfExtraction(true);
+      }
     }
     if (nextKey === loadedBacklinksKey) return;
     loadedBacklinksKey = nextKey;
     void refreshBacklinks(docPath);
   });
 
-  async function handleOpenWikilink(wikilinkTarget: string) {
-    if (loading || !activeDocument?.path) return;
-    const docPath = activeDocument.path;
+  // Any document swap (open/close/section change/in-place refresh) invalidates the
+  // dictionary popover: its anchor belongs to the previous document instance.
+  let overlayDocRef: RenderedDocument | null = null;
+  $effect(() => {
+    const current = activeDocument;
+    if (current === overlayDocRef) return;
+    overlayDocRef = current;
+    closeDictionaryPopover();
+  });
+
+  async function handleOpenWikilinkFrom(basePath: string | null | undefined, wikilinkTarget: string) {
+    if (loading || !basePath) return;
+    const docPath = basePath;
     recordCurrentCheckpoint();
     errorMessage = null;
     pendingRelativePrompt = null;
@@ -1531,6 +1585,18 @@
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
+  }
+
+  function handleOpenWikilink(wikilinkTarget: string) {
+    return handleOpenWikilinkFrom(activeDocument?.path, wikilinkTarget);
+  }
+
+  // Secondary pane wikilinks resolve against the secondary document's own path and
+  // open in the primary pane, matching the main pane's resolution/validation flow
+  // instead of falling through to "restricted link" handling.
+  function handleOpenSecondaryWikilink(wikilinkTarget: string) {
+    if (secondaryLoading || !secondaryDocument?.path || secondaryDocument.format === 'pdf') return;
+    return handleOpenWikilinkFrom(secondaryDocument.path, wikilinkTarget);
   }
 
   async function handleOpenBacklink(entry: BacklinkEntry) {
@@ -1589,18 +1655,83 @@
     markdownView?.scrollToBottom();
   }
 
-  function clampDictPopoverPos(rect: DOMRect): { x: number; y: number } {
-    const popW = Math.min(340, window.innerWidth - 24);
-    const popH = 340;
-    const x = Math.min(Math.max(12, rect.left + rect.width / 2 - popW / 2), window.innerWidth - popW - 12);
-    const y =
-      rect.bottom + popH + 14 <= window.innerHeight
-        ? Math.max(48, rect.bottom + 10)
-        : Math.max(48, rect.top - popH - 10);
-    return { x, y };
+  async function syncDictionaryInfo(): Promise<void> {
+    const mySeq = ++dictInfoSeq;
+    try {
+      const info = await getDictionaryInfo();
+      if (mySeq !== dictInfoSeq) return;
+      dictionaryInfo = info ?? null;
+    } catch {
+      // Older hosts / test mocks may not expose `get_dictionary_info`; keep whatever
+      // bootstrap supplied rather than surfacing a startup error.
+    }
+  }
+
+  function closeDictionaryPopover() {
+    if (
+      !dictionaryPopover.open &&
+      !dictionaryPopover.loading &&
+      dictionaryPopover.response === null &&
+      dictionaryPopover.error === null &&
+      dictionaryPopover.anchor === null &&
+      dictionaryPopover.docPath === null &&
+      dictionaryPopover.anchorRect === null
+    ) {
+      return;
+    }
+    dictLookupSeq += 1;
+    dictionaryPopover.open = false;
+    dictionaryPopover.loading = false;
+    dictionaryPopover.response = null;
+    dictionaryPopover.error = null;
+    dictionaryPopover.anchor = null;
+    dictionaryPopover.anchorRect = null;
+    dictionaryPopover.docPath = null;
+    dictionaryPopover.query = '';
+    lastDictPopoverSize = null;
+  }
+
+  function cancelPdfExtraction(closeDialog = false) {
+    pdfExtractCancelled = true;
+    pdfExtractRunSeq += 1;
+    pdfExtractBusy = false;
+    pdfExtractProgress = null;
+    if (closeDialog) pdfExtractOpen = false;
+  }
+
+  function handleRequestExternalUrl(url: string | null | undefined) {
+    if (dialogPending || !url) return;
+    pendingExternalUrl = url;
+  }
+
+  function clampDictPopoverPos(
+    rect: DictPopoverAnchorRect,
+    size?: { width: number; height: number } | null,
+  ): { x: number; y: number } {
+    return clampDictPopoverPosition(
+      rect,
+      { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+      size,
+    );
+  }
+
+  function repositionDictionaryPopover(size?: { width: number; height: number } | null) {
+    if (size && size.width > 0 && size.height > 0) {
+      lastDictPopoverSize = { width: size.width, height: size.height };
+    }
+    if (!dictionaryPopover.open || !dictionaryPopover.anchorRect) return;
+    const pos = clampDictPopoverPos(dictionaryPopover.anchorRect, lastDictPopoverSize);
+    if (
+      Math.abs(pos.x - dictionaryPopover.x) > 0.5 ||
+      Math.abs(pos.y - dictionaryPopover.y) > 0.5
+    ) {
+      dictionaryPopover.x = pos.x;
+      dictionaryPopover.y = pos.y;
+    }
   }
 
   async function runDictionaryQuery(term: string) {
+    if (dialogPending) return;
     const mySeq = ++dictLookupSeq;
     dictionaryPopover.query = term;
     dictionaryPopover.loading = true;
@@ -1622,77 +1753,115 @@
     rect: DOMRect,
     anchor: AnnotationAnchor | null = null,
   ) {
-    const pos = clampDictPopoverPos(rect);
+    if (dialogPending) return;
     const clean = term.trim();
+    const anchorRect: DictPopoverAnchorRect = {
+      left: rect.left,
+      top: rect.top,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+    };
+    lastDictPopoverSize = null;
+    const pos = clampDictPopoverPos(anchorRect, null);
     dictionaryPopover = {
       open: true,
       x: pos.x,
       y: pos.y,
       query: clean,
-      loading: Boolean(clean) || !dictionaryInfo,
+      loading: Boolean(clean),
       response: null,
       error: null,
       anchor,
+      anchorRect,
+      docPath: activeDocument?.path ?? null,
     };
     await runDictionaryQuery(clean);
   }
 
   async function handlePickDictionary() {
+    if (dialogPending) return;
+    const mySeq = ++dictInfoSeq;
     try {
       const picked = await pickDictionaryFile();
-      if (!picked) return;
+      if (mySeq !== dictInfoSeq) return;
+      if (!picked) {
+        void syncDictionaryInfo();
+        return;
+      }
       dictionaryInfo = picked;
       showToast(`已导入离线词典：${picked.name}（${picked.entryCount.toLocaleString()} 词条）`);
-      if (dictionaryPopover.open) {
+      if (dictionaryPopover.open && !dialogPending) {
         await runDictionaryQuery(dictionaryPopover.query);
       }
     } catch (err) {
+      if (mySeq !== dictInfoSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
   async function handleClearDictionary() {
+    if (dialogPending) return;
+    const mySeq = ++dictInfoSeq;
     try {
       await clearDictionary();
+      if (mySeq !== dictInfoSeq) return;
       dictionaryInfo = null;
       showToast('已移除离线词典配置');
     } catch (err) {
+      if (mySeq !== dictInfoSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
   async function handleExtractPdfPages(params: { pages: number[]; label: string; scale: number }) {
-    if (!pdfView || !activeDocument?.path || pdfExtractBusy || dialogPending) return;
+    if (!pdfView || !activeDocument?.path || pdfExtractBusy || pdfExtractPickPending || dialogPending) {
+      return;
+    }
+    const docPath = activeDocument.path;
+    const docTitle = activeDocument.title;
+    const myRun = ++pdfExtractRunSeq;
     pdfExtractError = null;
     pdfExtractCancelled = false;
-    let token: number | null = null;
+    pdfExtractPickPending = true;
     dialogPending = true;
+    let token: number | null = null;
     try {
-      token = await pickPdfExtractTarget(activeDocument.title, params.label);
+      // Native save dialog: keep both `dialogPending` and the dialog-local pick lock
+      // engaged for its entire lifetime so no other entry point can re-enter.
+      token = await pickPdfExtractTarget(docTitle, params.label);
     } catch (err) {
-      pdfExtractError = err instanceof Error ? err.message : String(err);
+      if (myRun === pdfExtractRunSeq && !pdfExtractCancelled) {
+        pdfExtractError = err instanceof Error ? err.message : String(err);
+      }
       return;
     } finally {
+      pdfExtractPickPending = false;
       dialogPending = false;
     }
     if (token === null) return;
-    const myRun = ++pdfExtractRunSeq;
+    // Cancelled or superseded while the native save dialog was open.
+    if (pdfExtractCancelled || myRun !== pdfExtractRunSeq) return;
+    if (!activeDocument?.path || activeDocument.path !== docPath) return;
+    if (!pdfView) return;
+    const view = pdfView;
     pdfExtractBusy = true;
     pdfExtractProgress = { done: 0, total: params.pages.length };
     try {
-      const rendered = await pdfView.renderPagesForExtract(
+      const rendered = await view.renderPagesForExtract(
         params.pages,
         params.scale,
         (done, total) => {
-          if (myRun === pdfExtractRunSeq) {
+          if (myRun === pdfExtractRunSeq && !pdfExtractCancelled) {
             pdfExtractProgress = { done, total };
           }
         },
         () => pdfExtractCancelled || myRun !== pdfExtractRunSeq,
       );
       if (pdfExtractCancelled || myRun !== pdfExtractRunSeq) return;
+      if (!activeDocument?.path || activeDocument.path !== docPath) return;
       const savedPath = await exportExtractedPdfPages(token, rendered);
-      if (myRun !== pdfExtractRunSeq) return;
+      if (pdfExtractCancelled || myRun !== pdfExtractRunSeq) return;
       pdfExtractOpen = false;
       const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
       showToast(`已提取 ${params.pages.length} 页至 ${fileName}`);
@@ -2158,7 +2327,11 @@
   }
 
   $effect(() => {
-    const layerCount = mobileMode ? (mobileSheet !== null ? 1 : 0) + (findOpen ? 1 : 0) : 0;
+    const layerCount = mobileMode
+      ? (mobileSheet !== null ? 1 : 0) +
+        (findOpen ? 1 : 0) +
+        (dictionaryPopover.open ? 1 : 0)
+      : 0;
     if (mobileMode) {
       if (layerCount > 0 && !mobileSentinelActive) {
         try {
@@ -2572,7 +2745,10 @@
       initialPosition = shouldTailEnd ? null : savedPos;
       if (shouldTailEnd) {
         await tick();
-        requestAnimationFrame(() => markdownView?.scrollToBottom());
+        // `scrollToBottom` records the tail intent against this exact document, so
+        // the still-running render pipeline scrolls to the end after it settles
+        // (instead of racing with `restoreScrollPosition(null)` and resetting to top).
+        markdownView?.scrollToBottom();
       }
       showSyncedPill();
     } catch (err) {
@@ -2876,6 +3052,12 @@
     handleCloseFindBar();
     contextMenu = null;
     pendingRelativePrompt = null;
+    // Transient overlays belong to the reader view: dismiss them when leaving it.
+    closeDictionaryPopover();
+    pendingExternalUrl = null;
+    if (pdfExtractOpen || pdfExtractBusy || pdfExtractPickPending) {
+      cancelPdfExtraction(true);
+    }
     viewStage = 'library';
   }
 
@@ -3815,6 +3997,17 @@
     const items: ContextMenuItem[] = [];
 
     if (info.selectionText) {
+      // Capture the selection anchor before any menu interaction can collapse the
+      // selection; both annotation actions and dictionary lookup reuse it so
+      // "存为批注" lands on the right text.
+      const selectionAnchor: AnnotationAnchor | null =
+        activeDocument?.format === 'pdf'
+          ? activeDocument?.path
+            ? (pdfView?.extractSelectionPageAnchor() ?? null)
+            : null
+          : activeDocument?.path
+            ? (markdownView?.extractCurrentSelectionAnchor() ?? null)
+            : null;
       if (activeDocument?.format === 'pdf' && activeDocument?.path) {
         const preCapturedAnchor = pdfView?.extractSelectionPageAnchor() ?? null;
         if (preCapturedAnchor) {
@@ -3859,7 +4052,11 @@
           onSelect: () => {
             const cleanWord = info.selectionText.replace(/\s+/g, ' ').trim().slice(0, 80);
             if (!cleanWord) return;
-            void openDictionaryLookup(cleanWord, new DOMRect(event.clientX, event.clientY, 0, 0), null);
+            void openDictionaryLookup(
+              cleanWord,
+              new DOMRect(event.clientX, event.clientY, 0, 0),
+              selectionAnchor,
+            );
           },
         },
         {
@@ -4679,6 +4876,7 @@
   }
 
   async function handleOpenExternalUrl(url: string) {
+    if (dialogPending) return;
     try {
       await openExternalUrl(url);
     } catch (err) {
@@ -5383,10 +5581,12 @@
                   onCreateAnnotation={handleCreateAnnotation}
                   onLookupDictionary={(term, rect, anchor) =>
                     void openDictionaryLookup(term, rect, anchor ?? null)}
-                  onRequestExternalUrl={(url) => (pendingExternalUrl = url)}
+                  onRequestExternalUrl={handleRequestExternalUrl}
                   onOpenExtractPages={(cur, total) => {
+                    if (dialogPending || pdfExtractBusy || pdfExtractPickPending) return;
                     pdfExtractContext = { currentPage: cur, totalPages: total };
                     pdfExtractError = null;
+                    pdfExtractCancelled = false;
                     pdfExtractOpen = true;
                   }}
                   onDocumentReady={() => {
@@ -5459,7 +5659,7 @@
                 onOpenWikilink={(target) => void handleOpenWikilink(target)}
                 onLookupDictionary={(term, rect, anchor) =>
                   void openDictionaryLookup(term, rect, anchor ?? null)}
-                onRequestExternalUrl={(url) => (pendingExternalUrl = url)}
+                onRequestExternalUrl={handleRequestExternalUrl}
                 onOpenExternalUrl={handleOpenExternalUrl}
                 onExportMermaidDiagram={handleExportMermaid}
                 onSelectSection={(idx, headingId, edge) =>
@@ -5592,7 +5792,7 @@
                       {focusMode}
                       isSecondary={true}
                       busy={secondaryLoading}
-                      onRequestExternalUrl={(url) => (pendingExternalUrl = url)}
+                      onRequestExternalUrl={handleRequestExternalUrl}
                       onPositionChange={() => {}}
                       onActiveHeadingChange={() => {}}
                       onProgressChange={() => {}}
@@ -5638,10 +5838,11 @@
                     onOpenFile={handleOpenFile}
                     onOpenFolder={handleOpenFolder}
                     onOpenRelativeFile={() => showToast('请在主视图中打开文档以跳转文内相对链接')}
-                    onRequestExternalUrl={(url) => (pendingExternalUrl = url)}
+                    onRequestExternalUrl={handleRequestExternalUrl}
                     onOpenExternalUrl={handleOpenExternalUrl}
                     onExportMermaidDiagram={handleExportMermaid}
                     onSelectSection={(idx) => void handleSecondarySelectSection(idx)}
+                    onOpenWikilink={(target) => void handleOpenSecondaryWikilink(target)}
                   />
                 {:else}
                   <div class="loading-pane">从左侧文件树右键选择“在右侧分屏打开”</div>
@@ -5843,11 +6044,19 @@
             documentFormat={activeDocument.format}
             currentPdfPage={pdfCurrentPage}
             annotations={documentAnnotations}
+            bookmarks={documentBookmarks}
+            backlinks={documentBacklinks}
+            {backlinksLoading}
+            {defaultBookmarkLabel}
             {activeAnnotationId}
             {orphanedAnnotationIds}
             exportBusy={annotationExportBusy}
             overlay={false}
             onChangeTab={(tab) => (mobileSheet = tab === 'annotations' ? 'annotations' : 'toc')}
+            onOpenBacklink={(entry) => {
+              mobileSheet = null;
+              void handleOpenBacklink(entry);
+            }}
             onJump={(item) => {
               mobileSheet = null;
               handleJumpHeading(item);
@@ -5858,6 +6067,12 @@
             }}
             onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
             onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+            onAddBookmark={(label) => void handleAddBookmark(label)}
+            onJumpBookmark={(bm) => {
+              mobileSheet = null;
+              handleJumpBookmark(bm);
+            }}
+            onDeleteBookmark={(id) => void handleDeleteBookmark(id)}
             onCreatePdfPageNote={handleCreatePdfPageNote}
             onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
             onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
@@ -5878,11 +6093,19 @@
             documentFormat={activeDocument.format}
             currentPdfPage={pdfCurrentPage}
             annotations={documentAnnotations}
+            bookmarks={documentBookmarks}
+            backlinks={documentBacklinks}
+            {backlinksLoading}
+            {defaultBookmarkLabel}
             {activeAnnotationId}
             {orphanedAnnotationIds}
             exportBusy={annotationExportBusy}
             overlay={false}
             onChangeTab={(tab) => (mobileSheet = tab === 'annotations' ? 'annotations' : 'toc')}
+            onOpenBacklink={(entry) => {
+              mobileSheet = null;
+              void handleOpenBacklink(entry);
+            }}
             onJump={(item) => {
               mobileSheet = null;
               handleJumpHeading(item);
@@ -5893,6 +6116,12 @@
             }}
             onUpdateAnnotation={(id, color, note) => void handleUpdateAnnotation(id, color, note)}
             onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+            onAddBookmark={(label) => void handleAddBookmark(label)}
+            onJumpBookmark={(bm) => {
+              mobileSheet = null;
+              handleJumpBookmark(bm);
+            }}
+            onDeleteBookmark={(id) => void handleDeleteBookmark(id)}
             onCreatePdfPageNote={handleCreatePdfPageNote}
             onCopyAnnotationsMarkdown={() => void handleCopyAnnotationsMarkdown()}
             onSaveAnnotationsMarkdown={() => void handleSaveAnnotationsMarkdown()}
@@ -6047,17 +6276,23 @@
   currentPage={pdfExtractContext.currentPage}
   totalPages={pdfExtractContext.totalPages}
   busy={pdfExtractBusy}
+  pending={pdfExtractPickPending}
   progress={pdfExtractProgress}
   errorMessage={pdfExtractError}
   onClose={() => {
-    if (!pdfExtractBusy) pdfExtractOpen = false;
+    if (pdfExtractPickPending) {
+      // The native save picker owns the dialog; it cannot be dismissed underneath it.
+      return;
+    }
+    if (pdfExtractBusy) {
+      // A close request while rendering is active cancels the run instead of
+      // letting it finish and export in the background.
+      cancelPdfExtraction(false);
+      return;
+    }
+    pdfExtractOpen = false;
   }}
-  onCancelExtract={() => {
-    pdfExtractCancelled = true;
-    pdfExtractRunSeq += 1;
-    pdfExtractBusy = false;
-    pdfExtractProgress = null;
-  }}
+  onCancelExtract={() => cancelPdfExtraction(false)}
   onExtract={(params) => void handleExtractPdfPages(params)}
 />
 
@@ -6069,17 +6304,32 @@
   loading={dictionaryPopover.loading}
   response={dictionaryPopover.response}
   error={dictionaryPopover.error}
-  canSaveAsAnnotation={Boolean(dictionaryPopover.anchor && activeDocument?.path)}
-  onClose={() => (dictionaryPopover.open = false)}
+  canSaveAsAnnotation={Boolean(
+    !dialogPending &&
+      dictionaryPopover.anchor &&
+      dictionaryPopover.docPath &&
+      activeDocument?.path &&
+      samePathCI(dictionaryPopover.docPath, activeDocument.path),
+  )}
+  {dialogPending}
+  onMeasure={repositionDictionaryPopover}
+  onClose={closeDictionaryPopover}
   onSearch={(term) => void runDictionaryQuery(term)}
   onConfigureDictionary={() => void handlePickDictionary()}
   onSaveAsAnnotation={(entry) => {
+    if (dialogPending) return;
     const anchor = dictionaryPopover.anchor;
-    if (!anchor) return;
+    const lookupDocPath = dictionaryPopover.docPath;
+    if (!anchor || !lookupDocPath) return;
+    if (!activeDocument?.path || !samePathCI(lookupDocPath, activeDocument.path)) {
+      closeDictionaryPopover();
+      showToast('文档已切换，已取消保存批注');
+      return;
+    }
     const note = entry.phonetic
       ? `${entry.word} ${entry.phonetic}\n${entry.definition}`
       : `${entry.word}\n${entry.definition}`;
-    dictionaryPopover.open = false;
+    closeDictionaryPopover();
     void handleCreateAnnotation(anchor, 'blue', note);
   }}
   onCopied={(ok) => showToast(ok ? '已复制释义' : '复制失败')}
@@ -6087,11 +6337,16 @@
 
 <ExternalLinkBar
   url={pendingExternalUrl}
+  {dialogPending}
   onConfirm={(url) => {
+    if (dialogPending) return;
     pendingExternalUrl = null;
     void handleOpenExternalUrl(url);
   }}
-  onDismiss={() => (pendingExternalUrl = null)}
+  onDismiss={() => {
+    if (dialogPending) return;
+    pendingExternalUrl = null;
+  }}
   onCopied={(ok) => showToast(ok ? '已复制链接到剪贴板' : '复制链接失败，请手动复制')}
 />
 

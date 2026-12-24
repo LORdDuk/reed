@@ -6,15 +6,16 @@ use reader_core::{
     build_pdf_from_jpeg_pages, canonical_display_path, canonicalize_local_path, contains_file,
     decode_base64_standard, encode_base64_standard,
     export_annotations_markdown as render_annotations_markdown, extract_docx_cover_image,
-    extract_epub_cover_image, extract_mobi_cover_image, extract_pptx_cover_image, find_backlinks,
+    extract_epub_cover_image, extract_mobi_cover_image, extract_pptx_cover_image,
     inspect_relative_markdown,
     is_supported_document_file, is_unc_path, load_local_dictionary, normalize_display_path,
     open_target, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    read_document_in_scope_at_section, reject_symlink_components_under, resolve_wikilink_target,
+    read_document_in_scope_at_section, read_file_bounded, reject_symlink_components_under,
+    resolve_wikilink_target,
     strip_prefix_components, validate_exported_svg, write_safe_export_file, Annotation,
     AnnotationAnchor, AnnotationStorageMode, BacklinksResponse, BookmarkEntry, CloseBehavior,
     DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
-    HighlightColor, PageOrientation, PaperSize, PdfExportOptions, PdfExportStage, PdfRasterPage,
+    HighlightColor, PageOrientation, PaperSize, PdfExportOptions, PdfRasterPage,
     PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
     ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
     SearchOptions, ThemeMode, WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope,
@@ -954,7 +955,8 @@ pub(crate) fn bootstrap_session_with_stamp(
                     state,
                     opened.document.as_ref().and_then(|d| d.path.as_deref()),
                 );
-                let dictionary_info = resolve_bootstrap_dictionary_info(state);
+                // Bootstrap never loads the offline dictionary synchronously; the frontend
+                // fetches it asynchronously via `get_dictionary_info` after startup.
                 return Ok(BootstrapPayload {
                     session_epoch: stamp.session_epoch,
                     theme,
@@ -965,7 +967,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                     annotation_storage,
                     auto_check_updates,
                     remember_window_bounds,
-                    dictionary_info,
+                    dictionary_info: None,
                     app_version,
                     install_kind,
                     platform,
@@ -1010,7 +1012,6 @@ pub(crate) fn bootstrap_session_with_stamp(
                         state,
                         opened.document.as_ref().and_then(|d| d.path.as_deref()),
                     );
-                    let dictionary_info = resolve_bootstrap_dictionary_info(state);
                     return Ok(BootstrapPayload {
                         session_epoch: stamp.session_epoch,
                         theme,
@@ -1021,7 +1022,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                         annotation_storage,
                         auto_check_updates,
                         remember_window_bounds,
-                        dictionary_info,
+                        dictionary_info: None,
                         app_version,
                         install_kind,
                         platform,
@@ -1143,12 +1144,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                 .and_then(|d| d.path.as_deref())
                 .map(|p| session.store.get_bookmarks(p))
                 .unwrap_or_default();
-            let dictionary_path_opt = session.store.state().dictionary_path.clone();
             drop(session);
-            let dictionary_info = dictionary_path_opt
-                .as_deref()
-                .and_then(|p| load_or_get_dictionary(state, Path::new(p)).ok())
-                .map(|d| d.info().clone());
 
             return Ok(BootstrapPayload {
                 session_epoch: stamp.session_epoch,
@@ -1160,7 +1156,7 @@ pub(crate) fn bootstrap_session_with_stamp(
                 annotation_storage,
                 auto_check_updates,
                 remember_window_bounds,
-                dictionary_info,
+                dictionary_info: None,
                 app_version,
                 install_kind,
                 platform,
@@ -1186,7 +1182,6 @@ pub(crate) fn bootstrap_session_with_stamp(
     state.clear_active_workspace_if_current(stamp);
     let (book_tags, reading_stats, active_bookmarks) =
         collect_bootstrap_v140_fields(state, None);
-    let dictionary_info = resolve_bootstrap_dictionary_info(state);
     Ok(BootstrapPayload {
         session_epoch: stamp.session_epoch,
         theme,
@@ -1197,7 +1192,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         annotation_storage,
         auto_check_updates,
         remember_window_bounds,
-        dictionary_info,
+        dictionary_info: None,
         app_version,
         install_kind,
         platform,
@@ -2421,6 +2416,10 @@ pub async fn set_window_mode(
     let app_handle = app.clone();
     run_blocking(move || {
         let wm_state = app_handle.state::<crate::window_mode::WindowModeState>();
+        let _transaction = wm_state
+            .command_serialization_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (next_prefs, persisted_changed) = wm_state.preview_persisted_preferences(&patch);
 
         if persisted_changed {
@@ -2459,6 +2458,10 @@ pub async fn reset_window_mode(
     let app_handle = app.clone();
     run_blocking(move || {
         let wm_state = app_handle.state::<crate::window_mode::WindowModeState>();
+        let _transaction = wm_state
+            .command_serialization_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let app_state = app_handle.state::<AppState>();
         let default_prefs = reader_core::WindowPreferences::default();
         {
@@ -2631,7 +2634,16 @@ pub async fn reset_window_bounds(app: AppHandle) -> Result<(), String> {
     }
 }
 
-pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
+fn has_ascii_prefix_ignore_case(raw: &str, prefix: &str) -> bool {
+    raw.len() >= prefix.len() && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
+    // Bound the original IPC value before trimming it; otherwise arbitrarily large leading or
+    // trailing whitespace would bypass the URL length cap and still reach parsing.
+    if raw.len() > 4096 {
+        return Err("External URL is empty or too long.".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 {
         return Err("External URL is empty or too long.".to_string());
@@ -2648,6 +2660,26 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
 
     match parsed.scheme() {
         "http" | "https" => {
+            // Require an explicit `://` authority form: `http:host`, `http:/host`, and
+            // `http:///host` must not be reinterpreted by the URL parser or shell handlers.
+            if !(has_ascii_prefix_ignore_case(trimmed, "http://")
+                || has_ascii_prefix_ignore_case(trimmed, "https://"))
+            {
+                return Err(
+                    "External HTTP(S) URL must start with http:// or https://.".to_string(),
+                );
+            }
+            let scheme_sep = trimmed
+                .find("://")
+                .map(|idx| idx + 3)
+                .unwrap_or(trimmed.len());
+            let authority_head = &trimmed[scheme_sep..];
+            if authority_head.is_empty()
+                || authority_head.starts_with('/')
+                || authority_head.starts_with('\\')
+            {
+                return Err("External HTTP(S) URL is missing a host.".to_string());
+            }
             let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
                 return Err("External HTTP(S) URL is missing a host.".to_string());
             };
@@ -2659,13 +2691,13 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
             {
                 return Err("Internal protocol hosts cannot be opened externally.".to_string());
             }
-            Ok(trimmed)
+            Ok(parsed.as_str().to_string())
         }
         "mailto" => {
             if parsed.path().trim().is_empty() {
                 return Err("External mailto URL is missing an address.".to_string());
             }
-            Ok(trimmed)
+            Ok(parsed.as_str().to_string())
         }
         _ => Err("Only http://, https://, and mailto: URLs can be opened externally.".to_string()),
     }
@@ -2673,7 +2705,7 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<&str, String> {
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
-    let valid = validate_external_url(&url)?.to_string();
+    let valid = validate_external_url(&url)?;
 
     run_blocking(move || {
         #[cfg(windows)]
@@ -5115,7 +5147,7 @@ fn ensure_active_exportable_document(state: &AppState) -> Result<PathBuf, String
     Ok(doc_path)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(desktop, test))]
 fn sanitize_pdf_export_file_name(raw_title: Option<&str>, active_doc_path: Option<&Path>) -> String {
     let fallback_stem = active_doc_path
         .and_then(|p| p.file_stem())
@@ -5679,43 +5711,8 @@ fn is_windows_default_handler_reed(canonical: &Path) -> bool {
 
 #[cfg(windows)]
 fn open_windows_external_url(url: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
-    };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let run_shell_exec = |verb: Option<&str>, target: &str| -> isize {
-        let verb_wide: Option<Vec<u16>> =
-            verb.map(|v| v.encode_utf16().chain(std::iter::once(0)).collect());
-        let target_wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-        let hr = unsafe {
-            CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32)
-        };
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                target_wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            ) as isize
-        };
-        if hr >= 0 {
-            unsafe { CoUninitialize() };
-        }
-        res
-    };
-
     // 1. Prefer NULL verb (Windows recommended default protocol handler).
-    let url_owned = url.to_string();
-    let null_res = std::thread::spawn({
-        let u = url_owned.clone();
-        move || run_shell_exec(None, &u)
-    })
-    .join()
-    .unwrap_or(0);
+    let null_res = shell_execute_verb_optional(None, url);
     if null_res > 32 {
         return Ok(());
     }
@@ -5726,14 +5723,9 @@ fn open_windows_external_url(url: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    // 3. Final safe fallback: hand URL directly to explorer.exe (no cmd shell interpolation).
-    if let Ok(mut child) = std::process::Command::new("explorer.exe").arg(url).spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        return Ok(());
-    }
-
+    // No explorer.exe fallback: ShellExecuteEx re-parses unquoted URL characters
+    // (`,`, `/`, `=`) as switches/separators, and spawning bare `explorer.exe`
+    // resolves through the current directory/PATH. Report failure instead.
     Err(format!(
         "Failed to open URL in system browser (ShellExecute codes {null_res}/{open_res})."
     ))
@@ -5741,6 +5733,11 @@ fn open_windows_external_url(url: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn shell_execute_verb_on_path(verb: &str, display_path: &str) -> isize {
+    shell_execute_verb_optional(Some(verb), display_path)
+}
+
+#[cfg(windows)]
+fn shell_execute_verb_optional(verb: Option<&str>, target: &str) -> isize {
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
@@ -5749,14 +5746,15 @@ fn shell_execute_verb_on_path(verb: &str, display_path: &str) -> isize {
 
     const RPC_E_CHANGED_MODE_HR: i32 = 0x8001_0106_u32 as i32;
 
-    let perform = |v: &str, p: &str| -> isize {
-        let verb_wide: Vec<u16> = v.encode_utf16().chain(std::iter::once(0)).collect();
+    let perform = |v: Option<&str>, p: &str| -> isize {
+        let verb_wide: Option<Vec<u16>> = v
+            .map(|verb| verb.encode_utf16().chain(std::iter::once(0)).collect());
         let path_wide: Vec<u16> = p.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: Both `verb_wide` and `path_wide` are null-terminated UTF-16 buffers.
+        // SAFETY: `path_wide` and, when present, `verb_wide` are null-terminated UTF-16 buffers.
         unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
-                verb_wide.as_ptr(),
+                verb_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
                 path_wide.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -5773,8 +5771,8 @@ fn shell_execute_verb_on_path(verb: &str, display_path: &str) -> isize {
         )
     };
     if hr == RPC_E_CHANGED_MODE_HR {
-        let verb_owned = verb.to_string();
-        let path_owned = display_path.to_string();
+        let verb_owned = verb.map(str::to_string);
+        let path_owned = target.to_string();
         return std::thread::spawn(move || {
             // SAFETY: Fresh thread has no COM apartment initialized yet.
             let thread_hr = unsafe {
@@ -5783,7 +5781,7 @@ fn shell_execute_verb_on_path(verb: &str, display_path: &str) -> isize {
                     (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
                 )
             };
-            let res = perform(&verb_owned, &path_owned);
+            let res = perform(verb_owned.as_deref(), &path_owned);
             if thread_hr >= 0 {
                 // SAFETY: Matches successful `CoInitializeEx` on this thread.
                 unsafe { CoUninitialize() };
@@ -5793,7 +5791,7 @@ fn shell_execute_verb_on_path(verb: &str, display_path: &str) -> isize {
         .join()
         .unwrap_or(0);
     }
-    let result = perform(verb, display_path);
+    let result = perform(verb, target);
     if hr >= 0 {
         // SAFETY: Matches the successful `CoInitializeEx` call above.
         unsafe { CoUninitialize() };
@@ -6665,7 +6663,6 @@ pub async fn import_sync_backup(
     };
 
     run_blocking(move || {
-        use std::io::Read as _;
         if is_unc_path(&source_path) || !source_path.is_absolute() {
             return Err("不支持从网络路径、相对路径或设备路径导入备份。".to_string());
         }
@@ -6689,17 +6686,15 @@ pub async fn import_sync_backup(
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("备份文件必须是本地常规文件。".to_string());
         }
-        let file = fs::File::open(&source_path)
-            .map_err(|err| format!("打开备份文件失败：{err}"))?;
-        let mut buf = Vec::new();
-        file.take(MAX_BACKUP_BYTES as u64 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|err| format!("读取备份文件失败：{err}"))?;
-        if buf.len() > MAX_BACKUP_BYTES {
-            return Err("备份文件超过 20 MiB 上限。".to_string());
+        let canonical_source = canonicalize_local_path(&source_path)
+            .map_err(|err| format!("无法校验备份文件路径：{err}"))?;
+        if !paths_equal(&canonical_source, &source_path) {
+            return Err("备份路径不允许包含符号链接。".to_string());
         }
-        let raw = String::from_utf8(buf)
-            .map_err(|_| "备份文件不是有效的 UTF-8 编码。".to_string())?;
+        let buf = read_file_bounded(&canonical_source, MAX_BACKUP_BYTES as u64)
+            .map_err(|err| format!("读取备份文件失败：{err}"))?;
+        let raw =
+            String::from_utf8(buf).map_err(|_| "备份文件不是有效的 UTF-8 编码。".to_string())?;
         let bundle: PortableBackupBundle =
             serde_json::from_str(&raw).map_err(|err| format!("备份文件格式无效：{err}"))?;
         let state = app.state::<AppState>();
@@ -7328,7 +7323,7 @@ mod tests {
         );
         assert_eq!(
             validate_external_url("http://example.com").unwrap(),
-            "http://example.com"
+            "http://example.com/"
         );
         assert_eq!(
             validate_external_url("mailto:reader@example.com").unwrap(),
@@ -7350,6 +7345,49 @@ mod tests {
         assert!(validate_external_url("http://@").is_err());
         assert!(validate_external_url("mailto:a\" --arg").is_err());
         assert!(validate_external_url("http://mdasset.localhost/pic.png").is_err());
+    }
+
+    #[test]
+    fn validate_external_url_requires_explicit_web_authority_and_normalizes() {
+        assert_eq!(
+            validate_external_url("HTTP://Example.COM:80/Path?q=1").unwrap(),
+            "http://example.com/Path?q=1"
+        );
+        assert_eq!(
+            validate_external_url("https://Example.COM:443/").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            validate_external_url("https://example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            validate_external_url("https://example.com:8443/a").unwrap(),
+            "https://example.com:8443/a"
+        );
+        assert_eq!(
+            validate_external_url("MAILTO:reader@example.com").unwrap(),
+            "mailto:reader@example.com"
+        );
+
+        // Scheme-relative or slash-less forms must be rejected before the OS handler sees them.
+        assert!(validate_external_url("http:example.com").is_err());
+        assert!(validate_external_url("http:/example.com").is_err());
+        assert!(validate_external_url("https:host").is_err());
+        assert!(validate_external_url("http:///").is_err());
+        assert!(validate_external_url("http:///example.com").is_err());
+        assert!(validate_external_url("https:///example.com").is_err());
+        assert!(validate_external_url(r"https://\example.com").is_err());
+        assert!(validate_external_url("//example.com").is_err());
+        assert!(validate_external_url("mailto:").is_err());
+        assert!(validate_external_url("mailto:   ").is_err());
+        assert!(validate_external_url("https://tauri.localhost/").is_err());
+        assert!(validate_external_url(&format!("{}https://example.com", " ".repeat(4097))).is_err());
+
+        // Unicode whitespace and C1 control characters are rejected too.
+        assert!(validate_external_url("https://example.com/a\u{00a0}b").is_err());
+        assert!(validate_external_url("https://example.com/a\u{0085}b").is_err());
+        assert!(validate_external_url("https://example.com/a\u{2028}b").is_err());
     }
 
     #[test]
@@ -9371,11 +9409,325 @@ mod tests {
             height_pt: 841.89,
             jpeg_base64: encode_base64_standard(&mini_jpeg),
         }];
-        let saved = export_extracted_pdf_pages_impl(tok, &payload, &state).unwrap();
+        let saved = export_extracted_pdf_pages_impl(tok, payload.clone(), &state).unwrap();
         assert!(paths_equal(Path::new(&saved), &out_pdf));
         assert!(fs::read(&out_pdf).unwrap().starts_with(b"%PDF-1.4\n"));
         // Consumed token must fail on replay
-        assert!(export_extracted_pdf_pages_impl(tok, &payload, &state).is_err());
+        assert!(export_extracted_pdf_pages_impl(tok, payload, &state).is_err());
+    }
+
+    #[test]
+    fn pdf_extract_rejects_source_overwrite_and_keeps_source_intact() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let note = root.join("note.md");
+        let pdf_file = root.join("source.pdf");
+        let original = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n".to_vec();
+        fs::write(&note, "# Note").unwrap();
+        fs::write(&pdf_file, &original).unwrap();
+
+        let state = AppState::new(root.join("state.json"));
+        open_workspace_internal(&root, Some(&normalize_display_path(&note)), &state).unwrap();
+        let open_pdf = read_markdown_file_impl(&normalize_display_path(&pdf_file), &state).unwrap();
+        assert_eq!(open_pdf.document.format, DocumentFormat::Pdf);
+
+        let epoch = state.current_session_epoch();
+        let mini_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x02, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        let make_payload = || {
+            vec![PdfExtractPagePayload {
+                width_pt: 595.28,
+                height_pt: 841.89,
+                jpeg_base64: encode_base64_standard(&mini_jpeg),
+            }]
+        };
+
+        // Even if authorization somehow points the destination at the source PDF,
+        // export refuses to overwrite it and leaves the bytes untouched.
+        let tok = state.authorize_pdf_export(pdf_file.clone(), pdf_file.clone(), epoch);
+        let err = export_extracted_pdf_pages_impl(tok, make_payload(), &state).unwrap_err();
+        assert!(err.contains("不允许覆盖源 PDF 文档"), "unexpected error: {err}");
+        assert_eq!(fs::read(&pdf_file).unwrap(), original);
+        // The rejected export consumed the single-use token.
+        assert!(export_extracted_pdf_pages_impl(tok, make_payload(), &state).is_err());
+        assert_eq!(fs::read(&pdf_file).unwrap(), original);
+    }
+
+    #[test]
+    fn pdf_extract_rejects_oversized_and_whitespace_base64_before_decoding() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let note = root.join("note.md");
+        let pdf_file = root.join("sample.pdf");
+        let out_pdf = root.join("out.pdf");
+        fs::write(&note, "# Note").unwrap();
+        fs::write(&pdf_file, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let state = AppState::new(root.join("state.json"));
+        open_workspace_internal(&root, Some(&normalize_display_path(&note)), &state).unwrap();
+        let open_pdf = read_markdown_file_impl(&normalize_display_path(&pdf_file), &state).unwrap();
+        assert_eq!(open_pdf.document.format, DocumentFormat::Pdf);
+        let epoch = state.current_session_epoch();
+
+        // Each page is under the per-page cap, but the combined Base64 payload exceeds the
+        // 64 MiB decoded budget and must be rejected before any page is decoded.
+        let per_page_b64_len = 1_800_000usize;
+        let oversized: Vec<PdfExtractPagePayload> = (0..MAX_PDF_EXTRACT_PAGES)
+            .map(|_| PdfExtractPagePayload {
+                width_pt: 595.28,
+                height_pt: 841.89,
+                jpeg_base64: "A".repeat(per_page_b64_len),
+            })
+            .collect();
+        assert!(
+            oversized.iter().map(|p| p.jpeg_base64.len()).sum::<usize>()
+                > MAX_PDF_EXTRACT_TOTAL_BYTES.div_ceil(3) * 4
+        );
+        let tok = state.authorize_pdf_export(out_pdf.clone(), pdf_file.clone(), epoch);
+        let err = export_extracted_pdf_pages_impl(tok, oversized, &state).unwrap_err();
+        assert!(err.contains("64 MiB"), "unexpected error: {err}");
+        assert!(!out_pdf.exists());
+
+        // Whitespace is skipped by the shared Base64 decoder, so it is rejected up front.
+        let spaced = vec![PdfExtractPagePayload {
+            width_pt: 100.0,
+            height_pt: 100.0,
+            jpeg_base64: "A A A A".to_string(),
+        }];
+        let tok = state.authorize_pdf_export(out_pdf.clone(), pdf_file.clone(), epoch);
+        let err = export_extracted_pdf_pages_impl(tok, spaced, &state).unwrap_err();
+        assert!(err.contains("空白"), "unexpected error: {err}");
+        assert!(!out_pdf.exists());
+    }
+
+    #[test]
+    fn backlinks_jobs_cancel_superseded_scans_and_reject_stale_epoch() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let note_a = root.join("alpha.md");
+        let note_b = root.join("beta.md");
+        fs::write(&note_a, "# Alpha\nJump to [[beta|Beta]].\n").unwrap();
+        fs::write(&note_b, "# Beta\nHello.\n").unwrap();
+        let state = AppState::new(root.join("state.json"));
+        open_workspace_internal(&root, Some(&normalize_display_path(&note_a)), &state).unwrap();
+        let target = normalize_display_path(&note_b);
+        let (canonical, ws_pairs) = prepare_backlinks_inputs(&target, &state).unwrap();
+        let epoch = state.current_session_epoch();
+
+        // A newer request supersedes the older job id.
+        let job_old = state.begin_backlinks_job();
+        assert!(state.is_backlinks_job_current(job_old));
+        let job_new = state.begin_backlinks_job();
+        assert_ne!(job_old, job_new);
+        assert!(!state.is_backlinks_job_current(job_old));
+        assert!(state.is_backlinks_job_current(job_new));
+        assert!(!state.is_backlinks_job_current(0));
+
+        // The superseded job stops cooperatively (Ok(None)) and is surfaced as STALE.
+        let err = run_backlinks_job(&canonical, &ws_pairs, job_old, epoch, &state).unwrap_err();
+        assert_eq!(err, STALE_REQUEST_ERR);
+
+        // The current job returns the real backlink result.
+        let ok = run_backlinks_job(&canonical, &ws_pairs, job_new, epoch, &state).unwrap();
+        assert_eq!(ok.items.len(), 1);
+        assert_eq!(ok.items[0].source_title, "Alpha");
+
+        // An epoch change also cancels the job closure.
+        let err = run_backlinks_job(
+            &canonical,
+            &ws_pairs,
+            job_new,
+            epoch.wrapping_add(1),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err, STALE_REQUEST_ERR);
+
+        // Two concurrent tasks: once the newer task begins its scan, the older in-flight
+        // task observes cancellation and reports STALE instead of returning results.
+        let job_a = state.begin_backlinks_job();
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<BacklinksResponse, String>>();
+        let canonical_for_old = canonical.clone();
+        let ws_for_old = ws_pairs.clone();
+        let state_ref = &state;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                start_rx.recv().unwrap();
+                let res =
+                    run_backlinks_job(&canonical_for_old, &ws_for_old, job_a, epoch, state_ref);
+                done_tx.send(res).unwrap();
+            });
+            let job_b = state.begin_backlinks_job();
+            start_tx.send(()).unwrap();
+            assert!(state.is_backlinks_job_current(job_b));
+            let res = run_backlinks_job(&canonical, &ws_pairs, job_b, epoch, &state).unwrap();
+            assert_eq!(res.items.len(), 1);
+            assert_eq!(done_rx.recv().unwrap().unwrap_err(), STALE_REQUEST_ERR);
+        });
+
+        // A new session cancels all in-flight jobs.
+        state.begin_new_session();
+        assert!(!state.is_backlinks_job_current(job_new));
+        assert!(!state.is_backlinks_job_current(job_a));
+
+        // Session-provided epoch mismatch is rejected before scanning.
+        assert_eq!(
+            list_backlinks_expected_epoch(Some(epoch), &state).unwrap_err(),
+            STALE_REQUEST_ERR
+        );
+        assert_eq!(
+            list_backlinks_expected_epoch(None, &state).unwrap(),
+            state.current_session_epoch()
+        );
+    }
+
+    #[test]
+    fn dictionary_set_and_clear_preserve_cache_on_failure_and_reload_on_change() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let state_file = root.join("state.json");
+        let dict_a = root.join("a.tsv");
+        let dict_b = root.join("b.tsv");
+        fs::write(&dict_a, "reed\t/riːd/\t芦苇\n").unwrap();
+        fs::write(&dict_b, "serendipity\t/\t意外发现\n").unwrap();
+
+        let state = AppState::new(state_file);
+        let info_a = set_dictionary_file_impl(&dict_a, &state).unwrap();
+        assert_eq!(info_a.entry_count, 1);
+        let key_a = reader_core::dictionary::dictionary_cache_key(&dict_a).unwrap();
+        assert!(state.get_cached_dictionary(&key_a).is_some());
+        assert_eq!(lookup_dictionary_impl("reed", &state).unwrap().entries.len(), 1);
+
+        // Setting a non-existent dictionary fails and must leave the old cache + state intact.
+        assert!(set_dictionary_file_impl(&root.join("missing.tsv"), &state).is_err());
+        assert!(state.get_cached_dictionary(&key_a).is_some());
+        let still_a = lookup_dictionary_impl("reed", &state).unwrap();
+        assert!(still_a.configured);
+        assert_eq!(still_a.entries.len(), 1);
+
+        // Switching to B replaces the cache only after B loaded + persisted.
+        let info_b = set_dictionary_file_impl(&dict_b, &state).unwrap();
+        assert_eq!(info_b.entry_count, 1);
+        let key_b = reader_core::dictionary::dictionary_cache_key(&dict_b).unwrap();
+        assert!(state.get_cached_dictionary(&key_b).is_some());
+        assert!(state.get_cached_dictionary(&key_a).is_none());
+        assert_eq!(
+            lookup_dictionary_impl("serendipity", &state).unwrap().entries.len(),
+            1
+        );
+
+        // In-place content change is observed on the next lookup (fingerprint mismatch reload).
+        fs::write(
+            &dict_b,
+            "serendipity\t/\t意外发现\nephemeral\t/\t短暂\n",
+        )
+        .unwrap();
+        let changed = lookup_dictionary_impl("ephemeral", &state).unwrap();
+        assert!(changed.configured);
+        assert_eq!(changed.entries.len(), 1);
+        let key_b2 = reader_core::dictionary::dictionary_cache_key(&dict_b).unwrap();
+        assert_ne!(key_b, key_b2);
+        assert!(state.get_cached_dictionary(&key_b2).is_some());
+        assert!(state.get_cached_dictionary(&key_b).is_none());
+
+        // Removing the configured dictionary fails lookup and drops the loaded handle.
+        fs::remove_file(&dict_b).unwrap();
+        assert!(lookup_dictionary_impl("serendipity", &state).is_err());
+        assert!(state.get_cached_dictionary(&key_b2).is_none());
+
+        // A successful clear empties persisted state and cache.
+        clear_dictionary_impl(&state).unwrap();
+        assert!(!lookup_dictionary_impl("reed", &state).unwrap().configured);
+    }
+
+    #[test]
+    fn dictionary_persistence_failure_keeps_old_cache_and_state_consistent() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let blocked = root.join("blocked-state");
+        fs::write(&blocked, b"not a directory").unwrap();
+        // Parent of the state file is a regular file, so every persisted state save fails.
+        let state = AppState::new(blocked.join("state.json"));
+        let dict_a = root.join("a.tsv");
+        let dict_b = root.join("b.tsv");
+        fs::write(&dict_a, "reed\t/riːd/\t芦苇\n").unwrap();
+        fs::write(&dict_b, "serendipity\t/\t意外发现\n").unwrap();
+
+        // Seed the in-memory configured path (matching what set would persist) and warm cache A.
+        let canonical_a = load_local_dictionary(&dict_a).unwrap().info().path.clone();
+        state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .set_dictionary_path(Some(canonical_a));
+        let key_a = reader_core::dictionary::dictionary_cache_key(&dict_a).unwrap();
+        assert_eq!(lookup_dictionary_impl("reed", &state).unwrap().entries.len(), 1);
+        assert!(state.get_cached_dictionary(&key_a).is_some());
+
+        // set: persistence fails -> Err, new dictionary is not cached and A stays active.
+        assert!(set_dictionary_file_impl(&dict_b, &state).is_err());
+        let key_b = reader_core::dictionary::dictionary_cache_key(&dict_b).unwrap();
+        assert!(state.get_cached_dictionary(&key_b).is_none());
+        assert!(state.get_cached_dictionary(&key_a).is_some());
+        let still_a = lookup_dictionary_impl("reed", &state).unwrap();
+        assert!(still_a.configured);
+        assert_eq!(still_a.entries.len(), 1);
+
+        // clear: persistence fails -> Err, cache and configured state remain intact.
+        assert!(clear_dictionary_impl(&state).is_err());
+        assert!(state.get_cached_dictionary(&key_a).is_some());
+        let still_configured = lookup_dictionary_impl("reed", &state).unwrap();
+        assert!(still_configured.configured);
+        assert_eq!(still_configured.entries.len(), 1);
+    }
+
+    #[test]
+    fn bootstrap_defers_dictionary_loading_until_get_dictionary_info() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let note = root.join("note.md");
+        let dict_file = root.join("mini.tsv");
+        let state_file = root.join("state.json");
+        fs::write(&note, "# Note\n").unwrap();
+        fs::write(&dict_file, "reed\t/riːd/\t芦苇\n").unwrap();
+
+        {
+            let state = AppState::new(state_file.clone());
+            open_workspace_internal(&root, Some(&normalize_display_path(&note)), &state).unwrap();
+            set_dictionary_file_impl(&dict_file, &state).unwrap();
+            // Drop the warm cache so only the persisted path carries over.
+            state.clear_dictionary_cache();
+        }
+
+        let state = AppState::new(state_file);
+        let key = reader_core::dictionary::dictionary_cache_key(&dict_file).unwrap();
+        assert!(state.get_cached_dictionary(&key).is_none());
+        // Bootstrap must not load the full dictionary or populate the cache.
+        let boot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert!(boot.dictionary_info.is_none());
+        assert!(boot.active_document.is_some());
+        assert!(state.get_cached_dictionary(&key).is_none());
+
+        // The on-demand resolver (used by async `get_dictionary_info`) returns the info
+        // and only now fills the cache.
+        let info = resolve_bootstrap_dictionary_info(&state).expect("dictionary resolves on demand");
+        assert_eq!(info.entry_count, 1);
+        assert!(state.get_cached_dictionary(&key).is_some());
+        assert_eq!(
+            resolve_bootstrap_dictionary_info(&state).unwrap().entry_count,
+            1
+        );
+
+        // A missing/broken dictionary never blocks bootstrap and resolves to None.
+        fs::remove_file(&dict_file).unwrap();
+        state.clear_dictionary_cache();
+        let boot_after_removal = bootstrap_session_with_samples(None, &state).unwrap();
+        assert!(boot_after_removal.dictionary_info.is_none());
+        assert!(resolve_bootstrap_dictionary_info(&state).is_none());
     }
 }
 
@@ -9387,10 +9739,11 @@ pub struct PdfExtractPagePayload {
     pub jpeg_base64: String,
 }
 
-fn load_or_get_dictionary(
-    state: &AppState,
+/// Validates the local dictionary leaf and derives the authoritative core fingerprint
+/// (canonical entry path plus every companion source file's path/size/mtime).
+fn dictionary_key_for_local(
     path: &Path,
-) -> Result<std::sync::Arc<reader_core::LoadedDictionary>, String> {
+) -> Result<reader_core::dictionary::DictionaryCacheKey, String> {
     if is_unc_path(path) {
         return Err("不支持网络 (UNC) 词典路径。".to_string());
     }
@@ -9398,35 +9751,93 @@ fn load_or_get_dictionary(
     if sym.file_type().is_symlink() || !sym.is_file() {
         return Err("不支持符号链接或非文件词典路径。".to_string());
     }
-    let canonical = canonicalize_local_path(path).map_err(|e| e.to_string())?;
-    if is_unc_path(&canonical) {
+    let key = reader_core::dictionary::dictionary_cache_key(path).map_err(|e| e.to_string())?;
+    if is_unc_path(&key.canonical_ifo) {
         return Err("不支持网络 (UNC) 词典路径。".to_string());
     }
-    let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
-    let size_bytes = meta.len();
-    let modified = meta.modified().ok();
-    if let Some(cached) = state.get_cached_dictionary(&canonical, size_bytes, modified) {
-        return Ok(cached);
+    Ok(key)
+}
+
+fn load_dictionary_uncached(
+    path: &Path,
+) -> Result<
+    (
+        reader_core::dictionary::DictionaryCacheKey,
+        std::sync::Arc<reader_core::LoadedDictionary>,
+    ),
+    String,
+> {
+    let key = dictionary_key_for_local(path)?;
+    let loaded = std::sync::Arc::new(
+        load_local_dictionary(&key.canonical_ifo).map_err(|e| e.to_string())?,
+    );
+    // The cache-key capture and dictionary loader open the source files separately. Re-capture
+    // after loading and validate the loader's own stamps so a source swap during that interval
+    // cannot associate one dictionary's contents with another version's cache key.
+    let post_load_key = dictionary_key_for_local(&key.canonical_ifo)?;
+    loaded
+        .revalidate_sources()
+        .map_err(|err| format!("词典源文件在加载期间发生变化：{err}"))?;
+    if post_load_key != key {
+        return Err("词典源文件在加载期间发生变化，请重试。".to_string());
     }
-    let loaded = std::sync::Arc::new(load_local_dictionary(&canonical).map_err(|e| e.to_string())?);
+    Ok((key, loaded))
+}
+
+fn load_or_get_dictionary(
+    state: &AppState,
+    path: &Path,
+) -> Result<std::sync::Arc<reader_core::LoadedDictionary>, String> {
+    let key = match dictionary_key_for_local(path) {
+        Ok(key) => key,
+        Err(err) => {
+            // A configured path that can no longer be fingerprinted must not leave a stale
+            // loaded handle behind in the cache.
+            state.clear_dictionary_cache();
+            return Err(err);
+        }
+    };
+    if let Some(cached) = state.get_cached_dictionary(&key) {
+        if cached.revalidate_sources().is_ok() {
+            return Ok(cached);
+        }
+        state.clear_dictionary_cache();
+    }
+    let (loaded_key, loaded) = match load_dictionary_uncached(&key.canonical_ifo) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            state.clear_dictionary_cache();
+            return Err(err);
+        }
+    };
+    if loaded_key != key {
+        state.clear_dictionary_cache();
+        return Err("词典源文件在加载期间发生变化，请重试。".to_string());
+    }
     state.set_cached_dictionary(crate::state::CachedDictionary {
-        canonical_path: canonical,
-        size_bytes,
-        modified,
+        key: loaded_key,
         loaded: std::sync::Arc::clone(&loaded),
     });
     Ok(loaded)
 }
 
 fn resolve_bootstrap_dictionary_info(state: &AppState) -> Option<DictionaryInfo> {
-    let dict_path = state
-        .session
-        .lock()
-        .ok()
-        .and_then(|s| s.store.state().dictionary_path.clone())?;
+    let dict_path = {
+        let session = state.session.lock().ok()?;
+        session.store.state().dictionary_path.clone()?
+    };
     load_or_get_dictionary(state, Path::new(&dict_path))
         .ok()
         .map(|d| d.info().clone())
+}
+
+#[tauri::command]
+pub async fn get_dictionary_info(app: AppHandle) -> Result<Option<DictionaryInfo>, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        Ok(resolve_bootstrap_dictionary_info(&state))
+    })
+    .await
 }
 
 pub(crate) fn open_wikilink_with_stamp(
@@ -9533,7 +9944,10 @@ pub async fn open_wikilink(
     .await
 }
 
-fn list_backlinks_impl(path: &str, state: &AppState) -> Result<BacklinksResponse, String> {
+fn prepare_backlinks_inputs(
+    path: &str,
+    state: &AppState,
+) -> Result<(PathBuf, Vec<(WorkspaceScope, WorkspaceSnapshot)>), String> {
     let canonical = resolve_scoped_local_path(
         Path::new(path),
         state,
@@ -9553,7 +9967,51 @@ fn list_backlinks_impl(path: &str, state: &AppState) -> Result<BacklinksResponse
             .map(|w| (w.scope.clone(), w.snapshot.clone()))
             .collect()
     };
-    find_backlinks(&canonical, &ws_pairs).map_err(|e| e.to_string())
+    Ok((canonical, ws_pairs))
+}
+
+#[cfg(test)]
+fn list_backlinks_impl(path: &str, state: &AppState) -> Result<BacklinksResponse, String> {
+    let (canonical, ws_pairs) = prepare_backlinks_inputs(path, state)?;
+    reader_core::find_backlinks(&canonical, &ws_pairs).map_err(|e| e.to_string())
+}
+
+fn run_backlinks_job(
+    canonical: &Path,
+    ws_pairs: &[(WorkspaceScope, WorkspaceSnapshot)],
+    job: u64,
+    expected_epoch: u64,
+    state: &AppState,
+) -> Result<BacklinksResponse, String> {
+    let is_cancelled = || {
+        !state.is_backlinks_job_current(job) || state.current_session_epoch() != expected_epoch
+    };
+    reader_core::backlinks::find_backlinks_cancellable(canonical, ws_pairs, &is_cancelled)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| STALE_REQUEST_ERR.to_string())
+}
+
+fn list_backlinks_cancellable_impl(
+    path: &str,
+    expected_epoch: u64,
+    state: &AppState,
+) -> Result<BacklinksResponse, String> {
+    // Registering this job immediately supersedes (cancels) any older in-flight scan.
+    let job = state.begin_backlinks_job();
+    let (canonical, ws_pairs) = prepare_backlinks_inputs(path, state)?;
+    run_backlinks_job(&canonical, &ws_pairs, job, expected_epoch, state)
+}
+
+fn list_backlinks_expected_epoch(
+    session_epoch: Option<u64>,
+    state: &AppState,
+) -> Result<u64, String> {
+    let current_epoch = state.current_session_epoch();
+    match session_epoch {
+        Some(ep) if ep != current_epoch => Err(STALE_REQUEST_ERR.to_string()),
+        Some(ep) => Ok(ep),
+        None => Ok(current_epoch),
+    }
 }
 
 #[tauri::command]
@@ -9563,19 +10021,15 @@ pub async fn list_backlinks(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BacklinksResponse, String> {
-    if let Some(ep) = session_epoch {
-        if ep != state.current_session_epoch() {
-            return Err(STALE_REQUEST_ERR.to_string());
-        }
-    }
+    let expected_epoch = list_backlinks_expected_epoch(session_epoch, &state)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
-        list_backlinks_impl(&path, &state)
+        list_backlinks_cancellable_impl(&path, expected_epoch, &state)
     })
     .await
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(desktop, test))]
 fn ensure_active_pdf_document(state: &AppState) -> Result<PathBuf, String> {
     let session = state.session.lock().map_err(|e| e.to_string())?;
     let Some(doc_path) = session.active_document_path.clone() else {
@@ -9594,13 +10048,13 @@ pub async fn pick_pdf_extract_target(
     #[allow(unused_variables)] window: tauri::Window,
     app: AppHandle,
 ) -> Result<Option<u64>, String> {
-    #[cfg(not(windows))]
+    #[cfg(not(desktop))]
     {
         let _ = (doc_title, range_label, window, app);
         return Err("当前平台暂不支持 PDF 页面提取导出。".to_string());
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     {
         use tauri_plugin_dialog::{DialogExt, FilePath};
 
@@ -9669,6 +10123,10 @@ pub async fn pick_pdf_extract_target(
                 state.clear_pending_pdf_export();
                 map_pdf_export_validation_error(err)
             })?;
+            if paths_equal(&safe_dest, &source_doc_path) {
+                state.clear_pending_pdf_export();
+                return Err("不允许覆盖源 PDF 文档，请选择其他保存位置。".to_string());
+            }
             let token = state.authorize_pdf_export(safe_dest, source_doc_path, session_epoch);
             Ok(Some(token))
         })
@@ -9678,7 +10136,7 @@ pub async fn pick_pdf_extract_target(
 
 fn export_extracted_pdf_pages_impl(
     token: u64,
-    pages: &[PdfExtractPagePayload],
+    pages: Vec<PdfExtractPagePayload>,
     state: &AppState,
 ) -> Result<String, String> {
     let _guard = state
@@ -9690,7 +10148,10 @@ fn export_extracted_pdf_pages_impl(
     if authorized.session_epoch != state.current_session_epoch() {
         return Err("会话状态已刷新，请重新选择 PDF 保存位置。".to_string());
     }
-    #[cfg(any(windows, test))]
+    if paths_equal(&authorized.dest_path, &authorized.source_doc_path) {
+        return Err("不允许覆盖源 PDF 文档，请重新选择保存位置。".to_string());
+    }
+    #[cfg(any(desktop, test))]
     {
         let current_doc = ensure_active_pdf_document(state)?;
         if !paths_equal(&current_doc, &authorized.source_doc_path) {
@@ -9701,15 +10162,41 @@ fn export_extracted_pdf_pages_impl(
         return Err(format!("单次提取页数必须在 1–{MAX_PDF_EXTRACT_PAGES} 页之间。"));
     }
 
+    // Bound the total Base64 payload (including per-page padding slack) before decoding a
+    // single page, so an oversized request is rejected while it is still one flat string
+    // allocation and never fans out into hundreds of MiB of decoded buffers.
     let max_b64_len = MAX_PDF_EXTRACT_PAGE_JPEG_BYTES.div_ceil(3) * 4 + 64;
+    let total_b64_len = pages
+        .iter()
+        .try_fold(0usize, |acc, page| acc.checked_add(page.jpeg_base64.len()))
+        .ok_or_else(|| "提取页面总数据量超出 64 MiB 上限。".to_string())?;
+    let max_total_b64_len = MAX_PDF_EXTRACT_TOTAL_BYTES
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(pages.len().saturating_mul(64));
+    if total_b64_len > max_total_b64_len {
+        return Err("提取页面总数据量超出 64 MiB 上限。".to_string());
+    }
+
     let mut total_decoded = 0usize;
     let mut raster_pages = Vec::with_capacity(pages.len());
     for page in pages {
-        if page.jpeg_base64.len() > max_b64_len {
+        let PdfExtractPagePayload {
+            width_pt,
+            height_pt,
+            jpeg_base64,
+        } = page;
+        if jpeg_base64.len() > max_b64_len {
             return Err("单页图像数据超出限制。".to_string());
         }
-        let jpeg_bytes = decode_base64_standard(&page.jpeg_base64)
+        // `decode_base64_standard` skips ASCII whitespace; reject it up front so padding
+        // cannot inflate the in-memory Base64 representation past the byte budget.
+        if jpeg_base64.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err("页面图像数据包含非法空白字符。".to_string());
+        }
+        let jpeg_bytes = decode_base64_standard(&jpeg_base64)
             .map_err(|err| format!("页面图像解码失败：{err}"))?;
+        drop(jpeg_base64);
         if jpeg_bytes.len() > MAX_PDF_EXTRACT_PAGE_JPEG_BYTES {
             return Err("单页图像大小超出限制。".to_string());
         }
@@ -9718,19 +10205,20 @@ fn export_extracted_pdf_pages_impl(
             return Err("提取页面总数据量超出 64 MiB 上限。".to_string());
         }
         raster_pages.push(PdfRasterPage {
-            width_pt: page.width_pt,
-            height_pt: page.height_pt,
+            width_pt,
+            height_pt,
             jpeg_bytes,
         });
     }
 
     let pdf_bytes = build_pdf_from_jpeg_pages(&raster_pages).map_err(|e| e.to_string())?;
-    let stage = PdfExportStage::prepare(&authorized.dest_path)
-        .map_err(map_pdf_export_validation_error)?;
-    fs::write(stage.temp_path(), &pdf_bytes)
-        .map_err(|err| format!("写入临时 PDF 文件失败：{err}"))?;
-    let committed = stage.commit().map_err(|e| e.to_string())?;
-    Ok(normalize_display_path(&committed))
+    drop(raster_pages);
+    write_safe_export_file(&authorized.dest_path, &["pdf"], &pdf_bytes).map_err(|err| match err {
+        other @ (reader_core::CoreError::OutOfScope(_)
+        | reader_core::CoreError::InvalidPath(_)) => map_pdf_export_validation_error(other),
+        other => format!("写入 PDF 文件失败：{other}"),
+    })?;
+    Ok(normalize_display_path(&authorized.dest_path))
 }
 
 #[tauri::command]
@@ -9741,24 +10229,29 @@ pub async fn export_extracted_pdf_pages(
 ) -> Result<String, String> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        export_extracted_pdf_pages_impl(token, &pages, &state)
+        export_extracted_pdf_pages_impl(token, pages, &state)
     })
     .await
 }
 
 #[cfg(any(desktop, test))]
 fn set_dictionary_file_impl(path: &Path, state: &AppState) -> Result<DictionaryInfo, String> {
-    state.clear_dictionary_cache();
-    let loaded = load_or_get_dictionary(state, path)?;
+    // Load and validate the new dictionary without touching the currently cached one.
+    // Only after the new path is durably persisted do we swap the cache, so a failed
+    // load or failed save leaves both the persisted state and the old cache intact.
+    let (key, loaded) = load_dictionary_uncached(path)?;
     let info = loaded.info().clone();
     let canonical_str = info.path.clone();
-    let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    session
-        .store
-        .update_and_save(|s| {
-            s.set_dictionary_path(Some(canonical_str));
-        })
-        .map_err(|e| e.to_string())?;
+    {
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        session
+            .store
+            .update_and_save(|s| {
+                s.set_dictionary_path(Some(canonical_str));
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    state.set_cached_dictionary(crate::state::CachedDictionary { key, loaded });
     Ok(info)
 }
 
@@ -9777,6 +10270,7 @@ pub async fn pick_dictionary_file(
     {
         use tauri_plugin_dialog::{DialogExt, FilePath};
 
+        #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
         let mut dialog = app
             .dialog()
             .file()
@@ -9801,14 +10295,18 @@ pub async fn pick_dictionary_file(
 }
 
 fn clear_dictionary_impl(state: &AppState) -> Result<(), String> {
+    {
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        session
+            .store
+            .update_and_save(|s| {
+                s.set_dictionary_path(None);
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    // Clear the cache only after the persisted state no longer references the dictionary.
     state.clear_dictionary_cache();
-    let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    session
-        .store
-        .update_and_save(|s| {
-            s.set_dictionary_path(None);
-        })
-        .map_err(|e| e.to_string())
+    Ok(())
 }
 
 #[tauri::command]
@@ -9835,6 +10333,10 @@ fn lookup_dictionary_impl(term: &str, state: &AppState) -> Result<DictionaryLook
         });
     };
     let loaded = load_or_get_dictionary(state, Path::new(&dict_path))?;
+    if let Err(err) = loaded.revalidate_sources() {
+        state.clear_dictionary_cache();
+        return Err(err.to_string());
+    }
     Ok(loaded.lookup(term))
 }
 

@@ -161,8 +161,11 @@ struct LoadedEpubStructure {
     toc: Vec<TocItem>,
 }
 
-fn load_epub_structure(epub_path: &Path, max_bytes: u64) -> Result<LoadedEpubStructure, CoreError> {
-    let file = fs::File::open(epub_path)?;
+fn load_epub_structure_from_file(
+    file: fs::File,
+    epub_path: &Path,
+    max_bytes: u64,
+) -> Result<LoadedEpubStructure, CoreError> {
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > max_bytes {
@@ -381,6 +384,7 @@ fn load_epub_structure(epub_path: &Path, max_bytes: u64) -> Result<LoadedEpubStr
 }
 
 /// Extract plain-text chapter contents from an EPUB archive for workspace full-text search.
+#[cfg(test)]
 pub(crate) fn extract_epub_searchable_chapters<F>(
     epub_path: &Path,
     is_cancelled: F,
@@ -388,7 +392,19 @@ pub(crate) fn extract_epub_searchable_chapters<F>(
 where
     F: Fn() -> bool,
 {
-    let mut loaded = load_epub_structure(epub_path, MAX_EPUB_SEARCH_BYTES)?;
+    let file = fs::File::open(epub_path)?;
+    extract_epub_searchable_chapters_from_file(file, epub_path, is_cancelled)
+}
+
+pub(crate) fn extract_epub_searchable_chapters_from_file<F>(
+    file: fs::File,
+    epub_path: &Path,
+    is_cancelled: F,
+) -> Result<(String, Vec<EpubSearchChapter>, u64), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let mut loaded = load_epub_structure_from_file(file, epub_path, MAX_EPUB_SEARCH_BYTES)?;
     let mut cleaner = Builder::default();
     cleaner
         .tags(HashSet::from([
@@ -622,7 +638,17 @@ pub fn parse_epub_file(
     section_index: Option<usize>,
     asset_root: Option<&Path>,
 ) -> Result<RenderedDocument, CoreError> {
-    let mut loaded = load_epub_structure(epub_path, MAX_EPUB_BYTES)?;
+    let file = fs::File::open(epub_path)?;
+    parse_epub_from_file(file, epub_path, section_index, asset_root)
+}
+
+pub(crate) fn parse_epub_from_file(
+    file: fs::File,
+    epub_path: &Path,
+    section_index: Option<usize>,
+    asset_root: Option<&Path>,
+) -> Result<RenderedDocument, CoreError> {
+    let mut loaded = load_epub_structure_from_file(file, epub_path, MAX_EPUB_BYTES)?;
     let spine_index_by_path: HashMap<String, usize> = loaded
         .spine_paths
         .iter()
@@ -787,7 +813,7 @@ pub fn extract_epub_cover_image(
     if !is_epub_file(epub_path) {
         return Ok(None);
     }
-    let file = fs::File::open(epub_path)?;
+    let file = crate::workspace::open_verified_canonical_file(epub_path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_EPUB_BYTES {
@@ -1065,7 +1091,7 @@ pub(crate) fn read_epub_archive_asset_with_limit(
     normalized_entry: &str,
     max_bytes: u64,
 ) -> Result<ScopedAsset, CoreError> {
-    let file = fs::File::open(canonical_book)?;
+    let file = crate::workspace::open_verified_canonical_file(canonical_book)?;
     let meta = file.metadata()?;
     let epub_size = meta.len();
     if epub_size > MAX_EPUB_BYTES {

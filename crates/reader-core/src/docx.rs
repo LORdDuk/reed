@@ -334,6 +334,40 @@ pub(crate) fn parse_docx_file_with_threshold(
     chunk_bytes: usize,
 ) -> Result<RenderedDocument, CoreError> {
     let file = fs::File::open(docx_path)?;
+    parse_docx_from_file_with_threshold(
+        file,
+        docx_path,
+        requested_section,
+        asset_root,
+        section_threshold_bytes,
+        chunk_bytes,
+    )
+}
+
+pub(crate) fn parse_docx_from_file(
+    file: fs::File,
+    docx_path: &Path,
+    requested_section: Option<usize>,
+    asset_root: Option<&Path>,
+) -> Result<RenderedDocument, CoreError> {
+    parse_docx_from_file_with_threshold(
+        file,
+        docx_path,
+        requested_section,
+        asset_root,
+        DOCX_SECTION_THRESHOLD_BYTES,
+        DOCX_FALLBACK_CHUNK_BYTES,
+    )
+}
+
+fn parse_docx_from_file_with_threshold(
+    file: fs::File,
+    docx_path: &Path,
+    requested_section: Option<usize>,
+    asset_root: Option<&Path>,
+    section_threshold_bytes: usize,
+    chunk_bytes: usize,
+) -> Result<RenderedDocument, CoreError> {
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_DOCX_BYTES {
@@ -548,7 +582,20 @@ pub(crate) fn parse_docx_file_with_threshold(
 }
 
 /// Extract searchable text sections from a `.docx` file respecting size limits and cancellation.
+#[cfg(test)]
 pub(crate) fn extract_docx_searchable_sections<F>(
+    docx_path: &Path,
+    is_cancelled: &F,
+) -> Result<(String, Vec<DocxSearchSection>, u64), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let file = fs::File::open(docx_path)?;
+    extract_docx_searchable_sections_from_file(file, docx_path, is_cancelled)
+}
+
+pub(crate) fn extract_docx_searchable_sections_from_file<F>(
+    file: fs::File,
     docx_path: &Path,
     is_cancelled: &F,
 ) -> Result<(String, Vec<DocxSearchSection>, u64), CoreError>
@@ -558,7 +605,6 @@ where
     if is_cancelled() {
         return Err(CoreError::Cancelled);
     }
-    let file = fs::File::open(docx_path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_DOCX_SEARCH_BYTES {
@@ -672,7 +718,7 @@ pub(crate) fn read_docx_archive_asset_with_limit(
         )));
     };
 
-    let file = fs::File::open(canonical_docx)?;
+    let file = crate::workspace::open_verified_canonical_file(canonical_docx)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_DOCX_BYTES {
@@ -719,7 +765,7 @@ pub fn extract_docx_cover_image(
     if !is_docx_file(path) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
-    let file = fs::File::open(path)?;
+    let file = crate::workspace::open_verified_canonical_file(path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_DOCX_BYTES {
@@ -1054,19 +1100,32 @@ fn render_paragraph(p: Node<'_, '_>, ctx: &mut RenderContext, depth: usize) {
 
 #[allow(clippy::too_many_arguments)]
 fn extract_docx_field_hyperlink(instr: &str) -> Option<String> {
-    let trimmed = instr.trim();
-    if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("HYPERLINK") {
+    let trimmed = instr.trim_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+    if !trimmed
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"HYPERLINK"))
+    {
         return None;
     }
-    let after = &trimmed[9..];
-    if !after.chars().next().is_some_and(char::is_whitespace) {
+    let after = trimmed.get(9..)?;
+    if !after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
-    let mut rest = after.trim_start();
+    let mut rest = after.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
     let is_local_anchor = if rest.starts_with(r"\l") || rest.starts_with(r"\L") {
         let next = rest.get(2..);
-        if next.and_then(|s| s.chars().next()).is_some_and(char::is_whitespace) {
-            rest = next.unwrap_or("").trim_start();
+        if next
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_whitespace() || c.is_control())
+        {
+            rest = next
+                .unwrap_or("")
+                .trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
             true
         } else {
             false
@@ -1076,9 +1135,13 @@ fn extract_docx_field_hyperlink(instr: &str) -> Option<String> {
     };
 
     let raw_target = if let Some(inner) = rest.strip_prefix('"') {
-        inner.split_once('"').map(|(t, _)| t.trim())?
+        inner.split_once('"').map(|(t, _)| {
+            t.trim_matches(|c: char| c.is_whitespace() || c.is_control())
+        })?
     } else {
-        rest.split_whitespace().next()?.trim()
+        rest.split_whitespace()
+            .next()?
+            .trim_matches(|c: char| c.is_whitespace() || c.is_control())
     };
     if raw_target.is_empty() {
         return None;
@@ -1089,15 +1152,15 @@ fn extract_docx_field_hyperlink(instr: &str) -> Option<String> {
     is_allowed_external_href(raw_target).then(|| raw_target.to_string())
 }
 
-fn inspect_run_fld_char(run: Node<'_, '_>) -> (Option<&'static str>, Option<String>) {
-    let mut fld_type: Option<&'static str> = None;
+fn inspect_run_fld_char(run: Node<'_, '_>) -> (Vec<&'static str>, Option<String>) {
+    let mut fld_types: Vec<&'static str> = Vec::new();
     let mut instr = String::new();
     for ch in run.children().filter(Node::is_element) {
         if tag_is(ch, "fldChar") {
             match attr_local(ch, "fldCharType") {
-                Some("begin") => fld_type = Some("begin"),
-                Some("separate") => fld_type = Some("separate"),
-                Some("end") => fld_type = Some("end"),
+                Some("begin") => fld_types.push("begin"),
+                Some("separate") => fld_types.push("separate"),
+                Some("end") => fld_types.push("end"),
                 _ => {}
             }
         } else if tag_is(ch, "instrText") {
@@ -1106,37 +1169,74 @@ fn inspect_run_fld_char(run: Node<'_, '_>) -> (Option<&'static str>, Option<Stri
             }
         }
     }
-    (fld_type, (!instr.is_empty()).then_some(instr))
+    (fld_types, (!instr.is_empty()).then_some(instr))
 }
 
 #[derive(Default)]
-struct ComplexFieldState {
-    depth: usize,
+struct ComplexFieldFrame {
     phase: u8,
     instr: String,
     disp_html: String,
     disp_plain: String,
 }
 
+#[derive(Default)]
+struct ComplexFieldState {
+    stack: Vec<ComplexFieldFrame>,
+}
+
+impl ComplexFieldState {
+    fn finish_frame(
+        &mut self,
+        frame: ComplexFieldFrame,
+        in_hyperlink: bool,
+        html: &mut String,
+        plain: &mut String,
+    ) {
+        if self.stack.is_empty() {
+            flush_complex_field(frame, in_hyperlink, html, plain);
+            return;
+        }
+        if let Some(parent) = self.stack.last_mut() {
+            if parent.phase == 2 {
+                parent.disp_html.push_str(&frame.disp_html);
+                parent.disp_plain.push_str(&frame.disp_plain);
+            } else if parent.phase == 1 {
+                parent.instr.push_str(&frame.disp_plain);
+            }
+        }
+    }
+
+    fn drain(&mut self, in_hyperlink: bool, html: &mut String, plain: &mut String) {
+        while let Some(frame) = self.stack.pop() {
+            self.finish_frame(frame, in_hyperlink, html, plain);
+        }
+    }
+}
+
 fn flush_complex_field(
-    state: &mut ComplexFieldState,
+    frame: ComplexFieldFrame,
     in_hyperlink: bool,
     html: &mut String,
     plain: &mut String,
 ) {
-    if !state.disp_html.is_empty() {
+    if !frame.disp_html.is_empty() {
         if !in_hyperlink {
-            if let Some(target) = extract_docx_field_hyperlink(&state.instr) {
-                let _ = write!(html, "<a href=\"{}\">{}</a>", escape_html(&target), state.disp_html);
+            if let Some(target) = extract_docx_field_hyperlink(&frame.instr) {
+                let _ = write!(
+                    html,
+                    "<a href=\"{}\">{}</a>",
+                    escape_html(&target),
+                    frame.disp_html
+                );
             } else {
-                html.push_str(&state.disp_html);
+                html.push_str(&frame.disp_html);
             }
         } else {
-            html.push_str(&state.disp_html);
+            html.push_str(&frame.disp_html);
         }
-        plain.push_str(&state.disp_plain);
+        plain.push_str(&frame.disp_plain);
     }
-    *state = ComplexFieldState::default();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1160,61 +1260,95 @@ fn render_inline_children(
             continue;
         }
         if tag_is(child, "r") {
-            let (fld_kind, instr_chunk) = inspect_run_fld_char(child);
-            if let Some(kind) = fld_kind {
+            let (fld_kinds, instr_chunk) = inspect_run_fld_char(child);
+            let mut instr_used = false;
+            for kind in fld_kinds {
                 match kind {
                     "begin" => {
-                        field.depth += 1;
-                        if field.depth == 1 {
-                            field.phase = 1;
-                            field.instr.clear();
-                            field.disp_html.clear();
-                            field.disp_plain.clear();
-                            if let Some(chunk) = instr_chunk {
-                                field.instr.push_str(&chunk);
-                            }
-                            continue;
+                        let mut frame = ComplexFieldFrame {
+                            phase: 1,
+                            ..Default::default()
+                        };
+                        if let Some(chunk) = instr_chunk.as_deref() {
+                            frame.instr.push_str(chunk);
+                            instr_used = true;
                         }
+                        field.stack.push(frame);
                     }
                     "separate" => {
-                        if field.depth == 1 && field.phase == 1 {
-                            field.phase = 2;
-                            continue;
+                        if let Some(top) = field.stack.last_mut() {
+                            if top.phase == 1 {
+                                if !instr_used {
+                                    if let Some(chunk) = instr_chunk.as_deref() {
+                                        top.instr.push_str(chunk);
+                                        instr_used = true;
+                                    }
+                                }
+                                top.phase = 2;
+                            }
                         }
                     }
-                    "end" if field.depth > 0 => {
-                        field.depth -= 1;
-                        if field.depth == 0 {
-                            flush_complex_field(&mut field, in_hyperlink, html, plain);
-                            continue;
+                    "end" => {
+                        if let Some(frame) = field.stack.pop() {
+                            field.finish_frame(frame, in_hyperlink, html, plain);
                         }
                     }
                     _ => {}
                 }
             }
-            if field.depth == 1 && field.phase == 1 {
-                if let Some(chunk) = instr_chunk {
-                    field.instr.push_str(&chunk);
+            if field.stack.is_empty() {
+                render_run(child, ctx, html, plain, fn_ids, page_break, depth + 1);
+                continue;
+            }
+            let top = field
+                .stack
+                .last_mut()
+                .expect("field stack checked non-empty");
+            if top.phase == 1 {
+                if !instr_used {
+                    if let Some(chunk) = instr_chunk.as_deref() {
+                        top.instr.push_str(chunk);
+                    }
                 }
                 continue;
             }
-            if field.depth >= 1 && field.phase == 2 {
-                render_run(
-                    child,
-                    ctx,
-                    &mut field.disp_html,
-                    &mut field.disp_plain,
-                    fn_ids,
-                    page_break,
-                    depth + 1,
-                );
-            } else {
-                render_run(child, ctx, html, plain, fn_ids, page_break, depth + 1);
-            }
-        } else if tag_is(child, "hyperlink") {
-            if field.depth >= 1 && field.phase == 2 {
-                flush_complex_field(&mut field, in_hyperlink, html, plain);
-            }
+            render_run(
+                child,
+                ctx,
+                &mut top.disp_html,
+                &mut top.disp_plain,
+                fn_ids,
+                page_break,
+                depth + 1,
+            );
+            continue;
+        }
+
+        // Non-run children (hyperlinks, tracked insertions, content controls, ...) belong to the
+        // active complex field: during the instruction phase they must not leak into the body, and
+        // during the display phase their output is captured so it stays in document order with the
+        // surrounding field result.
+        let field_instr = field.stack.last().is_some_and(|f| f.phase == 1);
+        if field_instr {
+            continue;
+        }
+        let field_display = field.stack.last().is_some_and(|f| f.phase == 2);
+        let outer_is_hyperlink = field_display
+            && !in_hyperlink
+            && field
+                .stack
+                .first()
+                .is_some_and(|f| extract_docx_field_hyperlink(&f.instr).is_some());
+        let nested_link_blocked = in_hyperlink || outer_is_hyperlink;
+        let mut detour_html = String::new();
+        let mut detour_plain = String::new();
+        let (html, plain): (&mut String, &mut String) = if field_display {
+            (&mut detour_html, &mut detour_plain)
+        } else {
+            (&mut *html, &mut *plain)
+        };
+
+        if tag_is(child, "hyperlink") {
             let mut inner_html = String::new();
             let mut inner_plain = String::new();
             render_inline_children(
@@ -1228,10 +1362,10 @@ fn render_inline_children(
                 depth + 1,
                 true,
             );
-            if in_hyperlink {
+            if nested_link_blocked {
                 html.push_str(&inner_html);
             } else {
-                let href = attr_local(child, "id")
+                let href = attr_rel_id(child)
                     .and_then(|rid| ctx.rels.links.get(rid))
                     .cloned()
                     .or_else(|| {
@@ -1249,7 +1383,7 @@ fn render_inline_children(
         } else if tag_is(child, "fldSimple") {
             let mut inner_html = String::new();
             let mut inner_plain = String::new();
-            let simple_href = if !in_hyperlink {
+            let simple_href = if !nested_link_blocked {
                 attr_local(child, "instr").and_then(extract_docx_field_hyperlink)
             } else {
                 None
@@ -1263,7 +1397,7 @@ fn render_inline_children(
                 bm_ids,
                 page_break,
                 depth + 1,
-                in_hyperlink || simple_href.is_some(),
+                nested_link_blocked || simple_href.is_some(),
             );
             if let Some(target) = simple_href {
                 let _ = write!(html, "<a href=\"{}\">{inner_html}</a>", escape_html(&target));
@@ -1284,7 +1418,7 @@ fn render_inline_children(
                 bm_ids,
                 page_break,
                 depth + 1,
-                in_hyperlink,
+                nested_link_blocked,
             );
         } else if tag_is(child, "sdt") {
             if let Some(content) = child.children().find(|n| tag_is(*n, "sdtContent")) {
@@ -1297,7 +1431,7 @@ fn render_inline_children(
                     bm_ids,
                     page_break,
                     depth + 1,
-                    in_hyperlink,
+                    nested_link_blocked,
                 );
             }
         } else if tag_is(child, "AlternateContent") {
@@ -1316,7 +1450,7 @@ fn render_inline_children(
                     &mut c_bm,
                     &mut c_pb,
                     depth + 1,
-                    in_hyperlink,
+                    nested_link_blocked,
                 );
             }
             if !c_html.is_empty() || c_pb || !c_bm.is_empty() {
@@ -1339,7 +1473,7 @@ fn render_inline_children(
                         bm_ids,
                         page_break,
                         depth + 1,
-                        in_hyperlink,
+                        nested_link_blocked,
                     );
                 }
             }
@@ -1351,10 +1485,14 @@ fn render_inline_children(
                 }
             }
         }
+        if field_display {
+            if let Some(top) = field.stack.last_mut() {
+                top.disp_html.push_str(&detour_html);
+                top.disp_plain.push_str(&detour_plain);
+            }
+        }
     }
-    if field.phase == 2 && !field.disp_html.is_empty() {
-        flush_complex_field(&mut field, in_hyperlink, html, plain);
-    }
+    field.drain(in_hyperlink, html, plain);
 }
 
 fn render_run(
@@ -1527,7 +1665,7 @@ fn render_embedded_image(node: Node<'_, '_>, ctx: &mut RenderContext) -> Option<
             if tag_is(d, "blip") {
                 attr_local(d, "embed")
             } else if tag_is(d, "imagedata") {
-                attr_local(d, "id")
+                attr_rel_id(d)
             } else {
                 None
             }
@@ -2202,6 +2340,26 @@ fn attr_local<'a>(node: Node<'a, '_>, local_name: &str) -> Option<&'a str> {
         .map(|attr| attr.value())
 }
 
+/// Read an OOXML relationship id (`r:id`), preferring attributes in a relationships namespace
+/// (transitional or strict) over any unqualified attribute with the same local name.
+fn attr_rel_id<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    let mut fallback = None;
+    for attr in node.attributes() {
+        if !attr.name().eq_ignore_ascii_case("id") {
+            continue;
+        }
+        if let Some(ns) = attr.namespace() {
+            if ns.to_ascii_lowercase().ends_with("/relationships") {
+                return Some(attr.value());
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(attr.value());
+        }
+    }
+    fallback
+}
+
 fn parse_xml_strict<'a>(xml: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
     let clean = xml.strip_prefix('\u{feff}').unwrap_or(xml).trim_start();
     crate::epub::check_xml_nesting_depth(clean, MAX_DOCX_XML_DEPTH, MAX_DOCX_XML_NODES, label)?;
@@ -2431,6 +2589,24 @@ mod tests {
         );
         assert!(doc.html.contains("word/media/chart.png"));
         assert!(doc.html.contains("alt=\"Sales Chart\""));
+    }
+
+    #[test]
+    fn docx_parser_uses_the_verified_handle_after_path_replacement() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("verified.docx");
+        let entries = sample_docx_entries();
+        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        write_zip_entries(&path, &refs);
+
+        let file = crate::workspace::open_verified_canonical_file(&path)
+            .expect("open verified DOCX file handle");
+        fs::remove_file(&path).expect("remove original DOCX pathname");
+        fs::write(&path, b"not a DOCX archive").expect("replace DOCX pathname");
+
+        let doc = parse_docx_from_file(file, &path, None, Some(temp.path()))
+            .expect("parse the verified archive handle");
+        assert_eq!(doc.title, "Reed DOCX Demo");
     }
 
     #[test]
@@ -2858,5 +3034,110 @@ mod tests {
         let no_raster = temp.path().join("no_raster.docx");
         write_zip_entries(&no_raster, &[("word/media/only.svg", b"<svg/>")]);
         assert!(extract_docx_cover_image(&no_raster, 1024).unwrap().is_none());
+    }
+
+    #[test]
+    fn field_hyperlink_rejects_non_ascii_without_byte_slice_panic_and_trims_controls() {
+        // `trimmed[..9]` used to split the 4th CJK character (bytes 9..12) and panic.
+        assert_eq!(
+            extract_docx_field_hyperlink("标题标题 HYPERLINK \"https://example.com\""),
+            None
+        );
+        assert_eq!(
+            extract_docx_field_hyperlink("\0\t HYPERLINK \"https://example.com/ctrl\" "),
+            Some("https://example.com/ctrl".to_string())
+        );
+        assert_eq!(
+            extract_docx_field_hyperlink(" HYPERLINK \"javascript:alert(1)\""),
+            None
+        );
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("cjk_field.docx");
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> REF 标题标题标题 </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>标题文本</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        write_zip_entries(&path, &[("word/document.xml", body.as_bytes())]);
+        let doc = parse_docx_file(&path, None, Some(temp.path())).expect("CJK field docx parses");
+        assert!(doc.html.contains("标题文本"));
+        assert!(extract_docx_searchable_sections(&path, &|| false).is_ok());
+    }
+
+    #[test]
+    fn complex_fields_handle_nested_instructions_tracked_display_and_control_prefixes() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("nested_fields.docx");
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.com/nested" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+      <w:r><w:t>PAGELEAK</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>1</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>NestedDisplay</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.com/ins" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:ins><w:r><w:t>InsDisplay</w:t></w:r></w:ins>
+      <w:sdt><w:sdtContent><w:r><w:t>SdtDisplay</w:t></w:r></w:sdtContent></w:sdt>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve">&#9; HYPERLINK "https://example.com/tab" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>TabDisplay</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        write_zip_entries(&path, &[("word/document.xml", body.as_bytes())]);
+
+        let doc = parse_docx_file(&path, None, Some(temp.path())).expect("nested fields parse");
+        assert!(
+            doc.html.contains(
+                "<a href=\"https://example.com/nested\">NestedDisplay</a>"
+            ),
+            "nested field display should stay inside the outer hyperlink: {}",
+            doc.html
+        );
+        assert!(!doc.html.contains("PAGELEAK"), "instruction text must not leak");
+        assert!(
+            doc.html.contains("<a href=\"https://example.com/ins\">InsDisplaySdtDisplay</a>"),
+            "ins/sdt display must render inside the field hyperlink: {}",
+            doc.html
+        );
+        assert!(doc.html.contains("<a href=\"https://example.com/tab\">TabDisplay</a>"));
+    }
+
+    #[test]
+    fn attr_rel_id_prefers_relationships_namespace_over_plain_id() {
+        let doc = Document::parse(
+            r#"<w:hyperlink xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships" w:id="plain" r:id="rIdStrict"/>"#,
+        )
+        .unwrap();
+        let node = doc.root_element();
+        assert_eq!(attr_rel_id(node), Some("rIdStrict"));
+
+        let doc_fallback = Document::parse(r#"<w:hyperlink xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:id="plain"/>"#).unwrap();
+        assert_eq!(attr_rel_id(doc_fallback.root_element()), Some("plain"));
     }
 }

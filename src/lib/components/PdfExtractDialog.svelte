@@ -8,6 +8,11 @@
     currentPage: number;
     totalPages: number;
     busy?: boolean;
+    /**
+     * True while a native OS dialog (e.g. the "save as" picker) is on top of this
+     * modal. The dialog must stay open and ignore Escape/backdrop/close/cancel.
+     */
+    pending?: boolean;
     progress?: { done: number; total: number } | null;
     errorMessage?: string | null;
     onClose: () => void;
@@ -21,6 +26,7 @@
     currentPage,
     totalPages,
     busy = false,
+    pending = false,
     progress = null,
     errorMessage = null,
     onClose,
@@ -34,6 +40,7 @@
   let mode = $state<RangeMode>('current');
   let customRange = $state('');
   let quality = $state<QualityPreset>('high');
+  let backdropEl = $state<HTMLDivElement | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
@@ -41,6 +48,57 @@
 
   const canExtractAll = $derived(totalPages > 0 && totalPages <= MAX_PDF_EXTRACT_PAGES);
   const scaleValue = $derived(quality === 'high' ? 3.0 : 2.08);
+  const locked = $derived(busy || pending);
+
+  function readOverlayZIndex(el: Element): number {
+    let raw = '';
+    try {
+      raw = window.getComputedStyle(el).zIndex ?? '';
+    } catch {
+      raw = '';
+    }
+    let parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) {
+      parsed = Number.parseInt((el as HTMLElement).style?.zIndex ?? '', 10);
+    }
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  /**
+   * Only the top-most overlay may consume Escape / trap Tab. A native save dialog
+   * (`pending`) or any modal/popover with a higher z-index (or later DOM order on
+   * a tie) owns the keyboard while it is open.
+   */
+  function isTopmostOverlayLayer(own: Element | null): boolean {
+    if (!own || typeof document === 'undefined') return true;
+    const ownZ = readOverlayZIndex(own);
+    const layers = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-modal-layer], [data-popover-layer]'),
+    );
+    for (const layer of layers) {
+      if (layer === own || own.contains(layer) || layer.contains(own)) continue;
+      if (!layer.isConnected) continue;
+      const z = readOverlayZIndex(layer);
+      if (z > ownZ) return false;
+      if (
+        z === ownZ &&
+        (own.compareDocumentPosition(layer) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function canDismiss(): boolean {
+    return !busy && !pending;
+  }
+
+  function requestDismiss(): void {
+    if (!canDismiss()) return;
+    if (!isTopmostOverlayLayer(backdropEl)) return;
+    onClose();
+  }
 
   const parsed = $derived.by(() => {
     if (mode === 'current') {
@@ -78,12 +136,15 @@
 
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
+      // A higher overlay (or the native save dialog while pending) owns the
+      // keyboard; never close this dialog or trap Tab on its behalf.
+      if (!isTopmostOverlayLayer(backdropEl)) return;
       if (event.key === 'Escape') {
         const target = event.target instanceof HTMLElement ? event.target : null;
-        if (target?.dataset?.escapeLocal === 'true') return;
+        if (target?.dataset?.escapeLocal === 'true' && dialogEl?.contains(target)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (!busy) onClose();
+        if (!busy && !pending) onClose();
         return;
       }
       if (event.key === 'Tab' && dialogEl) {
@@ -118,18 +179,19 @@
   });
 
   function handleSubmit() {
-    if (busy || !parsed.ok) return;
+    if (busy || pending || !parsed.ok) return;
     onExtract({ pages: parsed.pages, label: parsed.label, scale: scaleValue });
   }
 </script>
 
 {#if open}
   <div
+    bind:this={backdropEl}
     class="extract-backdrop"
     data-modal-layer="pdf-extract-dialog"
     role="presentation"
     onclick={() => {
-      if (!busy) onClose();
+      requestDismiss();
     }}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
@@ -149,8 +211,8 @@
           type="button"
           class="ex-close"
           aria-label="关闭提取对话框"
-          disabled={busy}
-          onclick={onClose}
+          disabled={locked}
+          onclick={() => requestDismiss()}
         >
           ×
         </button>
@@ -166,7 +228,7 @@
           <button
             type="button"
             class:selected={mode === 'current'}
-            disabled={busy}
+            disabled={locked}
             onclick={() => (mode = 'current')}
           >
             当前页（第 {currentPage} 页）
@@ -174,7 +236,7 @@
           <button
             type="button"
             class:selected={mode === 'all'}
-            disabled={busy || !canExtractAll}
+            disabled={locked || !canExtractAll}
             onclick={() => (mode = 'all')}
           >
             全部页
@@ -182,7 +244,7 @@
           <button
             type="button"
             class:selected={mode === 'custom'}
-            disabled={busy}
+            disabled={locked}
             onclick={() => (mode = 'custom')}
           >
             自定义范围
@@ -194,7 +256,7 @@
             type="text"
             class="ex-input"
             bind:value={customRange}
-            disabled={busy}
+            disabled={locked}
             placeholder="例如：1-3, 5, 8-10"
             aria-label="自定义提取页码范围"
             data-escape-local="true"
@@ -206,7 +268,7 @@
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
-                if (!busy) onClose();
+                if (!busy && !pending && isTopmostOverlayLayer(backdropEl)) onClose();
               }
             }}
           />
@@ -225,7 +287,7 @@
           <button
             type="button"
             class:selected={quality === 'standard'}
-            disabled={busy}
+            disabled={locked}
             onclick={() => (quality = 'standard')}
           >
             标准 (150 DPI)
@@ -233,7 +295,7 @@
           <button
             type="button"
             class:selected={quality === 'high'}
-            disabled={busy}
+            disabled={locked}
             onclick={() => (quality = 'high')}
           >
             高清 (216 DPI)
@@ -261,15 +323,29 @@
 
       <div class="ex-actions">
         {#if busy}
-          <button type="button" class="ex-btn" onclick={() => onCancelExtract?.()}>
+          <button
+            type="button"
+            class="ex-btn"
+            disabled={pending}
+            onclick={() => {
+              if (!pending) onCancelExtract?.();
+            }}
+          >
             取消提取
           </button>
         {:else}
-          <button type="button" class="ex-btn" onclick={onClose}>取消</button>
+          <button
+            type="button"
+            class="ex-btn"
+            disabled={pending}
+            onclick={() => requestDismiss()}
+          >
+            取消
+          </button>
           <button
             type="button"
             class="ex-btn primary"
-            disabled={!parsed.ok}
+            disabled={locked || !parsed.ok}
             onclick={handleSubmit}
           >
             选择位置并导出
@@ -295,6 +371,8 @@
 
   .extract-card {
     width: min(420px, 100%);
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
     padding: 18px 20px;
     border-radius: 14px;
     background: var(--bg-paper);
@@ -467,6 +545,11 @@
     background: var(--bg-hover);
   }
 
+  .ex-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
   .ex-btn.primary {
     background: var(--text-accent);
     color: #fff;
@@ -476,5 +559,11 @@
   .ex-btn.primary:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  @media print {
+    .extract-backdrop {
+      display: none !important;
+    }
   }
 </style>

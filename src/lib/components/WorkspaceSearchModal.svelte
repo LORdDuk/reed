@@ -581,12 +581,20 @@
   .format-chips {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 4px;
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .chip-btn {
-    height: 23px;
-    padding: 0 8px;
+    height: auto;
+    min-height: 23px;
+    padding: 3px 8px;
+    line-height: 1.25;
+    white-space: nowrap;
+    flex-shrink: 0;
     border-radius: 5px;
     border: 1px solid transparent;
     background: transparent;

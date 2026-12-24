@@ -545,6 +545,10 @@ export function pickDictionaryFile(): Promise<DictionaryInfo | null> {
   return invoke<DictionaryInfo | null>('pick_dictionary_file');
 }
 
+export function getDictionaryInfo(): Promise<DictionaryInfo | null> {
+  return invoke<DictionaryInfo | null>('get_dictionary_info');
+}
+
 export function clearDictionary(): Promise<void> {
   return invoke<void>('clear_dictionary');
 }

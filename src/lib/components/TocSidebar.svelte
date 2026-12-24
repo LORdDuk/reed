@@ -84,20 +84,35 @@
   let backlinksExpanded = $state(false);
   let prevFilterDocKey = '';
   let prevBacklinksCount = 0;
+  let prevBacklinksLoading = false;
 
   $effect(() => {
     const key = documentPath ?? '';
+    const loading = backlinksLoading;
+    const count = backlinks.length;
     if (key !== prevFilterDocKey) {
       prevFilterDocKey = key;
       tocFilter = '';
-      backlinksExpanded = backlinks.length > 0;
-      prevBacklinksCount = backlinks.length;
-    } else if (backlinks.length > 0 && prevBacklinksCount === 0) {
-      backlinksExpanded = true;
-      prevBacklinksCount = backlinks.length;
-    } else {
-      prevBacklinksCount = backlinks.length;
+      // Collapse while a fresh scan is in flight or when the result is empty;
+      // expand immediately only when settled results are already available.
+      backlinksExpanded = !loading && count > 0;
+      prevBacklinksCount = count;
+      prevBacklinksLoading = loading;
+      return;
     }
+    if (loading) {
+      backlinksExpanded = false;
+      prevBacklinksCount = count;
+      prevBacklinksLoading = true;
+      return;
+    }
+    if (count === 0) {
+      backlinksExpanded = false;
+    } else if (prevBacklinksLoading || prevBacklinksCount === 0) {
+      backlinksExpanded = true;
+    }
+    prevBacklinksCount = count;
+    prevBacklinksLoading = false;
   });
 
   const filteredToc = $derived.by(() => {

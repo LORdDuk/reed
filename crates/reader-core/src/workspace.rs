@@ -8,18 +8,18 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::dialect::MarkdownDialect;
-use crate::docx::{parse_docx_file, MAX_DOCX_BYTES};
-use crate::epub::{parse_epub_file, MAX_EPUB_BYTES};
+use crate::docx::{parse_docx_from_file, MAX_DOCX_BYTES};
+use crate::epub::{parse_epub_from_file, MAX_EPUB_BYTES};
 use crate::error::CoreError;
 use crate::format::{is_supported_document_file, DocumentFormat};
 use crate::html::{parse_html_bytes_with_scope, MAX_HTML_BYTES};
 use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
-use crate::mobi::{parse_mobi_file, MAX_MOBI_BYTES};
-use crate::pdf::{parse_pdf_metadata, MAX_PDF_BYTES};
+use crate::mobi::{parse_mobi_from_file, MAX_MOBI_BYTES};
+use crate::pdf::{parse_pdf_metadata_from_file, MAX_PDF_BYTES};
 use crate::plaintext::{parse_plain_text_bytes, MAX_TXT_BYTES};
-use crate::pptx::{parse_pptx_file, MAX_PPTX_BYTES};
+use crate::pptx::{parse_pptx_from_file, MAX_PPTX_BYTES};
 use crate::tabular::{parse_tabular_bytes, MAX_TABULAR_BYTES};
-use crate::xlsx::{parse_xlsx_file, MAX_XLSX_BYTES};
+use crate::xlsx::{parse_xlsx_from_file, MAX_XLSX_BYTES};
 
 pub const MAX_SCAN_DEPTH: usize = 12;
 pub const MAX_SCAN_FILES: usize = 5_000;
@@ -273,9 +273,91 @@ pub fn open_target_with_limit(
     )
 }
 
-pub(crate) fn read_file_bounded(path: &Path, limit_bytes: u64) -> Result<Vec<u8>, CoreError> {
+fn same_file_handle(left: &fs::File, right: &fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return match (left.metadata(), right.metadata()) {
+            (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+            _ => false,
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut left_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        let mut right_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        let left_ok = unsafe { GetFileInformationByHandle(left.as_raw_handle(), &mut left_info) };
+        let right_ok = unsafe { GetFileInformationByHandle(right.as_raw_handle(), &mut right_info) };
+        left_ok != 0
+            && right_ok != 0
+            && left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
+            && left_info.nFileIndexHigh == right_info.nFileIndexHigh
+            && left_info.nFileIndexLow == right_info.nFileIndexLow
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match (left.metadata(), right.metadata()) {
+            (Ok(left), Ok(right)) => {
+                left.len() == right.len()
+                    && left.modified().ok() == right.modified().ok()
+                    && left.created().ok() == right.created().ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Open a path only if the resulting handle still resolves to the same canonical path.
+/// Callers must perform their scope decision against `path`'s canonical form before parsing.
+pub(crate) fn open_verified_canonical_file(path: &Path) -> Result<fs::File, CoreError> {
+    if is_unc_path(path) {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
+    let expected = canonicalize_local_path(path)?;
+    if is_unc_path(&expected) || !paths_equal(&expected, path) {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
+    let before = fs::symlink_metadata(path)?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
+
     let file = fs::File::open(path)?;
-    let size_bytes = file.metadata()?.len();
+    let after = fs::symlink_metadata(path)?;
+    let resolved_after = canonicalize_local_path(path)?;
+    let path_file = fs::File::open(&resolved_after)?;
+    if after.file_type().is_symlink()
+        || !after.is_file()
+        || !paths_equal(&resolved_after, &expected)
+        || !same_file_handle(&file, &path_file)
+        || !file.metadata()?.is_file()
+    {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
+    Ok(file)
+}
+
+/// Read a canonical local file through a verified handle with a strict byte limit.
+/// Callers that enforce a workspace boundary must authorize the canonical path first.
+pub fn read_file_bounded(path: &Path, limit_bytes: u64) -> Result<Vec<u8>, CoreError> {
+    let file = open_verified_canonical_file(path)?;
+    read_file_bounded_from_file(file, path, limit_bytes)
+}
+
+pub(crate) fn read_file_bounded_from_file(
+    mut file: fs::File,
+    path: &Path,
+    limit_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(CoreError::InvalidPath(normalize_display_path(path)));
+    }
+    let size_bytes = opened.len();
     if size_bytes > limit_bytes {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(path),
@@ -284,8 +366,15 @@ pub(crate) fn read_file_bounded(path: &Path, limit_bytes: u64) -> Result<Vec<u8>
         });
     }
     let mut bytes = Vec::with_capacity((size_bytes as usize).min(1024 * 1024));
-    file.take(limit_bytes.saturating_add(1))
+    (&mut file)
+        .take(limit_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    let after_metadata = file.metadata()?;
+    if opened.len() != after_metadata.len()
+        || opened.modified().ok() != after_metadata.modified().ok()
+    {
+        return Err(CoreError::OutOfScope(normalize_display_path(path)));
+    }
     if bytes.len() as u64 > limit_bytes {
         return Err(CoreError::FileTooLarge {
             path: normalize_display_path(path),
@@ -477,31 +566,57 @@ fn read_document_in_scope_internal(
         DocumentFormat::Pdf => MAX_PDF_BYTES,
     });
 
+    // Open and verify once after the scope check. Every format parser below consumes this handle;
+    // a path swap after this point cannot redirect the parser to another file.
+    let file = open_verified_canonical_file(&resolved)?;
+    let size_bytes = file.metadata()?.len();
+    if size_bytes > limit_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(&resolved),
+            size_bytes,
+            limit_bytes,
+        });
+    }
+
     match format {
         DocumentFormat::Markdown => {
-            let bytes = read_file_bounded(&resolved, limit_bytes)?;
+            let bytes = read_file_bounded_from_file(file, &resolved, limit_bytes)?;
             let content = String::from_utf8(bytes)
                 .map_err(|_| CoreError::NotUtf8(normalize_display_path(&resolved)))?;
             parse_markdown_with_scope(&content, Some(&resolved), Some(scope.asset_root()), dialect)
         }
         DocumentFormat::PlainText => {
-            let bytes = read_file_bounded(&resolved, limit_bytes)?;
-            Ok(parse_plain_text_bytes(&bytes, Some(&resolved), section_index))
+            let bytes = read_file_bounded_from_file(file, &resolved, limit_bytes)?;
+            Ok(parse_plain_text_bytes(
+                &bytes,
+                Some(&resolved),
+                section_index,
+            ))
         }
         DocumentFormat::Tabular => {
-            let bytes = read_file_bounded(&resolved, limit_bytes)?;
+            let bytes = read_file_bounded_from_file(file, &resolved, limit_bytes)?;
             Ok(parse_tabular_bytes(&bytes, Some(&resolved), section_index))
         }
         DocumentFormat::Html => {
-            let bytes = read_file_bounded(&resolved, limit_bytes)?;
+            let bytes = read_file_bounded_from_file(file, &resolved, limit_bytes)?;
             parse_html_bytes_with_scope(&bytes, Some(&resolved), Some(scope.asset_root()))
         }
-        DocumentFormat::Docx => parse_docx_file(&resolved, section_index, Some(scope.asset_root())),
-        DocumentFormat::Xlsx => parse_xlsx_file(&resolved, section_index),
-        DocumentFormat::Pptx => parse_pptx_file(&resolved, section_index, Some(scope.asset_root())),
-        DocumentFormat::Epub => parse_epub_file(&resolved, section_index, Some(scope.asset_root())),
-        DocumentFormat::Mobi => parse_mobi_file(&resolved, section_index, Some(scope.asset_root())),
-        DocumentFormat::Pdf => parse_pdf_metadata(&resolved, Some(scope.asset_root())),
+        DocumentFormat::Docx => {
+            parse_docx_from_file(file, &resolved, section_index, Some(scope.asset_root()))
+        }
+        DocumentFormat::Xlsx => parse_xlsx_from_file(file, &resolved, section_index),
+        DocumentFormat::Pptx => {
+            parse_pptx_from_file(file, &resolved, section_index, Some(scope.asset_root()))
+        }
+        DocumentFormat::Epub => {
+            parse_epub_from_file(file, &resolved, section_index, Some(scope.asset_root()))
+        }
+        DocumentFormat::Mobi => {
+            parse_mobi_from_file(file, &resolved, section_index, Some(scope.asset_root()))
+        }
+        DocumentFormat::Pdf => {
+            parse_pdf_metadata_from_file(file, &resolved, Some(scope.asset_root()))
+        }
     }
 }
 
@@ -1092,6 +1207,7 @@ fn is_internal_protocol_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("mdasset.localhost")
         || host.eq_ignore_ascii_case("bookasset.localhost")
         || host.eq_ignore_ascii_case("pdfdoc.localhost")
+        || host.eq_ignore_ascii_case("tauri.localhost")
 }
 
 fn has_localhost_host_prefix(lower: &str, host: &str) -> bool {
@@ -1112,16 +1228,18 @@ fn has_localhost_host_prefix(lower: &str, host: &str) -> bool {
 pub(crate) fn is_internal_protocol_url(value: &str) -> bool {
     let cleaned = preprocess_whatwg_url(value);
     if let Ok(parsed) = ammonia::Url::parse(&cleaned) {
-        return matches!(parsed.scheme(), "mdasset" | "bookasset" | "pdfdoc")
+        return matches!(parsed.scheme(), "mdasset" | "bookasset" | "pdfdoc" | "tauri")
             || parsed.host_str().is_some_and(is_internal_protocol_host);
     }
     let lower = cleaned.to_ascii_lowercase();
     lower.starts_with("mdasset:")
         || lower.starts_with("bookasset:")
         || lower.starts_with("pdfdoc:")
+        || lower.starts_with("tauri:")
         || has_localhost_host_prefix(&lower, "mdasset.localhost")
         || has_localhost_host_prefix(&lower, "bookasset.localhost")
         || has_localhost_host_prefix(&lower, "pdfdoc.localhost")
+        || has_localhost_host_prefix(&lower, "tauri.localhost")
 }
 
 pub(crate) fn is_disallowed_markdown_image_protocol(raw: &str) -> bool {
@@ -1130,14 +1248,19 @@ pub(crate) fn is_disallowed_markdown_image_protocol(raw: &str) -> bool {
     }
     let cleaned = raw.trim();
     if let Ok(parsed) = ammonia::Url::parse(cleaned) {
-        return matches!(parsed.scheme(), "bookasset" | "pdfdoc")
+        return matches!(parsed.scheme(), "bookasset" | "pdfdoc" | "tauri")
             || parsed.host_str().is_some_and(|host| {
                 let host = host.trim_end_matches('.');
                 host.eq_ignore_ascii_case("bookasset.localhost")
                     || host.eq_ignore_ascii_case("pdfdoc.localhost")
+                    || host.eq_ignore_ascii_case("tauri.localhost")
             });
     }
+    let lower = cleaned.to_ascii_lowercase();
     has_url_scheme(cleaned)
+        || has_localhost_host_prefix(&lower, "bookasset.localhost")
+        || has_localhost_host_prefix(&lower, "pdfdoc.localhost")
+        || has_localhost_host_prefix(&lower, "tauri.localhost")
 }
 
 pub(crate) fn has_url_scheme(value: &str) -> bool {
@@ -1253,7 +1376,7 @@ fn tree_contains(nodes: &[WorkspaceNode], target_key: &str) -> bool {
     false
 }
 
-pub(crate) fn path_compare_key(path: &str) -> String {
+fn normalize_path_key_base(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     #[cfg(windows)]
     {
@@ -1273,6 +1396,11 @@ pub(crate) fn path_compare_key(path: &str) -> String {
         }
         normalized.pop();
     }
+    normalized
+}
+
+pub(crate) fn path_compare_key(path: &str) -> String {
+    let normalized = normalize_path_key_base(path);
     #[cfg(windows)]
     {
         normalized.to_lowercase()
@@ -1281,6 +1409,15 @@ pub(crate) fn path_compare_key(path: &str) -> String {
     {
         normalized
     }
+}
+
+/// Case-insensitive comparison key for user-authored link targets (wikilinks and relative
+/// Markdown links). Unlike `path_compare_key` — which stays case-sensitive on Unix so distinct
+/// files remain distinguishable and is only folded on Windows — this folds case with Unicode
+/// lowercasing on every platform, so mixed-case relative links keep matching on Linux/macOS.
+/// Display paths must keep their original casing; this key is only for lookups.
+pub(crate) fn path_lookup_key(path: &str) -> String {
+    normalize_path_key_base(path).to_lowercase()
 }
 
 fn scan_directory_with_limits(
@@ -2445,6 +2582,135 @@ mod tests {
     }
 
     #[test]
+    fn internal_protocol_url_blocks_tauri_hosts_and_scheme() {
+        for blocked in [
+            "http://tauri.localhost/",
+            "https://tauri.localhost./index.html",
+            "http://TAURI.LOCALHOST:1420/asset/index.js",
+            "tauri://localhost",
+            "tauri://localhost/index.html",
+            "TAURI://localhost/index.html",
+            "tauri:foo",
+            "tauri:",
+            "//tauri.localhost/x",
+            "//tauri.localhost./x",
+            r"\\tauri.localhost\x",
+            r"/\tauri.localhost/x",
+        ] {
+            assert!(is_internal_protocol_url(blocked), "expected blocked: {blocked}");
+        }
+        for allowed in [
+            "https://tauri.localhost.evil.example/x",
+            "https://example.com/tauri.localhost",
+            "https://example.com/tauri:foo",
+            "tauri.localhost.example.com/x",
+            "https://example.com/pic.png",
+        ] {
+            assert!(!is_internal_protocol_url(allowed), "expected allowed: {allowed}");
+        }
+
+        // Image protocol checks must agree with the internal-host list.
+        for disallowed_image in [
+            "tauri://localhost/x.png",
+            "https://tauri.localhost/x.png",
+            "https://tauri.localhost./x.png",
+            "tauri:foo",
+            "//tauri.localhost/x.png",
+        ] {
+            assert!(
+                is_disallowed_markdown_image_protocol(disallowed_image),
+                "expected disallowed image: {disallowed_image}"
+            );
+        }
+        assert!(!is_disallowed_markdown_image_protocol("https://example.com/x.png"));
+        assert!(!is_disallowed_markdown_image_protocol("mdasset://localhost/x.png"));
+    }
+
+    #[test]
+    fn rewrite_relative_image_blocks_tauri_internal_urls() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("docs");
+        fs::create_dir_all(&root).unwrap();
+        let doc = root.join("note.md");
+        fs::write(&doc, "# Note").unwrap();
+
+        for url in [
+            "https://tauri.localhost/asset/pic.png",
+            "http://tauri.localhost./pic.png",
+            "tauri://localhost/pic.png",
+            "tauri:foo.png",
+        ] {
+            assert_eq!(
+                rewrite_relative_image(&doc, url, &root),
+                ImageRewrite::Blocked,
+                "url={url}"
+            );
+        }
+        assert_eq!(
+            rewrite_relative_image(&doc, "https://example.com/pic.png", &root),
+            ImageRewrite::Keep
+        );
+    }
+
+    #[test]
+    fn explicit_max_bytes_applies_to_container_documents_before_parsing() {
+        use std::io::Write as _;
+
+        fn write_minimal_docx(path: &Path) {
+            let document = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello DOCX</w:t></w:r></w:p></w:body></w:document>"#;
+            let file = fs::File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("word/document.xml", options).unwrap();
+            writer.write_all(document.as_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+        let docx = root.join("mini.docx");
+        write_minimal_docx(&docx);
+        let size = fs::metadata(&docx).unwrap().len();
+        assert!(size > 0);
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&root),
+        };
+        let dialect = MarkdownDialect::default();
+
+        let ok = read_document_in_scope_with_limit(&docx, &scope, &dialect, size)
+            .expect("container within explicit limit must parse");
+        assert_eq!(ok.format, DocumentFormat::Docx);
+        assert!(ok.html.contains("Hello DOCX"));
+
+        read_document_in_scope(&docx, &scope, &dialect).expect("default limit must still parse");
+
+        let err = read_document_in_scope_with_limit(&docx, &scope, &dialect, size - 1)
+            .expect_err("explicit limit below container size must fail");
+        match err {
+            CoreError::FileTooLarge {
+                path,
+                size_bytes,
+                limit_bytes,
+            } => {
+                assert_eq!(size_bytes, size);
+                assert_eq!(limit_bytes, size - 1);
+                assert!(path.ends_with("mini.docx"));
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+
+        // The pre-check runs before container parsing: invalid archive bytes still report
+        // FileTooLarge rather than a parse error when the explicit limit is smaller.
+        let fake = root.join("fake.docx");
+        fs::write(&fake, b"this is not a zip archive").unwrap();
+        let fake_err = read_document_in_scope_with_limit(&fake, &scope, &dialect, 4)
+            .expect_err("oversized invalid container must be rejected by size first");
+        assert!(matches!(fake_err, CoreError::FileTooLarge { limit_bytes: 4, .. }));
+    }
+
+    #[test]
     fn workspace_nodes_include_modified_at_and_safe_media_export_validates() {
         let temp = tempfile::TempDir::new().unwrap();
         let sub = temp.path().join("notes");
@@ -2503,6 +2769,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn verified_handle_reads_original_file_after_path_replacement() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("sample.txt");
+        fs::write(&path, b"workspace content").unwrap();
+
+        let file = open_verified_canonical_file(&path).expect("open verified file handle");
+        fs::remove_file(&path).expect("remove original pathname");
+        fs::write(&path, b"replacement content").expect("replace original pathname");
+
+        let bytes = read_file_bounded_from_file(file, &path, 1024)
+            .expect("read the already-opened file handle");
+        assert_eq!(bytes, b"workspace content");
     }
 
     #[test]

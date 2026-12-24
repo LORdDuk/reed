@@ -34,6 +34,8 @@ pub const PPTX_SLIDES_PER_SECTION: usize = 20;
 const MAX_PPTX_NESTING_DEPTH: usize = 48;
 const MAX_TABLE_SPAN: usize = 64;
 const MAX_TOC_TITLE_PROBE_SLIDES: usize = 120;
+const MAX_PPTX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PPTX_DIAGRAMS_PER_SLIDE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PptxSearchSection {
@@ -83,6 +85,36 @@ impl PptxArchiveIndex {
     }
 }
 
+/// Shared decompressed-bytes budget for one PPTX parse/search pass (slides, relationships,
+/// speaker notes and SmartArt diagrams all draw from the same pool).
+struct PptxBudget {
+    used: u64,
+    limit: u64,
+}
+
+impl PptxBudget {
+    fn new(limit: u64) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn charge(&mut self, bytes: u64, path: &str) -> Result<(), CoreError> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(CoreError::FileTooLarge {
+                path: path.to_string(),
+                size_bytes: next,
+                limit_bytes: self.limit,
+            });
+        }
+        self.used = next;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 struct SlideRelationships {
     links: HashMap<String, String>,
@@ -104,7 +136,8 @@ struct SlideRenderCtx<'a> {
     body_html: String,
     body_plain: String,
     pending_list: Vec<SlideListItem>,
-    extra_diagrams: Vec<String>,
+    extra_diagrams: HashSet<String>,
+    diagram_refs: usize,
 }
 
 struct SlideListItem {
@@ -135,7 +168,8 @@ impl<'a> SlideRenderCtx<'a> {
             body_html: String::new(),
             body_plain: String::new(),
             pending_list: Vec::new(),
-            extra_diagrams: Vec::new(),
+            extra_diagrams: HashSet::new(),
+            diagram_refs: 0,
         }
     }
 
@@ -193,6 +227,21 @@ pub fn parse_pptx_file(
         )));
     }
     let file = fs::File::open(pptx_path)?;
+    parse_pptx_from_file(file, pptx_path, requested_section, asset_root)
+}
+
+pub(crate) fn parse_pptx_from_file(
+    file: fs::File,
+    pptx_path: &Path,
+    requested_section: Option<usize>,
+    asset_root: Option<&Path>,
+) -> Result<RenderedDocument, CoreError> {
+    if !is_pptx_file(pptx_path) {
+        return Err(CoreError::InvalidPath(format!(
+            "Not a PPTX file: {}",
+            normalize_display_path(pptx_path)
+        )));
+    }
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_PPTX_BYTES {
@@ -213,8 +262,9 @@ pub fn parse_pptx_file(
     }
 
     let index = PptxArchiveIndex::from_archive(&archive);
-    let (core_title, core_author) = read_core_metadata(&mut archive, &index);
-    let slide_paths = read_presentation_slides(&mut archive, &index)?;
+    let mut budget = PptxBudget::new(MAX_PPTX_TOTAL_XML_BYTES);
+    let (core_title, core_author) = read_core_metadata(&mut archive, &index, &mut budget);
+    let slide_paths = read_presentation_slides(&mut archive, &index, &mut budget)?;
     if slide_paths.is_empty() {
         return Err(CoreError::Render(
             "PPTX 演示文稿中未找到可读取的幻灯片。".to_string(),
@@ -241,6 +291,7 @@ pub fn parse_pptx_file(
     let mut raw_html = String::with_capacity(8192);
     let mut plain_total = String::new();
     let mut active_titles: HashMap<usize, String> = HashMap::new();
+    let mut diagram_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
 
     if paginated {
         let _ = writeln!(
@@ -276,6 +327,8 @@ pub fn parse_pptx_file(
             active_sec_idx,
             paginated,
             &slide_path_to_num,
+            &mut budget,
+            &mut diagram_cache,
         )?;
         allowed_asset_urls.extend(slide_assets);
         if let Some(t) = slide_title {
@@ -294,7 +347,7 @@ pub fn parse_pptx_file(
         let slide_sec = slide_0 / PPTX_SLIDES_PER_SECTION;
         let title_opt = active_titles.get(&slide_0).cloned().or_else(|| {
             if probe_other_titles && !(start_idx..end_idx).contains(&slide_0) {
-                probe_slide_title(&mut archive, &index, slide_path)
+                probe_slide_title(&mut archive, &index, slide_path, &mut budget)
             } else {
                 None
             }
@@ -362,7 +415,20 @@ pub fn parse_pptx_file(
 }
 
 /// Extract searchable text sections aligned with `.pptx` slide pagination.
+#[cfg(test)]
 pub(crate) fn extract_pptx_searchable_sections<F>(
+    pptx_path: &Path,
+    is_cancelled: &F,
+) -> Result<(String, Vec<PptxSearchSection>, u64), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let file = fs::File::open(pptx_path)?;
+    extract_pptx_searchable_sections_from_file(file, pptx_path, is_cancelled)
+}
+
+pub(crate) fn extract_pptx_searchable_sections_from_file<F>(
+    file: fs::File,
     pptx_path: &Path,
     is_cancelled: &F,
 ) -> Result<(String, Vec<PptxSearchSection>, u64), CoreError>
@@ -372,7 +438,6 @@ where
     if !is_pptx_file(pptx_path) {
         return Err(CoreError::InvalidPath(normalize_display_path(pptx_path)));
     }
-    let file = fs::File::open(pptx_path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_PPTX_SEARCH_BYTES {
@@ -393,13 +458,14 @@ where
     }
 
     let index = PptxArchiveIndex::from_archive(&archive);
-    let (core_title, _) = read_core_metadata(&mut archive, &index);
-    let slide_paths = read_presentation_slides(&mut archive, &index)?;
+    let mut budget = PptxBudget::new(MAX_PPTX_SEARCH_RAW_BYTES);
+    let (core_title, _) = read_core_metadata(&mut archive, &index, &mut budget);
+    let slide_paths = read_presentation_slides(&mut archive, &index, &mut budget)?;
     if slide_paths.is_empty() {
         return Ok((
             core_title.unwrap_or_else(|| "Untitled PPTX".to_string()),
             Vec::new(),
-            0,
+            budget.used,
         ));
     }
 
@@ -413,8 +479,8 @@ where
         .collect();
 
     let mut sections = Vec::with_capacity(total_sections);
-    let mut raw_bytes_total = 0u64;
     let mut first_slide_title: Option<String> = None;
+    let mut diagram_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
 
     for sec_idx in 0..total_sections {
         if is_cancelled() {
@@ -427,38 +493,44 @@ where
             if is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let remaining = MAX_PPTX_SEARCH_RAW_BYTES.saturating_sub(raw_bytes_total);
-            if remaining == 0 {
-                break;
+            let mut slide_plain = String::new();
+            let mut slide_title = None;
+            if budget.remaining() > 0 {
+                if let Ok(bytes) = read_zip_entry_bounded(
+                    &mut archive,
+                    &index,
+                    slide_path,
+                    MAX_PPTX_XML_BYTES,
+                    &mut budget,
+                ) {
+                    if let Ok((_, plain, title, _)) = render_slide(
+                        &mut archive,
+                        &index,
+                        slide_path,
+                        Some(&bytes),
+                        slide_0 + 1,
+                        total_slides,
+                        None,
+                        true,
+                        sec_idx,
+                        paginated,
+                        &slide_path_to_num,
+                        &mut budget,
+                        &mut diagram_cache,
+                    ) {
+                        slide_plain = plain;
+                        slide_title = title;
+                    }
+                }
             }
-            let Ok((bytes, read_n)) =
-                read_zip_entry_counted(&mut archive, &index, slide_path, remaining.min(MAX_PPTX_XML_BYTES))
-            else {
-                continue;
-            };
-            raw_bytes_total = raw_bytes_total.saturating_add(read_n);
-            let Ok((_, slide_plain, slide_title, _)) = render_slide(
-                &mut archive,
-                &index,
-                slide_path,
-                Some(&bytes),
-                slide_0 + 1,
-                total_slides,
-                None,
-                true,
-                sec_idx,
-                paginated,
-                &slide_path_to_num,
-            ) else {
-                continue;
-            };
             if slide_0 == 0 {
                 first_slide_title = slide_title;
             }
-            if !slide_plain.is_empty() {
-                text.push_str(&slide_plain);
-                text.push('\n');
-            }
+            // Exactly one search line per slide so that a hit line (start_line + relative line)
+            // matches the slide's rendered `data-sourcepos` line within the section.
+            let flat = flatten_single_line(&slide_plain);
+            text.push_str(flat.trim());
+            text.push('\n');
         }
         let sec_title = if paginated {
             Some(format!("第 {}–{} 页", start_idx + 1, end_idx))
@@ -483,7 +555,7 @@ where
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Untitled PPTX".to_string());
 
-    Ok((title, sections, raw_bytes_total))
+    Ok((title, sections, budget.used))
 }
 
 /// Serve a strictly scoped raster image from `ppt/media/*` inside a validated `.pptx` archive.
@@ -509,7 +581,7 @@ pub(crate) fn read_pptx_archive_asset_with_limit(
         )));
     };
 
-    let file = fs::File::open(canonical_pptx)?;
+    let file = crate::workspace::open_verified_canonical_file(canonical_pptx)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_PPTX_BYTES {
@@ -542,7 +614,8 @@ pub(crate) fn read_pptx_archive_asset_with_limit(
         Some(bytes) => bytes,
         None => {
             let index = PptxArchiveIndex::from_archive(&archive);
-            read_zip_entry_bounded(&mut archive, &index, &clean_entry, max_bytes)?
+            let mut budget = PptxBudget::new(max_bytes);
+            read_zip_entry_bounded(&mut archive, &index, &clean_entry, max_bytes, &mut budget)?
         }
     };
     Ok(ScopedAsset { bytes, mime_type })
@@ -556,7 +629,7 @@ pub fn extract_pptx_cover_image(
     if !is_pptx_file(path) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
-    let file = fs::File::open(path)?;
+    let file = crate::workspace::open_verified_canonical_file(path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_PPTX_BYTES {
@@ -663,12 +736,15 @@ fn render_slide<R: Read + std::io::Seek>(
     active_section_idx: usize,
     paginated: bool,
     slide_path_to_num: &HashMap<String, usize>,
+    budget: &mut PptxBudget,
+    diagram_cache: &mut HashMap<String, Option<(String, String)>>,
 ) -> Result<(String, String, Option<String>, HashSet<String>), CoreError> {
     let owned_bytes;
     let bytes = match preloaded_bytes {
         Some(b) => b,
         None => {
-            owned_bytes = read_zip_entry_bounded(archive, index, slide_path, MAX_PPTX_XML_BYTES)?;
+            owned_bytes =
+                read_zip_entry_bounded(archive, index, slide_path, MAX_PPTX_XML_BYTES, budget)?;
             &owned_bytes
         }
     };
@@ -680,7 +756,7 @@ fn render_slide<R: Read + std::io::Seek>(
         None => ("ppt/slides", slide_path),
     };
     let rels_path = format!("{slide_dir}/_rels/{slide_file}.rels");
-    let rels = read_slide_relationships(archive, index, &rels_path, slide_dir);
+    let rels = read_slide_relationships(archive, index, &rels_path, slide_dir, budget);
 
     let mut ctx = SlideRenderCtx::new(
         book_hex,
@@ -697,11 +773,17 @@ fn render_slide<R: Read + std::io::Seek>(
     }
 
     // Extract SmartArt text bullets when diagram relationships were encountered.
-    let diagram_paths = std::mem::take(&mut ctx.extra_diagrams);
+    let mut diagram_paths: Vec<String> = std::mem::take(&mut ctx.extra_diagrams)
+        .into_iter()
+        .collect();
+    diagram_paths.sort();
     for d_path in diagram_paths {
-        if let Some((items_html, items_plain)) = extract_diagram_bullets(archive, index, &d_path) {
-            ctx.body_html.push_str(&items_html);
-            ctx.body_plain.push_str(&items_plain);
+        let entry = diagram_cache
+            .entry(d_path.clone())
+            .or_insert_with(|| extract_diagram_bullets(archive, index, &d_path, budget));
+        if let Some((items_html, items_plain)) = entry {
+            ctx.body_html.push_str(items_html);
+            ctx.body_plain.push_str(items_plain);
         }
     }
 
@@ -709,7 +791,7 @@ fn render_slide<R: Read + std::io::Seek>(
         .rels
         .notes_slide
         .clone()
-        .and_then(|notes_path| render_speaker_notes(archive, index, &notes_path));
+        .and_then(|notes_path| render_speaker_notes(archive, index, &notes_path, budget));
 
     let slide_title = ctx.title.clone();
     let heading_display = slide_title
@@ -756,6 +838,17 @@ fn render_slide<R: Read + std::io::Seek>(
     Ok((html, plain, slide_title, ctx.allowed_asset_urls))
 }
 
+fn slide_render_progress(ctx: &SlideRenderCtx<'_>) -> usize {
+    ctx.body_html
+        .len()
+        .saturating_add(ctx.body_plain.len())
+        .saturating_add(ctx.pending_list.len())
+        .saturating_add(usize::from(ctx.title.is_some()))
+        .saturating_add(ctx.extra_diagrams.len())
+        .saturating_add(ctx.diagram_refs)
+        .saturating_add(ctx.allowed_asset_urls.len())
+}
+
 fn render_sp_tree(container: Node<'_, '_>, ctx: &mut SlideRenderCtx<'_>, depth: usize) {
     if depth >= MAX_PPTX_NESTING_DEPTH {
         return;
@@ -772,12 +865,14 @@ fn render_sp_tree(container: Node<'_, '_>, ctx: &mut SlideRenderCtx<'_>, depth: 
         } else if tag_is(child, "grpSp") {
             render_sp_tree(child, ctx, depth + 1);
         } else if tag_is(child, "AlternateContent") {
-            let before = ctx.body_html.len() + ctx.pending_list.len() + usize::from(ctx.title.is_some());
+            // Count every observable side effect (HTML, plain text, title, SmartArt refs, assets)
+            // so a Choice that only emits search text or queues a diagram is not duplicated by
+            // rendering the Fallback as well.
+            let before = slide_render_progress(ctx);
             if let Some(choice) = child.children().find(|n| tag_is(*n, "Choice")) {
                 render_sp_tree(choice, ctx, depth + 1);
             }
-            let after = ctx.body_html.len() + ctx.pending_list.len() + usize::from(ctx.title.is_some());
-            if after == before {
+            if slide_render_progress(ctx) == before {
                 if let Some(fallback) = child.children().find(|n| tag_is(*n, "Fallback")) {
                     render_sp_tree(fallback, ctx, depth + 1);
                 }
@@ -890,7 +985,7 @@ fn render_paragraph_inlines(p: Node<'_, '_>, ctx: &SlideRenderCtx<'_>) -> (Strin
 
             let href = r_pr
                 .and_then(|pr| pr.children().find(|n| tag_is(*n, "hlinkClick")))
-                .and_then(|hl| attr_local(hl, "id"))
+                .and_then(|hl| attr_rel_id(hl))
                 .and_then(|rid| resolve_slide_hyperlink(rid, ctx));
 
             let mut seg = if href.is_some() {
@@ -997,7 +1092,12 @@ fn render_graphic_frame(frame: Node<'_, '_>, ctx: &mut SlideRenderCtx<'_>) {
     if let Some(rel_ids) = frame.descendants().find(|n| tag_is(*n, "relIds")) {
         if let Some(dm_rid) = attr_local(rel_ids, "dm") {
             if let Some(diag_path) = ctx.rels.diagrams.get(dm_rid) {
-                ctx.extra_diagrams.push(diag_path.clone());
+                ctx.diagram_refs = ctx.diagram_refs.saturating_add(1);
+                if ctx.extra_diagrams.contains(diag_path)
+                    || ctx.extra_diagrams.len() < MAX_PPTX_DIAGRAMS_PER_SLIDE
+                {
+                    ctx.extra_diagrams.insert(diag_path.clone());
+                }
             }
         }
     }
@@ -1070,7 +1170,10 @@ fn render_table(tbl: Node<'_, '_>, ctx: &mut SlideRenderCtx<'_>) {
         return;
     }
 
-    let use_thead = first_row_is_header && rows.len() > 1;
+    // A rowspan on the first row would have to span across the thead/tbody boundary, which HTML
+    // tables do not allow; keep the whole table in one tbody in that case.
+    let first_row_spans_down = rows[0].iter().any(|c| !c.skip && c.rowspan > 1);
+    let use_thead = first_row_is_header && rows.len() > 1 && !first_row_spans_down;
     ctx.body_html
         .push_str("<div class=\"reed-pptx-table-wrap\"><table>\n");
     for (r_idx, cells) in rows.iter().enumerate() {
@@ -1116,8 +1219,10 @@ fn extract_diagram_bullets<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &PptxArchiveIndex,
     diagram_path: &str,
+    budget: &mut PptxBudget,
 ) -> Option<(String, String)> {
-    let bytes = read_zip_entry_bounded(archive, index, diagram_path, 4 * 1024 * 1024).ok()?;
+    let bytes =
+        read_zip_entry_bounded(archive, index, diagram_path, 4 * 1024 * 1024, budget).ok()?;
     let (xml, _) = decode_text_bytes(&bytes);
     let doc = parse_xml_strict(&xml, diagram_path).ok()?;
     let mut items = Vec::new();
@@ -1151,8 +1256,10 @@ fn render_speaker_notes<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &PptxArchiveIndex,
     notes_path: &str,
+    budget: &mut PptxBudget,
 ) -> Option<(String, String)> {
-    let bytes = read_zip_entry_bounded(archive, index, notes_path, 2 * 1024 * 1024).ok()?;
+    let bytes =
+        read_zip_entry_bounded(archive, index, notes_path, 2 * 1024 * 1024, budget).ok()?;
     let (xml, _) = decode_text_bytes(&bytes);
     let doc = parse_xml_strict(&xml, notes_path).ok()?;
 
@@ -1193,8 +1300,10 @@ fn probe_slide_title<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &PptxArchiveIndex,
     slide_path: &str,
+    budget: &mut PptxBudget,
 ) -> Option<String> {
-    let bytes = read_zip_entry_bounded(archive, index, slide_path, MAX_PPTX_XML_BYTES).ok()?;
+    let bytes =
+        read_zip_entry_bounded(archive, index, slide_path, MAX_PPTX_XML_BYTES, budget).ok()?;
     let (xml, _) = decode_text_bytes(&bytes);
     let doc = parse_xml_strict(&xml, slide_path).ok()?;
     for sp in doc.descendants().filter(|n| tag_is(*n, "sp")) {
@@ -1241,8 +1350,10 @@ fn extract_tx_body_plain(tx_body: Node<'_, '_>) -> String {
 fn read_core_metadata<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &PptxArchiveIndex,
+    budget: &mut PptxBudget,
 ) -> (Option<String>, Option<String>) {
-    let Ok(bytes) = read_zip_entry_bounded(archive, index, "docProps/core.xml", 512 * 1024) else {
+    let Ok(bytes) = read_zip_entry_bounded(archive, index, "docProps/core.xml", 512 * 1024, budget)
+    else {
         return (None, None);
     };
     let (xml, _) = decode_text_bytes(&bytes);
@@ -1269,11 +1380,18 @@ fn read_core_metadata<R: Read + std::io::Seek>(
 fn read_presentation_slides<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &PptxArchiveIndex,
+    budget: &mut PptxBudget,
 ) -> Result<Vec<String>, CoreError> {
-    let Ok(pres_bytes) =
-        read_zip_entry_bounded(archive, index, "ppt/presentation.xml", MAX_PPTX_XML_BYTES)
-    else {
-        return Ok(fallback_slide_list(archive));
+    let pres_bytes = match read_zip_entry_bounded(
+        archive,
+        index,
+        "ppt/presentation.xml",
+        MAX_PPTX_XML_BYTES,
+        budget,
+    ) {
+        Ok(bytes) => bytes,
+        Err(CoreError::NotFound(_)) => return Ok(fallback_slide_list(archive)),
+        Err(err) => return Err(err),
     };
     let (pres_xml, _) = decode_text_bytes(&pres_bytes);
     let pres_doc = parse_xml_strict(&pres_xml, "ppt/presentation.xml")?;
@@ -1284,6 +1402,7 @@ fn read_presentation_slides<R: Read + std::io::Seek>(
         index,
         "ppt/_rels/presentation.xml.rels",
         2 * 1024 * 1024,
+        budget,
     ) {
         let (rels_xml, _) = decode_text_bytes(&rels_bytes);
         if let Ok(rels_doc) = parse_xml_strict(&rels_xml, "ppt/_rels/presentation.xml.rels") {
@@ -1297,6 +1416,12 @@ fn read_presentation_slides<R: Read + std::io::Seek>(
                 let Some(raw_target) = attr_local(rel, "Target").filter(|s| !s.is_empty()) else {
                     continue;
                 };
+                let rel_type = attr_local(rel, "Type")
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !rel_type.ends_with("/slide") {
+                    continue;
+                }
                 let is_external = attr_local(rel, "TargetMode")
                     .is_some_and(|m| m.eq_ignore_ascii_case("external"));
                 if is_external {
@@ -1308,25 +1433,28 @@ fn read_presentation_slides<R: Read + std::io::Seek>(
         }
     }
 
+    let Some(sld_list) = pres_doc.descendants().find(|n| tag_is(*n, "sldIdLst")) else {
+        return Ok(fallback_slide_list(archive));
+    };
     let mut slides = Vec::new();
-    if let Some(sld_list) = pres_doc.descendants().find(|n| tag_is(*n, "sldIdLst")) {
-        for sld_id in sld_list.children().filter(|n| tag_is(*n, "sldId")) {
-            let Some(rid) = attr_local(sld_id, "id") else {
-                continue;
-            };
-            if let Some(target) = rel_targets.get(rid) {
-                if index.resolve_actual(target).is_some() {
-                    slides.push(target.clone());
+    for sld_id in sld_list.children().filter(|n| tag_is(*n, "sldId")) {
+        let Some(rid) = attr_rel_id(sld_id) else {
+            continue;
+        };
+        if let Some(target) = rel_targets.get(rid) {
+            let clean_target = normalize_zip_path(target);
+            if clean_target
+                .to_ascii_lowercase()
+                .starts_with("ppt/slides/")
+            {
+                if let Some((actual_target, _)) = index.resolve_actual(&clean_target) {
+                    slides.push(actual_target);
                 }
             }
-            if slides.len() >= MAX_PPTX_SLIDES {
-                break;
-            }
         }
-    }
-
-    if slides.is_empty() {
-        return Ok(fallback_slide_list(archive));
+        if slides.len() >= MAX_PPTX_SLIDES {
+            break;
+        }
     }
     Ok(slides)
 }
@@ -1357,9 +1485,11 @@ fn read_slide_relationships<R: Read + std::io::Seek>(
     index: &PptxArchiveIndex,
     rels_path: &str,
     slide_dir: &str,
+    budget: &mut PptxBudget,
 ) -> SlideRelationships {
     let mut out = SlideRelationships::default();
-    let Ok(bytes) = read_zip_entry_bounded(archive, index, rels_path, 2 * 1024 * 1024) else {
+    let Ok(bytes) = read_zip_entry_bounded(archive, index, rels_path, 2 * 1024 * 1024, budget)
+    else {
         return out;
     };
     let (xml, _) = decode_text_bytes(&bytes);
@@ -1503,8 +1633,50 @@ fn matches_raster_magic(bytes: &[u8], mime: &str) -> bool {
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
         "image/bmp" => bytes.starts_with(b"BM"),
-        _ => true,
+        "image/avif" => is_avif_ftyp(bytes),
+        _ => false,
     }
+}
+
+/// Validate an AVIF/AVIS ISO BMFF `ftyp` box instead of trusting the file extension.
+fn is_avif_ftyp(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let declared = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (box_len, payload_start) = match declared {
+        0 => (bytes.len(), 8usize),
+        1 => {
+            if bytes.len() < 24 {
+                return false;
+            }
+            let size = u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            let Ok(size) = usize::try_from(size) else {
+                return false;
+            };
+            (size, 16usize)
+        }
+        size => (size as usize, 8usize),
+    };
+    let brands_start = payload_start + 8; // major brand + minor version precede compatible brands
+    if box_len < brands_start || box_len > bytes.len() || (box_len - brands_start) % 4 != 0 {
+        return false;
+    }
+    let brand_is_avif = |brand: &[u8]| brand == b"avif" || brand == b"avis";
+    if brand_is_avif(&bytes[payload_start..payload_start + 4]) {
+        return true;
+    }
+    let mut offset = brands_start;
+    while offset + 4 <= box_len {
+        if brand_is_avif(&bytes[offset..offset + 4]) {
+            return true;
+        }
+        offset += 4;
+    }
+    false
 }
 
 fn flag_enabled(r_pr: Option<Node<'_, '_>>, name: &str) -> bool {
@@ -1540,6 +1712,22 @@ fn attr_local<'a>(node: Node<'a, '_>, local_name: &str) -> Option<&'a str> {
     node.attributes()
         .find(|attr| attr.name().eq_ignore_ascii_case(local_name))
         .map(|attr| attr.value())
+}
+
+/// Read an OOXML relationship id (`r:id`), preferring attributes in a relationships namespace
+/// (transitional or strict) over an unqualified `id` such as `<p:sldId id="256" r:id="rId1"/>`.
+fn attr_rel_id<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    for attr in node.attributes() {
+        if !attr.name().eq_ignore_ascii_case("id") {
+            continue;
+        }
+        if let Some(ns) = attr.namespace() {
+            if ns.to_ascii_lowercase().ends_with("/relationships") {
+                return Some(attr.value());
+            }
+        }
+    }
+    None
 }
 
 fn parse_xml_strict<'a>(xml: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
@@ -1602,8 +1790,12 @@ fn read_zip_entry_bounded<R: Read + std::io::Seek>(
     index: &PptxArchiveIndex,
     entry_path: &str,
     max_bytes: u64,
+    budget: &mut PptxBudget,
 ) -> Result<Vec<u8>, CoreError> {
-    read_zip_entry_counted(archive, index, entry_path, max_bytes).map(|(b, _)| b)
+    let effective_cap = max_bytes.min(budget.remaining());
+    let (bytes, read_n) = read_zip_entry_counted(archive, index, entry_path, effective_cap)?;
+    budget.charge(read_n, entry_path)?;
+    Ok(bytes)
 }
 
 fn read_zip_entry_counted<R: Read + std::io::Seek>(
@@ -1795,5 +1987,370 @@ mod tests {
         assert_eq!(ok.mime_type, "image/png");
 
         assert!(parse_pptx_file(&path, None, None).is_err());
+    }
+
+    #[test]
+    fn slide_order_follows_relationship_ids_not_numeric_ids() {
+        let doc = Document::parse(
+            r#"<p:sldId xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships" id="256" r:id="rId2"/>"#,
+        )
+        .unwrap();
+        assert_eq!(attr_rel_id(doc.root_element()), Some("rId2"));
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("order.pptx");
+        let pres = br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <p:sldIdLst>
+                <p:sldId id="256" r:id="rId2"/>
+                <p:sldId id="257" r:id="rId1"/>
+            </p:sldIdLst>
+        </p:presentation>"#;
+        let pres_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+            <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+        </Relationships>"#;
+        let make_slide = |title: &str| {
+            format!(
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="1" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{title}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+            )
+        };
+        let slide1 = make_slide("FileOne");
+        let slide2 = make_slide("FileTwo");
+        write_zip(
+            &path,
+            &[
+                ("ppt/presentation.xml", pres),
+                ("ppt/_rels/presentation.xml.rels", pres_rels),
+                ("ppt/slides/slide1.xml", slide1.as_bytes()),
+                ("ppt/slides/slide2.xml", slide2.as_bytes()),
+            ],
+        );
+        let doc = parse_pptx_file(&path, None, None).expect("reordered deck parses");
+        assert_eq!(doc.toc.len(), 2);
+        assert_eq!(doc.toc[0].title, "1. FileTwo");
+        assert_eq!(doc.toc[1].title, "2. FileOne");
+        let two = doc.html.find("FileTwo").expect("second slide title rendered");
+        let one = doc.html.find("FileOne").expect("first slide title rendered");
+        assert!(two < one, "presentation.xml.rels order must win: {}", doc.html);
+        assert!(doc.html.contains("SLIDE 01 / 02"));
+    }
+
+    #[test]
+    fn pptx_search_lines_match_rendered_slide_sourcepos_across_sections() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("aligned.pptx");
+        let mut pres = String::from(
+            r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>"#,
+        );
+        let mut rels = String::from(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 1..=22 {
+            pres.push_str(&format!(r#"<p:sldId id="{}" r:id="rId{i}"/>"#, 255 + i));
+            rels.push_str(&format!(
+                r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{i}.xml"/>"#
+            ));
+            let slide = format!(
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
+                <p:sp><p:nvSpPr><p:cNvPr id="1" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>SlideTitle{i:02}</a:t></a:r></a:p></p:txBody></p:sp>
+                <p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>BodyLine{i:02}</a:t></a:r></a:p><a:p><a:r><a:t>SecondLine{i:02}</a:t></a:r></a:p></p:txBody></p:sp>
+                </p:spTree></p:cSld></p:sld>"#
+            );
+            entries.push((format!("ppt/slides/slide{i}.xml"), slide.into_bytes()));
+        }
+        pres.push_str("</p:sldIdLst></p:presentation>");
+        rels.push_str("</Relationships>");
+        entries.push(("ppt/presentation.xml".to_string(), pres.into_bytes()));
+        entries.push(("ppt/_rels/presentation.xml.rels".to_string(), rels.into_bytes()));
+        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        write_zip(&path, &refs);
+
+        let doc0 = parse_pptx_file(&path, Some(0), None).expect("deck section 0 parses");
+        let doc1 = parse_pptx_file(&path, Some(1), None).expect("deck section 1 parses");
+        let (_, search_sections, _) =
+            extract_pptx_searchable_sections(&path, &|| false).unwrap();
+        assert_eq!(search_sections.len(), 2);
+        for i in 1..=22usize {
+            let sec_idx = (i - 1) / PPTX_SLIDES_PER_SECTION;
+            let expected_line = (i - 1) % PPTX_SLIDES_PER_SECTION + 1;
+            let sec = &search_sections[sec_idx];
+            let rel_idx = sec
+                .text
+                .split('\n')
+                .position(|line| line.contains(&format!("BodyLine{i:02}")))
+                .unwrap_or_else(|| panic!("BodyLine{i:02} missing from search text"));
+            let search_line = sec.start_line + rel_idx;
+            assert_eq!(search_line, expected_line, "search line for slide {i}");
+
+            let html = if sec_idx == 0 { &doc0.html } else { &doc1.html };
+            let marker = format!("id=\"pptx-slide-{i}\"");
+            let pos = html.find(&marker).unwrap_or_else(|| panic!("slide {i} missing"));
+            let tag_end = html[pos..].find('>').unwrap();
+            let tag = &html[pos..pos + tag_end];
+            assert!(
+                tag.contains(&format!(
+                    "data-sourcepos=\"{expected_line}:1-{expected_line}:1\""
+                )),
+                "slide {i} rendered tag should match search line: {tag}"
+            );
+        }
+        // Every slide keeps its own line even when it has no text, so later slides do not shift.
+        assert!(doc0.html.contains("SlideTitle20"));
+        assert!(doc1.html.contains("SlideTitle21"));
+        assert!(doc1.html.contains("data-sourcepos=\"1:1-1:1\""));
+        assert!(doc1.html.contains("data-sourcepos=\"2:1-2:1\""));
+    }
+
+    #[test]
+    fn smartart_references_are_deduped_capped_and_budgeted() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("diagrams.pptx");
+        let pres = br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let pres_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#;
+        let mut slide = String::from(
+            r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"><p:cSld><p:spTree>"#,
+        );
+        // 120 references to the same diagram plus 80 distinct ones (cap is 64 per slide).
+        for _ in 0..120 {
+            slide.push_str(r#"<p:graphicFrame><a:graphic><a:graphicData><dgm:relIds r:dm="d0"/></a:graphicData></a:graphic></p:graphicFrame>"#);
+        }
+        for i in 1..=80 {
+            slide.push_str(&format!(
+                r#"<p:graphicFrame><a:graphic><a:graphicData><dgm:relIds r:dm="d{i}"/></a:graphicData></a:graphic></p:graphicFrame>"#
+            ));
+        }
+        slide.push_str("</p:spTree></p:cSld></p:sld>");
+        let mut slide_rels = String::from(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..=80 {
+            slide_rels.push_str(&format!(
+                r#"<Relationship Id="d{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data{i}.xml"/>"#
+            ));
+            let diagram = format!(
+                r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>DiagMark{i:02}</a:t></a:r></a:p></dgm:dataModel>"#
+            );
+            entries.push((format!("ppt/diagrams/data{i}.xml"), diagram.into_bytes()));
+        }
+        slide_rels.push_str("</Relationships>");
+        entries.push(("ppt/presentation.xml".to_string(), pres.to_vec()));
+        entries.push(("ppt/_rels/presentation.xml.rels".to_string(), pres_rels.to_vec()));
+        entries.push(("ppt/slides/slide1.xml".to_string(), slide.into_bytes()));
+        entries.push(("ppt/slides/_rels/slide1.xml.rels".to_string(), slide_rels.into_bytes()));
+        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        write_zip(&path, &refs);
+
+        let doc = parse_pptx_file(&path, None, None).expect("diagram-heavy deck parses");
+        assert_eq!(
+            doc.html.matches("DiagMark00").count(),
+            1,
+            "the same SmartArt diagram must only be emitted once"
+        );
+        assert_eq!(
+            doc.html.matches("DiagMark").count(),
+            MAX_PPTX_DIAGRAMS_PER_SLIDE,
+            "SmartArt references per slide are capped"
+        );
+        assert!(!doc.html.contains("DiagMark64"), "references beyond the cap are skipped");
+        let (_, sections, _) = extract_pptx_searchable_sections(&path, &|| false).unwrap();
+        assert_eq!(sections[0].text.matches("DiagMark").count(), MAX_PPTX_DIAGRAMS_PER_SLIDE);
+        assert_eq!(sections[0].text.matches("DiagMark00").count(), 1);
+
+        // Direct budget test: reads are capped and failed reads leave the budget untouched.
+        let budget_path = temp.path().join("budget.pptx");
+        let payload = b"<p:sld>01234567890123456789</p:sld>";
+        write_zip(&budget_path, &[("ppt/slides/slide1.xml", payload)]);
+        let file = fs::File::open(&budget_path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let index = PptxArchiveIndex::from_archive(&archive);
+        let mut tiny = PptxBudget::new(8);
+        assert!(read_zip_entry_bounded(
+            &mut archive,
+            &index,
+            "ppt/slides/slide1.xml",
+            1024,
+            &mut tiny
+        )
+        .is_err());
+        assert_eq!(tiny.used, 0);
+        let mut exact = PptxBudget::new(payload.len() as u64);
+        let bytes = read_zip_entry_bounded(
+            &mut archive,
+            &index,
+            "ppt/slides/slide1.xml",
+            1024,
+            &mut exact,
+        )
+        .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(exact.remaining(), 0);
+        assert!(read_zip_entry_bounded(
+            &mut archive,
+            &index,
+            "ppt/slides/slide1.xml",
+            1024,
+            &mut exact
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn alternate_content_choice_with_smartart_and_search_text_is_not_duplicated() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("alt.pptx");
+        let pres = br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let pres_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#;
+        let slide = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree>
+            <mc:AlternateContent>
+                <mc:Choice Requires="p14">
+                    <p:graphicFrame><a:graphic><a:graphicData><dgm:relIds r:dm="d1"/></a:graphicData></a:graphic></p:graphicFrame>
+                </mc:Choice>
+                <mc:Fallback>
+                    <p:sp><p:nvSpPr><p:cNvPr id="9" name="FallbackShape"/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>FallbackOnlyText</a:t></a:r></a:p></p:txBody></p:sp>
+                </mc:Fallback>
+            </mc:AlternateContent>
+            <mc:AlternateContent>
+                <mc:Choice Requires="p14">
+                    <p:pic><p:nvPicPr><p:cNvPr id="10" name="AltPic" descr="ChoiceAltText"/></p:nvPicPr><p:blipFill><a:blip r:embed="img1"/></p:blipFill></p:pic>
+                </mc:Choice>
+                <mc:Fallback>
+                    <p:sp><p:nvSpPr><p:cNvPr id="11" name="FallbackPic"/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>FallbackPicText</a:t></a:r></a:p></p:txBody></p:sp>
+                </mc:Fallback>
+            </mc:AlternateContent>
+        </p:spTree></p:cSld></p:sld>"#;
+        let slide_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="d1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+            <Relationship Id="img1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/pic.png"/>
+        </Relationships>"#;
+        let diagram = br#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>SmartArtOnce</a:t></a:r></a:p></dgm:dataModel>"#;
+        write_zip(
+            &path,
+            &[
+                ("ppt/presentation.xml", pres),
+                ("ppt/_rels/presentation.xml.rels", pres_rels),
+                ("ppt/slides/slide1.xml", slide.as_bytes()),
+                ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+                ("ppt/diagrams/data1.xml", diagram),
+                ("ppt/media/pic.png", b"\x89PNG\r\n\x1a\nALT"),
+            ],
+        );
+
+        let doc = parse_pptx_file(&path, None, Some(temp.path())).expect("alt deck parses");
+        assert_eq!(doc.html.matches("SmartArtOnce").count(), 1);
+        assert!(!doc.html.contains("FallbackOnlyText"));
+        assert!(!doc.html.contains("FallbackPicText"));
+        assert!(doc.html.contains("ChoiceAltText"));
+
+        let (_, sections, _) = extract_pptx_searchable_sections(&path, &|| false).unwrap();
+        let text = &sections[0].text;
+        assert_eq!(text.matches("SmartArtOnce").count(), 1, "search text: {text}");
+        assert!(text.contains("ChoiceAltText"), "search text: {text}");
+        assert!(!text.contains("FallbackOnlyText"), "search text: {text}");
+        assert!(!text.contains("FallbackPicText"), "search text: {text}");
+    }
+
+    #[test]
+    fn avif_cover_requires_valid_ftyp_box() {
+        let mut avif = Vec::new();
+        avif.extend_from_slice(&24u32.to_be_bytes());
+        avif.extend_from_slice(b"ftyp");
+        avif.extend_from_slice(b"avif");
+        avif.extend_from_slice(&0u32.to_be_bytes());
+        avif.extend_from_slice(b"mif1avif");
+        assert_eq!(avif.len(), 24);
+        assert!(matches_raster_magic(&avif, "image/avif"));
+        assert!(!matches_raster_magic(&avif, "image/png"));
+
+        let mut compatible_only = Vec::new();
+        compatible_only.extend_from_slice(&20u32.to_be_bytes());
+        compatible_only.extend_from_slice(b"ftyp");
+        compatible_only.extend_from_slice(b"mif1");
+        compatible_only.extend_from_slice(&0u32.to_be_bytes());
+        compatible_only.extend_from_slice(b"avif");
+        assert!(matches_raster_magic(&compatible_only, "image/avif"));
+
+        let mut avis = avif.clone();
+        avis[8..12].copy_from_slice(b"avis");
+        assert!(matches_raster_magic(&avis, "image/avif"));
+
+        assert!(!matches_raster_magic(
+            b"not-an-avif-image-payload-at-all",
+            "image/avif"
+        ));
+        let mut wrong_box = avif.clone();
+        wrong_box[4..8].copy_from_slice(b"mdat");
+        assert!(!matches_raster_magic(&wrong_box, "image/avif"));
+        let mut oversized = avif.clone();
+        oversized[0..4].copy_from_slice(&999u32.to_be_bytes());
+        assert!(!matches_raster_magic(&oversized, "image/avif"));
+        let mut heic = avif.clone();
+        heic[8..12].copy_from_slice(b"heic");
+        heic[16..20].copy_from_slice(b"heic");
+        heic[20..24].copy_from_slice(b"mif1");
+        assert!(!matches_raster_magic(&heic, "image/avif"));
+
+        let temp = TempDir::new().unwrap();
+        let fake = temp.path().join("fake_cover.pptx");
+        write_zip(
+            &fake,
+            &[("ppt/media/cover.avif", b"not-an-avif-image-payload-at-all")],
+        );
+        assert!(
+            extract_pptx_cover_image(&fake, 1024).unwrap().is_none(),
+            "fake AVIF cover must be rejected"
+        );
+
+        let real = temp.path().join("real_cover.pptx");
+        write_zip(&real, &[("ppt/media/cover.avif", &avif)]);
+        let cover = extract_pptx_cover_image(&real, 1024)
+            .unwrap()
+            .expect("valid AVIF cover accepted");
+        assert_eq!(cover.mime_type, "image/avif");
+        assert_eq!(cover.bytes, avif);
+    }
+
+    #[test]
+    fn table_first_row_rowspan_does_not_cross_thead_tbody_boundary() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("rowspan_table.pptx");
+        let pres = br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let pres_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#;
+        let slide = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
+            <p:graphicFrame><a:graphic><a:graphicData><a:tbl>
+                <a:tblPr firstRow="1"/>
+                <a:tr>
+                    <a:tc rowSpan="2"><a:txBody><a:p><a:r><a:t>Group</a:t></a:r></a:p></a:txBody></a:tc>
+                    <a:tc><a:txBody><a:p><a:r><a:t>HeadB</a:t></a:r></a:p></a:txBody></a:tc>
+                </a:tr>
+                <a:tr>
+                    <a:tc><a:txBody><a:p><a:r><a:t>Row2B</a:t></a:r></a:p></a:txBody></a:tc>
+                </a:tr>
+                <a:tr>
+                    <a:tc><a:txBody><a:p><a:r><a:t>Row3A</a:t></a:r></a:p></a:txBody></a:tc>
+                    <a:tc><a:txBody><a:p><a:r><a:t>Row3B</a:t></a:r></a:p></a:txBody></a:tc>
+                </a:tr>
+            </a:tbl></a:graphicData></a:graphic></p:graphicFrame>
+        </p:spTree></p:cSld></p:sld>"#;
+        write_zip(
+            &path,
+            &[
+                ("ppt/presentation.xml", pres),
+                ("ppt/_rels/presentation.xml.rels", pres_rels),
+                ("ppt/slides/slide1.xml", slide.as_bytes()),
+            ],
+        );
+        let doc = parse_pptx_file(&path, None, None).expect("rowspan table parses");
+        assert!(
+            !doc.html.contains("<thead>"),
+            "rowspan > 1 in the first row must not be split across thead/tbody: {}",
+            doc.html
+        );
+        assert_eq!(doc.html.matches("<tbody>").count(), 1);
+        assert!(doc.html.contains("<td rowspan=\"2\">Group</td>"));
+        assert!(doc.html.contains("<td>HeadB</td>"));
+        assert!(doc.html.contains("<td>Row2B</td>"));
+        assert!(doc.html.contains("<td>Row3A</td>"));
     }
 }

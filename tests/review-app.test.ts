@@ -1,0 +1,1084 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const readRepoFile = (relativePath: string): string =>
+  readFileSync(resolve(REPO_ROOT, relativePath), 'utf8').replace(/\r\n/g, '\n');
+
+const hitTestMock = vi.hoisted(() => vi.fn(() => null as { id: string; rect: DOMRect } | null));
+vi.mock('../src/lib/annotations', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/annotations')>();
+  return { ...actual, hitTestAnnotationAtPoint: hitTestMock };
+});
+
+const invokeMock = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+
+vi.mock('../src/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/api')>();
+  const mocked: Record<string, unknown> = {};
+  for (const key of Object.keys(actual)) mocked[key] = vi.fn();
+  // Keep the real forwarding wrapper so `invoke('get_dictionary_info')` is exercised.
+  mocked.getDictionaryInfo = actual.getDictionaryInfo;
+  return mocked;
+});
+
+import App from '../src/App.svelte';
+import * as AppModule from '../src/App.svelte';
+import * as api from '../src/lib/api';
+import DictionaryPopover from '../src/lib/components/DictionaryPopover.svelte';
+import * as DictionaryPopoverModule from '../src/lib/components/DictionaryPopover.svelte';
+import ExternalLinkBar from '../src/lib/components/ExternalLinkBar.svelte';
+import MarkdownView from '../src/lib/components/MarkdownView.svelte';
+import TocSidebar from '../src/lib/components/TocSidebar.svelte';
+import { DEFAULT_READER_PREFERENCES } from '../src/lib/typography';
+import type {
+  BacklinkEntry,
+  BootstrapPayload,
+  DictionaryInfo,
+  RenderedDocument,
+  TocItem,
+  WorkspaceSnapshot,
+} from '../src/lib/types';
+
+const isStaleBacklinksError = (
+  AppModule as unknown as { isStaleBacklinksError: (err: unknown) => boolean }
+).isStaleBacklinksError;
+
+const clampDictPopoverPosition = (
+  DictionaryPopoverModule as unknown as {
+    clampDictPopoverPosition: (
+      rect: { left: number; top: number; bottom: number; width: number; height: number },
+      viewport: { width: number; height: number },
+      size?: { width: number; height: number } | null,
+    ) => { x: number; y: number };
+  }
+).clampDictPopoverPosition;
+
+const appSrc = readRepoFile('src/App.svelte');
+const markdownSrc = readRepoFile('src/lib/components/MarkdownView.svelte');
+const dictionarySrc = readRepoFile('src/lib/components/DictionaryPopover.svelte');
+const externalBarSrc = readRepoFile('src/lib/components/ExternalLinkBar.svelte');
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const emptyBacklinks = () => ({ targetPath: '', items: [] as BacklinkEntry[], searchedFiles: 0, truncated: false });
+
+const sampleToc: TocItem[] = [
+  { id: 'intro', level: 1, title: '简介', line: 1 },
+  { id: 'arch', level: 2, title: '架构设计', line: 12 },
+];
+
+function makeBacklink(title: string, path = 'C:\\vault\\ref.md'): BacklinkEntry {
+  return {
+    sourcePath: path,
+    sourceTitle: title,
+    sourceFileName: 'ref.md',
+    workspaceRoot: 'C:\\vault',
+    workspaceName: 'vault',
+    relativePath: 'ref.md',
+    line: 3,
+    snippet: `参考 ${title}`,
+    linkKind: 'wikilink',
+  };
+}
+
+function makeMarkdownDoc(overrides: Partial<RenderedDocument> = {}): RenderedDocument {
+  return {
+    path: 'C:\\vault\\A.md',
+    fileName: 'A.md',
+    title: 'Doc A',
+    format: 'markdown',
+    dialect: { id: 'markdown', name: 'Markdown', rawHtmlPolicy: 'sanitized', extensions: ['md'] },
+    html: '<h1 id="intro">Intro</h1><p>Hello world from A.</p>',
+    toc: [{ id: 'intro', level: 1, title: 'Intro', line: 1 }],
+    stats: { lines: 2, words: 6, chars: 30 },
+    section: null,
+    ...overrides,
+  };
+}
+
+function makeLogDoc(entries: string[], overrides: Partial<RenderedDocument> = {}): RenderedDocument {
+  return {
+    path: 'C:\\logs\\service.log',
+    fileName: 'service.log',
+    title: 'service',
+    format: 'plain-text',
+    dialect: { id: 'plain-text', name: '日志', rawHtmlPolicy: 'omit', extensions: ['log'] },
+    html: entries
+      .map(
+        (entry) =>
+          `<div class="reed-log-line" data-log-level="${entry.split(' ')[1].toLowerCase()}">${entry}</div>`,
+      )
+      .join(''),
+    toc: [],
+    stats: { lines: entries.length, words: entries.length * 3, chars: 80 },
+    section: null,
+    ...overrides,
+  };
+}
+
+function makeTabularDoc(overrides: Partial<RenderedDocument> = {}): RenderedDocument {
+  return {
+    path: 'C:\\docs\\report.xlsx',
+    fileName: 'report.xlsx',
+    title: 'report',
+    format: 'xlsx',
+    dialect: { id: 'xlsx', name: 'Excel · XLSX', rawHtmlPolicy: 'omit', extensions: ['xlsx'] },
+    html: [
+      '<div class="reed-tabular-wrap"><table class="reed-tabular-table">',
+      '<thead><tr><th data-col-index="0">Name</th><th data-col-index="1">City</th></tr></thead>',
+      '<tbody>',
+      '<tr data-row-index="0"><td data-col-index="0">Reed</td><td data-col-index="1">Paris</td></tr>',
+      '<tr data-row-index="1"><td data-col-index="0">Alice</td><td data-col-index="1">Berlin</td></tr>',
+      '</tbody></table></div>',
+    ].join(''),
+    toc: [],
+    stats: { lines: 3, words: 4, chars: 20 },
+    section: null,
+    ...overrides,
+  };
+}
+
+function viewProps(doc: RenderedDocument | null, extra: Record<string, unknown> = {}) {
+  return {
+    document: doc,
+    initialPosition: null,
+    theme: 'light',
+    onPositionChange: vi.fn(),
+    onActiveHeadingChange: vi.fn(),
+    onProgressChange: vi.fn(),
+    onOpenFile: vi.fn(),
+    onOpenFolder: vi.fn(),
+    onOpenExternalUrl: vi.fn().mockResolvedValue(undefined),
+    ...extra,
+  } as never;
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function makeWorkspace(): WorkspaceSnapshot {
+  return {
+    kind: 'folder',
+    rootPath: 'C:\\vault',
+    displayName: 'vault',
+    fileCount: 2,
+    truncated: false,
+    initialFile: 'C:\\vault\\A.md',
+    tree: [
+      {
+        name: 'A.md',
+        path: 'C:\\vault\\A.md',
+        isDir: false,
+        format: 'markdown',
+        modifiedAt: 200,
+        children: [],
+      },
+      {
+        name: 'B.md',
+        path: 'C:\\vault\\B.md',
+        isDir: false,
+        format: 'markdown',
+        modifiedAt: 150,
+        children: [],
+      },
+    ],
+  };
+}
+
+function makeBootstrap(overrides: Partial<BootstrapPayload> = {}): BootstrapPayload {
+  return {
+    sessionEpoch: 1,
+    theme: 'light',
+    preferences: { ...DEFAULT_READER_PREFERENCES },
+    closeBehavior: 'ask',
+    rawHtmlPolicy: 'omit',
+    annotationStorage: 'app-data',
+    autoCheckUpdates: false,
+    rememberWindowBounds: true,
+    dictionaryInfo: null,
+    appVersion: '1.5.0',
+    installKind: 'dev',
+    isMobile: false,
+    trayAvailable: false,
+    recentFiles: [],
+    favoriteFiles: [],
+    readingProgress: {},
+    bookTags: {},
+    readingStats: { totalSeconds: 0, dailySeconds: {}, documentSeconds: {} },
+    activeBookmarks: [],
+    workspace: makeWorkspace(),
+    workspaces: [makeWorkspace()],
+    activeDocument: null,
+    activePosition: null,
+    samplesAvailable: false,
+    consumedLaunchToken: 1,
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+  invokeMock.mockReset();
+  invokeMock.mockResolvedValue(null);
+  vi.mocked(api.bootstrapSession).mockResolvedValue(makeBootstrap());
+  vi.mocked(api.listBacklinks).mockResolvedValue(emptyBacklinks());
+  vi.mocked(api.listAnnotations).mockResolvedValue([]);
+  vi.mocked(api.listBookmarks).mockResolvedValue([]);
+  vi.mocked(api.lookupDictionary).mockResolvedValue({
+    configured: false,
+    query: '',
+    entries: [],
+    suggestions: [],
+  });
+  vi.mocked(api.listSystemFonts).mockResolvedValue([]);
+  vi.mocked(api.recordReadingTime).mockResolvedValue({
+    totalSeconds: 0,
+    dailySeconds: {},
+    documentSeconds: {},
+  });
+  hitTestMock.mockReset();
+  hitTestMock.mockReturnValue(null);
+});
+
+async function mountReader(overrides: Partial<BootstrapPayload> = {}) {
+  const doc = makeMarkdownDoc();
+  vi.mocked(api.bootstrapSession).mockResolvedValue(
+    makeBootstrap({ activeDocument: doc, consumedLaunchToken: 1, ...overrides }),
+  );
+  return render(App);
+}
+
+async function openAppSettings() {
+  await fireEvent.click(await screen.findByRole('button', { name: '更多操作' }));
+  const item = await screen.findByRole('menuitem', { name: /外观与应用设置/ });
+  await fireEvent.click(item);
+}
+
+describe('clampDictPopoverPosition (#38)', () => {
+  it('centers horizontally on the anchor and clamps to viewport edges', () => {
+    const mid = clampDictPopoverPosition(
+      { left: 300, top: 100, bottom: 120, width: 100, height: 20 },
+      { width: 1000, height: 800 },
+      { width: 340, height: 200 },
+    );
+    expect(mid).toEqual({ x: 180, y: 130 });
+
+    const nearRight = clampDictPopoverPosition(
+      { left: 460, top: 100, bottom: 120, width: 40, height: 20 },
+      { width: 500, height: 700 },
+      { width: 340, height: 200 },
+    );
+    expect(nearRight.x).toBe(148);
+    expect(nearRight.x + 340).toBeLessThanOrEqual(500 - 12);
+
+    const nearLeft = clampDictPopoverPosition(
+      { left: 0, top: 100, bottom: 120, width: 20, height: 20 },
+      { width: 1000, height: 800 },
+      { width: 340, height: 200 },
+    );
+    expect(nearLeft.x).toBe(12);
+  });
+
+  it('uses the measured height so short popovers stay below and tall ones flip above', () => {
+    const anchor = { left: 300, top: 500, bottom: 520, width: 100, height: 20 };
+    const viewport = { width: 1000, height: 800 };
+
+    const short = clampDictPopoverPosition(anchor, viewport, { width: 340, height: 200 });
+    expect(short.y).toBe(530);
+    expect(short.y + 200).toBeLessThanOrEqual(800 - 12);
+
+    const tall = clampDictPopoverPosition(anchor, viewport, { width: 340, height: 420 });
+    expect(tall.y).toBe(70);
+    expect(tall.y).toBeGreaterThanOrEqual(48);
+    expect(tall.y + 420).toBeLessThanOrEqual(800 - 12);
+  });
+
+  it('keeps an oversized popover fully inside a small viewport (never clips off-screen)', () => {
+    const pos = clampDictPopoverPosition(
+      { left: 190, top: 150, bottom: 170, width: 20, height: 20 },
+      { width: 400, height: 360 },
+      { width: 340, height: 500 },
+    );
+    expect(pos.x).toBeGreaterThanOrEqual(0);
+    expect(pos.x + 340).toBeLessThanOrEqual(400);
+    expect(pos.y).toBeGreaterThanOrEqual(0);
+    expect(pos.y + 336).toBeLessThanOrEqual(360);
+  });
+
+  it('falls back to a compact estimate before the first measurement', () => {
+    const pos = clampDictPopoverPosition(
+      { left: 200, top: 520, bottom: 540, width: 120, height: 20 },
+      { width: 800, height: 600 },
+      null,
+    );
+    // Would have overflowed with the old fixed popH=340 above-placement; compact
+    // fallback (240px) flips above and still fits inside the viewport.
+    expect(pos.y).toBeGreaterThanOrEqual(48);
+    expect(pos.y + 240).toBeLessThanOrEqual(600 - 12);
+  });
+});
+
+describe('DictionaryPopover / ExternalLinkBar guards & print styles (#32 #38)', () => {
+  const response = {
+    configured: true,
+    dictionaryName: 'MiniDict',
+    query: 'reed',
+    entries: [{ word: 'reed', phonetic: '/riːd/', definition: '芦苇' }],
+    suggestions: [],
+  };
+
+  it('DictionaryPopover Escape yields to a higher modal layer and stays open', async () => {
+    const onClose = vi.fn();
+    render(DictionaryPopover, {
+      props: {
+        open: true,
+        x: 20,
+        y: 20,
+        query: 'reed',
+        response,
+        onClose,
+        onSearch: vi.fn(),
+        onConfigureDictionary: vi.fn(),
+      },
+    });
+    const modal = document.createElement('div');
+    modal.setAttribute('data-modal-layer', 'pdf-extract-dialog');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal);
+    try {
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      modal.remove();
+    }
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('DictionaryPopover ignores close/search/save while dialogPending is true', async () => {
+    const onClose = vi.fn();
+    const onSearch = vi.fn();
+    const onSaveAsAnnotation = vi.fn();
+    render(DictionaryPopover, {
+      props: {
+        open: true,
+        x: 20,
+        y: 20,
+        query: 'reed',
+        response,
+        canSaveAsAnnotation: true,
+        dialogPending: true,
+        onClose,
+        onSearch,
+        onConfigureDictionary: vi.fn(),
+        onSaveAsAnnotation,
+      },
+    });
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    const closeBtn = screen.getByLabelText('关闭查词窗口') as HTMLButtonElement;
+    expect(closeBtn.disabled).toBe(true);
+    await fireEvent.click(closeBtn);
+    expect(onClose).not.toHaveBeenCalled();
+    const saveBtn = screen.getByRole('button', { name: '存为批注' }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    await fireEvent.click(saveBtn);
+    expect(onSaveAsAnnotation).not.toHaveBeenCalled();
+    const input = screen.getByLabelText('离线词典查询词') as HTMLInputElement;
+    expect(input.disabled).toBe(true);
+    // Outside mousedown must not dismiss while a native dialog is pending.
+    await fireEvent.mouseDown(document.body);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSearch).not.toHaveBeenCalled();
+  });
+
+  it('ExternalLinkBar ignores Escape/actions while dialogPending and yields to modal layers', async () => {
+    const onConfirm = vi.fn();
+    const onDismiss = vi.fn();
+    const { rerender } = render(ExternalLinkBar, {
+      props: {
+        url: 'https://example.com/docs',
+        dialogPending: true,
+        onConfirm,
+        onDismiss,
+      },
+    });
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onDismiss).not.toHaveBeenCalled();
+    const confirmBtn = screen.getByRole('button', { name: '在浏览器打开' }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+    await fireEvent.click(confirmBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByLabelText('取消并关闭链接提示'));
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    await rerender({ url: 'https://example.com/docs', dialogPending: false, onConfirm, onDismiss });
+    const modal = document.createElement('div');
+    modal.setAttribute('data-modal-layer', 'workspace-search');
+    document.body.appendChild(modal);
+    try {
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onDismiss).not.toHaveBeenCalled();
+    } finally {
+      modal.remove();
+    }
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides both floating layers when printing via scoped @media print rules', () => {
+    const dictPrint = dictionarySrc.slice(dictionarySrc.indexOf('@media print'));
+    expect(dictPrint).toMatch(/\.dict-popover\s*\{[^}]*display:\s*none\s*!important/);
+    const barPrint = externalBarSrc.slice(externalBarSrc.indexOf('@media print'));
+    expect(barPrint).toMatch(/\.ext-link-bar\s*\{[^}]*display:\s*none\s*!important/);
+  });
+});
+
+describe('TocSidebar backlinks auto-collapse (#30)', () => {
+  const backlink = makeBacklink('学习笔记');
+
+  it('collapses while loading or empty and expands when settled results arrive', async () => {
+    const { rerender } = render(TocSidebar, {
+      props: {
+        toc: sampleToc,
+        activeHeadingId: null,
+        documentPath: 'C:\\vault\\A.md',
+        backlinks: [],
+        backlinksLoading: true,
+        onJump: vi.fn(),
+      },
+    });
+    const toggle = () => screen.getByRole('button', { name: /反链/ });
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+
+    await rerender({
+      toc: sampleToc,
+      activeHeadingId: null,
+      documentPath: 'C:\\vault\\A.md',
+      backlinks: [backlink],
+      backlinksLoading: false,
+      onJump: vi.fn(),
+    });
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('button', { name: /学习笔记/ })).toBeTruthy();
+
+    // Switching document with a fresh scan collapses even if stale items linger.
+    await rerender({
+      toc: sampleToc,
+      activeHeadingId: null,
+      documentPath: 'C:\\vault\\B.md',
+      backlinks: [backlink],
+      backlinksLoading: true,
+      onJump: vi.fn(),
+    });
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+
+    // Empty settled result keeps the dock collapsed.
+    await rerender({
+      toc: sampleToc,
+      activeHeadingId: null,
+      documentPath: 'C:\\vault\\B.md',
+      backlinks: [],
+      backlinksLoading: false,
+      onJump: vi.fn(),
+    });
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+
+    // Non-empty result arriving for the same document auto-expands again.
+    await rerender({
+      toc: sampleToc,
+      activeHeadingId: null,
+      documentPath: 'C:\\vault\\B.md',
+      backlinks: [makeBacklink('另一篇')],
+      backlinksLoading: false,
+      onJump: vi.fn(),
+    });
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('button', { name: /另一篇/ })).toBeTruthy();
+  });
+});
+
+describe('MarkdownView #13 renderReadyForDoc identity (LOG / tabular effects)', () => {
+  it('runs LOG statistics/filter effects for a plain (non-$state) document', async () => {
+    const doc = makeLogDoc([
+      '2026-01-01 ERROR boom',
+      '2026-01-01 WARN careful',
+      '2026-01-01 INFO ok',
+    ]);
+    render(MarkdownView, { props: viewProps(doc, { logTailEnabled: true }) });
+
+    await waitFor(() => expect(screen.getByText('3 / 3 行')).toBeTruthy());
+    expect(screen.getByRole('button', { name: '全部 3' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'ERROR 1' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'WARN 1' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'INFO 1' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'ERROR 1' }));
+    await waitFor(() => expect(screen.getByText('1 / 3 行')).toBeTruthy());
+  });
+
+  it('runs tabular header/row count effects and keyword filtering for a plain document', async () => {
+    render(MarkdownView, { props: viewProps(makeTabularDoc()) });
+
+    await waitFor(() => expect(screen.getByText('2 / 2 行')).toBeTruthy());
+    const select = screen.getByLabelText('筛选列') as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual(['全部列', 'Name', 'City']);
+
+    const input = screen.getByLabelText('筛选表格当前页');
+    await fireEvent.input(input, { target: { value: 'Paris' } });
+    await waitFor(() => expect(screen.getByText('1 / 2 行')).toBeTruthy());
+    await fireEvent.input(input, { target: { value: 'nowhere' } });
+    await waitFor(() => expect(screen.getByText('0 / 2 行')).toBeTruthy());
+  });
+});
+
+describe('MarkdownView LOG tail scrolling (#14)', () => {
+  function mockViewportMetrics(container: HTMLElement, scrollHeight = 1200, clientHeight = 300) {
+    const viewport = container.querySelector('.reader-scroll') as HTMLElement;
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => clientHeight });
+    return viewport;
+  }
+
+  it('does not let restoreScrollPosition(null) reset a pending tail scroll to the top', async () => {
+    const first = makeLogDoc(['line 1', 'line 2']);
+    const second = makeLogDoc(['line 1', 'line 2', 'line 3 appended']);
+    const result = render(MarkdownView, {
+      props: viewProps(first, { logTailEnabled: true, logTailPaused: false }),
+    });
+    const viewport = mockViewportMetrics(result.container);
+    await wait(40);
+
+    await result.rerender(
+      viewProps(second, { logTailEnabled: true, logTailPaused: false, initialPosition: null }),
+    );
+    // Called before the async render pipeline / rAF restore has finished.
+    (result.component as unknown as { scrollToBottom: () => void }).scrollToBottom();
+    await wait(120);
+    expect(viewport.scrollTop).toBe(900);
+
+    // Calling it again after the render settled also lands at the bottom.
+    viewport.scrollTop = 0;
+    (result.component as unknown as { scrollToBottom: () => void }).scrollToBottom();
+    expect(viewport.scrollTop).toBe(900);
+  });
+
+  it('still restores a saved position for a new document when tail is not requested', async () => {
+    const first = makeLogDoc(['line 1']);
+    const second = makeLogDoc(['line 1', 'line 2']);
+    const result = render(MarkdownView, { props: viewProps(first) });
+    const viewport = mockViewportMetrics(result.container);
+    await wait(40);
+
+    await result.rerender(
+      viewProps(second, {
+        initialPosition: {
+          scrollTop: 0,
+          scrollRatio: 0.25,
+          activeHeadingId: null,
+          sectionIndex: null,
+          updatedAt: 1,
+        },
+      }),
+    );
+    await wait(100);
+    expect(viewport.scrollTop).toBe(225);
+  });
+
+  it('scrolls to the last spread in paged/dual layouts instead of no-oping', async () => {
+    const first = makeLogDoc(['line 1']);
+    const second = makeLogDoc(['line 1', 'line 2', 'line 3']);
+    const result = render(MarkdownView, {
+      props: viewProps(first, { readingLayout: 'paged', logTailEnabled: true }),
+    });
+    await wait(30);
+    const viewport = mockViewportMetrics(result.container);
+    void viewport;
+    await result.rerender(
+      viewProps(second, {
+        readingLayout: 'paged',
+        logTailEnabled: true,
+        logTailPaused: false,
+        initialPosition: null,
+      }),
+    );
+    const track = result.container.querySelector('.paged-track') as HTMLElement;
+    Object.defineProperty(track, 'scrollWidth', { configurable: true, get: () => 2400 });
+    (result.component as unknown as { scrollToBottom: () => void }).scrollToBottom();
+    await waitFor(() => expect(screen.getByText('第 1 / 9 页')).toBeTruthy());
+  });
+});
+
+describe('MarkdownView pendingJumpTarget / suppressScrollUntil (#17)', () => {
+  it('leaves scroll suppression finite when a jump line cannot be resolved', async () => {
+    const onLogScrollAwayFromBottom = vi.fn();
+    const onPendingJumpHandled = vi.fn();
+    const doc = makeLogDoc(['line 1', 'line 2']);
+    render(MarkdownView, {
+      props: viewProps(doc, {
+        pendingJumpTarget: { line: 99999, token: 42 },
+        logTailEnabled: true,
+        logTailPaused: false,
+        onLogScrollAwayFromBottom,
+        onPendingJumpHandled,
+      }),
+    });
+    await waitFor(() => expect(onPendingJumpHandled).toHaveBeenCalledWith(42));
+    const viewport = document.querySelector('.reader-scroll') as HTMLElement;
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => 1000 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => 300 });
+    // Wait out the finite suppression window that replaces the old Infinity.
+    await wait(260);
+    viewport.scrollTop = 0;
+    await fireEvent.scroll(viewport);
+    expect(onLogScrollAwayFromBottom).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a finite window after jumping to a heading too', async () => {
+    const onLogScrollAwayFromBottom = vi.fn();
+    const onPendingJumpHandled = vi.fn();
+    const doc = makeLogDoc(['line 1', 'line 2']);
+    render(MarkdownView, {
+      props: viewProps(doc, {
+        pendingJumpTarget: { id: 'intro', token: 7 },
+        logTailEnabled: true,
+        logTailPaused: false,
+        onLogScrollAwayFromBottom,
+        onPendingJumpHandled,
+      }),
+    });
+    await waitFor(() => expect(onPendingJumpHandled).toHaveBeenCalledWith(7));
+    const viewport = document.querySelector('.reader-scroll') as HTMLElement;
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => 1000 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => 300 });
+    await wait(320);
+    viewport.scrollTop = 0;
+    await fireEvent.scroll(viewport);
+    expect(onLogScrollAwayFromBottom).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MarkdownView table cells & annotations (#33)', () => {
+  it('uses the reader pane width for spreadsheet documents while keeping prose at its reading width', async () => {
+    const { container, rerender } = render(MarkdownView, { props: viewProps(makeTabularDoc()) });
+    await waitFor(() => expect(screen.getByText('2 / 2 行')).toBeTruthy());
+
+    const reader = container.querySelector('.reader-container');
+    expect(reader?.classList.contains('is-wide-tabular')).toBe(true);
+    expect(markdownSrc).toMatch(
+      /\.reader-container\.is-wide-tabular\s*\{[^}]*width:\s*100%[^}]*max-width:\s*none/s,
+    );
+
+    await rerender(viewProps(makeMarkdownDoc()));
+    expect(container.querySelector('.reader-container')?.classList.contains('is-wide-tabular')).toBe(
+      false,
+    );
+  });
+
+  it('keeps annotation hit-testing active when clicking a table cell and preserves the active cell', async () => {
+    const doc = makeTabularDoc();
+    const annotation = {
+      id: 'ann-1',
+      anchor: {
+        exact: 'Reed',
+        prefix: '',
+        suffix: '',
+        sourceLine: 1,
+        sectionIndex: null,
+        headingId: null,
+        headingTitle: null,
+      },
+      color: 'yellow' as const,
+      note: 'my note',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    hitTestMock.mockReturnValue({ id: 'ann-1', rect: new DOMRect(10, 10, 40, 16) });
+    render(MarkdownView, {
+      props: viewProps(doc, { annotations: [annotation], onCreateAnnotation: vi.fn() }),
+    });
+    await waitFor(() => expect(screen.getByText('2 / 2 行')).toBeTruthy());
+    const cell = screen.getByText('Reed');
+    await fireEvent.click(cell);
+    expect(cell.classList.contains('is-active-cell')).toBe(true);
+    expect(screen.getByRole('button', { name: '复制单元格' })).toBeTruthy();
+    // The edit popover for the annotation under the cell was opened (not truncated).
+    expect(screen.getByRole('region', { name: '编辑批注' })).toBeTruthy();
+  });
+
+  it('clears a stale active cell and clamps filter/sort state after an in-place table refresh', async () => {
+    const first = makeTabularDoc();
+    const { rerender, container } = render(MarkdownView, { props: viewProps(first) });
+    await waitFor(() => expect(screen.getByText('2 / 2 行')).toBeTruthy());
+
+    // Filter by column 1, sort by column 1 and activate a cell.
+    const select = screen.getByLabelText('筛选列') as HTMLSelectElement;
+    await fireEvent.change(select, { target: { value: '1' } });
+    const cityHeader = container.querySelector('thead th[data-col-index="1"]') as HTMLElement;
+    await fireEvent.click(cityHeader);
+    const cell = screen.getByText('Paris');
+    await fireEvent.click(cell);
+    expect(screen.getByRole('button', { name: '复制单元格' })).toBeTruthy();
+
+    // Same path/section but new HTML with only one column: active cell is detached
+    // and both the sort column and filter column are out of range.
+    const refreshed = makeTabularDoc({
+      html: [
+        '<div class="reed-tabular-wrap"><table class="reed-tabular-table">',
+        '<thead><tr><th data-col-index="0">Only</th></tr></thead>',
+        '<tbody><tr data-row-index="0"><td data-col-index="0">Solo</td></tr></tbody>',
+        '</table></div>',
+      ].join(''),
+    });
+    await rerender(viewProps(refreshed));
+    await waitFor(() => expect(screen.getByText('1 / 1 行')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '复制单元格' })).toBeNull();
+    const nextSelect = screen.getByLabelText('筛选列') as HTMLSelectElement;
+    expect(nextSelect.value).toBe('all');
+    expect(screen.queryByRole('button', { name: /已按列排序/ })).toBeNull();
+    expect(document.querySelectorAll('.is-active-cell').length).toBe(0);
+  });
+});
+
+describe('MarkdownView dead code & details toggle (#39)', () => {
+  it('removed the legacy externalPromptUrl confirmation bar', () => {
+    expect(markdownSrc).not.toContain('externalPromptUrl');
+    expect(markdownSrc).not.toContain('showExternalPrompt');
+    expect(markdownSrc).not.toContain('closeExternalPrompt');
+    expect(markdownSrc).not.toContain('copyExternalUrl');
+    expect(markdownSrc).not.toContain('notice-btn');
+  });
+
+  it('falls back to onOpenExternalUrl directly when no request-confirmation callback exists', async () => {
+    const onOpenExternalUrl = vi.fn().mockResolvedValue(undefined);
+    const doc = makeMarkdownDoc({
+      html: '<p><a href="https://example.com/docs">External Docs</a></p>',
+    });
+    render(MarkdownView, { props: viewProps(doc, { onOpenExternalUrl }) });
+    await fireEvent.click(screen.getByRole('link', { name: 'External Docs' }));
+    expect(onOpenExternalUrl).toHaveBeenCalledWith('https://example.com/docs');
+    expect(screen.queryByRole('button', { name: '在浏览器打开' })).toBeNull();
+  });
+
+  it('does not misreport a bare wikilink as a restricted link when no wikilink handler is bound', async () => {
+    const doc = makeMarkdownDoc({
+      html: '<p><a data-wikilink="true" href="notes">notes</a></p>',
+    });
+    render(MarkdownView, { props: viewProps(doc) });
+    await fireEvent.click(screen.getByRole('link', { name: 'notes' }));
+    expect(screen.queryByText(/已拦截受限链接/)).toBeNull();
+    expect(screen.getByText(/当前视图暂不支持打开双链/)).toBeTruthy();
+  });
+
+  it('re-measures paged spreads when PPTX speaker notes expand', async () => {
+    const doc = makeMarkdownDoc({
+      path: 'C:\\docs\\deck.pptx',
+      fileName: 'deck.pptx',
+      title: 'deck',
+      format: 'pptx',
+      dialect: { id: 'pptx', name: 'PowerPoint · PPTX', rawHtmlPolicy: 'omit', extensions: ['pptx'] },
+      html: [
+        '<section id="pptx-slide-1" class="reed-pptx-slide">',
+        '<h2 class="reed-pptx-slide-title">Intro</h2>',
+        '<details class="reed-pptx-notes"><summary>演讲者备注</summary>',
+        '<div class="reed-pptx-notes-body"><p>Talk slowly and expand these notes.</p></div>',
+        '</details></section>',
+      ].join(''),
+    });
+    const result = render(MarkdownView, {
+      props: viewProps(doc, { readingLayout: 'paged' }),
+    });
+    await waitFor(() => expect(screen.getByText('演讲者备注')).toBeTruthy());
+    const track = result.container.querySelector('.paged-track') as HTMLElement;
+    let notesOpen = false;
+    Object.defineProperty(track, 'scrollWidth', { configurable: true, get: () => (notesOpen ? 2400 : 860) });
+    const details = result.container.querySelector('details.reed-pptx-notes') as HTMLDetailsElement;
+    // Let the render pipeline settle so the toggle listener is attached.
+    await wait(60);
+    notesOpen = true;
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+    await waitFor(() => expect(screen.getByText('第 1 / 9 页')).toBeTruthy());
+  });
+});
+
+describe('App backlinks (#30)', () => {
+  it('classifies backend STALE errors without treating them as empty results', () => {
+    expect(isStaleBacklinksError(new Error('Superseded by a newer navigation request.'))).toBe(true);
+    expect(isStaleBacklinksError(new Error('STALE_REQUEST'))).toBe(true);
+    expect(isStaleBacklinksError(new Error('permission denied'))).toBe(false);
+    expect(isStaleBacklinksError(null)).toBe(false);
+  });
+
+  it('clears the previous document backlinks immediately on switch and ignores stale scans', async () => {
+    const docA = makeMarkdownDoc();
+    const docB = makeMarkdownDoc({
+      path: 'C:\\vault\\B.md',
+      fileName: 'B.md',
+      title: 'Doc B',
+      html: '<h1 id="b">B heading</h1><p>Body B</p>',
+      toc: [{ id: 'b', level: 1, title: 'B heading', line: 1 }],
+    });
+    const backlinksA = deferred<ReturnType<typeof emptyBacklinks>>();
+    const backlinksB = deferred<ReturnType<typeof emptyBacklinks>>();
+    vi.mocked(api.listBacklinks).mockImplementation((path: string) =>
+      path.endsWith('A.md') ? backlinksA.promise : backlinksB.promise,
+    );
+    vi.mocked(api.readMarkdownFile).mockResolvedValue({
+      workspace: makeWorkspace(),
+      document: docB,
+      position: null,
+      recentFiles: [],
+    });
+    await mountReader({ activeDocument: docA });
+    await waitFor(() => expect(api.listBacklinks).toHaveBeenCalledWith('C:\\vault\\A.md', 1));
+
+    // Old document's backlinks appear and auto-expand.
+    backlinksA.resolve({ targetPath: docA.path!, items: [makeBacklink('Alpha Ref')], searchedFiles: 1, truncated: false });
+    await screen.findByRole('button', { name: /Alpha Ref/ });
+
+    // First request for B is still pending: A's items must vanish immediately.
+    await fireEvent.click(screen.getByText('B.md'));
+    await waitFor(() => expect(api.readMarkdownFile).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Alpha Ref/ })).toBeNull());
+    expect(screen.queryByRole('button', { name: /Alpha Ref/ })).toBeNull();
+
+    // B resolves first, then A's older scan rejects with STALE: state stays B's.
+    backlinksB.resolve({ targetPath: docB.path!, items: [makeBacklink('Beta Ref')], searchedFiles: 1, truncated: false });
+    await screen.findByRole('button', { name: /Beta Ref/ });
+    await wait(20);
+    expect(screen.queryByRole('button', { name: /Alpha Ref/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /Beta Ref/ })).toBeTruthy();
+  });
+
+  it('passes backlinks/bookmarks props to the mobile TocSidebar drawers', async () => {
+    const doc = makeMarkdownDoc();
+    vi.mocked(api.listBacklinks).mockResolvedValue({
+      targetPath: doc.path!,
+      items: [makeBacklink('Mobile Ref')],
+      searchedFiles: 1,
+      truncated: false,
+    });
+    await mountReader({ activeDocument: doc, isMobile: true });
+    const tocBtn = await screen.findByRole('button', { name: '目录' });
+    await fireEvent.click(tocBtn);
+    await screen.findByRole('button', { name: /Mobile Ref/ });
+    expect(screen.getByRole('button', { name: /反链/ })).toBeTruthy();
+  });
+
+  it('opens wikilinks clicked in the secondary pane through the primary resolution flow', async () => {
+    const docA = makeMarkdownDoc();
+    const docB = makeMarkdownDoc({
+      path: 'C:\\vault\\B.md',
+      fileName: 'B.md',
+      title: 'Doc B',
+      html: '<p><a data-wikilink="true" href="notes/guide">Target Note</a></p>',
+      toc: [],
+    });
+    const docC = makeMarkdownDoc({
+      path: 'C:\\vault\\notes\\guide.md',
+      fileName: 'guide.md',
+      title: 'Guide Doc',
+      html: '<p>Guide body</p>',
+      toc: [],
+    });
+    vi.mocked(api.readSecondaryDocument).mockResolvedValue(docB);
+    vi.mocked(api.openWikilink).mockResolvedValue({
+      status: 'opened',
+      workspace: makeWorkspace(),
+      document: docC,
+      position: null,
+      recentFiles: [],
+      fragment: null,
+    });
+    await mountReader({ activeDocument: docA });
+    await screen.findByText(/Hello world from A/);
+    await fireEvent.keyDown(window, { key: '\\', code: 'Backslash', ctrlKey: true });
+    const link = await screen.findByRole('link', { name: 'Target Note' });
+    await fireEvent.click(link);
+    await waitFor(() =>
+      expect(api.openWikilink).toHaveBeenCalledWith(
+        'C:\\vault\\B.md',
+        'notes/guide',
+        1,
+        expect.any(Number),
+      ),
+    );
+    await screen.findByText(/Guide body/);
+    expect(screen.queryByText(/已拦截受限链接/)).toBeNull();
+  });
+});
+
+describe('App dictionary info & overlays (#18 #35 #38)', () => {
+  it('api.getDictionaryInfo forwards to the get_dictionary_info command', async () => {
+    const info: DictionaryInfo = { name: 'AsyncDict', path: 'C:/dicts/async', format: 'json', entryCount: 42 };
+    invokeMock.mockResolvedValueOnce(info);
+    const result = await api.getDictionaryInfo();
+    expect(invokeMock).toHaveBeenCalledWith('get_dictionary_info');
+    expect(result).toEqual(info);
+  });
+
+  it('loads dictionary info asynchronously after bootstrap and shows it in settings', async () => {
+    const info: DictionaryInfo = { name: 'AsyncDict', path: 'C:/dicts/async', format: 'json', entryCount: 42 };
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'get_dictionary_info' ? Promise.resolve(info) : Promise.resolve(null),
+    );
+    await mountReader();
+    await openAppSettings();
+    await screen.findByText(/AsyncDict · 42 词条/);
+  });
+
+  it('does not let an older dictionary-info response overwrite a newer pick or clear', async () => {
+    const bootInfo: DictionaryInfo = { name: 'BootDict', path: 'C:/dicts/boot', format: 'tsv', entryCount: 10 };
+    const pickedInfo: DictionaryInfo = { name: 'PickedDict', path: 'C:/dicts/picked', format: 'tsv', entryCount: 20 };
+    const staleSync = deferred<DictionaryInfo | null>();
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'get_dictionary_info' ? staleSync.promise : Promise.resolve(null),
+    );
+    vi.mocked(api.pickDictionaryFile).mockResolvedValue(pickedInfo);
+    vi.mocked(api.clearDictionary).mockResolvedValue(undefined);
+    await mountReader({ dictionaryInfo: bootInfo });
+    await openAppSettings();
+    await screen.findByText(/BootDict · 10 词条/);
+
+    // Pick starts (bumps dictInfoSeq) and resolves with the newly picked dictionary.
+    await fireEvent.click(screen.getByRole('button', { name: '更换' }));
+    await screen.findByText(/PickedDict · 20 词条/);
+    // The stale bootstrap fetch now resolves: it must be ignored.
+    staleSync.resolve(bootInfo);
+    await wait(20);
+    expect(screen.queryByText(/BootDict · 10 词条/)).toBeNull();
+    expect(screen.getByText(/PickedDict · 20 词条/)).toBeTruthy();
+
+    // Clear removes it, and a late sync response cannot resurrect the old info.
+    const lateSync = deferred<DictionaryInfo | null>();
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'get_dictionary_info' ? lateSync.promise : Promise.resolve(null),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: '移除' }));
+    await waitFor(() => expect(screen.queryByText(/PickedDict/)).toBeNull());
+    lateSync.resolve(pickedInfo);
+    await wait(20);
+    expect(screen.queryByText(/PickedDict/)).toBeNull();
+    expect(screen.getByRole('button', { name: '选择词典' })).toBeTruthy();
+  });
+
+  it('closes the dictionary popover and external link bar on document switch and go-home', async () => {
+    const docA = makeMarkdownDoc({
+      html: '<h1 id="intro">Intro</h1><p>Hello world from A. <a href="https://example.com/docs">Docs Link</a></p>',
+    });
+    const docB = makeMarkdownDoc({
+      path: 'C:\\vault\\B.md',
+      fileName: 'B.md',
+      title: 'Doc B',
+      html: '<h1 id="b">B</h1><p>Body B <a href="https://example.com/b">B Docs</a></p>',
+      toc: [{ id: 'b', level: 1, title: 'B', line: 1 }],
+    });
+    vi.mocked(api.lookupDictionary).mockResolvedValue({
+      configured: true,
+      dictionaryName: 'MiniDict',
+      query: '',
+      entries: [],
+      suggestions: ['reed'],
+    });
+    vi.mocked(api.readMarkdownFile).mockResolvedValue({
+      workspace: makeWorkspace(),
+      document: docB,
+      position: null,
+      recentFiles: [],
+    });
+    await mountReader({ activeDocument: docA });
+    await screen.findByText(/Hello world from A/);
+
+    // Open dictionary popover with Ctrl+Shift+D and external link bar via link click.
+    await fireEvent.keyDown(window, { key: 'D', ctrlKey: true, shiftKey: true });
+    await screen.findByRole('dialog', { name: '离线词典查词' });
+    await fireEvent.click(screen.getByRole('link', { name: 'Docs Link' }));
+    await screen.findByRole('region', { name: '确认打开外部链接' });
+
+    // Switching documents dismisses both reader overlays.
+    await fireEvent.click(screen.getByText('B.md'));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '离线词典查词' })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: '确认打开外部链接' })).toBeNull(),
+    );
+
+    // Go home (Alt+Home) dismisses popover + external bar even without a doc swap.
+    await screen.findByText(/Body B/);
+    await fireEvent.keyDown(window, { key: 'D', ctrlKey: true, shiftKey: true });
+    await screen.findByRole('dialog', { name: '离线词典查词' });
+    await fireEvent.click(screen.getByRole('link', { name: 'B Docs' }));
+    await screen.findByRole('region', { name: '确认打开外部链接' });
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Home', altKey: true, bubbles: true, cancelable: true }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '离线词典查词' })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: '确认打开外部链接' })).toBeNull(),
+    );
+  });
+});
+
+describe('App source guards (#18 #32 #38)', () => {
+  it('binds save-as-annotation to the lookup document path and validates before saving', () => {
+    expect(appSrc).toContain('docPath: activeDocument?.path ?? null');
+    expect(appSrc).toMatch(/!samePathCI\(lookupDocPath, activeDocument\.path\)/);
+    expect(appSrc).toContain('closeDictionaryPopover();');
+    expect(appSrc).toContain('文档已切换，已取消保存批注');
+    expect(appSrc).toContain('closeDictionaryPopover();\n    pendingExternalUrl = null;');
+  });
+
+  it('passes selection anchors through right-click/shortcut lookup and secondary wikilinks', () => {
+    expect(appSrc).toContain('selectionAnchor,\n            );');
+    expect(appSrc).toContain('void openDictionaryLookup(sel, rangeRect, lookupAnchor);');
+    expect(appSrc).toContain('onOpenWikilink={(target) => void handleOpenSecondaryWikilink(target)}');
+    expect(appSrc).toContain('handleOpenWikilinkFrom(secondaryDocument.path, wikilinkTarget)');
+    expect(markdownSrc).toContain('onLookupDictionary(term, rect, anchor);');
+  });
+
+  it('keeps the native save picker locked and cancels extraction on close/switch', () => {
+    const fnStart = appSrc.indexOf('async function handleExtractPdfPages');
+    const fnBody = appSrc.slice(fnStart, fnStart + 3600);
+    const pickIdx = fnBody.indexOf('pickPdfExtractTarget(');
+    const lockIdx = fnBody.indexOf('pdfExtractPickPending = true;');
+    expect(lockIdx).toBeGreaterThan(-1);
+    expect(lockIdx).toBeLessThan(pickIdx);
+    expect(fnBody).toMatch(/finally\s*\{\s*pdfExtractPickPending = false;\s*dialogPending = false;\s*\}/);
+    expect(fnBody).toContain('if (pdfExtractCancelled || myRun !== pdfExtractRunSeq) return;');
+    expect(fnBody.indexOf('exportExtractedPdfPages(')).toBeGreaterThan(
+      fnBody.indexOf('renderPagesForExtract('),
+    );
+    expect(appSrc).toContain('busy={pdfExtractBusy}');
+    expect(appSrc).toContain('pending={pdfExtractPickPending}');
+    expect(appSrc).toContain('onCancelExtract={() => cancelPdfExtraction(false)}');
+    expect(appSrc).toContain('cancelPdfExtraction(true);');
+    expect(appSrc).toContain('dialogPending || !url');
+  });
+
+  it('measures the dictionary popover and repositions it on resize', () => {
+    expect(dictionarySrc).toContain('bind:clientWidth={measuredW}');
+    expect(dictionarySrc).toContain('bind:clientHeight={measuredH}');
+    expect(dictionarySrc).toContain('onMeasure?.({ width: measuredW, height: measuredH })');
+    expect(appSrc).toContain('onMeasure={repositionDictionaryPopover}');
+    expect(appSrc).toContain('repositionDictionaryPopover();\n      prevWidth = nextWidth;');
+    expect(appSrc).toMatch(/\{dialogPending\}\n\s+onMeasure=\{repositionDictionaryPopover\}/);
+  });
+});

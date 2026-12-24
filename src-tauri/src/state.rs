@@ -16,6 +16,7 @@ use reader_core::{
 use tauri::{AppHandle, Manager};
 
 const MAX_AUTHORIZED_TARGETS: usize = 32;
+const MAX_CLIENT_REQUEST_SEQ_AHEAD: u64 = 1_024;
 #[cfg(any(desktop, test))]
 const UNRESPONSIVE_EXIT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(any(desktop, test))]
@@ -135,11 +136,10 @@ impl Drop for PdfExportGuard {
     }
 }
 
-/// Cached local offline dictionary validated against canonical path, byte size, and mtime.
+/// Cached local offline dictionary bound to the full core source fingerprint
+/// (canonical `.ifo` / glossary path plus every companion source stamp).
 pub struct CachedDictionary {
-    pub canonical_path: PathBuf,
-    pub size_bytes: u64,
-    pub modified: Option<std::time::SystemTime>,
+    pub key: reader_core::dictionary::DictionaryCacheKey,
     pub loaded: Arc<reader_core::LoadedDictionary>,
 }
 
@@ -174,9 +174,10 @@ pub struct AppState {
     pub search_engine: WorkspaceSearchEngine,
     search_seq: AtomicU64,
     pdf_export_in_progress: Arc<AtomicBool>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(desktop, test))]
     pdf_export_token_seq: AtomicU64,
     pending_pdf_export: Mutex<Option<(u64, AuthorizedPdfExport)>>,
+    backlinks_job: AtomicU64,
     dictionary_cache: Mutex<Option<CachedDictionary>>,
     #[cfg(any(desktop, test))]
     last_window_bounds: Mutex<Option<reader_core::SavedWindowBounds>>,
@@ -215,16 +216,17 @@ impl AppState {
             search_engine: WorkspaceSearchEngine::new(),
             search_seq: AtomicU64::new(0),
             pdf_export_in_progress: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(windows, test))]
+            #[cfg(any(desktop, test))]
             pdf_export_token_seq: AtomicU64::new(0),
             pending_pdf_export: Mutex::new(None),
+            backlinks_job: AtomicU64::new(0),
             dictionary_cache: Mutex::new(None),
             #[cfg(any(desktop, test))]
             last_window_bounds: Mutex::new(initial_window_bounds),
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(desktop, test))]
     pub fn is_pdf_export_in_progress(&self) -> bool {
         self.pdf_export_in_progress.load(Ordering::Acquire)
     }
@@ -243,7 +245,7 @@ impl AppState {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(desktop, test))]
     pub fn authorize_pdf_export(
         &self,
         dest_path: PathBuf,
@@ -284,24 +286,16 @@ impl AppState {
 
     pub fn get_cached_dictionary(
         &self,
-        canonical_path: &Path,
-        size_bytes: u64,
-        modified: Option<std::time::SystemTime>,
+        key: &reader_core::dictionary::DictionaryCacheKey,
     ) -> Option<Arc<reader_core::LoadedDictionary>> {
         let guard = self
             .dictionary_cache
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        guard.as_ref().and_then(|entry| {
-            if paths_equal(&entry.canonical_path, canonical_path)
-                && entry.size_bytes == size_bytes
-                && entry.modified == modified
-            {
-                Some(Arc::clone(&entry.loaded))
-            } else {
-                None
-            }
-        })
+        guard
+            .as_ref()
+            .filter(|entry| entry.key == *key)
+            .map(|entry| Arc::clone(&entry.loaded))
     }
 
     pub fn set_cached_dictionary(&self, entry: CachedDictionary) {
@@ -310,6 +304,22 @@ impl AppState {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         *guard = Some(entry);
+    }
+
+    /// Marks a new backlinks scan as the only current one; any older in-flight scan observes
+    /// `is_backlinks_job_current(old) == false` and stops cooperatively.
+    pub fn begin_backlinks_job(&self) -> u64 {
+        self.backlinks_job
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    pub fn is_backlinks_job_current(&self, job: u64) -> bool {
+        job != 0 && self.backlinks_job.load(Ordering::SeqCst) == job
+    }
+
+    pub fn cancel_backlinks_jobs(&self) {
+        self.backlinks_job.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn take_authorized_pdf_export(&self, token: u64) -> Option<AuthorizedPdfExport> {
@@ -778,6 +788,7 @@ impl AppState {
     pub fn begin_new_session(&self) -> RequestStamp {
         self.clear_pending_pdf_export();
         self.clear_secondary_scope();
+        self.cancel_backlinks_jobs();
         let mut tracker = self
             .request_tracker
             .lock()
@@ -812,9 +823,19 @@ impl AppState {
         }
 
         let seq = match client_seq {
-            Some(seq) => {
+            Some(seq)
+                if seq <= tracker
+                    .latest_request_seq
+                    .saturating_add(MAX_CLIENT_REQUEST_SEQ_AHEAD) =>
+            {
                 tracker.latest_request_seq = tracker.latest_request_seq.max(seq);
                 seq
+            }
+            Some(_) => {
+                // Client stamps are hints only. Normalize implausibly distant values so a
+                // malformed/compromised WebView cannot poison the epoch's monotonic counter.
+                tracker.latest_request_seq = tracker.latest_request_seq.saturating_add(1);
+                tracker.latest_request_seq
             }
             None => {
                 tracker.latest_request_seq = tracker.latest_request_seq.saturating_add(1);
@@ -1198,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn request_tracker_rejects_forged_future_epochs_and_overflow_sequences() {
+    fn request_tracker_rejects_forged_future_epochs_and_normalizes_overflow_sequences() {
         let temp = TempDir::new().unwrap();
         let state = AppState::new(temp.path().join("tracker.json"));
 
@@ -1212,9 +1233,10 @@ mod tests {
         assert_eq!(next.session_epoch, 2);
 
         let max_seq = state.register_request(Some(2), Some(u64::MAX));
+        assert_eq!(max_seq.seq, 2);
         assert!(!state.is_request_stale(max_seq));
         let after_max = state.register_request(Some(2), None);
-        assert_eq!(after_max.seq, u64::MAX);
+        assert_eq!(after_max.seq, 3);
     }
 
     #[test]
@@ -1370,5 +1392,29 @@ mod tests {
         explicit.mark_webview_ready();
         assert!(explicit.try_finalize_exit(None));
         assert!(explicit.should_allow_exit());
+    }
+
+    #[test]
+    fn backlinks_job_generation_invalidates_older_jobs_and_new_sessions() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("backlinks-job.json"));
+
+        assert!(!state.is_backlinks_job_current(0));
+        let first = state.begin_backlinks_job();
+        assert!(first > 0);
+        assert!(state.is_backlinks_job_current(first));
+
+        let second = state.begin_backlinks_job();
+        assert_ne!(first, second);
+        assert!(!state.is_backlinks_job_current(first));
+        assert!(state.is_backlinks_job_current(second));
+
+        state.cancel_backlinks_jobs();
+        assert!(!state.is_backlinks_job_current(second));
+
+        let third = state.begin_backlinks_job();
+        assert!(state.is_backlinks_job_current(third));
+        state.begin_new_session();
+        assert!(!state.is_backlinks_job_current(third));
     }
 }

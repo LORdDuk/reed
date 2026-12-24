@@ -399,7 +399,8 @@ impl SavedWindowBounds {
             .clamp(MIN_SAVED_WINDOW_HEIGHT, MAX_SAVED_WINDOW_HEIGHT);
         let (x, y) = match (self.x, self.y) {
             (Some(x), Some(y))
-                if x.abs() <= MAX_SAVED_WINDOW_COORD && y.abs() <= MAX_SAVED_WINDOW_COORD =>
+                if x.unsigned_abs() <= MAX_SAVED_WINDOW_COORD as u32
+                    && y.unsigned_abs() <= MAX_SAVED_WINDOW_COORD as u32 =>
             {
                 (Some(x), Some(y))
             }
@@ -554,9 +555,7 @@ impl PersistedState {
     }
 
     pub fn set_dictionary_path(&mut self, path: Option<String>) {
-        self.dictionary_path = path
-            .map(|p| normalize_persisted_path(&p))
-            .filter(|p| !p.is_empty() && !is_unc_path(Path::new(p)));
+        self.dictionary_path = sanitize_dictionary_path(path);
     }
 
     pub fn record_open_target(&mut self, target: WorkspaceTarget) {
@@ -1273,6 +1272,7 @@ impl PersistedState {
 
     pub fn migrate_and_deduplicate(&mut self) {
         self.preferences = std::mem::take(&mut self.preferences).sanitized();
+        self.dictionary_path = sanitize_dictionary_path(self.dictionary_path.take());
 
         if let Some(target) = self.last_target.as_mut() {
             target.path = normalize_persisted_path(&target.path);
@@ -1668,6 +1668,13 @@ fn normalize_persisted_path(raw: &str) -> String {
 
 fn persisted_path_compare_key(path: &str) -> String {
     path_compare_key(&normalize_persisted_path(path))
+}
+
+/// Normalize a persisted dictionary path and drop empty/whitespace-only or UNC/device values,
+/// matching the invariants enforced by `set_dictionary_path`.
+fn sanitize_dictionary_path(path: Option<String>) -> Option<String> {
+    path.map(|p| normalize_persisted_path(&p))
+        .filter(|p| !p.trim().is_empty() && !is_unc_path(Path::new(p)))
 }
 
 /// File-backed store managing theme, preferences, recent files, and per-file reading positions.
@@ -2797,6 +2804,55 @@ mod tests {
     }
 
     #[test]
+    fn migrate_sanitizes_persisted_dictionary_path() {
+        let temp = TempDir::new().expect("tempdir");
+        let dicts = temp.path().join("dicts");
+        fs::create_dir_all(&dicts).unwrap();
+        let dict = dicts.join("sample.tsv");
+        fs::write(&dict, "run\tv. 跑\n").unwrap();
+        let expected = normalize_display_path(&canonical_display_path(&dict));
+
+        // Existing path containing a redundant `.` segment is canonicalized.
+        let raw = dicts.join(".").join("sample.tsv");
+        let mut state = PersistedState {
+            dictionary_path: Some(raw.to_string_lossy().into_owned()),
+            ..PersistedState::default()
+        };
+        state.migrate_and_deduplicate();
+        assert_eq!(state.dictionary_path.as_deref(), Some(expected.as_str()));
+
+        // A deleted dictionary file keeps its normalized path (nearest existing ancestor).
+        let gone = dicts.join("gone.ifo");
+        state.dictionary_path = Some(gone.to_string_lossy().into_owned());
+        state.migrate_and_deduplicate();
+        let expected_gone = normalize_display_path(&canonical_display_path(&dicts).join("gone.ifo"));
+        assert_eq!(state.dictionary_path.as_deref(), Some(expected_gone.as_str()));
+
+        // Empty / whitespace-only values are cleared.
+        for empty in ["", "   ", "\t\r\n"] {
+            state.dictionary_path = Some(empty.to_string());
+            state.migrate_and_deduplicate();
+            assert_eq!(state.dictionary_path, None, "raw={empty:?}");
+        }
+
+        // UNC/device paths are rejected, matching set_dictionary_path.
+        for bad in [r"\\server\share\dict\sample.ifo", r"\\.\C:\dict\sample.ifo"] {
+            state.dictionary_path = Some(bad.to_string());
+            state.migrate_and_deduplicate();
+            assert_eq!(state.dictionary_path, None, "raw={bad}");
+        }
+
+        // Persisted JSON round-trip + second migration is idempotent.
+        state.dictionary_path = Some(expected.clone());
+        let json = serde_json::to_string(&state).unwrap();
+        let mut restored: PersistedState = serde_json::from_str(&json).unwrap();
+        restored.migrate_and_deduplicate();
+        assert_eq!(restored.dictionary_path.as_deref(), Some(expected.as_str()));
+        let json_again = serde_json::to_string(&restored).unwrap();
+        assert_eq!(json, json_again);
+    }
+
+    #[test]
     fn batch3a_state_migrations_corruption_backup_heading_and_recent_orphan() {
         let temp = TempDir::new().expect("tempdir");
 
@@ -3038,6 +3094,16 @@ mod tests {
         assert_eq!(clamped.x, None);
         assert_eq!(clamped.y, None);
         assert!(clamped.maximized);
+
+        let min_coordinate = SavedWindowBounds {
+            width: 1440,
+            height: 900,
+            x: Some(i32::MIN),
+            y: Some(0),
+            maximized: false,
+        }
+        .sanitized();
+        assert_eq!((min_coordinate.x, min_coordinate.y), (None, None));
 
         let mut st = PersistedState::default();
         st.set_saved_window_bounds(Some(SavedWindowBounds {

@@ -1127,12 +1127,12 @@ impl FileAnnotationStore {
             if total_bytes.saturating_add(read_len) > MAX_BACKUP_BYTES {
                 break;
             }
+            total_bytes = total_bytes.saturating_add(read_len);
             let Ok(parsed) = serde_json::from_str::<DocumentAnnotations>(&raw) else {
                 continue;
             };
             let cleaned = Self::sanitize_document_annotations(parsed);
             if !cleaned.annotations.is_empty() {
-                total_bytes = total_bytes.saturating_add(read_len);
                 results.push(cleaned);
             }
         }

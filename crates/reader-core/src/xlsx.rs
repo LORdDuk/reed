@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use roxmltree::{Document, Node, ParsingOptions};
 use zip::ZipArchive;
@@ -34,6 +36,16 @@ pub const MAX_XLSX_COLUMNS: usize = 256;
 pub const XLSX_ROWS_PER_SECTION: usize = 500;
 const MAX_HYPERLINK_CELLS_PER_REF: usize = 256;
 const MAX_STYLES_XML_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_XLSX_EXCEL_ROWS: usize = 1_048_576;
+const MAX_XLSX_MERGES_PER_SHEET: usize = 4_096;
+const MAX_XLSX_HYPERLINKS_PER_SHEET: usize = 16_384;
+const MAX_XLSX_MERGE_LOOKUP_CELLS: usize = 100_000;
+const MAX_XLSX_MERGES_TOTAL: usize = 16_384;
+const MAX_XLSX_HYPERLINK_CELLS_TOTAL: usize = 65_536;
+const MAX_XLSX_VMERGE_TARGETS_TOTAL: usize = 100_000;
+const MAX_XLSX_CELL_TEXT_BYTES: usize = 32 * 1024;
+const MAX_XLSX_SHARED_TEXT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_XLSX_TOTAL_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct XlsxSearchSection {
@@ -69,7 +81,7 @@ struct CellRange {
 #[derive(Debug, Clone)]
 struct XlsxRow {
     excel_row_num: usize, // 1-based Excel row number
-    cells: HashMap<usize, String>,
+    cells: HashMap<usize, Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +95,7 @@ struct ParsedSheet {
     hyperlinks: HashMap<(usize, usize), String>,
     truncated_rows: bool,
     truncated_cols: bool,
+    truncated_text: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +176,73 @@ impl XmlBudget {
     }
 }
 
+/// Bounds the total amount of cell text materialised for one workbook parse/search pass, so
+/// repeated references to large shared strings cannot amplify into unbounded allocations.
+struct TextBudget {
+    used: usize,
+    limit: usize,
+    truncated: bool,
+}
+
+/// Workbook-wide limits for structures whose per-sheet caps could otherwise multiply by 100.
+struct XlsxStructureBudget {
+    merges_remaining: usize,
+    hyperlink_cells_remaining: usize,
+    vmerge_targets_remaining: usize,
+}
+
+impl XlsxStructureBudget {
+    fn new() -> Self {
+        Self {
+            merges_remaining: MAX_XLSX_MERGES_TOTAL,
+            hyperlink_cells_remaining: MAX_XLSX_HYPERLINK_CELLS_TOTAL,
+            vmerge_targets_remaining: MAX_XLSX_VMERGE_TARGETS_TOTAL,
+        }
+    }
+}
+
+impl TextBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: 0,
+            limit,
+            truncated: false,
+        }
+    }
+
+    /// Charge `text`, returning the prefix that fits in both the per-cell cap and the global
+    /// budget (always on a UTF-8 char boundary).
+    fn take<'a>(&mut self, text: &'a str, max_cell: usize) -> &'a str {
+        if text.is_empty() {
+            return text;
+        }
+        let remaining = self.limit.saturating_sub(self.used);
+        let cap = max_cell.min(remaining);
+        if text.len() <= cap {
+            self.used += text.len();
+            return text;
+        }
+        self.truncated = true;
+        let mut end = cap;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.used += end;
+        &text[..end]
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Parse an `.xlsx` file into a sanitized, multi-sheet paginated `RenderedDocument`.
 pub fn parse_xlsx_file(
     xlsx_path: &Path,
@@ -174,8 +254,21 @@ pub fn parse_xlsx_file(
             normalize_display_path(xlsx_path)
         )));
     }
-
     let file = fs::File::open(xlsx_path)?;
+    parse_xlsx_from_file(file, xlsx_path, requested_section)
+}
+
+pub(crate) fn parse_xlsx_from_file(
+    file: fs::File,
+    xlsx_path: &Path,
+    requested_section: Option<usize>,
+) -> Result<RenderedDocument, CoreError> {
+    if !is_xlsx_file(xlsx_path) {
+        return Err(CoreError::InvalidPath(format!(
+            "Not an XLSX file: {}",
+            normalize_display_path(xlsx_path)
+        )));
+    }
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_XLSX_BYTES {
@@ -197,6 +290,7 @@ pub fn parse_xlsx_file(
 
     let index = XlsxArchiveIndex::from_archive(&archive);
     let mut budget = XmlBudget::new(MAX_XLSX_TOTAL_XML_BYTES);
+    let mut text_budget = TextBudget::new(MAX_XLSX_TOTAL_TEXT_BYTES);
 
     let core_title = read_core_title(&mut archive, &index, &mut budget);
     let (sheet_metas, date1904) = read_workbook_sheets(&mut archive, &index, &mut budget)?;
@@ -211,6 +305,7 @@ pub fn parse_xlsx_file(
 
     // Lightweight row counts per sheet are needed to build section plan; parse sheets cleanly.
     let mut sheets: Vec<ParsedSheet> = Vec::with_capacity(sheet_metas.len());
+    let mut structure_budget = XlsxStructureBudget::new();
     for sheet_meta in &sheet_metas {
         let parsed = parse_worksheet(
             &mut archive,
@@ -220,6 +315,8 @@ pub fn parse_xlsx_file(
             &cell_styles,
             date1904,
             &mut budget,
+            &mut text_budget,
+            &mut structure_budget,
             &|| false,
         )?;
         sheets.push(parsed);
@@ -358,7 +455,20 @@ pub fn parse_xlsx_file(
 }
 
 /// Extract searchable text sections aligned with paginated `.xlsx` sheet slices.
+#[cfg(test)]
 pub(crate) fn extract_xlsx_searchable_sections<F>(
+    xlsx_path: &Path,
+    is_cancelled: &F,
+) -> Result<(String, Vec<XlsxSearchSection>, u64), CoreError>
+where
+    F: Fn() -> bool,
+{
+    let file = fs::File::open(xlsx_path)?;
+    extract_xlsx_searchable_sections_from_file(file, xlsx_path, is_cancelled)
+}
+
+pub(crate) fn extract_xlsx_searchable_sections_from_file<F>(
+    file: fs::File,
     xlsx_path: &Path,
     is_cancelled: &F,
 ) -> Result<(String, Vec<XlsxSearchSection>, u64), CoreError>
@@ -368,7 +478,6 @@ where
     if !is_xlsx_file(xlsx_path) {
         return Err(CoreError::InvalidPath(normalize_display_path(xlsx_path)));
     }
-    let file = fs::File::open(xlsx_path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_XLSX_SEARCH_BYTES {
@@ -390,6 +499,7 @@ where
 
     let index = XlsxArchiveIndex::from_archive(&archive);
     let mut budget = XmlBudget::new(MAX_XLSX_SEARCH_RAW_BYTES);
+    let mut text_budget = TextBudget::new(MAX_XLSX_TOTAL_TEXT_BYTES);
     let core_title = read_core_title(&mut archive, &index, &mut budget);
     let (sheet_metas, date1904) = read_workbook_sheets(&mut archive, &index, &mut budget)?;
     if sheet_metas.is_empty() {
@@ -404,6 +514,7 @@ where
     let cell_styles = read_cell_styles(&mut archive, &index, &mut budget);
 
     let mut sheets = Vec::with_capacity(sheet_metas.len());
+    let mut structure_budget = XlsxStructureBudget::new();
     for sm in &sheet_metas {
         if is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -416,6 +527,8 @@ where
             &cell_styles,
             date1904,
             &mut budget,
+            &mut text_budget,
+            &mut structure_budget,
             is_cancelled,
         )?);
     }
@@ -446,7 +559,7 @@ where
                 let text = row
                     .cells
                     .get(&col_idx)
-                    .map(|c| c.replace('\n', " "))
+                    .map(|c| c.as_ref().replace('\n', " "))
                     .unwrap_or_default();
                 line_cells.push(text);
             }
@@ -549,10 +662,21 @@ fn render_sheet_html(html: &mut String, sh: &ParsedSheet, slice: &SheetSectionSl
     if sh.truncated_cols {
         let _ = write!(html, " · 超过 {MAX_XLSX_COLUMNS} 列上限已截断");
     }
+    if sh.truncated_text {
+        html.push_str(" · 文本内容超过安全上限已截断");
+    }
     html.push_str("</div>\n");
 
-    html.push_str(
-        "<div class=\"reed-tabular-wrap\">\n<table class=\"reed-tabular-table\">\n<thead><tr data-sourcepos=\"1:1-1:1\">",
+    // Promoted headers are real first-row content (search line 1); generated column-letter
+    // headers are synthetic and get line 0 so they do not collide with the first data row.
+    let header_sourcepos = if sh.promoted_header {
+        "1:1-1:1"
+    } else {
+        "0:1-0:1"
+    };
+    let _ = write!(
+        html,
+        "<div class=\"reed-tabular-wrap\">\n<table class=\"reed-tabular-table\">\n<thead><tr data-sourcepos=\"{header_sourcepos}\">"
     );
     html.push_str("<th class=\"reed-row-num\" scope=\"col\" aria-hidden=\"true\">#</th>");
     for (col_idx, col) in sh.header.iter().enumerate() {
@@ -564,9 +688,18 @@ fn render_sheet_html(html: &mut String, sh: &ParsedSheet, slice: &SheetSectionSl
     }
     html.push_str("</tr></thead>\n<tbody>\n");
 
-    let merge_lookup = build_merge_lookup(&sh.merges);
+    let slice_rows = &sh.rows[slice.row_start..slice.row_end];
+    let row_min_0 = slice_rows
+        .first()
+        .map(|r| r.excel_row_num.saturating_sub(1))
+        .unwrap_or(0);
+    let row_max_0 = slice_rows
+        .last()
+        .map(|r| r.excel_row_num.saturating_sub(1))
+        .unwrap_or(0);
+    let merge_lookup = build_merge_lookup(&sh.merges, row_min_0, row_max_0);
 
-    for (offset, row) in sh.rows[slice.row_start..slice.row_end].iter().enumerate() {
+    for (offset, row) in slice_rows.iter().enumerate() {
         let excel_row_0 = row.excel_row_num.saturating_sub(1);
         let logical_line = if sh.promoted_header {
             slice.row_start + offset + 2
@@ -603,7 +736,7 @@ fn render_sheet_html(html: &mut String, sh: &ParsedSheet, slice: &SheetSectionSl
             if is_vcont {
                 html.push_str(" class=\"reed-merged-vcont\"></td>");
             } else {
-                let cell_text = row.cells.get(&col_idx).map(String::as_str).unwrap_or("");
+                let cell_text = row.cells.get(&col_idx).map(|s| &**s).unwrap_or("");
                 let link_url = sh
                     .hyperlinks
                     .get(&(excel_row_0, col_idx))
@@ -627,10 +760,18 @@ enum MergeCellRole {
     VerticalContinuation { colspan: usize },
 }
 
-fn build_merge_lookup(merges: &[CellRange]) -> HashMap<(usize, usize), MergeCellRole> {
+fn build_merge_lookup(
+    merges: &[CellRange],
+    row_min_0: usize,
+    row_max_0: usize,
+) -> HashMap<(usize, usize), MergeCellRole> {
     let mut map = HashMap::new();
+    let mut inserted = 0usize;
     for m in merges {
         if m.r1 < m.r0 || m.c1 < m.c0 {
+            continue;
+        }
+        if m.r1 < row_min_0 || m.r0 > row_max_0 {
             continue;
         }
         let colspan = m.c1 - m.c0 + 1;
@@ -639,14 +780,24 @@ fn build_merge_lookup(merges: &[CellRange]) -> HashMap<(usize, usize), MergeCell
         if colspan.saturating_mul(height) > 10_000 {
             continue;
         }
-        for r in m.r0..=m.r1 {
+        let start_r = m.r0.max(row_min_0);
+        let end_r = m.r1.min(row_max_0);
+        for r in start_r..=end_r {
+            if inserted >= MAX_XLSX_MERGE_LOOKUP_CELLS {
+                return map;
+            }
             if r == m.r0 {
                 map.insert((r, m.c0), MergeCellRole::Origin { colspan });
             } else {
                 map.insert((r, m.c0), MergeCellRole::VerticalContinuation { colspan });
             }
+            inserted += 1;
             for c in (m.c0 + 1)..=m.c1 {
+                if inserted >= MAX_XLSX_MERGE_LOOKUP_CELLS {
+                    return map;
+                }
                 map.insert((r, c), MergeCellRole::SkipHorizontal);
+                inserted += 1;
             }
         }
     }
@@ -769,7 +920,7 @@ fn read_workbook_sheets<R: Read + std::io::Seek>(
             else {
                 continue;
             };
-            let Some(rid) = attr_local(sheet_el, "id").map(str::trim) else {
+            let Some(rid) = attr_rel_id(sheet_el).map(str::trim) else {
                 continue;
             };
             let Some(rel) = rels.get(rid) else {
@@ -854,7 +1005,7 @@ fn read_shared_strings<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &XlsxArchiveIndex,
     budget: &mut XmlBudget,
-) -> Result<Vec<String>, CoreError> {
+) -> Result<Vec<Arc<str>>, CoreError> {
     let Some(bytes) = read_zip_entry_optional(
         archive,
         index,
@@ -869,9 +1020,19 @@ fn read_shared_strings<R: Read + std::io::Seek>(
     let doc = parse_xml_strict(&xml, "xl/sharedStrings.xml")?;
 
     let mut out = Vec::new();
+    let mut stored_bytes = 0usize;
+    let empty: Arc<str> = Arc::from("");
     if let Some(root) = doc.descendants().find(|n| tag_is(*n, "sst")) {
         for si in root.children().filter(|n| tag_is(*n, "si")) {
-            out.push(extract_si_text(si));
+            let raw = extract_si_text(si);
+            let text = truncate_utf8(&raw, MAX_XLSX_CELL_TEXT_BYTES);
+            if text.is_empty() || stored_bytes.saturating_add(text.len()) > MAX_XLSX_SHARED_TEXT_BYTES
+            {
+                out.push(empty.clone());
+                continue;
+            }
+            stored_bytes += text.len();
+            out.push(Arc::from(text));
         }
     }
     Ok(out)
@@ -1010,15 +1171,24 @@ fn strip_format_code_noise(code: &str) -> String {
     out
 }
 
+fn normalize_cell_text(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\r') {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
     archive: &mut ZipArchive<R>,
     index: &XlsxArchiveIndex,
     sheet_meta: &SheetMeta,
-    shared_strings: &[String],
+    shared_strings: &[Arc<str>],
     cell_styles: &[CellNumberKind],
     date1904: bool,
     budget: &mut XmlBudget,
+    text_budget: &mut TextBudget,
+    structure_budget: &mut XlsxStructureBudget,
     is_cancelled: &F,
 ) -> Result<ParsedSheet, CoreError> {
     let bytes = read_zip_entry_bounded(
@@ -1041,15 +1211,21 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
     let mut merges: Vec<CellRange> = Vec::new();
     if let Some(mc) = doc.descendants().find(|n| tag_is(*n, "mergeCells")) {
         for el in mc.children().filter(|n| tag_is(*n, "mergeCell")) {
+            if merges.len() >= MAX_XLSX_MERGES_PER_SHEET
+                || structure_budget.merges_remaining == 0
+            {
+                break;
+            }
             if let Some(r_str) = attr_local(el, "ref") {
                 if let Some(range) = parse_cell_range(r_str) {
-                    if range.c0 < MAX_XLSX_COLUMNS {
+                    if range.c0 < MAX_XLSX_COLUMNS && range.r0 < MAX_XLSX_EXCEL_ROWS {
                         merges.push(CellRange {
                             r0: range.r0,
                             c0: range.c0,
-                            r1: range.r1,
+                            r1: range.r1.min(MAX_XLSX_EXCEL_ROWS - 1),
                             c1: range.c1.min(MAX_XLSX_COLUMNS - 1),
                         });
+                        structure_budget.merges_remaining -= 1;
                     }
                 }
             }
@@ -1062,7 +1238,7 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
             let Some(ref_str) = attr_local(hl, "ref") else {
                 continue;
             };
-            let Some(rid) = attr_local(hl, "id") else {
+            let Some(rid) = attr_rel_id(hl) else {
                 continue;
             };
             let Some(rel) = rels.get(rid) else {
@@ -1074,27 +1250,48 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
             let Some(range) = parse_cell_range(ref_str) else {
                 continue;
             };
+            if range.c0 >= MAX_XLSX_COLUMNS || range.r0 >= MAX_XLSX_EXCEL_ROWS {
+                continue;
+            }
+            if hyperlinks.len() >= MAX_XLSX_HYPERLINKS_PER_SHEET
+                || structure_budget.hyperlink_cells_remaining == 0
+            {
+                break;
+            }
+            let row_end = range.r1.min(MAX_XLSX_EXCEL_ROWS - 1);
+            let col_end = range.c1.min(MAX_XLSX_COLUMNS - 1);
             let mut count = 0usize;
-            'hl: for r in range.r0..=range.r1 {
-                for c in range.c0..=range.c1.min(MAX_XLSX_COLUMNS - 1) {
-                    if count >= MAX_HYPERLINK_CELLS_PER_REF {
+            'hl: for r in range.r0..=row_end {
+                for c in range.c0..=col_end {
+                    if count >= MAX_HYPERLINK_CELLS_PER_REF
+                        || hyperlinks.len() >= MAX_XLSX_HYPERLINKS_PER_SHEET
+                        || structure_budget.hyperlink_cells_remaining == 0
+                    {
                         break 'hl;
                     }
                     hyperlinks.insert((r, c), rel.target.clone());
                     count += 1;
+                    structure_budget.hyperlink_cells_remaining -= 1;
                 }
+            }
+            if hyperlinks.len() >= MAX_XLSX_HYPERLINKS_PER_SHEET
+                || structure_budget.hyperlink_cells_remaining == 0
+            {
+                break;
             }
         }
     }
 
     // Track rows covered by vertical merges whose origin row exists so continuation borders stay intact.
-    let mut merge_origin_rows: HashSet<usize> = HashSet::new();
     let mut vmerge_targets: HashMap<usize, Vec<usize>> = HashMap::new();
-    for m in &merges {
+    'merge_targets: for m in &merges {
         if m.r1 > m.r0 && m.r1 - m.r0 <= 1000 {
-            merge_origin_rows.insert(m.r0);
             for r in (m.r0 + 1)..=m.r1 {
+                if structure_budget.vmerge_targets_remaining == 0 {
+                    break 'merge_targets;
+                }
                 vmerge_targets.entry(r).or_default().push(m.r0);
+                structure_budget.vmerge_targets_remaining -= 1;
             }
         }
     }
@@ -1116,14 +1313,25 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
             if idx % 256 == 0 && is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let excel_row_num = attr_local(row_el, "r")
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&n| n >= 1)
-                .unwrap_or(prev_row_num + 1);
+            let parsed_row_num = attr_local(row_el, "r").and_then(|s| s.parse::<usize>().ok());
+            let excel_row_num = match parsed_row_num {
+                Some(n) if (1..=MAX_XLSX_EXCEL_ROWS).contains(&n) => n,
+                Some(n) if n > MAX_XLSX_EXCEL_ROWS => {
+                    truncated_rows = true;
+                    break;
+                }
+                _ => match prev_row_num.checked_add(1) {
+                    Some(n) if n <= MAX_XLSX_EXCEL_ROWS => n,
+                    _ => {
+                        truncated_rows = true;
+                        break;
+                    }
+                },
+            };
             prev_row_num = excel_row_num;
             let row_0 = excel_row_num - 1;
 
-            let mut cells: HashMap<usize, String> = HashMap::new();
+            let mut cells: HashMap<usize, Arc<str>> = HashMap::new();
             let mut next_col = 0usize;
             for c_el in row_el.children().filter(|n| tag_is(*n, "c")) {
                 let col = attr_local(c_el, "r")
@@ -1136,13 +1344,22 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
                 }
                 let val = extract_cell_value(c_el, shared_strings, cell_styles, date1904);
                 let normalized = normalize_cell_text(&val);
-                if !normalized.is_empty() {
-                    if col >= max_col_seen {
-                        max_col_seen = col + 1;
-                    }
-                    has_any_cell = true;
-                    cells.insert(col, normalized);
+                if normalized.is_empty() {
+                    continue;
                 }
+                let limited = text_budget.take(&normalized, MAX_XLSX_CELL_TEXT_BYTES);
+                if limited.is_empty() {
+                    continue;
+                }
+                let text: Arc<str> = match &normalized {
+                    Cow::Borrowed(_) if limited.len() == val.len() => val.clone(),
+                    _ => Arc::from(limited),
+                };
+                if col >= max_col_seen {
+                    max_col_seen = col + 1;
+                }
+                has_any_cell = true;
+                cells.insert(col, text);
             }
 
             let keep_for_vmerge = vmerge_targets
@@ -1151,7 +1368,7 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
             if cells.is_empty() && !keep_for_vmerge {
                 continue;
             }
-            if !cells.is_empty() && merge_origin_rows.contains(&row_0) {
+            if !cells.is_empty() {
                 seen_non_empty_rows.insert(row_0);
             }
 
@@ -1190,6 +1407,7 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
             hyperlinks,
             truncated_rows,
             truncated_cols,
+            truncated_text: text_budget.truncated,
         });
     }
 
@@ -1227,15 +1445,16 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
         hyperlinks,
         truncated_rows,
         truncated_cols,
+        truncated_text: text_budget.truncated,
     })
 }
 
 fn extract_cell_value(
     cell: Node<'_, '_>,
-    shared_strings: &[String],
+    shared_strings: &[Arc<str>],
     cell_styles: &[CellNumberKind],
     date1904: bool,
-) -> String {
+) -> Arc<str> {
     let cell_type = attr_local(cell, "t").unwrap_or("n");
     match cell_type {
         "s" => cell
@@ -1245,28 +1464,29 @@ fn extract_cell_value(
             .and_then(|s| s.trim().parse::<usize>().ok())
             .and_then(|idx| shared_strings.get(idx))
             .cloned()
-            .unwrap_or_default(),
-        "inlineStr" => cell
-            .children()
-            .find(|n| tag_is(*n, "is"))
-            .map(extract_si_text)
-            .unwrap_or_default(),
-        "str" | "e" => cell
-            .children()
-            .find(|n| tag_is(*n, "v"))
-            .and_then(|n| n.text())
-            .unwrap_or("")
-            .to_string(),
+            .unwrap_or_else(|| Arc::from("")),
+        "inlineStr" => Arc::from(
+            cell.children()
+                .find(|n| tag_is(*n, "is"))
+                .map(extract_si_text)
+                .unwrap_or_default(),
+        ),
+        "str" | "e" => Arc::from(
+            cell.children()
+                .find(|n| tag_is(*n, "v"))
+                .and_then(|n| n.text())
+                .unwrap_or(""),
+        ),
         "b" => match cell
             .children()
             .find(|n| tag_is(*n, "v"))
             .and_then(|n| n.text())
             .map(str::trim)
         {
-            Some("1") | Some("true") => "TRUE".to_string(),
-            Some("0") | Some("false") => "FALSE".to_string(),
-            Some(other) => other.to_string(),
-            None => String::new(),
+            Some("1") | Some("true") => Arc::from("TRUE"),
+            Some("0") | Some("false") => Arc::from("FALSE"),
+            Some(other) => Arc::from(other),
+            None => Arc::from(""),
         },
         _ => {
             let v_opt = cell
@@ -1283,7 +1503,7 @@ fn extract_cell_value(
                     .get(style_idx)
                     .copied()
                     .unwrap_or(CellNumberKind::General);
-                format_numeric_cell(raw_v, kind, date1904)
+                Arc::from(format_numeric_cell(raw_v, kind, date1904))
             } else if let Some(formula) = cell
                 .children()
                 .find(|n| tag_is(*n, "f"))
@@ -1291,9 +1511,9 @@ fn extract_cell_value(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                format!("={formula}")
+                Arc::from(format!("={formula}"))
             } else {
-                String::new()
+                Arc::from("")
             }
         }
     }
@@ -1413,13 +1633,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     (y + i64::from(m <= 2), m as u32, d as u32)
-}
-
-fn normalize_cell_text(raw: &str) -> String {
-    if !raw.contains('\r') {
-        return raw.to_string();
-    }
-    raw.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn excel_col_label(mut col_0based: usize) -> String {
@@ -1566,6 +1779,26 @@ fn attr_local<'a>(node: Node<'a, '_>, local_name: &str) -> Option<&'a str> {
     node.attributes()
         .find(|attr| attr.name().eq_ignore_ascii_case(local_name))
         .map(|attr| attr.value())
+}
+
+/// Read an OOXML relationship id (`r:id`), preferring attributes in a relationships namespace
+/// (transitional or strict) over any unqualified attribute with the same local name.
+fn attr_rel_id<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    let mut fallback = None;
+    for attr in node.attributes() {
+        if !attr.name().eq_ignore_ascii_case("id") {
+            continue;
+        }
+        if let Some(ns) = attr.namespace() {
+            if ns.to_ascii_lowercase().ends_with("/relationships") {
+                return Some(attr.value());
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(attr.value());
+        }
+    }
+    fallback
 }
 
 fn parse_xml_strict<'a>(xml: &'a str, label: &str) -> Result<Document<'a>, CoreError> {
@@ -1847,5 +2080,291 @@ mod tests {
         let evil = br#"<!DOCTYPE foo [<!ENTITY x "boom">]><workbook/>"#;
         write_zip(&path, &[("xl/workbook.xml", evil)]);
         assert!(parse_xlsx_file(&path, None).is_err());
+    }
+
+    fn minimal_workbook(sheets: &[(&str, &str)]) -> (String, String) {
+        let mut sheet_entries = String::new();
+        let mut rel_entries = String::new();
+        for (i, (name, _)) in sheets.iter().enumerate() {
+            let n = i + 1;
+            sheet_entries.push_str(&format!(
+                r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#
+            ));
+            rel_entries.push_str(&format!(
+                r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#
+            ));
+        }
+        (
+            format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheet_entries}</sheets></workbook>"#
+            ),
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel_entries}</Relationships>"#
+            ),
+        )
+    }
+
+    #[test]
+    fn hyperlink_ranges_and_row_numbers_never_loop_or_overflow() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("bounded.xlsx");
+        let workbook = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let wb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        // ZZ is beyond MAX_XLSX_COLUMNS (256); the old nested loop spun to usize::MAX on this.
+        let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <sheetData>
+                <row r="1"><c r="A1" t="str"><v>LinkCell</v></c></row>
+                <row r="18446744073709551615"><c r="A18446744073709551615" t="str"><v>FarRow</v></c></row>
+                <row><c r="A2" t="str"><v>AfterOverflow</v></c></row>
+            </sheetData>
+            <hyperlinks>
+                <hyperlink ref="ZZ1:ZZ18446744073709551615" r:id="h1"/>
+                <hyperlink ref="A1:A18446744073709551615" r:id="h1"/>
+            </hyperlinks>
+        </worksheet>"#;
+        let sheet_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="h1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>"#;
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", wb_rels),
+                ("xl/worksheets/sheet1.xml", sheet),
+                ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels),
+            ],
+        );
+        let doc = parse_xlsx_file(&path, None).expect("bounded workbook parses");
+        assert!(doc.html.contains("LinkCell"));
+        assert!(!doc.html.contains("FarRow"));
+        assert!(doc.html.contains("href=\"https://example.com\""));
+        assert!(extract_xlsx_searchable_sections(&path, &|| false).is_ok());
+    }
+
+    #[test]
+    fn text_budget_and_shared_string_amplification_are_bounded() {
+        let mut budget = TextBudget::new(100);
+        assert_eq!(budget.take(&"x".repeat(80), 1000).len(), 80);
+        assert!(!budget.truncated);
+        assert_eq!(budget.take(&"y".repeat(80), 1000).len(), 20);
+        assert!(budget.truncated);
+        assert_eq!(budget.take("zzz", 1000), "");
+
+        // Never cut a multi-byte UTF-8 character in half.
+        let mut utf8_budget = TextBudget::new(4);
+        assert_eq!(utf8_budget.take("中文中文", 32 * 1024), "中");
+        assert!(utf8_budget.truncated);
+        assert_eq!(truncate_utf8("中文中文", 4), "中");
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("amplify.xlsx");
+        let huge = "A".repeat(200_000);
+        let shared = format!(
+            r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{huge}</t></si></sst>"#
+        );
+        let (wb, wb_rels) = minimal_workbook(&[("S", "sheet1.xml")]);
+        let mut rows = String::new();
+        for r in 1..=8 {
+            rows.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c><c r="B{r}" t="s"><v>0</v></c></row>"#
+            ));
+        }
+        let sheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", wb.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+                ("xl/sharedStrings.xml", shared.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+            ],
+        );
+        let doc = parse_xlsx_file(&path, None).expect("amplified workbook parses");
+        // 16 cells × 32 KiB cap, not 16 × 200 KB.
+        assert!(doc.html.len() < 2 * 1024 * 1024);
+        assert!(doc.html.contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES)));
+        assert!(!doc
+            .html
+            .contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES + 1)));
+        assert!(doc.stats.chars <= MAX_XLSX_TOTAL_TEXT_BYTES);
+
+        let (_, sections, _) = extract_xlsx_searchable_sections(&path, &|| false).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].text.len() < 2 * 1024 * 1024);
+        assert!(sections[0].text.contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES)));
+    }
+
+    #[test]
+    fn shared_string_references_hit_global_text_budget() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("global_cap.xlsx");
+        let huge = "B".repeat(40_000);
+        let shared = format!(
+            r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{huge}</t></si></sst>"#
+        );
+        let (wb, wb_rels) = minimal_workbook(&[("S", "sheet1.xml")]);
+        // 30 rows × 40 cols = 1200 cells × 32 KiB logical = 38.4 MiB > 32 MiB budget.
+        let mut rows = String::new();
+        for r in 1..=30 {
+            rows.push_str(&format!(r#"<row r="{r}">"#));
+            for c in 0..40 {
+                let label = excel_col_label(c);
+                rows.push_str(&format!(r#"<c r="{label}{r}" t="s"><v>0</v></c>"#));
+            }
+            rows.push_str("</row>");
+        }
+        let sheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", wb.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+                ("xl/sharedStrings.xml", shared.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+            ],
+        );
+        let doc = parse_xlsx_file(&path, None).expect("globally capped workbook parses");
+        assert!(doc.stats.chars <= MAX_XLSX_TOTAL_TEXT_BYTES);
+        assert!(doc.html.contains("文本内容超过安全上限已截断"));
+        assert!(doc.html.len() < 40 * 1024 * 1024);
+    }
+
+    #[test]
+    fn merge_and_hyperlink_collections_have_global_limits() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("many_merges.xlsx");
+        let (wb, wb_rels) = minimal_workbook(&[("S", "sheet1.xml")]);
+        let mut merges = String::new();
+        for r in 1..=5_000 {
+            merges.push_str(&format!(r#"<mergeCell ref="A{r}:B{r}"/>"#));
+        }
+        let mut links = String::new();
+        for r in 1..=17_000 {
+            links.push_str(&format!(r#"<hyperlink ref="A{r}" r:id="h1"/>"#));
+        }
+        let sheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                <sheetData><row r="1"><c r="A1" t="str"><v>Data</v></c></row></sheetData>
+                <mergeCells>{merges}</mergeCells>
+                <hyperlinks>{links}</hyperlinks>
+            </worksheet>"#
+        );
+        let sheet_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="h1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>"#;
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", wb.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+                ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels),
+            ],
+        );
+        let doc = parse_xlsx_file(&path, None).expect("large merge/hyperlink collections parse");
+        assert!(doc.html.contains("Data"));
+
+        let single_cell = [CellRange { r0: 0, c0: 0, r1: 1, c1: 2 }];
+        let lookup0 = build_merge_lookup(&single_cell, 0, 0);
+        assert!(lookup0.contains_key(&(0, 0)));
+        assert!(!lookup0.contains_key(&(1, 0)), "rows outside slice are omitted");
+        let lookup1 = build_merge_lookup(&single_cell, 1, 1);
+        assert!(lookup1.contains_key(&(1, 0)));
+        assert!(!lookup1.contains_key(&(0, 0)));
+
+        let many: Vec<CellRange> = (0..40)
+            .map(|i| CellRange {
+                r0: i * 100,
+                c0: 0,
+                r1: i * 100 + 99,
+                c1: 49,
+            })
+            .collect();
+        let capped = build_merge_lookup(&many, 0, 100_000);
+        assert!(capped.len() <= MAX_XLSX_MERGE_LOOKUP_CELLS);
+    }
+
+    #[test]
+    fn attr_rel_id_prefers_strict_relationships_namespace_for_sheets() {
+        let doc = Document::parse(
+            r#"<sheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships" name="S" id="plain" r:id="rId9"/>"#,
+        )
+        .unwrap();
+        assert_eq!(attr_rel_id(doc.root_element()), Some("rId9"));
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("strict.xlsx");
+        let workbook = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships"><sheets><sheet name="StrictSheet" sheetId="1" id="256" r:id="rId9"/></sheets></workbook>"#;
+        let wb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>StrictData</v></c></row></sheetData></worksheet>"#;
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", wb_rels),
+                ("xl/worksheets/sheet1.xml", sheet),
+            ],
+        );
+        let doc = parse_xlsx_file(&path, None).expect("strict workbook parses");
+        assert!(doc.html.contains("StrictSheet"));
+        assert!(doc.html.contains("StrictData"));
+    }
+
+    #[test]
+    fn synthetic_header_sourcepos_and_horizontal_merge_col_count_align_with_search() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("headers.xlsx");
+        let workbook = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>
+            <sheet name="Merged" sheetId="1" r:id="rId1"/>
+            <sheet name="Promoted" sheetId="2" r:id="rId2"/>
+        </sheets></workbook>"#;
+        let wb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+            <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+        </Relationships>"#;
+        // Horizontal-only merge A1:C1: must expand col_count to 3.
+        let sheet1 = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="str"><v>MergedHead</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>row2a</v></c><c r="B2" t="str"><v>row2b</v></c></row>
+        </sheetData><mergeCells><mergeCell ref="A1:C1"/></mergeCells></worksheet>"#;
+        let sheet2 = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="str"><v>H1</v></c><c r="B1" t="str"><v>H2</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>D1</v></c><c r="B2" t="str"><v>D2</v></c></row>
+        </sheetData></worksheet>"#;
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", wb_rels),
+                ("xl/worksheets/sheet1.xml", sheet1),
+                ("xl/worksheets/sheet2.xml", sheet2),
+            ],
+        );
+
+        let doc = parse_xlsx_file(&path, Some(0)).expect("merged sheet parses");
+        assert!(
+            doc.html.contains("colspan=\"3\" data-col-span=\"3\""),
+            "horizontal merge must count toward col_count: {}",
+            doc.html
+        );
+        assert!(doc.html.contains("data-col-index=\"2\">C</th>"));
+        assert!(doc.html.contains("<thead><tr data-sourcepos=\"0:1-0:1\">"));
+        assert!(doc.html.contains("<tr data-sourcepos=\"1:1-1:1\" data-row-index=\"0\">"));
+        assert!(doc.html.contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"1\">"));
+
+        let doc2 = parse_xlsx_file(&path, Some(1)).expect("promoted sheet parses");
+        assert!(doc2.html.contains("<thead><tr data-sourcepos=\"1:1-1:1\">"));
+        assert!(doc2.html.contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"0\">"));
+
+        let (_, sections, _) = extract_xlsx_searchable_sections(&path, &|| false).unwrap();
+        assert_eq!(sections.len(), 2);
+        let merged_lines: Vec<&str> = sections[0].text.lines().collect();
+        assert_eq!(merged_lines[0], "MergedHead\t\t");
+        assert_eq!(merged_lines[1], "row2a\trow2b\t");
+        let promoted_lines: Vec<&str> = sections[1].text.lines().collect();
+        assert_eq!(promoted_lines[0], "H1\tH2");
+        assert_eq!(promoted_lines[1], "D1\tD2");
+        let hit_line = sections[1].start_line + 1;
+        assert_eq!(hit_line, 2);
     }
 }

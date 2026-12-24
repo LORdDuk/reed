@@ -2971,7 +2971,9 @@ mod tests {
         let combo_path = temp.path().join("combo.azw3");
         // rec0, rec1=mobi_text, rec2=bmp(rec0 cover), rec3=kf8_hdr, rec4=kf8_text, rec5=png(kf8 first img)
         write_palmdb(&combo_path, "combo", &[rec0_combo, mobi_text, bmp.clone(), kf8_hdr, kf8_text, png.to_vec()]);
-        let combo_doc = parse_mobi_file(&combo_path, None, Some(temp.path())).unwrap();
+        let combo_path = crate::workspace::canonical_display_path(&combo_path);
+        let asset_root = crate::workspace::canonical_display_path(temp.path());
+        let combo_doc = parse_mobi_file(&combo_path, None, Some(&asset_root)).unwrap();
         assert!(combo_doc.html.contains("rec/2.bmp"), "expected inline rec/2.bmp cover, got: {}", combo_doc.html);
         let rec_asset = read_mobi_archive_asset_with_limit(&combo_path, "rec/2.bmp", 1024).unwrap();
         assert_eq!(rec_asset.mime_type, "image/bmp");

@@ -3023,6 +3023,7 @@ mod tests {
             zip.write_all(b"<svg></svg>").unwrap();
             zip.finish().unwrap();
         }
+        let svg_only_path = crate::workspace::canonical_display_path(&svg_only_path);
         assert!(extract_epub_cover_image(&svg_only_path, 1024 * 1024)
             .unwrap()
             .is_none());
@@ -3045,6 +3046,7 @@ mod tests {
             zip.write_all(png_bytes).unwrap();
             zip.finish().unwrap();
         }
+        let fallback_path = crate::workspace::canonical_display_path(&fallback_path);
         let fb_cover = extract_epub_cover_image(&fallback_path, 1024)
             .unwrap()
             .expect("should fall back to cover-thumb.png");
@@ -3064,6 +3066,7 @@ mod tests {
             zip.write_all(png_bytes).unwrap();
             zip.finish().unwrap();
         }
+        let href_meta_path = crate::workspace::canonical_display_path(&href_meta_path);
         let href_cover = extract_epub_cover_image(&href_meta_path, 1024 * 1024)
             .unwrap()
             .expect("should match epub2 href meta");

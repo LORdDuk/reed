@@ -9324,7 +9324,9 @@ mod tests {
         let alive_doc = temp.path().join("alive.md");
         let gone_doc = temp.path().join("gone.md");
         fs::write(&alive_doc, "# Alive").unwrap();
-        let alive_str = normalize_display_path(&alive_doc);
+        // Persisted recent paths are canonical (see `normalize_persisted_path`); on CI runners
+        // TEMP may itself contain a junction/8.3 alias, so keep the realistic canonical form.
+        let alive_str = normalize_display_path(&canonical_display_path(&alive_doc));
         let gone_str = normalize_display_path(&gone_doc);
 
         let state_file = temp.path().join("prune-state.json");

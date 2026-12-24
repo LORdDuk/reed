@@ -117,7 +117,11 @@ pub fn parse_delimited_records(text: &str, delimiter: u8) -> ParsedTable {
                 }
                 // Consume trailing bytes until delimiter or end of record.
                 let tail_start = i;
-                while i < bytes.len() && bytes[i] != delimiter && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                while i < bytes.len()
+                    && bytes[i] != delimiter
+                    && bytes[i] != b'\n'
+                    && bytes[i] != b'\r'
+                {
                     i += 1;
                 }
                 if capture_field && i > tail_start {
@@ -128,7 +132,11 @@ pub fn parse_delimited_records(text: &str, delimiter: u8) -> ParsedTable {
                 }
             } else {
                 let start = i;
-                while i < bytes.len() && bytes[i] != delimiter && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                while i < bytes.len()
+                    && bytes[i] != delimiter
+                    && bytes[i] != b'\n'
+                    && bytes[i] != b'\r'
+                {
                     i += 1;
                 }
                 if capture_field {
@@ -372,10 +380,7 @@ pub fn parse_tabular_bytes(
             id: "tabular".to_string(),
             name: format!("{} · {encoding_label}", table.delimiter_label),
             raw_html_policy: RawHtmlPolicy::Omit,
-            extensions: vec![
-                table.delimiter_label.to_ascii_lowercase(),
-                encoding_label,
-            ],
+            extensions: vec![table.delimiter_label.to_ascii_lowercase(), encoding_label],
         },
         html,
         toc,
@@ -566,8 +571,12 @@ mod tests {
     fn emits_col_and_row_indices_for_interactive_sorting_and_filtering() {
         let csv = "name,score\nAlice,95\nBob,80\n";
         let doc = parse_tabular_bytes(csv.as_bytes(), Some(Path::new("C:/data/s.csv")), None);
-        assert!(doc.html.contains("<th scope=\"col\" data-col-index=\"0\">name</th>"));
-        assert!(doc.html.contains("<th scope=\"col\" data-col-index=\"1\">score</th>"));
+        assert!(doc
+            .html
+            .contains("<th scope=\"col\" data-col-index=\"0\">name</th>"));
+        assert!(doc
+            .html
+            .contains("<th scope=\"col\" data-col-index=\"1\">score</th>"));
         assert!(doc.html.contains("data-row-index=\"0\""));
         assert!(doc.html.contains("data-row-index=\"1\""));
         assert!(doc.html.contains("<td data-col-index=\"1\">95</td>"));
@@ -577,7 +586,9 @@ mod tests {
     fn auto_linkifies_urls_in_cells_and_escapes_html() {
         let csv = "name,url\nReed,https://github.com/LORdDuk/reed\nXSS,\"<script>x</script> https://example.com\"\n";
         let doc = parse_tabular_bytes(csv.as_bytes(), Some(Path::new("C:/data/links.csv")), None);
-        assert!(doc.html.contains("<a href=\"https://github.com/LORdDuk/reed\">"));
+        assert!(doc
+            .html
+            .contains("<a href=\"https://github.com/LORdDuk/reed\">"));
         assert!(doc.html.contains("<a href=\"https://example.com\">"));
         assert!(!doc.html.contains("<script>"));
         assert!(doc.html.contains("&lt;script&gt;"));

@@ -167,7 +167,8 @@ fn parse_mobi_from_file_with_threshold(
         &|| false,
     )?;
     let trimmed_bytes = slice_kf8_fdst_flow0(&mut file, &palm.records, &resolved, &raw_html_bytes);
-    let (decoded_html, encoding_label) = decode_mobi_text(trimmed_bytes, resolved.active.text_encoding);
+    let (decoded_html, encoding_label) =
+        decode_mobi_text(trimmed_bytes, resolved.active.text_encoding);
 
     let (body_offset, body_html) = extract_body_slice(&decoded_html);
     let raw_chapters = split_mobi_chapters(
@@ -241,7 +242,8 @@ fn parse_mobi_from_file_with_threshold(
     let mut cover_url: Option<String> = None;
     if active_idx == 0 {
         if let Some(hex) = book_hex.as_deref() {
-            if let Some(cov_rec) = resolve_cover_record_index(&mut file, &palm.records, &resolved, false)
+            if let Some(cov_rec) =
+                resolve_cover_record_index(&mut file, &palm.records, &resolved, false)
             {
                 if let Ok(head) =
                     read_record_prefix(&mut file, &palm.records, cov_rec, IMAGE_SNIFF_PREFIX_BYTES)
@@ -628,10 +630,7 @@ pub(crate) fn read_mobi_archive_asset_with_limit(
 }
 
 fn parse_mobi_asset_ref(entry: &str) -> Option<MobiAssetRef> {
-    if entry.is_empty()
-        || entry.starts_with('/')
-        || entry.starts_with('\\')
-        || entry.contains("..")
+    if entry.is_empty() || entry.starts_with('/') || entry.starts_with('\\') || entry.contains("..")
     {
         return None;
     }
@@ -684,7 +683,9 @@ pub(crate) fn sniff_raster_image_mime(bytes: &[u8]) -> Option<(&'static str, &'s
 
 fn parse_palmdb(file: &mut fs::File, file_len: u64) -> Result<PalmDbInfo, CoreError> {
     if file_len < 78 {
-        return Err(CoreError::Render("无效的 MOBI/AZW3 文件（文件头过短）。".to_string()));
+        return Err(CoreError::Render(
+            "无效的 MOBI/AZW3 文件（文件头过短）。".to_string(),
+        ));
     }
     file.seek(SeekFrom::Start(0))?;
     let mut hdr = [0u8; 78];
@@ -710,7 +711,9 @@ fn parse_palmdb(file: &mut fs::File, file_len: u64) -> Result<PalmDbInfo, CoreEr
 
     let table_len = (num_records as u64).saturating_mul(8);
     if 78u64.saturating_add(table_len) > file_len {
-        return Err(CoreError::Render("无效的 MOBI/AZW3 记录索引表。".to_string()));
+        return Err(CoreError::Render(
+            "无效的 MOBI/AZW3 记录索引表。".to_string(),
+        ));
     }
 
     let mut table = vec![0u8; table_len as usize];
@@ -721,7 +724,9 @@ fn parse_palmdb(file: &mut fs::File, file_len: u64) -> Result<PalmDbInfo, CoreEr
     for i in 0..num_records {
         let off = read_u32_be(&table, i * 8)? as u64;
         if off > file_len || (i > 0 && off < prev) {
-            return Err(CoreError::Render("MOBI/AZW3 记录偏移量无效或乱序。".to_string()));
+            return Err(CoreError::Render(
+                "MOBI/AZW3 记录偏移量无效或乱序。".to_string(),
+            ));
         }
         offsets.push(off);
         prev = off;
@@ -945,7 +950,8 @@ fn resolve_book_header(
     if let Some(boundary) = rec0.exth.kf8_boundary {
         let b_idx = boundary as usize;
         if b_idx > 0 && b_idx < palm.records.len() {
-            if let Ok(kf8_bytes) = read_record(file, &palm.records, b_idx, MAX_HEADER_RECORD_BYTES) {
+            if let Ok(kf8_bytes) = read_record(file, &palm.records, b_idx, MAX_HEADER_RECORD_BYTES)
+            {
                 match parse_mobi_header_record(&kf8_bytes) {
                     Ok(kf8) if kf8.file_version >= 8 => {
                         base_record = b_idx;
@@ -983,15 +989,13 @@ fn resolve_book_header(
     let author = (!author_list.is_empty()).then(|| author_list.join("、"));
 
     let cover_offset = active.exth.cover_offset.or(rec0.exth.cover_offset);
-    let thumbnail_offset = active
-        .exth
-        .thumbnail_offset
-        .or(rec0.exth.thumbnail_offset);
+    let thumbnail_offset = active.exth.thumbnail_offset.or(rec0.exth.thumbnail_offset);
     let rec0_first_image_index = rec0.first_image_index;
     let rec0_cover_offset = rec0.exth.cover_offset;
     let rec0_thumbnail_offset = rec0.exth.thumbnail_offset;
 
-    let effective_first_image = resolve_first_image_index(file, &palm.records, base_record, &active, &rec0);
+    let effective_first_image =
+        resolve_first_image_index(file, &palm.records, base_record, &active, &rec0);
 
     Ok(ResolvedBookHeader {
         db_name: palm.db_name.clone(),
@@ -1129,7 +1133,8 @@ where
                     return Err(CoreError::Cancelled);
                 }
                 let raw = read_record(file, records, idx, MAX_HEADER_RECORD_BYTES)?;
-                let stripped = strip_extra_record_data(&raw, resolved.active.extra_record_data_flags);
+                let stripped =
+                    strip_extra_record_data(&raw, resolved.active.extra_record_data_flags);
                 if out.len().saturating_add(stripped.len()) > max_text_bytes {
                     return Err(CoreError::FileTooLarge {
                         path: resolved.db_name.clone(),
@@ -1146,7 +1151,8 @@ where
                     return Err(CoreError::Cancelled);
                 }
                 let raw = read_record(file, records, idx, MAX_HEADER_RECORD_BYTES)?;
-                let stripped = strip_extra_record_data(&raw, resolved.active.extra_record_data_flags);
+                let stripped =
+                    strip_extra_record_data(&raw, resolved.active.extra_record_data_flags);
                 decompress_palmdoc(stripped, &mut out, max_text_bytes)?;
             }
         }
@@ -1158,7 +1164,8 @@ where
                     return Err(CoreError::Cancelled);
                 }
                 let raw = read_record(file, records, idx, MAX_HEADER_RECORD_BYTES)?;
-                let stripped = strip_extra_record_data(&raw, resolved.active.extra_record_data_flags);
+                let stripped =
+                    strip_extra_record_data(&raw, resolved.active.extra_record_data_flags);
                 huff.decompress_record(
                     stripped,
                     &mut out,
@@ -1179,11 +1186,7 @@ where
     Ok(out)
 }
 
-fn decompress_palmdoc(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-) -> Result<(), CoreError> {
+fn decompress_palmdoc(input: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> Result<(), CoreError> {
     let mut i = 0usize;
     while i < input.len() {
         let b = input[i];
@@ -1274,8 +1277,7 @@ fn load_huff_cdic(
     }
     let off1 = read_u32_be(&huff_rec, 16)? as usize;
     let off2 = read_u32_be(&huff_rec, 20)? as usize;
-    if off1.saturating_add(256 * 4) > huff_rec.len()
-        || off2.saturating_add(64 * 4) > huff_rec.len()
+    if off1.saturating_add(256 * 4) > huff_rec.len() || off2.saturating_add(64 * 4) > huff_rec.len()
     {
         return Err(CoreError::Render("HUFF 字典表越界。".to_string()));
     }
@@ -1306,7 +1308,9 @@ fn load_huff_cdic(
         }
         total_cdic_bytes = total_cdic_bytes.saturating_add(cdic.len());
         if total_cdic_bytes > MAX_HUFF_TOTAL_CDIC_BYTES {
-            return Err(CoreError::Render("CDIC 字典总大小超出安全上限。".to_string()));
+            return Err(CoreError::Render(
+                "CDIC 字典总大小超出安全上限。".to_string(),
+            ));
         }
         let hdr_len = read_u32_be(&cdic, 4)? as usize;
         let num_entries = read_u32_be(&cdic, 8)? as usize;
@@ -1323,7 +1327,9 @@ fn load_huff_cdic(
             return Err(CoreError::Render("CDIC 偏移表越界。".to_string()));
         }
         let Ok(stored_cdic_idx) = u16::try_from(cdics.len()) else {
-            return Err(CoreError::Render("CDIC 字典记录数超出安全上限。".to_string()));
+            return Err(CoreError::Render(
+                "CDIC 字典记录数超出安全上限。".to_string(),
+            ));
         };
         for i in 0..remaining {
             let entry_off = read_u16_be(&cdic, hdr_len + i * 2)? as usize;
@@ -1577,7 +1583,8 @@ fn extract_body_slice(html: &str) -> (usize, &str) {
             if matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
                 if let Some(open_end) = find_gt_outside_quotes(bytes, i + 5) {
                     let content_start = open_end + 1;
-                    let content_end = find_close_body_ci(bytes, content_start).unwrap_or(bytes.len());
+                    let content_end =
+                        find_close_body_ci(bytes, content_start).unwrap_or(bytes.len());
                     if html.is_char_boundary(content_start) && html.is_char_boundary(content_end) {
                         return (content_start, &html[content_start..content_end]);
                     }
@@ -1629,8 +1636,7 @@ fn split_mobi_chapters<'a>(
                 if !slice.trim().is_empty() {
                     primary.push((base_offset + seg_start, slice));
                 }
-                let tag_end = find_gt_outside_quotes(bytes, i + 14)
-                    .map_or(bytes.len(), |p| p + 1);
+                let tag_end = find_gt_outside_quotes(bytes, i + 14).map_or(bytes.len(), |p| p + 1);
                 seg_start = tag_end;
                 i = tag_end;
                 continue;
@@ -1695,7 +1701,9 @@ fn split_oversized_chapter<'a>(
                     continue;
                 }
                 if chunk_len >= target_bytes.saturating_mul(2) {
-                    if let Some(bp) = last_soft_break.filter(|&p| p > seg_start && html.is_char_boundary(p)) {
+                    if let Some(bp) =
+                        last_soft_break.filter(|&p| p > seg_start && html.is_char_boundary(p))
+                    {
                         let piece = &html[seg_start..bp];
                         if !piece.trim().is_empty() {
                             out.push((base_offset + seg_start, piece));
@@ -1896,7 +1904,8 @@ fn extract_attr_ci<'a>(tag: &'a str, target_name: &str) -> Option<&'a str> {
             break;
         }
         let name_start = i;
-        while i < bytes.len() && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+        while i < bytes.len()
+            && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
         {
             i += 1;
         }
@@ -2018,7 +2027,8 @@ fn strip_non_content_html_blocks(html: &str) -> Cow<'_, str> {
                     out.push_str(&html[copied_until..i]);
                     if html[i..open_gt].trim_end().ends_with('/') {
                         i = open_gt + 1;
-                    } else if let Some(close_end) = find_closing_tag_ci(&lower, open_gt + 1, raw_tag)
+                    } else if let Some(close_end) =
+                        find_closing_tag_ci(&lower, open_gt + 1, raw_tag)
                     {
                         i = close_end;
                     } else {
@@ -2194,10 +2204,7 @@ fn sanitize_mobi_html(raw_html: &str, allowed_asset_urls: &HashSet<String>) -> S
             if attribute == "id" {
                 let trimmed = value.trim();
                 if trimmed.is_empty()
-                    || matches!(
-                        trimmed,
-                        "app" | "close-dialog-title" | "close-dialog-desc"
-                    )
+                    || matches!(trimmed, "app" | "close-dialog-title" | "close-dialog-desc")
                     || trimmed.starts_with("reed-mmd-")
                     || trimmed.starts_with("dreed-mmd-")
                 {
@@ -2228,7 +2235,9 @@ fn sanitize_mobi_html(raw_html: &str, allowed_asset_urls: &HashSet<String>) -> S
             }
             if element == "img" && attribute == "src" {
                 let trimmed = value.trim();
-                return allowed_imgs.contains(trimmed).then_some(Cow::Borrowed(trimmed));
+                return allowed_imgs
+                    .contains(trimmed)
+                    .then_some(Cow::Borrowed(trimmed));
             }
             Some(Cow::Borrowed(value))
         });
@@ -2403,7 +2412,8 @@ mod tests {
             "<html><body><h1>第一章 开始</h1><p>正文内容 <img recindex=\"00001\" alt=\"插图\"> <script>alert(1)</script> ";
         let link_placeholder = "<a filepos=\"0000000000\">跳到第二章</a></p><mbp:pagebreak/>";
         let target_offset = raw_prefix.len() + link_placeholder.len();
-        let link_real = format!("<a filepos=\"{target_offset:010}\">跳到第二章</a></p><mbp:pagebreak/>");
+        let link_real =
+            format!("<a filepos=\"{target_offset:010}\">跳到第二章</a></p><mbp:pagebreak/>");
         let full_html = format!("{raw_prefix}{link_real}{ch2_marker}</body></html>");
         let full_bytes = full_html.as_bytes();
         let compressed = encode_palmdoc_literal_only(full_bytes);
@@ -2604,7 +2614,11 @@ mod tests {
 
         let temp = TempDir::new().unwrap();
         let ok_path = temp.path().join("huff_ok.mobi");
-        write_palmdb(&ok_path, "huff", &[rec0.clone(), vec![0x00u8], huff.clone(), cdic]);
+        write_palmdb(
+            &ok_path,
+            "huff",
+            &[rec0.clone(), vec![0x00u8], huff.clone(), cdic],
+        );
         let doc = parse_mobi_file(&ok_path, None, Some(temp.path())).expect("huff ok");
         assert!(doc.html.contains("OKOKOKOKOKOKOKOK"));
 
@@ -2655,7 +2669,10 @@ mod tests {
         let mut valid_bmp = vec![0u8; 26];
         valid_bmp[0..2].copy_from_slice(b"BM");
         valid_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-        assert_eq!(sniff_raster_image_mime(&valid_bmp), Some(("image/bmp", "bmp")));
+        assert_eq!(
+            sniff_raster_image_mime(&valid_bmp),
+            Some(("image/bmp", "bmp"))
+        );
 
         // Combo MOBI6 + KF8 where KF8 has no EXTH 201 and rec0 points to its own PNG at record 2.
         let png_bytes: &[u8] = &[
@@ -2821,7 +2838,11 @@ mod tests {
         // trailing partial bits by appending one more 1-bit code OR setting stream to 56 bits with trailing 1s.
         let mut padded_stream = stream;
         padded_stream[6] |= 0x03; // trailing 2 bits = `11` (two valid 1-bit `1` codes -> "AA")
-        write_palmdb(&ok_path, "dict2", &[rec0.clone(), padded_stream, huff.clone(), cdic]);
+        write_palmdb(
+            &ok_path,
+            "dict2",
+            &[rec0.clone(), padded_stream, huff.clone(), cdic],
+        );
         let doc = parse_mobi_file(&ok_path, None, Some(temp.path())).expect("dict2 decode");
         assert!(
             doc.html.contains("NINETWELVETHIRTYTWOAAA"),
@@ -2894,7 +2915,11 @@ mod tests {
         let rec0 = build_mobi_record0(17480, 10, 1, 0, 6, u32::MAX, 2, 2, None, 0, "ZeroNT", &[]);
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("zero_nt.mobi");
-        write_palmdb(&path, "zeront", &[rec0.clone(), vec![0u8], huff.clone(), zero_nt]);
+        write_palmdb(
+            &path,
+            "zeront",
+            &[rec0.clone(), vec![0u8], huff.clone(), zero_nt],
+        );
         let err = parse_mobi_file(&path, None, Some(temp.path())).unwrap_err();
         assert!(err.to_string().contains("非终结"), "unexpected err: {err}");
 
@@ -2907,7 +2932,10 @@ mod tests {
         let huge_path = temp.path().join("huge_cdic.mobi");
         write_palmdb(&huge_path, "huge", &[rec0, vec![0u8], huff, huge_cdic]);
         let err2 = parse_mobi_file(&huge_path, None, Some(temp.path())).unwrap_err();
-        assert!(err2.to_string().contains("词条总数"), "unexpected err: {err2}");
+        assert!(
+            err2.to_string().contains("词条总数"),
+            "unexpected err: {err2}"
+        );
     }
 
     #[test]
@@ -2926,12 +2954,29 @@ mod tests {
         // 1. Embedded BMP image resolves with 32-byte sniff prefix.
         let cover_zero = 0u32.to_be_bytes();
         let ch_bmp = b"<html><body><p>BMP test</p><img recindex=\"1\"/></body></html>".to_vec();
-        let rec0_bmp = build_mobi_record0(1, ch_bmp.len() as u32, 1, 0, 6, 2, u32::MAX, u32::MAX, None, 0, "BMPBook", &[(201, &cover_zero)]);
+        let rec0_bmp = build_mobi_record0(
+            1,
+            ch_bmp.len() as u32,
+            1,
+            0,
+            6,
+            2,
+            u32::MAX,
+            u32::MAX,
+            None,
+            0,
+            "BMPBook",
+            &[(201, &cover_zero)],
+        );
         let bmp_path = temp.path().join("bmp.mobi");
         write_palmdb(&bmp_path, "bmpbook", &[rec0_bmp, ch_bmp, bmp.clone()]);
         let bmp_path = crate::workspace::canonical_display_path(&bmp_path);
         let bmp_doc = parse_mobi_file(&bmp_path, None, Some(temp.path())).unwrap();
-        assert!(bmp_doc.html.contains("res/1.bmp"), "html missing res/1.bmp: {}", bmp_doc.html);
+        assert!(
+            bmp_doc.html.contains("res/1.bmp"),
+            "html missing res/1.bmp: {}",
+            bmp_doc.html
+        );
         let bmp_asset = read_mobi_archive_asset_with_limit(&bmp_path, "res/1.bmp", 1024).unwrap();
         assert_eq!(bmp_asset.mime_type, "image/bmp");
 
@@ -2970,11 +3015,26 @@ mod tests {
         );
         let combo_path = temp.path().join("combo.azw3");
         // rec0, rec1=mobi_text, rec2=bmp(rec0 cover), rec3=kf8_hdr, rec4=kf8_text, rec5=png(kf8 first img)
-        write_palmdb(&combo_path, "combo", &[rec0_combo, mobi_text, bmp.clone(), kf8_hdr, kf8_text, png.to_vec()]);
+        write_palmdb(
+            &combo_path,
+            "combo",
+            &[
+                rec0_combo,
+                mobi_text,
+                bmp.clone(),
+                kf8_hdr,
+                kf8_text,
+                png.to_vec(),
+            ],
+        );
         let combo_path = crate::workspace::canonical_display_path(&combo_path);
         let asset_root = crate::workspace::canonical_display_path(temp.path());
         let combo_doc = parse_mobi_file(&combo_path, None, Some(&asset_root)).unwrap();
-        assert!(combo_doc.html.contains("rec/2.bmp"), "expected inline rec/2.bmp cover, got: {}", combo_doc.html);
+        assert!(
+            combo_doc.html.contains("rec/2.bmp"),
+            "expected inline rec/2.bmp cover, got: {}",
+            combo_doc.html
+        );
         let rec_asset = read_mobi_archive_asset_with_limit(&combo_path, "rec/2.bmp", 1024).unwrap();
         assert_eq!(rec_asset.mime_type, "image/bmp");
         assert!(read_mobi_archive_asset_with_limit(&combo_path, "rec/2.png", 1024).is_err());
@@ -2982,15 +3042,35 @@ mod tests {
 
         // 3. Inactive chapter strips <style> & commented <h1>, and recognizes <h5>.
         let combined = b"<html><body><h1>Chapter One</h1><p>First</p><mbp:pagebreak/><style>.x{color:red}</style><!-- <h1>Fake</h1> --><h5>Subheading Five</h5><p>Second</p></body></html>".to_vec();
-        let rec0_toc = build_mobi_record0(1, combined.len() as u32, 1, 0, 6, u32::MAX, u32::MAX, u32::MAX, None, 0, "TocStrip", &[]);
+        let rec0_toc = build_mobi_record0(
+            1,
+            combined.len() as u32,
+            1,
+            0,
+            6,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            None,
+            0,
+            "TocStrip",
+            &[],
+        );
         let toc_path = temp.path().join("toc_strip.mobi");
         write_palmdb(&toc_path, "tocstrip", &[rec0_toc, combined]);
-        let doc = parse_mobi_file_with_threshold(&toc_path, Some(0), Some(temp.path()), 64, 64).unwrap();
+        let doc =
+            parse_mobi_file_with_threshold(&toc_path, Some(0), Some(temp.path()), 64, 64).unwrap();
         let titles: Vec<&str> = doc.toc.iter().map(|t| t.title.as_str()).collect();
         assert!(!titles.contains(&"Fake"), "commented h1 leaked: {titles:?}");
-        assert!(titles.contains(&"Subheading Five"), "h5 missing from toc: {titles:?}");
+        assert!(
+            titles.contains(&"Subheading Five"),
+            "h5 missing from toc: {titles:?}"
+        );
         let (_, sections, _) = extract_mobi_searchable_sections(&toc_path, &|| false).unwrap();
         let all_search: String = sections.iter().map(|s| s.text.as_str()).collect();
-        assert!(!all_search.contains("color:red"), "style leaked into search text");
+        assert!(
+            !all_search.contains("color:red"),
+            "style leaked into search text"
+        );
     }
 }

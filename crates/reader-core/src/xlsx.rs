@@ -878,8 +878,8 @@ fn read_core_title<R: Read + std::io::Seek>(
     index: &XlsxArchiveIndex,
     budget: &mut XmlBudget,
 ) -> Option<String> {
-    let bytes = read_zip_entry_optional(archive, index, "docProps/core.xml", 512 * 1024, budget)
-        .ok()??;
+    let bytes =
+        read_zip_entry_optional(archive, index, "docProps/core.xml", 512 * 1024, budget).ok()??;
     let (xml, _) = decode_text_bytes(&bytes);
     let doc = parse_xml_strict(&xml, "docProps/core.xml").ok()?;
     doc.descendants()
@@ -895,8 +895,13 @@ fn read_workbook_sheets<R: Read + std::io::Seek>(
     index: &XlsxArchiveIndex,
     budget: &mut XmlBudget,
 ) -> Result<(Vec<SheetMeta>, bool), CoreError> {
-    let Some(wb_bytes) =
-        read_zip_entry_optional(archive, index, "xl/workbook.xml", MAX_XLSX_XML_BYTES, budget)?
+    let Some(wb_bytes) = read_zip_entry_optional(
+        archive,
+        index,
+        "xl/workbook.xml",
+        MAX_XLSX_XML_BYTES,
+        budget,
+    )?
     else {
         return Ok((fallback_sheet_list(archive), false));
     };
@@ -1026,7 +1031,8 @@ fn read_shared_strings<R: Read + std::io::Seek>(
         for si in root.children().filter(|n| tag_is(*n, "si")) {
             let raw = extract_si_text(si);
             let text = truncate_utf8(&raw, MAX_XLSX_CELL_TEXT_BYTES);
-            if text.is_empty() || stored_bytes.saturating_add(text.len()) > MAX_XLSX_SHARED_TEXT_BYTES
+            if text.is_empty()
+                || stored_bytes.saturating_add(text.len()) > MAX_XLSX_SHARED_TEXT_BYTES
             {
                 out.push(empty.clone());
                 continue;
@@ -1065,9 +1071,13 @@ fn read_cell_styles<R: Read + std::io::Seek>(
     index: &XlsxArchiveIndex,
     budget: &mut XmlBudget,
 ) -> Vec<CellNumberKind> {
-    let Ok(Some(bytes)) =
-        read_zip_entry_optional(archive, index, "xl/styles.xml", MAX_STYLES_XML_BYTES, budget)
-    else {
+    let Ok(Some(bytes)) = read_zip_entry_optional(
+        archive,
+        index,
+        "xl/styles.xml",
+        MAX_STYLES_XML_BYTES,
+        budget,
+    ) else {
         return Vec::new();
     };
     let (xml, _) = decode_text_bytes(&bytes);
@@ -1078,7 +1088,8 @@ fn read_cell_styles<R: Read + std::io::Seek>(
     let mut custom_fmts: HashMap<u32, String> = HashMap::new();
     if let Some(num_fmts) = doc.descendants().find(|n| tag_is(*n, "numFmts")) {
         for nf in num_fmts.children().filter(|n| tag_is(*n, "numFmt")) {
-            if let (Some(id_s), Some(code)) = (attr_local(nf, "numFmtId"), attr_local(nf, "formatCode"))
+            if let (Some(id_s), Some(code)) =
+                (attr_local(nf, "numFmtId"), attr_local(nf, "formatCode"))
             {
                 if let Ok(id) = id_s.parse::<u32>() {
                     custom_fmts.insert(id, code.to_string());
@@ -1093,7 +1104,10 @@ fn read_cell_styles<R: Read + std::io::Seek>(
             let fmt_id = attr_local(xf, "numFmtId")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
-            kinds.push(classify_num_fmt(fmt_id, custom_fmts.get(&fmt_id).map(String::as_str)));
+            kinds.push(classify_num_fmt(
+                fmt_id,
+                custom_fmts.get(&fmt_id).map(String::as_str),
+            ));
         }
     }
     kinds
@@ -1211,9 +1225,7 @@ fn parse_worksheet<R: Read + std::io::Seek, F: Fn() -> bool>(
     let mut merges: Vec<CellRange> = Vec::new();
     if let Some(mc) = doc.descendants().find(|n| tag_is(*n, "mergeCells")) {
         for el in mc.children().filter(|n| tag_is(*n, "mergeCell")) {
-            if merges.len() >= MAX_XLSX_MERGES_PER_SHEET
-                || structure_budget.merges_remaining == 0
-            {
+            if merges.len() >= MAX_XLSX_MERGES_PER_SHEET || structure_budget.merges_remaining == 0 {
                 break;
             }
             if let Some(r_str) = attr_local(el, "ref") {
@@ -1527,12 +1539,15 @@ fn format_numeric_cell(raw: &str, kind: CellNumberKind, date1904: bool) -> Strin
         return raw.to_string();
     }
     match kind {
-        CellNumberKind::Date => format_excel_serial(val, date1904, true, false)
-            .unwrap_or_else(|| raw.to_string()),
-        CellNumberKind::Time => format_excel_serial(val, date1904, false, true)
-            .unwrap_or_else(|| raw.to_string()),
-        CellNumberKind::DateTime => format_excel_serial(val, date1904, true, true)
-            .unwrap_or_else(|| raw.to_string()),
+        CellNumberKind::Date => {
+            format_excel_serial(val, date1904, true, false).unwrap_or_else(|| raw.to_string())
+        }
+        CellNumberKind::Time => {
+            format_excel_serial(val, date1904, false, true).unwrap_or_else(|| raw.to_string())
+        }
+        CellNumberKind::DateTime => {
+            format_excel_serial(val, date1904, true, true).unwrap_or_else(|| raw.to_string())
+        }
         CellNumberKind::Percent => {
             let scaled = val * 100.0;
             let trimmed = trim_decimal_zeros(&format!("{scaled:.6}"));
@@ -1724,7 +1739,8 @@ fn read_relationships<R: Read + std::io::Seek>(
     budget: &mut XmlBudget,
 ) -> HashMap<String, RelTarget> {
     let mut map = HashMap::new();
-    let Ok(Some(bytes)) = read_zip_entry_optional(archive, index, rels_path, 2 * 1024 * 1024, budget)
+    let Ok(Some(bytes)) =
+        read_zip_entry_optional(archive, index, rels_path, 2 * 1024 * 1024, budget)
     else {
         return map;
     };
@@ -1740,8 +1756,8 @@ fn read_relationships<R: Read + std::io::Seek>(
             continue;
         };
         let rel_type = attr_local(rel, "Type").unwrap_or("").to_ascii_lowercase();
-        let is_external = attr_local(rel, "TargetMode")
-            .is_some_and(|m| m.eq_ignore_ascii_case("external"));
+        let is_external =
+            attr_local(rel, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external"));
         let target = if is_external {
             raw_target.trim().to_string()
         } else {
@@ -1767,8 +1783,7 @@ fn is_allowed_external_href(raw: &str) -> bool {
     {
         return false;
     }
-    ammonia::Url::parse(raw)
-        .is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
+    ammonia::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
 }
 
 fn tag_is(node: Node<'_, '_>, local_name: &str) -> bool {
@@ -1943,8 +1958,10 @@ mod tests {
             <si><t>占比</t></si>
             <si><r><t>留白</t></r><r><t> Reed</t></r><rPh sb="0" eb="2"><t>liubai</t></rPh></si>
             <si><t>官网</t></si>
-        </sst>"#.as_bytes();
-        let styles = br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        </sst>"#
+            .as_bytes();
+        let styles =
+            br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
             <cellXfs>
                 <xf numFmtId="0"/>
                 <xf numFmtId="14"/>
@@ -2054,7 +2071,10 @@ mod tests {
         assert!(doc.section.is_none());
         assert_eq!(doc.stats.lines, 4);
         assert!(doc.html.contains("reed-merged-vcont"));
-        assert!(!doc.html.contains("rowspan="), "must not emit rowspan in sortable table");
+        assert!(
+            !doc.html.contains("rowspan="),
+            "must not emit rowspan in sortable table"
+        );
         assert!(doc.html.contains(">1048576</td>"));
         assert!(doc.html.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(!doc.html.contains("javascript:"));
@@ -2183,15 +2203,15 @@ mod tests {
         // 16 cells × 32 KiB cap, not 16 × 200 KB.
         assert!(doc.html.len() < 2 * 1024 * 1024);
         assert!(doc.html.contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES)));
-        assert!(!doc
-            .html
-            .contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES + 1)));
+        assert!(!doc.html.contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES + 1)));
         assert!(doc.stats.chars <= MAX_XLSX_TOTAL_TEXT_BYTES);
 
         let (_, sections, _) = extract_xlsx_searchable_sections(&path, &|| false).unwrap();
         assert_eq!(sections.len(), 1);
         assert!(sections[0].text.len() < 2 * 1024 * 1024);
-        assert!(sections[0].text.contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES)));
+        assert!(sections[0]
+            .text
+            .contains(&"A".repeat(MAX_XLSX_CELL_TEXT_BYTES)));
     }
 
     #[test]
@@ -2264,10 +2284,18 @@ mod tests {
         let doc = parse_xlsx_file(&path, None).expect("large merge/hyperlink collections parse");
         assert!(doc.html.contains("Data"));
 
-        let single_cell = [CellRange { r0: 0, c0: 0, r1: 1, c1: 2 }];
+        let single_cell = [CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 1,
+            c1: 2,
+        }];
         let lookup0 = build_merge_lookup(&single_cell, 0, 0);
         assert!(lookup0.contains_key(&(0, 0)));
-        assert!(!lookup0.contains_key(&(1, 0)), "rows outside slice are omitted");
+        assert!(
+            !lookup0.contains_key(&(1, 0)),
+            "rows outside slice are omitted"
+        );
         let lookup1 = build_merge_lookup(&single_cell, 1, 1);
         assert!(lookup1.contains_key(&(1, 0)));
         assert!(!lookup1.contains_key(&(0, 0)));
@@ -2349,12 +2377,18 @@ mod tests {
         );
         assert!(doc.html.contains("data-col-index=\"2\">C</th>"));
         assert!(doc.html.contains("<thead><tr data-sourcepos=\"0:1-0:1\">"));
-        assert!(doc.html.contains("<tr data-sourcepos=\"1:1-1:1\" data-row-index=\"0\">"));
-        assert!(doc.html.contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"1\">"));
+        assert!(doc
+            .html
+            .contains("<tr data-sourcepos=\"1:1-1:1\" data-row-index=\"0\">"));
+        assert!(doc
+            .html
+            .contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"1\">"));
 
         let doc2 = parse_xlsx_file(&path, Some(1)).expect("promoted sheet parses");
         assert!(doc2.html.contains("<thead><tr data-sourcepos=\"1:1-1:1\">"));
-        assert!(doc2.html.contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"0\">"));
+        assert!(doc2
+            .html
+            .contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"0\">"));
 
         let (_, sections, _) = extract_xlsx_searchable_sections(&path, &|| false).unwrap();
         assert_eq!(sections.len(), 2);

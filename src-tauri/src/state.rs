@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(any(desktop, test))]
-use reader_core::{CloseBehavior, is_supported_document_file};
 use reader_core::{
     canonical_display_path, is_unc_path, path_has_ignored_dir_relative_to, path_is_within,
     paths_equal, DocumentFormat, FileAnnotationStore, MarkdownDialect, RawHtmlPolicy, StateStore,
     WorkspaceKind, WorkspaceScope, WorkspaceSearchEngine, WorkspaceSnapshot,
 };
+#[cfg(any(desktop, test))]
+use reader_core::{is_supported_document_file, CloseBehavior};
 use tauri::{AppHandle, Manager};
 
 const MAX_AUTHORIZED_TARGETS: usize = 32;
@@ -226,7 +226,6 @@ impl AppState {
         }
     }
 
-    #[cfg(any(desktop, test))]
     pub fn is_pdf_export_in_progress(&self) -> bool {
         self.pdf_export_in_progress.load(Ordering::Acquire)
     }
@@ -824,9 +823,10 @@ impl AppState {
 
         let seq = match client_seq {
             Some(seq)
-                if seq <= tracker
-                    .latest_request_seq
-                    .saturating_add(MAX_CLIENT_REQUEST_SEQ_AHEAD) =>
+                if seq
+                    <= tracker
+                        .latest_request_seq
+                        .saturating_add(MAX_CLIENT_REQUEST_SEQ_AHEAD) =>
             {
                 tracker.latest_request_seq = tracker.latest_request_seq.max(seq);
                 seq
@@ -990,7 +990,10 @@ impl AppState {
             .secondary_scope
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        guard.snapshot.as_ref().map(|snapshot| snapshot.scope.clone())
+        guard
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.scope.clone())
     }
 
     pub fn get_secondary_mdasset_scope(&self) -> Option<WorkspaceScope> {
@@ -1359,7 +1362,10 @@ mod tests {
             BeginExitOutcome::Started(gen_id) => gen_id,
             other => panic!("expected Started, got {other:?}"),
         };
-        assert_eq!(live.begin_exit_attempt(), BeginExitOutcome::AlreadyInProgress);
+        assert_eq!(
+            live.begin_exit_attempt(),
+            BeginExitOutcome::AlreadyInProgress
+        );
         assert!(live.cancel_exit_if_generation(gen1));
         assert!(
             !live.try_finalize_exit(Some(gen1)),
@@ -1381,7 +1387,8 @@ mod tests {
         );
         {
             let mut es = frozen_ask.exit_state.lock().unwrap();
-            es.pending_ui_close_at = Some(Instant::now() - UNACKED_CLOSE_FORCE_AFTER - Duration::from_millis(50));
+            es.pending_ui_close_at =
+                Some(Instant::now() - UNACKED_CLOSE_FORCE_AFTER - Duration::from_millis(50));
         }
         assert_eq!(
             frozen_ask.resolve_window_close_intent(),

@@ -56,8 +56,38 @@ type PdfResultSender =
 #[cfg(windows)]
 struct InflightExportResources {
     stage: Option<reader_core::PdfExportStage>,
-    _guard: Option<PdfExportGuard>,
+    guard: Option<PdfExportGuard>,
     timed_out: bool,
+}
+
+/// Extra time a timed-out export's staging file is kept before the watchdog removes it. The
+/// normal late completion callback cleans it up immediately; this covers callbacks that never
+/// arrive (e.g. the WebView is torn down while printing).
+#[cfg(windows)]
+const PDF_EXPORT_TIMEOUT_CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(windows)]
+fn abandon_timed_out_export(
+    resources: &std::sync::Arc<std::sync::Mutex<InflightExportResources>>,
+    cleanup_grace: std::time::Duration,
+) {
+    {
+        let mut res = resources.lock().unwrap_or_else(|e| e.into_inner());
+        res.timed_out = true;
+        // Release the single-export gate immediately: the completion callback may never fire,
+        // and a held guard would leave every later export stuck reporting "busy".
+        res.guard.take();
+    }
+    // WebView2 may still be writing the staging file. Leave the stage for the late callback to
+    // drop; this watchdog only reclaims it if the callback never arrives.
+    let resources = std::sync::Arc::clone(resources);
+    std::thread::spawn(move || {
+        std::thread::sleep(cleanup_grace);
+        let mut res = resources.lock().unwrap_or_else(|e| e.into_inner());
+        if res.timed_out {
+            res.stage.take();
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -95,11 +125,11 @@ fn export_pdf_webview2(
         .chain(std::iter::once(0))
         .collect();
 
-    // Hold staging file and concurrency guard jointly so a timeout never deletes an open file
-    // or releases the single-export lock before WebView2 finishes or drops the closure.
+    // The staging file and export guard share one state cell so the completion callback can
+    // clean up whichever side the caller no longer owns.
     let resources = Arc::new(Mutex::new(InflightExportResources {
         stage: Some(stage),
-        _guard: guard,
+        guard,
         timed_out: false,
     }));
     let resources_for_closure = Arc::clone(&resources);
@@ -178,7 +208,7 @@ fn export_pdf_webview2(
                     let mut guard = res_cb.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.timed_out {
                         guard.stage.take();
-                        guard._guard.take();
+                        guard.guard.take();
                         true
                     } else {
                         false
@@ -226,31 +256,80 @@ fn export_pdf_webview2(
                 None => Err(CoreError::Render("导出暂存文件状态异常。".to_string())),
             };
             // Explicitly release guard after commit/cleanup completes.
-            resources.lock().unwrap_or_else(|e| e.into_inner())._guard.take();
+            resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .guard
+                .take();
             result
         }
         Ok(Ok(false)) => {
             let mut res = resources.lock().unwrap_or_else(|e| e.into_inner());
             res.stage.take();
-            res._guard.take();
-            Err(CoreError::Render("WebView2 导出 PDF 未能成功完成。".to_string()))
+            res.guard.take();
+            Err(CoreError::Render(
+                "WebView2 导出 PDF 未能成功完成。".to_string(),
+            ))
         }
         Ok(Err(msg)) => {
             let mut res = resources.lock().unwrap_or_else(|e| e.into_inner());
             res.stage.take();
-            res._guard.take();
+            res.guard.take();
             Err(CoreError::Render(format!("WebView2 导出 PDF 失败：{msg}")))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Leave `stage` and `_guard` for the late completion handler (or closure drop) to clean up.
-            resources.lock().unwrap_or_else(|e| e.into_inner()).timed_out = true;
+            // Release the guard now; keep the stage for the late callback or the watchdog.
+            abandon_timed_out_export(&resources, PDF_EXPORT_TIMEOUT_CLEANUP_GRACE);
             Err(CoreError::Render("导出 PDF 超时，请稍后重试。".to_string()))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let mut res = resources.lock().unwrap_or_else(|e| e.into_inner());
             res.stage.take();
-            res._guard.take();
+            res.guard.take();
             Err(CoreError::Render("导出 PDF 任务意外中断。".to_string()))
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[test]
+    fn timed_out_export_releases_guard_and_reclaims_stage_without_callback() {
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("out.pdf");
+        let stage = reader_core::PdfExportStage::prepare(&dest).unwrap();
+        let temp_path = stage.temp_path().to_path_buf();
+        assert!(temp_path.exists());
+
+        let state = AppState::new(temp.path().join("state.json"));
+        let guard = state.try_begin_pdf_export().expect("first export guard");
+        assert!(state.is_pdf_export_in_progress());
+
+        let resources = Arc::new(Mutex::new(InflightExportResources {
+            stage: Some(stage),
+            guard: Some(guard),
+            timed_out: false,
+        }));
+        abandon_timed_out_export(&resources, Duration::from_millis(20));
+
+        // The single-export gate is released immediately, even before the cleanup watchdog.
+        assert!(!state.is_pdf_export_in_progress());
+        assert!(state.try_begin_pdf_export().is_some());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while temp_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !temp_path.exists(),
+            "watchdog should reclaim the timed-out stage"
+        );
+        assert!(resources.lock().unwrap().stage.is_none());
     }
 }

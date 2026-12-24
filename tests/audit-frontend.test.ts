@@ -1,0 +1,517 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const searchWorkspaceMock = vi.hoisted(() => vi.fn());
+const hitTestMock = vi.hoisted(() => vi.fn(() => null as { id: string; rect: DOMRect } | null));
+
+vi.mock('../src/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/api')>();
+  const mocked: Record<string, unknown> = {};
+  for (const key of Object.keys(actual)) mocked[key] = vi.fn();
+  mocked.getDictionaryInfo = actual.getDictionaryInfo;
+  return mocked;
+});
+
+vi.mock('../src/lib/annotations', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/annotations')>();
+  return { ...actual, hitTestAnnotationAtPoint: hitTestMock };
+});
+
+import App from '../src/App.svelte';
+import * as api from '../src/lib/api';
+import MarkdownView from '../src/lib/components/MarkdownView.svelte';
+import WorkspaceSearchModal from '../src/lib/components/WorkspaceSearchModal.svelte';
+import { parseAndSanitizeMermaidSvg } from '../src/lib/enhancers/mermaid';
+import { validateSafeExternalUrl } from '../src/lib/urlSafety';
+import { DEFAULT_READER_PREFERENCES } from '../src/lib/typography';
+import type {
+  BootstrapPayload,
+  RenderedDocument,
+  WorkspaceSearchResponse,
+  WorkspaceSnapshot,
+} from '../src/lib/types';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const readRepoFile = (relativePath: string): string =>
+  readFileSync(resolve(REPO_ROOT, relativePath), 'utf8').replace(/\r\n/g, '\n');
+
+const appSrc = readRepoFile('src/App.svelte');
+const markdownSrc = readRepoFile('src/lib/components/MarkdownView.svelte');
+const workspaceSearchSrc = readRepoFile('src/lib/components/WorkspaceSearchModal.svelte');
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSearchResponse(query: string, snippets: string[] = []): WorkspaceSearchResponse {
+  const hits = snippets.map((snippet, index) => ({
+    path: 'C:\\vault\\note.md',
+    fileName: 'note.md',
+    title: 'note',
+    format: 'markdown' as const,
+    line: index + 1,
+    snippet,
+    snippetBefore: '',
+    snippetMatch: snippet,
+    snippetAfter: '',
+  }));
+  const groups = hits.length
+    ? [
+        {
+          path: 'C:\\vault\\note.md',
+          fileName: 'note.md',
+          workspaceRoot: 'C:\\vault',
+          workspaceName: 'vault',
+          relativePath: 'note.md',
+          title: 'note',
+          format: 'markdown' as const,
+          totalMatches: hits.length,
+          hits,
+        },
+      ]
+    : [];
+  return {
+    query,
+    groups,
+    totalHits: hits.length,
+    matchedFiles: groups.length,
+    searchedFiles: 1,
+    skippedPdfFiles: 0,
+    skippedLargeFiles: 0,
+    truncated: false,
+    elapsedMs: 1,
+  };
+}
+
+const workspaceList: WorkspaceSnapshot[] = [
+  {
+    kind: 'folder',
+    rootPath: 'C:\\vault',
+    displayName: 'vault',
+    tree: [],
+    fileCount: 0,
+    truncated: false,
+    initialFile: null,
+  },
+];
+
+function searchProps(overrides: Record<string, unknown> = {}) {
+  return {
+    open: true,
+    workspaces: workspaceList,
+    initialQuery: '',
+    initialRootFilter: null,
+    onSelectHit: vi.fn(),
+    onClose: vi.fn(),
+    ...overrides,
+  } as never;
+}
+
+describe('F-01 Mermaid CSS backslash escapes', () => {
+  it('removes a <style> that hides @import behind a CSS escape', () => {
+    const escapedImport =
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>@\\69 mport "https://evil.example/a.css";</style><rect width="10" height="10"/></svg>';
+    const sanitized = parseAndSanitizeMermaidSvg(escapedImport);
+    const out = new XMLSerializer().serializeToString(sanitized);
+    expect(sanitized.querySelector('style')).toBeNull();
+    expect(out).not.toContain('evil.example');
+  });
+
+  it('removes a style attribute whose url() is CSS-escaped', () => {
+    const escapedUrl =
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill: \\75 rl(https://evil.example/bg.png)"/><path d="M0 0" fill="url(#ok)"/></svg>';
+    const sanitized = parseAndSanitizeMermaidSvg(escapedUrl);
+    expect(sanitized.querySelector('rect')?.hasAttribute('style')).toBe(false);
+    expect(new XMLSerializer().serializeToString(sanitized)).not.toContain('evil.example');
+    expect(sanitized.querySelector('path')?.getAttribute('fill')).toBe('url(#ok)');
+  });
+
+  it('keeps the non-escaped style allowlist behaviour', () => {
+    const safe =
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>#mmd-1{marker-end:url(#arr);}</style><path d="M0 0" fill="url(#arr)"/></svg>';
+    const sanitized = parseAndSanitizeMermaidSvg(safe);
+    expect(sanitized.querySelector('style')).toBeTruthy();
+    expect(sanitized.querySelector('path')?.getAttribute('fill')).toBe('url(#arr)');
+  });
+});
+
+describe('F-05 external URL validation parity with Rust', () => {
+  it('rejects raw UTF-8 input longer than 4096 bytes before trimming', () => {
+    const url = 'https://example.com/ok';
+    const exact = ' '.repeat(4096 - url.length) + url;
+    expect(new TextEncoder().encode(exact).length).toBe(4096);
+    expect(validateSafeExternalUrl(exact)).toBe(url);
+    const padded = ' '.repeat(4096 - url.length + 1) + url;
+    expect(new TextEncoder().encode(padded).length).toBe(4097);
+    expect(validateSafeExternalUrl(padded)).toBeNull();
+  });
+
+  it('rejects http(s) URLs without an explicit authority after the scheme', () => {
+    expect(validateSafeExternalUrl('http:///example.com')).toBeNull();
+    expect(validateSafeExternalUrl('https:///example.com')).toBeNull();
+    expect(validateSafeExternalUrl('https:////example.com')).toBeNull();
+    expect(validateSafeExternalUrl('http:/example.com')).toBeNull();
+    expect(validateSafeExternalUrl('http:example.com')).toBeNull();
+    expect(validateSafeExternalUrl('https://')).toBeNull();
+    expect(validateSafeExternalUrl('https://\\example.com')).toBeNull();
+    expect(validateSafeExternalUrl('https://example.com/ok')).toBe('https://example.com/ok');
+    expect(validateSafeExternalUrl('HTTPS://EXAMPLE.COM/ok')).toBe('HTTPS://EXAMPLE.COM/ok');
+  });
+});
+
+describe('F-03 WorkspaceSearchModal stale response', () => {
+  beforeEach(() => {
+    searchWorkspaceMock.mockReset();
+    vi.mocked(api.searchWorkspace).mockImplementation(searchWorkspaceMock);
+  });
+
+  it('clears the old response when reopened with a non-empty initialQuery', async () => {
+    searchWorkspaceMock.mockResolvedValueOnce(makeSearchResponse('foo', ['foo-hit']));
+    const view = render(WorkspaceSearchModal, { props: searchProps({ initialQuery: 'foo' }) });
+    await waitFor(() => expect(screen.getByText('foo-hit')).toBeTruthy());
+
+    await view.rerender(searchProps({ open: false }));
+    const pending = deferred<WorkspaceSearchResponse>();
+    searchWorkspaceMock.mockReturnValueOnce(pending.promise);
+    await view.rerender(searchProps({ open: true, initialQuery: 'bar' }));
+
+    await waitFor(() => expect(searchWorkspaceMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByText('正在检索工作区...')).toBeTruthy());
+    expect(screen.queryByText('foo-hit')).toBeNull();
+    expect(screen.queryByText(/没有找到包含「foo」/)).toBeNull();
+
+    pending.resolve(makeSearchResponse('bar'));
+    await waitFor(() => expect(screen.getByText(/没有找到包含「bar」/)).toBeTruthy());
+  });
+
+  it('does not keep the old response after a cancelled follow-up request', async () => {
+    searchWorkspaceMock.mockResolvedValueOnce(makeSearchResponse('foo', ['foo-hit']));
+    const view = render(WorkspaceSearchModal, { props: searchProps({ initialQuery: 'foo' }) });
+    await waitFor(() => expect(screen.getByText('foo-hit')).toBeTruthy());
+
+    await view.rerender(searchProps({ open: false }));
+    searchWorkspaceMock.mockRejectedValueOnce(new Error('search cancelled'));
+    await view.rerender(searchProps({ open: true, initialQuery: 'bar' }));
+    await waitFor(() => expect(searchWorkspaceMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText('foo-hit')).toBeNull());
+    expect(screen.queryByText(/没有找到包含「foo」/)).toBeNull();
+  });
+
+  it('ignores a response whose query no longer matches the input', async () => {
+    const pending = deferred<WorkspaceSearchResponse>();
+    searchWorkspaceMock.mockReturnValueOnce(pending.promise);
+    searchWorkspaceMock.mockResolvedValue(makeSearchResponse('beta'));
+    render(WorkspaceSearchModal, { props: searchProps({ initialQuery: 'alpha' }) });
+    await waitFor(() => expect(searchWorkspaceMock).toHaveBeenCalledTimes(1));
+
+    const input = screen.getByLabelText('工作区搜索关键字') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'beta' } });
+    expect(input.value).toBe('beta');
+    pending.resolve(makeSearchResponse('alpha', ['alpha-hit']));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText('alpha-hit')).toBeNull();
+  });
+});
+
+function makeDoc(overrides: Partial<RenderedDocument> = {}): RenderedDocument {
+  return {
+    path: 'C:\\vault\\A.md',
+    fileName: 'A.md',
+    title: 'Doc A',
+    format: 'markdown',
+    dialect: { id: 'markdown', name: 'Markdown', rawHtmlPolicy: 'sanitized', extensions: ['md'] },
+    html: '<h1 id="intro">Intro</h1><p>Hello world from A.</p>',
+    toc: [{ id: 'intro', level: 1, title: 'Intro', line: 1 }],
+    stats: { lines: 2, words: 6, chars: 30 },
+    section: null,
+    ...overrides,
+  };
+}
+
+function makeTabularDoc(overrides: Partial<RenderedDocument> = {}): RenderedDocument {
+  return {
+    path: 'C:\\docs\\report.xlsx',
+    fileName: 'report.xlsx',
+    title: 'report',
+    format: 'xlsx',
+    dialect: { id: 'xlsx', name: 'XLSX', rawHtmlPolicy: 'omit', extensions: ['xlsx'] },
+    html: [
+      '<div class="reed-tabular-wrap"><table class="reed-tabular-table">',
+      '<thead><tr><th data-col-index="0">Name</th><th data-col-index="1">City</th></tr></thead>',
+      '<tbody>',
+      '<tr data-row-index="0"><td data-col-index="0">Reed</td><td data-col-index="1">Paris</td></tr>',
+      '<tr data-row-index="1"><td data-col-index="0">Alice</td><td data-col-index="1">Berlin</td></tr>',
+      '</tbody></table></div>',
+    ].join(''),
+    toc: [],
+    stats: { lines: 3, words: 4, chars: 20 },
+    section: null,
+    ...overrides,
+  };
+}
+
+function viewProps(doc: RenderedDocument | null, extra: Record<string, unknown> = {}) {
+  return {
+    document: doc,
+    initialPosition: null,
+    theme: 'light',
+    onPositionChange: vi.fn(),
+    onActiveHeadingChange: vi.fn(),
+    onProgressChange: vi.fn(),
+    onOpenFile: vi.fn(),
+    onOpenFolder: vi.fn(),
+    onOpenExternalUrl: vi.fn().mockResolvedValue(undefined),
+    ...extra,
+  } as never;
+}
+
+describe('F-04 MarkdownView Escape ordering', () => {
+  beforeEach(() => {
+    hitTestMock.mockReset();
+    hitTestMock.mockReturnValue(null);
+  });
+
+  it('does not close the annotation popover while a higher data-popover-layer exists', async () => {
+    const annotation = {
+      id: 'ann-1',
+      anchor: {
+        exact: 'Reed',
+        prefix: '',
+        suffix: '',
+        sourceLine: 1,
+        sectionIndex: null,
+        headingId: null,
+        headingTitle: null,
+      },
+      color: 'yellow' as const,
+      note: 'my note',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    hitTestMock.mockReturnValue({ id: 'ann-1', rect: new DOMRect(10, 10, 40, 16) });
+    render(MarkdownView, {
+      props: viewProps(makeTabularDoc(), { annotations: [annotation], onCreateAnnotation: vi.fn() }),
+    });
+    await waitFor(() => expect(screen.getByText('2 / 2 行')).toBeTruthy());
+    await fireEvent.click(screen.getByText('Reed'));
+    expect(screen.getByRole('region', { name: '编辑批注' })).toBeTruthy();
+
+    const layer = document.createElement('div');
+    layer.setAttribute('data-popover-layer', 'dictionary');
+    document.body.appendChild(layer);
+    try {
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.getByRole('region', { name: '编辑批注' })).toBeTruthy();
+    } finally {
+      layer.remove();
+    }
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('region', { name: '编辑批注' })).toBeNull());
+  });
+
+  it('checks data-popover-layer in the same escape guard as PdfView', () => {
+    const guardStart = markdownSrc.indexOf(
+      "if (event.key === 'Escape' && (selectionPill || annotationPopover))",
+    );
+    expect(guardStart).toBeGreaterThan(-1);
+    const guard = markdownSrc.slice(
+      guardStart,
+      markdownSrc.indexOf('closeAnnotationOverlays();', guardStart) + 24,
+    );
+    expect(guard).toContain('[role="dialog"][aria-modal="true"], [data-popover-layer]');
+    expect(markdownSrc).toContain(
+      'document.querySelector(\'[role="dialog"][aria-modal="true"], [data-popover-layer]\') !== null',
+    );
+  });
+});
+
+function makeLogDoc(entries: string[], overrides: Partial<RenderedDocument> = {}): RenderedDocument {
+  return {
+    path: 'C:\\logs\\service.log',
+    fileName: 'service.log',
+    title: 'service',
+    format: 'plain-text',
+    dialect: { id: 'plain-text', name: 'log', rawHtmlPolicy: 'omit', extensions: ['log'] },
+    html: entries
+      .map(
+        (entry) =>
+          `<div class="reed-log-line" data-log-level="${entry.split(' ')[1].toLowerCase()}">${entry}</div>`,
+      )
+      .join(''),
+    toc: [],
+    stats: { lines: entries.length, words: entries.length * 3, chars: 80 },
+    section: null,
+    ...overrides,
+  };
+}
+
+function makeWorkspace(): WorkspaceSnapshot {
+  return {
+    kind: 'folder',
+    rootPath: 'C:\\vault',
+    displayName: 'vault',
+    fileCount: 2,
+    truncated: false,
+    initialFile: 'C:\\vault\\A.md',
+    tree: [],
+  };
+}
+
+function makeBootstrap(overrides: Partial<BootstrapPayload> = {}): BootstrapPayload {
+  return {
+    sessionEpoch: 1,
+    theme: 'light',
+    preferences: { ...DEFAULT_READER_PREFERENCES },
+    closeBehavior: 'ask',
+    rawHtmlPolicy: 'omit',
+    annotationStorage: 'app-data',
+    autoCheckUpdates: false,
+    rememberWindowBounds: true,
+    dictionaryInfo: null,
+    appVersion: '1.5.1',
+    installKind: 'dev',
+    isMobile: false,
+    trayAvailable: false,
+    recentFiles: [],
+    favoriteFiles: [],
+    readingProgress: {},
+    bookTags: {},
+    readingStats: { totalSeconds: 0, dailySeconds: {}, documentSeconds: {} },
+    activeBookmarks: [],
+    workspace: makeWorkspace(),
+    workspaces: [makeWorkspace()],
+    activeDocument: null,
+    activePosition: null,
+    samplesAvailable: false,
+    consumedLaunchToken: 1,
+    ...overrides,
+  };
+}
+
+async function mountReader(overrides: Partial<BootstrapPayload> = {}) {
+  vi.mocked(api.bootstrapSession).mockResolvedValue(makeBootstrap(overrides));
+  return render(App);
+}
+
+describe('F-02 LOG tail handler failure guards', () => {
+  beforeEach(() => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+    vi.mocked(api.bootstrapSession).mockResolvedValue(makeBootstrap());
+    vi.mocked(api.listBacklinks).mockResolvedValue({
+      targetPath: '',
+      items: [],
+      searchedFiles: 0,
+      truncated: false,
+    });
+    vi.mocked(api.listAnnotations).mockResolvedValue([]);
+    vi.mocked(api.listBookmarks).mockResolvedValue([]);
+    vi.mocked(api.lookupDictionary).mockResolvedValue({
+      configured: false,
+      query: '',
+      entries: [],
+      suggestions: [],
+    });
+    vi.mocked(api.listSystemFonts).mockResolvedValue([]);
+    vi.mocked(api.recordReadingTime).mockResolvedValue({
+      totalSeconds: 0,
+      dailySeconds: {},
+      documentSeconds: {},
+    });
+  });
+
+  it('resets tail state when the trailing section load fails', async () => {
+    const doc = makeLogDoc(['2026-01-01 INFO a', '2026-01-01 INFO b'], {
+      section: { index: 0, total: 2, title: 'part 1', hasPrev: false, hasNext: true },
+    });
+    vi.mocked(api.readDocumentSection).mockRejectedValueOnce(new Error('boom'));
+    await mountReader({ activeDocument: doc });
+    await screen.findByText('2026-01-01 INFO a');
+
+    const tail = screen.getByRole('button', { name: /Tail 跟踪/ });
+    await fireEvent.click(tail);
+    await waitFor(() => expect(api.readDocumentSection).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Tail 跟踪/ }).classList.contains('active')).toBe(
+        false,
+      ),
+    );
+  });
+
+  it('resets tail state when the document identity changes during the section load', async () => {
+    const doc = makeLogDoc(['2026-01-01 INFO a'], {
+      section: { index: 0, total: 2, title: 'part 1', hasPrev: false, hasNext: true },
+    });
+    const other = makeLogDoc(['2026-01-01 INFO other'], {
+      path: 'C:\\logs\\other.log',
+      fileName: 'other.log',
+      title: 'other',
+      section: { index: 1, total: 2, title: 'part 2', hasPrev: true, hasNext: false },
+    });
+    vi.mocked(api.readDocumentSection).mockResolvedValueOnce({
+      workspace: makeWorkspace(),
+      document: other,
+      position: null,
+      recentFiles: [],
+    });
+    await mountReader({ activeDocument: doc });
+    await screen.findByText('2026-01-01 INFO a');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Tail 跟踪/ }));
+    await waitFor(() => expect(api.readDocumentSection).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Tail 跟踪/ }).classList.contains('active')).toBe(
+        false,
+      ),
+    );
+  });
+});
+
+describe('S-04 frontend printing guard (source contract)', () => {
+  it('guards loadAuthorizedTarget and queues open-authorized-target events during export', () => {
+    const fnStart = appSrc.indexOf('async function loadAuthorizedTarget');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = appSrc.slice(fnStart, fnStart + 500);
+    expect(fnBody).toMatch(/if \(loading \|\| printingPdf\) \{\s*queuedAuthorizedToken = token;\s*return;/);
+
+    expect(appSrc).toMatch(
+      /subscribeOpenAuthorizedTarget\(\(token\) => \{[\s\S]{0,200}if \(loading \|\| printingPdf\) \{[\s\S]{0,120}queuedAuthorizedToken = token;/,
+    );
+    expect(appSrc).toContain('function drainQueuedAuthorizedTarget()');
+    expect(appSrc).toMatch(/printingPdf = false;\s*drainQueuedAuthorizedTarget\(\);/);
+  });
+
+  it('keeps a single queued authorized-token slot shared by bootstrap and export drains', () => {
+    expect(appSrc.match(/let queuedAuthorizedToken/g)?.length).toBe(1);
+    expect(appSrc).toContain('drainQueuedAuthorizedTarget();');
+  });
+});
+
+describe('F-02 / S-04 source structure', () => {
+  it('guards the LOG tail scroll with success and same-document checks', () => {
+    const toggleStart = appSrc.indexOf('async function handleToggleLogTail');
+    const resumeStart = appSrc.indexOf('async function handleResumeLogTail');
+    const toggleBody = appSrc.slice(toggleStart, resumeStart);
+    const resumeBody = appSrc.slice(resumeStart, appSrc.indexOf('async function syncDictionaryInfo', resumeStart));
+
+    for (const body of [toggleBody, resumeBody]) {
+      expect(body).toMatch(/ok = await handleSelectSection\(/);
+      expect(body).toMatch(/catch \{\s*ok = false;/);
+      expect(body).toContain('samePathCI(activeDocument?.path, docPath)');
+      expect(body).toContain('logTailEnabled = false;');
+      expect(body).toContain('logTailPaused = false;');
+      expect(body.indexOf('markdownView?.scrollToBottom()')).toBeGreaterThan(
+        body.indexOf('samePathCI(activeDocument?.path, docPath)'),
+      );
+    }
+  });
+});

@@ -238,11 +238,14 @@ function hasUnsafeCssReference(css: string): boolean {
     pos = end + 2;
   }
 
-  const collapsed = stripped.replace(/\\/g, '').toLowerCase();
-  if (UNSAFE_CSS_NEEDLES.some((needle) => collapsed.includes(needle))) {
+  // CSS escapes (e.g. `\69 mport` or `\75 rl(`) decode to the same keywords as
+  // their literal forms. Reject any backslash instead of trying to decode them.
+  if (stripped.includes('\\')) return true;
+  const lowered = stripped.toLowerCase();
+  if (UNSAFE_CSS_NEEDLES.some((needle) => lowered.includes(needle))) {
     return true;
   }
-  return checkCssUrlsUnsafe(collapsed) || checkCssUrlsUnsafe(stripped.toLowerCase());
+  return checkCssUrlsUnsafe(lowered);
 }
 
 function stripProcessingInstructions(node: Node): void {

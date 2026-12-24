@@ -23,8 +23,7 @@ use zip::{CompressionMethod, ZipWriter};
 fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     let file = fs::File::create(path).unwrap();
     let mut writer = ZipWriter::new(file);
-    let options =
-        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     for (name, bytes) in entries {
         writer.start_file(*name, options).unwrap();
         writer.write_all(bytes).unwrap();
@@ -175,7 +174,10 @@ const CJK_AND_NESTED_DOCX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 fn docx_cjk_field_does_not_panic_and_complex_fields_render_links_in_order() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("fields.docx");
-    write_zip(&path, &[("word/document.xml", CJK_AND_NESTED_DOCX.as_bytes())]);
+    write_zip(
+        &path,
+        &[("word/document.xml", CJK_AND_NESTED_DOCX.as_bytes())],
+    );
 
     let doc = parse_docx_file(&path, None, Some(temp.path()))
         .expect("DOCX with CJK field instruction code must parse without panicking");
@@ -183,11 +185,17 @@ fn docx_cjk_field_does_not_panic_and_complex_fields_render_links_in_order() {
 
     // #1: the non-ASCII field instruction must render its display result as plain text.
     assert!(html.contains("中文域显示文本"), "html: {html}");
-    assert!(!html.contains("REF 标题"), "instruction must not leak: {html}");
+    assert!(
+        !html.contains("REF 标题"),
+        "instruction must not leak: {html}"
+    );
 
     // #27: nested field instruction text must not leak into the document body; the nested
     // display result stays inside the outer field's hyperlink.
-    assert!(!html.contains("PAGELEAK"), "nested instruction leaked: {html}");
+    assert!(
+        !html.contains("PAGELEAK"),
+        "nested instruction leaked: {html}"
+    );
     assert!(
         html.contains("<a href=\"https://example.com/nested\">NestedDisplay</a>"),
         "nested display should stay inside outer hyperlink: {html}"
@@ -285,7 +293,10 @@ fn xlsx_hostile_hyperlink_range_and_row_number_return_quickly_without_overflow()
     );
     assert!(doc.html.contains("LinkCellSafe"), "html: {}", doc.html);
     assert!(doc.html.contains("href=\"https://example.com/qa-link\""));
-    assert!(!doc.html.contains("FarRowLeak"), "row beyond Excel limit must be dropped");
+    assert!(
+        !doc.html.contains("FarRowLeak"),
+        "row beyond Excel limit must be dropped"
+    );
 
     // Search path uses the same bounds and must also return quickly.
     let started = Instant::now();
@@ -374,7 +385,11 @@ fn xlsx_shared_string_amplification_is_capped_per_cell_and_globally() {
     );
     let started = Instant::now();
     let doc2 = parse_xlsx_file(&path2, None).expect("globally amplified workbook parses");
-    assert!(started.elapsed() < Duration::from_secs(15), "took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "took {:?}",
+        started.elapsed()
+    );
     assert!(
         doc2.stats.chars <= 32 * 1024 * 1024,
         "rendered chars {} exceed global text budget",
@@ -430,7 +445,9 @@ fn xlsx_synthetic_header_sourcepos_and_horizontal_merge_align_with_search() {
         "synthetic column header must not share sourcepos 1:1 with the first data row: {}",
         doc0.html
     );
-    assert!(doc0.html.contains("<tr data-sourcepos=\"1:1-1:1\" data-row-index=\"0\">"));
+    assert!(doc0
+        .html
+        .contains("<tr data-sourcepos=\"1:1-1:1\" data-row-index=\"0\">"));
 
     // Search hit for the first data row on the merged sheet reports line 1; the rendered row
     // that owns line 1 is the data row, not the synthetic header.
@@ -441,11 +458,15 @@ fn xlsx_synthetic_header_sourcepos_and_horizontal_merge_align_with_search() {
         .flat_map(|g| g.hits.iter())
         .find(|h| h.section_index == Some(1) && h.format == DocumentFormat::Xlsx)
         .unwrap_or_else(|| panic!("promoted sheet hit missing: {resp:?}"));
-    assert_eq!(hit.line, 2, "promoted header occupies line 1, data row is line 2");
+    assert_eq!(
+        hit.line, 2,
+        "promoted header occupies line 1, data row is line 2"
+    );
     let doc1 = parse_xlsx_file(&path, Some(1)).expect("promoted sheet parses");
     assert!(doc1.html.contains("<thead><tr data-sourcepos=\"1:1-1:1\">"));
     assert!(
-        doc1.html.contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"0\">"),
+        doc1.html
+            .contains("<tr data-sourcepos=\"2:1-2:1\" data-row-index=\"0\">"),
         "search line 2 must match rendered data row: {}",
         doc1.html
     );
@@ -497,7 +518,13 @@ fn pptx_slide_order_and_search_lines_match_rendered_sourcepos() {
     rels.push_str(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>"#);
     for i in 1..=22 {
         // File i holds the content for presentation position `pos`: file 2 -> pos 1, file 1 -> pos 2.
-        let pos = if i == 1 { 2 } else if i == 2 { 1 } else { i };
+        let pos = if i == 1 {
+            2
+        } else if i == 2 {
+            1
+        } else {
+            i
+        };
         let slide = pptx_slide(
             &format!("SlideTitle{pos:02}"),
             &pptx_body_sp(&format!("BodyLine{pos:02}")),
@@ -512,8 +539,14 @@ fn pptx_slide_order_and_search_lines_match_rendered_sourcepos() {
     pres.push_str("</p:sldIdLst></p:presentation>");
     rels.push_str("</Relationships>");
     entries.push(("ppt/presentation.xml".to_string(), pres.into_bytes()));
-    entries.push(("ppt/_rels/presentation.xml.rels".to_string(), rels.into_bytes()));
-    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".to_string(),
+        rels.into_bytes(),
+    ));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
     write_zip(&path, &refs);
 
     let doc0 = parse_pptx_file(&path, Some(0), None).expect("section 0 parses");
@@ -522,14 +555,36 @@ fn pptx_slide_order_and_search_lines_match_rendered_sourcepos() {
     // #6: presentation order wins over numeric ids and file names.
     assert_eq!(doc0.toc[0].title, "1. SlideTitle01");
     assert_eq!(doc0.toc[1].title, "2. SlideTitle02");
-    let first = doc0.html.find("SlideTitle01").expect("SlideTitle01 rendered");
-    let second = doc0.html.find("SlideTitle02").expect("SlideTitle02 rendered");
-    assert!(first < second, "slide order wrong: {}", &doc0.html[..doc0.html.len().min(2000)]);
+    let first = doc0
+        .html
+        .find("SlideTitle01")
+        .expect("SlideTitle01 rendered");
+    let second = doc0
+        .html
+        .find("SlideTitle02")
+        .expect("SlideTitle02 rendered");
+    assert!(
+        first < second,
+        "slide order wrong: {}",
+        &doc0.html[..doc0.html.len().min(2000)]
+    );
     // Section 0 only renders slides 1-20; section 1 only renders slides 21-22.
-    assert!(doc0.html.contains("SlideTitle20"), "slide 20 belongs to section 0");
-    assert!(!doc0.html.contains("SlideTitle21"), "slide 21 must not render in section 0");
-    assert!(!doc1.html.contains("SlideTitle01"), "slide 1 must not render in section 1");
-    assert!(doc1.html.contains("SLIDE 21 / 22"), "section 1 starts at slide 21");
+    assert!(
+        doc0.html.contains("SlideTitle20"),
+        "slide 20 belongs to section 0"
+    );
+    assert!(
+        !doc0.html.contains("SlideTitle21"),
+        "slide 21 must not render in section 0"
+    );
+    assert!(
+        !doc1.html.contains("SlideTitle01"),
+        "slide 1 must not render in section 1"
+    );
+    assert!(
+        doc1.html.contains("SLIDE 21 / 22"),
+        "section 1 starts at slide 21"
+    );
     assert!(doc1.html.contains("data-sourcepos=\"1:1-1:1\""));
     assert!(doc1.html.contains("data-sourcepos=\"2:1-2:1\""));
 
@@ -558,7 +613,11 @@ fn pptx_slide_order_and_search_lines_match_rendered_sourcepos() {
         );
         assert_eq!(hit.line, expected_line, "search line for {marker}: {hit:?}");
 
-        let html = if expected_section == 0 { &doc0.html } else { &doc1.html };
+        let html = if expected_section == 0 {
+            &doc0.html
+        } else {
+            &doc1.html
+        };
         let slide_marker = format!("id=\"pptx-slide-{i}\"");
         let pos = html
             .find(&slide_marker)
@@ -657,10 +716,23 @@ fn pptx_alternate_content_is_not_duplicated_and_avif_cover_checks_ftyp() {
         ],
     );
     let doc = parse_pptx_file(&path, None, Some(temp.path())).expect("alt deck parses");
-    assert_eq!(doc.html.matches("SmartArtOnceQa").count(), 1, "SmartArt duplicated");
-    assert!(!doc.html.contains("FallbackOnlyText"), "fallback rendered twice");
-    assert!(!doc.html.contains("FallbackPicText"), "fallback picture rendered twice");
-    assert!(doc.html.contains("ChoiceAltText"), "choice alt text missing");
+    assert_eq!(
+        doc.html.matches("SmartArtOnceQa").count(),
+        1,
+        "SmartArt duplicated"
+    );
+    assert!(
+        !doc.html.contains("FallbackOnlyText"),
+        "fallback rendered twice"
+    );
+    assert!(
+        !doc.html.contains("FallbackPicText"),
+        "fallback picture rendered twice"
+    );
+    assert!(
+        doc.html.contains("ChoiceAltText"),
+        "choice alt text missing"
+    );
 
     let resp = search_in_workspace(temp.path(), "SmartArtOnceQa", 20);
     let hit = resp
@@ -671,14 +743,22 @@ fn pptx_alternate_content_is_not_duplicated_and_avif_cover_checks_ftyp() {
         .unwrap_or_else(|| panic!("SmartArt search text missing: {resp:?}"));
     let _ = hit;
     let resp_fallback = search_in_workspace(temp.path(), "FallbackOnlyText", 20);
-    assert_eq!(resp_fallback.total_hits, 0, "Fallback text must not be indexed when Choice rendered");
+    assert_eq!(
+        resp_fallback.total_hits, 0,
+        "Fallback text must not be indexed when Choice rendered"
+    );
 
     // #37: fake AVIF cover (wrong ftyp) is rejected; a real ftyp avif box is accepted.
     let fake = temp.path().join("fake-cover.pptx");
-    write_zip(&fake, &[("ppt/media/cover.avif", b"not-an-avif-image-payload-at-all")]);
+    write_zip(
+        &fake,
+        &[("ppt/media/cover.avif", b"not-an-avif-image-payload-at-all")],
+    );
     let fake = reader_core::canonical_display_path(&fake);
     assert!(
-        reader_core::extract_pptx_cover_image(&fake, 4096).unwrap().is_none(),
+        reader_core::extract_pptx_cover_image(&fake, 4096)
+            .unwrap()
+            .is_none(),
         "fake AVIF cover must be rejected"
     );
     let mut avif = Vec::new();
@@ -712,7 +792,9 @@ fn dictionary_multibyte_queries_never_panic_and_inflections_still_work() {
     let dict = load_local_dictionary(&path).expect("TSV dictionary loads");
 
     // These used to slice `&base[..base.len()-1]` in the middle of a CJK/emoji code point.
-    for query in ["盛ed", "盛ing", "盛s", "感es", "感ed", "😀ing", "a盛ed", "盛er", "盛est", "盛ied", "盛ies"] {
+    for query in [
+        "盛ed", "盛ing", "盛s", "感es", "感ed", "😀ing", "a盛ed", "盛er", "盛est", "盛ied", "盛ies",
+    ] {
         let res = dict.lookup(query);
         assert_eq!(res.query, query, "query echo for {query}");
     }
@@ -723,7 +805,11 @@ fn dictionary_multibyte_queries_never_panic_and_inflections_still_work() {
     // "boxes" is not a dictionary key; the -es rule must find "box".
     assert_eq!(dict.lookup("boxes").entries.len(), 1, "boxes -> box");
     assert_eq!(dict.lookup("boxes").entries[0].word, "box");
-    assert_eq!(dict.lookup("cities").entries.len(), 1, "literal entry still found");
+    assert_eq!(
+        dict.lookup("cities").entries.len(),
+        1,
+        "literal entry still found"
+    );
 }
 
 fn write_stardict(dir: &Path, stem: &str, word: &str, definition: &str) -> PathBuf {
@@ -756,15 +842,29 @@ fn dictionary_stardict_companion_cache_key_html_stripping_and_query_revalidation
 
     // #12 core: cache key covers .ifo + .idx + .dict, with validated stamps.
     let key = reader_core::dictionary::dictionary_cache_key(&ifo).expect("cache key");
-    assert_eq!(key.sources.len(), 3, "ifo + idx + dict stamps: {:?}", key.sources);
+    assert_eq!(
+        key.sources.len(),
+        3,
+        "ifo + idx + dict stamps: {:?}",
+        key.sources
+    );
     let names: Vec<String> = key
         .sources
         .iter()
-        .map(|s| s.canonical_path.file_name().unwrap().to_string_lossy().into_owned())
+        .map(|s| {
+            s.canonical_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     assert_eq!(names, vec!["mini.ifo", "mini.idx", "mini.dict"]);
     for stamp in &key.sources {
-        assert_eq!(stamp.size_bytes, fs::metadata(&stamp.canonical_path).unwrap().len());
+        assert_eq!(
+            stamp.size_bytes,
+            fs::metadata(&stamp.canonical_path).unwrap().len()
+        );
     }
 
     // #28: script/style bodies are stripped and the unterminated `<` is preserved.
@@ -774,7 +874,10 @@ fn dictionary_stardict_companion_cache_key_html_stripping_and_query_revalidation
     assert_eq!(hit.entries.len(), 1, "entries: {:?}", hit.entries);
     let def = &hit.entries[0].definition;
     assert!(def.contains("safe & sound"), "definition: {def:?}");
-    assert!(def.contains("tail <"), "unterminated markup must be kept: {def:?}");
+    assert!(
+        def.contains("tail <"),
+        "unterminated markup must be kept: {def:?}"
+    );
     assert!(!def.contains("leak-me"), "script body leaked: {def:?}");
     assert!(!def.contains("color:red"), "style body leaked: {def:?}");
 
@@ -785,7 +888,10 @@ fn dictionary_stardict_companion_cache_key_html_stripping_and_query_revalidation
     fs::write(&dict_path, b"<b>clean</b> but changed and longer").unwrap();
     let key_after = reader_core::dictionary::dictionary_cache_key(&ifo).unwrap();
     assert_ne!(key, key_after, "changing .dict must change the cache key");
-    assert!(dict.revalidate_sources().is_err(), "stale handle must fail revalidation");
+    assert!(
+        dict.revalidate_sources().is_err(),
+        "stale handle must fail revalidation"
+    );
     assert!(
         dict.lookup("clean").entries.is_empty(),
         "query-time path must not serve bytes from a changed .dict without revalidating"
@@ -800,7 +906,10 @@ fn dictionary_stardict_companion_cache_key_html_stripping_and_query_revalidation
     let mut tampered_idx = original_idx.clone();
     tampered_idx.extend_from_slice(b"zzzz\0\0\0\0\0\0\0\0");
     fs::write(&idx_path, &tampered_idx).unwrap();
-    assert!(dict2.revalidate_sources().is_err(), "idx change must be detected");
+    assert!(
+        dict2.revalidate_sources().is_err(),
+        "idx change must be detected"
+    );
     fs::write(&idx_path, &original_idx).unwrap();
 }
 
@@ -820,9 +929,13 @@ fn plaintext_long_bracket_url_is_linear_and_keeps_link() {
     let started = Instant::now();
     let doc = parse_plain_text_bytes(&doc_bytes, Some(&path), None);
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(10), "200KB trailing brackets took {elapsed:?}");
     assert!(
-        doc.html.contains("<a href=\"https://example.com/\">https://example.com/</a>"),
+        elapsed < Duration::from_secs(10),
+        "200KB trailing brackets took {elapsed:?}"
+    );
+    assert!(
+        doc.html
+            .contains("<a href=\"https://example.com/\">https://example.com/</a>"),
         "base link should survive trailing brackets"
     );
     assert!(doc.html.contains("tail-marker"));
@@ -841,7 +954,10 @@ fn plaintext_long_bracket_url_is_linear_and_keeps_link() {
     // URLs above the 4096 byte cap must not be linkified.
     let overlong = format!("https://example.com/{}\n", "a".repeat(5000));
     let doc3 = parse_plain_text_bytes(overlong.as_bytes(), Some(&path), None);
-    assert!(!doc3.html.contains("<a href="), "overlong URL must stay plain text");
+    assert!(
+        !doc3.html.contains("<a href="),
+        "overlong URL must stay plain text"
+    );
 }
 
 #[test]
@@ -870,16 +986,28 @@ fn log_level_detection_ignores_io_prefix_and_url_path_tokens_while_keeping_links
         "line 1 should be error: {html}"
     );
     assert!(!html.contains("data-log-level=\"info\" data-sourcepos=\"1:1-1:1\""));
-    assert!(html.contains("data-log-level=\"warn\" data-sourcepos=\"2:1-2:1\""), "line 2 warn");
+    assert!(
+        html.contains("data-log-level=\"warn\" data-sourcepos=\"2:1-2:1\""),
+        "line 2 warn"
+    );
     // Plain prose I/O: / W/O are not severities.
     assert!(!html.contains("data-log-level=\"info\" data-sourcepos=\"3:1-3:1\""));
     assert!(!html.contains("data-log-level=\"warn\" data-sourcepos=\"3:1-3:1\""));
     assert!(!html.contains("data-log-level=\"warn\" data-sourcepos=\"4:1-4:1\""));
     // Tokens inside URLs / path segments must not classify the line.
-    assert!(!html.contains("data-log-level=\"info\" data-sourcepos=\"5:1-5:1\""), "URL /error/ line");
+    assert!(
+        !html.contains("data-log-level=\"info\" data-sourcepos=\"5:1-5:1\""),
+        "URL /error/ line"
+    );
     assert!(!html.contains("data-log-level=\"error\" data-sourcepos=\"5:1-5:1\""));
-    assert!(!html.contains("data-log-level=\"error\" data-sourcepos=\"6:1-6:1\""), "path /error/ line");
-    assert!(!html.contains("data-log-level=\"warn\" data-sourcepos=\"7:1-7:1\""), "Windows path line");
+    assert!(
+        !html.contains("data-log-level=\"error\" data-sourcepos=\"6:1-6:1\""),
+        "path /error/ line"
+    );
+    assert!(
+        !html.contains("data-log-level=\"warn\" data-sourcepos=\"7:1-7:1\""),
+        "Windows path line"
+    );
     // Real uppercase tokens still classify; URLs containing severity words stay intact.
     assert!(html.contains("data-log-level=\"error\" data-sourcepos=\"8:1-8:1\""));
     assert!(html.contains("data-log-level=\"info\" data-sourcepos=\"9:1-9:1\""));
@@ -961,7 +1089,10 @@ fn pdf_jpeg_sof_validation_and_device_colour_spaces() {
     // Unsupported component counts are rejected (Nf must be 1, 3, or 4).
     for nf in [0u8, 2, 5] {
         let bad = build_test_jpeg(0xC0, 2, 2, nf, None);
-        assert!(parse_jpeg_dimensions(&bad).is_err(), "Nf={nf} must be rejected");
+        assert!(
+            parse_jpeg_dimensions(&bad).is_err(),
+            "Nf={nf} must be rejected"
+        );
         assert!(build_pdf_from_jpeg_pages(&[pdf_page(bad)]).is_err());
     }
     // A truncated SOF segment (length does not cover 8 + 3*Nf) is rejected.
@@ -978,7 +1109,10 @@ fn pdf_jpeg_sof_validation_and_device_colour_spaces() {
     let pdf = build_pdf_from_jpeg_pages(&[pdf_page(gray)]).unwrap();
     assert!(pdf.starts_with(b"%PDF-1.4\n"));
     let text = String::from_utf8_lossy(&pdf);
-    assert!(text.contains("/ColorSpace /DeviceGray /BitsPerComponent 8"), "pdf: {text}");
+    assert!(
+        text.contains("/ColorSpace /DeviceGray /BitsPerComponent 8"),
+        "pdf: {text}"
+    );
     assert!(!text.contains("/DeviceRGB"));
     assert!(!text.contains("/Decode"));
 
@@ -988,7 +1122,10 @@ fn pdf_jpeg_sof_validation_and_device_colour_spaces() {
         assert_eq!(parse_jpeg_dimensions(&rgb).unwrap(), (3, 2));
         let pdf = build_pdf_from_jpeg_pages(&[pdf_page(rgb)]).unwrap();
         let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains("/ColorSpace /DeviceRGB /BitsPerComponent 8"), "pdf: {text}");
+        assert!(
+            text.contains("/ColorSpace /DeviceRGB /BitsPerComponent 8"),
+            "pdf: {text}"
+        );
         assert!(!text.contains("/Decode"));
         assert!(!text.contains("/DeviceCMYK"));
     }
@@ -1008,7 +1145,10 @@ fn pdf_jpeg_sof_validation_and_device_colour_spaces() {
     let raw_cmyk = build_test_jpeg(0xC1, 2, 2, 4, None);
     let pdf = build_pdf_from_jpeg_pages(&[pdf_page(raw_cmyk)]).unwrap();
     let text = String::from_utf8_lossy(&pdf);
-    assert!(text.contains("/ColorSpace /DeviceCMYK /BitsPerComponent 8"), "pdf: {text}");
+    assert!(
+        text.contains("/ColorSpace /DeviceCMYK /BitsPerComponent 8"),
+        "pdf: {text}"
+    );
     assert!(!text.contains("/Decode"));
 
     // Multiple pages keep per-page colour spaces (mixed grayscale + RGB + CMYK).
@@ -1050,7 +1190,10 @@ fn backlinks_pathological_single_lines_are_linear() {
     let ws = make_workspace(temp.path());
     let resp = find_backlinks(&temp.path().join("target.md"), &ws).expect("scan finishes");
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(10), "backlink scan took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "backlink scan took {elapsed:?}"
+    );
     assert_eq!(resp.items.len(), 1, "items: {:?}", resp.items);
     assert_eq!(resp.items[0].line, 5);
     assert_eq!(resp.items[0].source_file_name, "evil.md");
@@ -1099,14 +1242,27 @@ fn backlinks_bom_inline_ticks_and_mixed_case_links() {
     let ws = make_workspace(temp.path());
     let resp = find_backlinks(&target, &ws).expect("scan succeeds");
     let by_name = |name: &str| -> Vec<_> {
-        resp.items.iter().filter(|i| i.source_file_name == name).collect()
+        resp.items
+            .iter()
+            .filter(|i| i.source_file_name == name)
+            .collect()
     };
     let wiki_lower = by_name("WikiSrc.md");
-    assert_eq!(wiki_lower.len(), 1, "mixed-case wikilink backlink: {:?}", resp.items);
+    assert_eq!(
+        wiki_lower.len(),
+        1,
+        "mixed-case wikilink backlink: {:?}",
+        resp.items
+    );
     assert_eq!(wiki_lower[0].line, 2);
     assert_eq!(wiki_lower[0].source_title, "Wiki Src");
     let rel = by_name("RelSrc.md");
-    assert_eq!(rel.len(), 1, "mixed-case relative backlink: {:?}", resp.items);
+    assert_eq!(
+        rel.len(),
+        1,
+        "mixed-case relative backlink: {:?}",
+        resp.items
+    );
     assert_eq!(rel[0].line, 2);
     assert_eq!(rel[0].source_title, "Rel Src");
     // BOM: the frontmatter-looking `link: [[target]]` on line 3 is inside frontmatter and must
@@ -1118,7 +1274,12 @@ fn backlinks_bom_inline_ticks_and_mixed_case_links() {
     // Inline ticks: lines 2 and 5 are code; only lines 3 and 7 count.
     let ticks = by_name("ticks.md");
     let lines: Vec<usize> = ticks.iter().map(|i| i.line).collect();
-    assert_eq!(lines, vec![3, 7], "inline tick/fence handling: {:?}", resp.items);
+    assert_eq!(
+        lines,
+        vec![3, 7],
+        "inline tick/fence handling: {:?}",
+        resp.items
+    );
     assert_eq!(ticks[0].source_title, "Inline Tick");
 }
 
@@ -1147,20 +1308,35 @@ fn backlinks_cancellable_and_target_validation() {
         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
     })
     .expect("cancellation is not an error");
-    assert!(mid.is_none(), "mid-scan cancellation must not return partial hits");
+    assert!(
+        mid.is_none(),
+        "mid-scan cancellation must not return partial hits"
+    );
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 3);
 
     // Normal scan returns the hits.
     let full = find_backlinks(&target, &ws).unwrap();
-    assert_eq!(full.items.len(), 3 * reader_core::MAX_BACKLINKS_PER_FILE.min(50));
+    assert_eq!(
+        full.items.len(),
+        3 * reader_core::MAX_BACKLINKS_PER_FILE.min(50)
+    );
 
     // Directory / missing / UNC targets fail closed.
     let dir_err = find_backlinks(temp.path(), &ws).unwrap_err();
-    assert!(matches!(dir_err, CoreError::OutOfScope(_)), "directory target: {dir_err:?}");
+    assert!(
+        matches!(dir_err, CoreError::OutOfScope(_)),
+        "directory target: {dir_err:?}"
+    );
     let missing = find_backlinks(&temp.path().join("missing.md"), &ws).unwrap_err();
-    assert!(matches!(missing, CoreError::NotFound(_)), "missing target: {missing:?}");
+    assert!(
+        matches!(missing, CoreError::NotFound(_)),
+        "missing target: {missing:?}"
+    );
     let unc = find_backlinks(Path::new(r"\\server\share\target.md"), &ws).unwrap_err();
-    assert!(matches!(unc, CoreError::OutOfScope(_)), "UNC target: {unc:?}");
+    assert!(
+        matches!(unc, CoreError::OutOfScope(_)),
+        "UNC target: {unc:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1375,10 @@ fn workspace_explicit_max_bytes_applies_to_container_formats() {
         &[
             ("ppt/presentation.xml", pres),
             ("ppt/_rels/presentation.xml.rels", pres_rels),
-            ("ppt/slides/slide1.xml", pptx_slide("QA PPTX Title", "").as_bytes()),
+            (
+                "ppt/slides/slide1.xml",
+                pptx_slide("QA PPTX Title", "").as_bytes(),
+            ),
         ],
     );
 
@@ -1241,7 +1420,9 @@ fn workspace_explicit_max_bytes_applies_to_container_formats() {
     fs::write(&small, b"tiny plain text").unwrap();
     let tiny_ok = read_document_in_scope_with_limit(&small, &scope, &dialect, 64).unwrap();
     assert_eq!(tiny_ok.format, DocumentFormat::PlainText);
-    let tiny_err =
-        read_document_in_scope_with_limit(&small, &scope, &dialect, 4).unwrap_err();
-    assert!(matches!(tiny_err, CoreError::FileTooLarge { limit_bytes: 4, .. }));
+    let tiny_err = read_document_in_scope_with_limit(&small, &scope, &dialect, 4).unwrap_err();
+    assert!(matches!(
+        tiny_err,
+        CoreError::FileTooLarge { limit_bytes: 4, .. }
+    ));
 }

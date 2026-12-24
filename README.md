@@ -31,7 +31,7 @@
 - **二阶书架首页与去卡片化无边框层次**：启动进入安静的书架首页（`LibraryHome`，默认详细信息列表视图、支持网格切换与 EPUB/MOBI 真实封面按需提取），点击文档进入专注阅读页（`Alt+Home` 返回）；全界面弱化边框与阴影，以柔和底色色块区分模块，聚合设置弹窗（`AppSettingsModal`）与阅读设置三标签面板（`ReaderSettingsPopover`），让正文字体与留白成为视觉中心。
 - **纸面层次、自定义字体与低干扰排版**：浅色、暖纸护眼、深色、系统自适应与专注模式配合字号、行距、**段距（`0.50`–`2.00em`）**、版心宽度、**字体预设（无衬线 / 衬线 / 楷体 / 等宽）、本机系统字体枚举与搜索选择**、**首行两字缩进、中英盘古间距、离线繁简转换**调节；支持**无边框沉浸模式（`Alt+B`）、背景透明 / 全部透明（含低透明度柔光护字）、窗口置顶（`Alt+T`）与窗口穿透锁定（`Ctrl+Alt+L`）**。
 - **宽屏双栏翻页与原生 PDF 导出**：重排格式（Markdown / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / EPUB / MOBI / AZW3）支持**滚动 / 翻页 / 双栏**三种阅读模式（宽屏自动双栏、窄屏自动回退单栏翻页，支持键盘与滚轮翻页及跨章节衔接），PDF 支持**双页并排**浏览；内置基于 Windows WebView2 `PrintToPdf` 的**原生 PDF 导出与 `@media print` 纸面打印样式**（`Ctrl+Shift+P`）。
-- **一个 Rust 核心统领 8 大类格式解析、检索、批注与安全边界**：将全部 12 种扩展名解析、目录抽取、全文检索、非侵入式批注存储、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
+- **一个 Rust 核心统领 10 大格式解析、检索、批注与安全边界**：将全部 18 种扩展名解析、目录抽取、全文检索、非侵入式批注存储、路径沙箱校验、资源额度限制与持久化状态统一收敛到独立 crate [`reader-core`](./crates/reader-core)，前端（Svelte 5）只负责轻量展示与交互。解析出的 HTML 与大纲（TOC）源自同一次 `comrak` AST 遍历，避免“目录跳转与正文锚点对不上”。
 - **桌面端与移动端一致的沉浸体验**：Windows 桌面壳基于 Tauri 2 + 系统 WebView2，支持 Ed25519 签名自动更新、无边框融合标题栏与系统托盘；移动端提供沉浸纸感触控界面（顶部/底部半透明栏、半屏抽屉、轻点呼出与水平滑动翻页）及 Android SAF 流式导入/导出桥接（Android APK 随大版本 `v*.0.0` 或手动触发 Actions 构建）。核心编译启用尺寸优化与裁剪（按需懒加载 KaTeX、Mermaid、`highlight.js`、`pdf.js` 与完整 CJK CMap 字体映射）。
 
 ---
@@ -39,7 +39,7 @@
 ## 核心特性
 
 ### 阅读体验与界面布局
-- **全格式本地阅读与富文档渲染（14 种扩展名 / 10 大格式）**：支持打开文件、整个本地文档目录、**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档：
+- **全格式本地阅读与富文档渲染（18 种扩展名 / 10 大格式）**：支持打开文件、整个本地文档目录、**窗口拖拽多文件打开与命令行/文件关联双击直达**，内置 `samples/` 示例文档：
   - **Markdown / MDX**（`.md` / `.markdown` / `.mdown` / `.mkd` / `.mdx`，上限 `10 MiB`）：YAML Frontmatter 元信息卡片、GitHub Alerts 提示块、LaTeX 数学公式（按需懒加载 KaTeX）、Mermaid 图表（懒加载 + 主题联动 + 灯箱放大 + **安全 SVG/PNG 导出**）、26+ 语言代码块高亮/复制/横向溢出提示、多图灯箱左右切换、外链确认打开、预计阅读时长统计，以及可选的**安全内嵌 HTML 开关**（经 Rust `ammonia` HTML5 白名单清洗）；
   - **纯文本 / 日志**（`.txt` / `.log`，上限 `50 MiB`）：UTF-8 / UTF-16 / GBK / GB18030 自动编码识别、章节 TOC 提取与超长文档按章分页；
   - **表格**（`.csv` / `.tsv`，上限 `20 MiB`）：RFC 4180 流式解析、多行引用转义、按页分段展示与表头冻结；滚动模式下使用宽版阅读区，超宽表格可横向滚动；
@@ -58,7 +58,7 @@
   - **窗口置顶**（`Alt+T`）与**鼠标穿透锁定**（`Ctrl+Alt+L` 全局热键，或托盘右键解锁）：锁定后保留顶部可拖拽手柄（`LockedDragHandle`）与快捷菜单，兼顾摸鱼/对照阅读与随时拖动调整位置。
 - **文内查找与工作区全文检索**：
   - `Ctrl+F` **文内查找**：基于 CSS Custom Highlight API（无损 DOM），支持全部文本/电子书/表格/PDF 格式、`Aa` 区分大小写与 `F3 / Shift+F3` 步进。
-  - `Ctrl+Shift+F` **工作区全文检索**：跨所有已打开工作区检索 `MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3` 正文，支持大小写、格式芯片与文件夹/子目录范围筛选、LRU 缓存、实时取消、Unicode 安全折叠与章节/行号直达。
+  - `Ctrl+Shift+F` **工作区全文检索**：跨所有已打开工作区检索 `MD / MDX / TXT / LOG / CSV / TSV / HTML / DOCX / XLSX / PPTX / EPUB / MOBI / AZW3` 正文（17 种扩展名 / 9 大格式，PDF 除外），支持大小写、格式芯片与文件夹/子目录范围筛选、LRU 缓存、实时取消、Unicode 安全折叠与章节/行号直达。
 - **非侵入式侧车批注与高亮（`Ctrl+Shift+A`，支持 PDF）**：
   - 支持**应用数据目录**（`<app_data_dir>/annotations/<sha256>.json`）与**工作区便携同步模式**（`<root>/.reed/annotations/<sha256>.json`，便于随 Git/网盘跨设备同步，写时自动从应用目录迁入并拒绝符号链接）；
   - 支持 Markdown / TXT / EPUB 划词悬浮条快速四色高亮（暖黄 / 苔绿 / 靛蓝 / 绛粉）与 **PDF 文本层划词摘录 + 页级批注**，右侧栏 **`目录 | 批注`** 双标签管理（按颜色筛选、跳回原文/页码、孤立标记提示、内联编辑）；
@@ -99,7 +99,7 @@
 | `Ctrl + D` / `Ctrl + E` | 收藏/取消收藏当前文档 / 在外部编辑器中打开 |
 | `Ctrl + Shift + P` | 导出为 PDF / 系统打印 |
 | `Ctrl + F` | 当前文档内查找（含 PDF） |
-| `Ctrl + Shift + F` | 工作区全文搜索（11 种文本/表格/电子书格式） |
+| `Ctrl + Shift + F` | 工作区全文搜索（17 种扩展名 / 9 大格式，PDF 除外） |
 | `Ctrl + Shift + A` / `Ctrl + Shift + B` | 打开或切换右侧批注栏 / 为当前位置添加书签 |
 | `Ctrl + Shift + D` | 划词离线查词（StarDict / TSV / JSON 本地词库） |
 | `Alt + S` | 开启/暂停自动滚屏阅读 |
@@ -223,7 +223,7 @@ npm run tauri dev
 # 清理可再生成的 Rust/Vite/PDF.js 产物（不会删除 node_modules/ 或 release/）
 npm run clean
 
-# 3. 一键执行完整本地门禁（svelte-check、测试类型检查、Vitest 前端/组件测试、构建、Clippy、Rust 单元测试）
+# 3. 一键执行完整本地门禁（svelte-check、测试类型检查、Vitest 前端/组件测试、构建、rustfmt、Clippy、Rust 单元测试）
 npm run verify
 
 # 也可按需分步运行：
@@ -241,12 +241,19 @@ npx tauri build --bundles nsis -- --locked
 
 # 5. Android 目标交叉检查与 APK 构建（需安装 JDK 17 + Android SDK/NDK）
 node scripts/run-cargo.mjs check -p reader-core --target aarch64-linux-android
-node scripts/prepare-android-cargo.mjs
-npx tauri android init --ci
-npx tauri android build --apk --target aarch64
+try {
+  node scripts/prepare-android-cargo.mjs
+  npx tauri android init --ci
+  npx tauri android build --apk --target aarch64
+} finally {
+  # 无论成功失败都还原被临时改写的 src-tauri/Cargo.toml
+  node scripts/prepare-android-cargo.mjs --restore
+}
 ```
 
 打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.5.1_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
+
+> `scripts/prepare-android-cargo.mjs` 会临时改写被 Git 跟踪的 `src-tauri/Cargo.toml` 的 `crate-type`；本地构建结束后请运行 `node scripts/prepare-android-cargo.mjs --restore` 还原（GitHub Actions 的 Android 工作流已用 `trap ... EXIT` 与 `always()` 步骤自动还原）。
 
 > 开发者在未配置 `TAURI_SIGNING_PRIVATE_KEY` 环境变量的本地环境打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成（不影响 `npm run tauri dev` 与 `cargo test`）。
 

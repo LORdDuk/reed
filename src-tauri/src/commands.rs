@@ -7,22 +7,21 @@ use reader_core::{
     decode_base64_standard, encode_base64_standard,
     export_annotations_markdown as render_annotations_markdown, extract_docx_cover_image,
     extract_epub_cover_image, extract_mobi_cover_image, extract_pptx_cover_image,
-    inspect_relative_markdown,
-    is_supported_document_file, is_unc_path, load_local_dictionary, normalize_display_path,
-    open_target, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    read_document_in_scope_at_section, read_file_bounded, reject_symlink_components_under,
-    resolve_wikilink_target,
-    strip_prefix_components, validate_exported_svg, write_safe_export_file, Annotation,
-    AnnotationAnchor, AnnotationStorageMode, BacklinksResponse, BookmarkEntry, CloseBehavior,
-    DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
-    HighlightColor, PageOrientation, PaperSize, PdfExportOptions, PdfRasterPage,
-    PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
-    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
-    SearchOptions, ThemeMode, WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope,
-    WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION,
-    MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES,
-    MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
-    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
+    inspect_relative_markdown, is_supported_document_file, is_unc_path, load_local_dictionary,
+    normalize_display_path, open_target, path_has_ignored_dir_relative_to, path_is_within,
+    paths_equal, read_document_in_scope_at_section, read_file_bounded,
+    reject_symlink_components_under, resolve_wikilink_target, strip_prefix_components,
+    validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor,
+    AnnotationStorageMode, BacklinksResponse, BookmarkEntry, CloseBehavior, DictionaryInfo,
+    DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore, HighlightColor,
+    PageOrientation, PaperSize, PdfExportOptions, PdfRasterPage, PortableBackupBundle,
+    PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats,
+    RecentEntry, RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode,
+    WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse,
+    WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES,
+    MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES,
+    MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR,
+    PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -180,9 +179,60 @@ enum ScopedPathStatus {
     MissingInScope,
 }
 
+const PDF_EXPORT_NAVIGATION_BLOCKED_ERR: &str = "正在导出 PDF，请等待当前导出完成后再切换文档。";
+
+/// Reject navigation state changes while a PDF export holds the backend export guard.
+fn ensure_pdf_export_navigation_allowed(state: &AppState) -> Result<(), String> {
+    if state.is_pdf_export_in_progress() {
+        Err(PDF_EXPORT_NAVIGATION_BLOCKED_ERR.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// True for a symbolic link, and on Windows also for any other reparse point (e.g. a junction).
+fn metadata_is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Return true when any existing ancestor component or the leaf of `path` is a symlink/reparse
+/// point (Windows directory junctions included). Persisted paths were stored in canonical form,
+/// so an ancestor junction swapped in later must not be followed to another directory.
+fn path_has_reparse_point_component(path: &Path) -> bool {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match component {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir => continue,
+            _ => {}
+        }
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return true;
+        };
+        if metadata_is_reparse_or_symlink(&meta) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_valid_recent_local_file(raw: &str) -> bool {
     let p = Path::new(raw);
-    if is_unc_path(p) {
+    if is_unc_path(p) || path_has_reparse_point_component(p) {
         return false;
     }
     let Ok(sym) = fs::symlink_metadata(p) else {
@@ -194,7 +244,7 @@ fn is_valid_recent_local_file(raw: &str) -> bool {
     let Ok(canon) = canonicalize_local_path(p) else {
         return false;
     };
-    !is_unc_path(&canon) && canon.is_file()
+    !is_unc_path(&canon) && canon.is_file() && paths_equal(&canon, p)
 }
 
 /// Resolve a user/IPC path strictly inside allowed scope WITHOUT probing the filesystem
@@ -369,17 +419,19 @@ fn resolve_scoped_local_path_status(
             WorkspaceKind::SingleFile => ws.scope.allows_document(&canonical),
         })
     } else {
-        workspaces.iter().any(|ws| ws.scope.allows_document(&canonical))
+        workspaces
+            .iter()
+            .any(|ws| ws.scope.allows_document(&canonical))
     };
     let in_rec_or_fav = (policy.allow_recent
         && recent_paths.iter().any(|p| paths_equal(&canonical, p)))
-        || (policy.allow_favorite
-            && favorite_paths.iter().any(|p| paths_equal(&canonical, p)));
+        || (policy.allow_favorite && favorite_paths.iter().any(|p| paths_equal(&canonical, p)));
     if !in_ws && !in_rec_or_fav {
         return Err(policy.opaque_error.to_string());
     }
 
-    if policy.require_supported_doc && (!canonical.is_file() || !is_supported_document_file(&canonical))
+    if policy.require_supported_doc
+        && (!canonical.is_file() || !is_supported_document_file(&canonical))
     {
         return Err(policy.opaque_error.to_string());
     }
@@ -387,8 +439,7 @@ fn resolve_scoped_local_path_status(
     Ok(ScopedPathStatus::Present(canonical))
 }
 
-static COVER_SEM: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_COVERS);
+static COVER_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_COVERS);
 
 fn path_compare_key_local(path: &str) -> String {
     let norm = path.replace('\\', "/");
@@ -457,14 +508,16 @@ fn collect_reading_progress_map(state: &AppState) -> HashMap<String, f64> {
 fn collect_bootstrap_v140_fields(
     state: &AppState,
     active_path: Option<&str>,
-) -> (HashMap<String, Vec<String>>, ReadingStats, Vec<BookmarkEntry>) {
+) -> (
+    HashMap<String, Vec<String>>,
+    ReadingStats,
+    Vec<BookmarkEntry>,
+) {
     let Ok(session) = state.session.lock() else {
         return (HashMap::new(), ReadingStats::default(), Vec::new());
     };
     let st = session.store.state();
-    let active_bookmarks = active_path
-        .map(|p| st.get_bookmarks(p))
-        .unwrap_or_default();
+    let active_bookmarks = active_path.map(|p| st.get_bookmarks(p)).unwrap_or_default();
     (
         st.book_tags.clone(),
         st.reading_stats.clone(),
@@ -473,10 +526,7 @@ fn collect_bootstrap_v140_fields(
 }
 
 #[tauri::command]
-pub async fn get_book_cover(
-    path: String,
-    app: AppHandle,
-) -> Result<BookCoverResponse, String> {
+pub async fn get_book_cover(path: String, app: AppHandle) -> Result<BookCoverResponse, String> {
     let _permit = COVER_SEM
         .acquire()
         .await
@@ -510,22 +560,14 @@ pub(crate) fn get_book_cover_impl(
     )?;
 
     let cover = match DocumentFormat::from_path(&canonical) {
-        Some(DocumentFormat::Epub) => {
-            extract_epub_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
-                .map_err(|_| OPAQUE_COVER_ERR.to_string())?
-        }
-        Some(DocumentFormat::Mobi) => {
-            extract_mobi_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
-                .map_err(|_| OPAQUE_COVER_ERR.to_string())?
-        }
-        Some(DocumentFormat::Docx) => {
-            extract_docx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
-                .map_err(|_| OPAQUE_COVER_ERR.to_string())?
-        }
-        Some(DocumentFormat::Pptx) => {
-            extract_pptx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
-                .map_err(|_| OPAQUE_COVER_ERR.to_string())?
-        }
+        Some(DocumentFormat::Epub) => extract_epub_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+            .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
+        Some(DocumentFormat::Mobi) => extract_mobi_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+            .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
+        Some(DocumentFormat::Docx) => extract_docx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+            .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
+        Some(DocumentFormat::Pptx) => extract_pptx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+            .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
         _ => None,
     };
 
@@ -798,7 +840,7 @@ pub(crate) fn bootstrap_session_with_stamp(
     };
     let target_is_valid = |t: &WorkspaceTarget| -> bool {
         let p = Path::new(&t.path);
-        if is_unc_path(p) {
+        if is_unc_path(p) || path_has_reparse_point_component(p) {
             return false;
         }
         let Ok(sym) = fs::symlink_metadata(p) else {
@@ -810,7 +852,7 @@ pub(crate) fn bootstrap_session_with_stamp(
         let Ok(canon) = canonicalize_local_path(p) else {
             return false;
         };
-        if is_unc_path(&canon) {
+        if is_unc_path(&canon) || !paths_equal(&canon, p) {
             return false;
         }
         match t.kind {
@@ -828,6 +870,11 @@ pub(crate) fn bootstrap_session_with_stamp(
         .filter(|r| !is_valid_recent_local_file(&r.path))
         .map(|r| path_compare_key_local(&r.path))
         .collect();
+    let removed_favorite_keys: HashSet<String> = favorite_files
+        .iter()
+        .filter(|f| !is_valid_recent_local_file(&f.path))
+        .map(|f| path_compare_key_local(&f.path))
+        .collect();
     let prune_last_target = last_target
         .as_ref()
         .map(|t| !target_is_valid(t))
@@ -837,9 +884,10 @@ pub(crate) fn bootstrap_session_with_stamp(
         .map(|f| !is_valid_recent_local_file(f))
         .unwrap_or(false);
 
-    let (opened_targets, recent_files, last_target, last_active_file) =
+    let (opened_targets, recent_files, last_target, last_active_file, favorite_files) =
         if !removed_target_keys.is_empty()
             || !removed_recent_keys.is_empty()
+            || !removed_favorite_keys.is_empty()
             || prune_last_target
             || prune_last_active
         {
@@ -849,12 +897,19 @@ pub(crate) fn bootstrap_session_with_stamp(
             }
             let _ = session.store.update_and_save(|s| {
                 if !removed_target_keys.is_empty() {
-                    s.opened_targets
-                        .retain(|t| !removed_target_keys.contains(&path_compare_key_local(&t.path)));
+                    s.opened_targets.retain(|t| {
+                        !removed_target_keys.contains(&path_compare_key_local(&t.path))
+                    });
                 }
                 if !removed_recent_keys.is_empty() {
-                    s.recent_files
-                        .retain(|r| !removed_recent_keys.contains(&path_compare_key_local(&r.path)));
+                    s.recent_files.retain(|r| {
+                        !removed_recent_keys.contains(&path_compare_key_local(&r.path))
+                    });
+                }
+                if !removed_favorite_keys.is_empty() {
+                    s.favorite_files.retain(|f| {
+                        !removed_favorite_keys.contains(&path_compare_key_local(&f.path))
+                    });
                 }
                 if prune_last_target {
                     s.last_target = s.opened_targets.first().cloned();
@@ -869,9 +924,16 @@ pub(crate) fn bootstrap_session_with_stamp(
                 st.recent_files.clone(),
                 st.last_target.clone(),
                 st.last_active_file.clone(),
+                st.favorite_files.clone(),
             )
         } else {
-            (raw_opened_targets, raw_recent_files, last_target, last_active_file)
+            (
+                raw_opened_targets,
+                raw_recent_files,
+                last_target,
+                last_active_file,
+                favorite_files,
+            )
         };
     let tray_available = state.is_tray_available();
 
@@ -900,9 +962,13 @@ pub(crate) fn bootstrap_session_with_stamp(
             }
         }
         if let Ok(snapshot) = open_target(p) {
-            if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
-                restored_workspaces =
-                    merge_workspace_list(&restored_workspaces, ActiveWorkspace { scope, snapshot });
+            if paths_equal(Path::new(&snapshot.root_path), p) {
+                if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
+                    restored_workspaces = merge_workspace_list(
+                        &restored_workspaces,
+                        ActiveWorkspace { scope, snapshot },
+                    );
+                }
             }
         }
     }
@@ -912,11 +978,13 @@ pub(crate) fn bootstrap_session_with_stamp(
             let p = Path::new(&target.path);
             if !is_unc_path(p) && p.exists() {
                 if let Ok(snapshot) = open_target(p) {
-                    if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
-                        restored_workspaces = merge_workspace_list(
-                            &restored_workspaces,
-                            ActiveWorkspace { scope, snapshot },
-                        );
+                    if paths_equal(Path::new(&snapshot.root_path), p) {
+                        if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
+                            restored_workspaces = merge_workspace_list(
+                                &restored_workspaces,
+                                ActiveWorkspace { scope, snapshot },
+                            );
+                        }
                     }
                 }
             }
@@ -1008,10 +1076,11 @@ pub(crate) fn bootstrap_session_with_stamp(
         if let Some(samples_path) = samples_dir {
             match open_workspace_internal_with_stamp(&samples_path, None, stamp, state) {
                 Ok(opened) => {
-                    let (book_tags, reading_stats, active_bookmarks) = collect_bootstrap_v140_fields(
-                        state,
-                        opened.document.as_ref().and_then(|d| d.path.as_deref()),
-                    );
+                    let (book_tags, reading_stats, active_bookmarks) =
+                        collect_bootstrap_v140_fields(
+                            state,
+                            opened.document.as_ref().and_then(|d| d.path.as_deref()),
+                        );
                     return Ok(BootstrapPayload {
                         session_epoch: stamp.session_epoch,
                         theme,
@@ -1180,8 +1249,7 @@ pub(crate) fn bootstrap_session_with_stamp(
     }
 
     state.clear_active_workspace_if_current(stamp);
-    let (book_tags, reading_stats, active_bookmarks) =
-        collect_bootstrap_v140_fields(state, None);
+    let (book_tags, reading_stats, active_bookmarks) = collect_bootstrap_v140_fields(state, None);
     Ok(BootstrapPayload {
         session_epoch: stamp.session_epoch,
         theme,
@@ -1231,7 +1299,10 @@ pub async fn pick_workspace_file(
         )
         .add_filter("Markdown / MDX", &["md", "markdown", "mdown", "mkd", "mdx"])
         .add_filter("电子书 (EPUB / MOBI / AZW3)", &["epub", "mobi", "azw3"])
-        .add_filter("Office 文档 (DOCX / XLSX / PPTX)", &["docx", "xlsx", "pptx"])
+        .add_filter(
+            "Office 文档 (DOCX / XLSX / PPTX)",
+            &["docx", "xlsx", "pptx"],
+        )
         .add_filter("Word 文档 (DOCX)", &["docx"])
         .add_filter("Excel 表格 (XLSX / CSV / TSV)", &["xlsx", "csv", "tsv"])
         .add_filter("PowerPoint 演示文稿 (PPTX)", &["pptx"])
@@ -1310,7 +1381,11 @@ pub async fn open_authorized_target(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let res = open_authorized_target_with_stamp(token, stamp, &state)?;
-        sync_watcher_from_state(&app, &state, res.document.as_ref().and_then(|d| d.path.as_deref()));
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
         Ok(res)
     })
     .await
@@ -1321,6 +1396,9 @@ pub(crate) fn open_authorized_target_with_stamp(
     stamp: RequestStamp,
     state: &AppState,
 ) -> Result<OpenTargetResponse, String> {
+    // A second-instance / drag-drop open token must not swap the document while PrintToPdf
+    // is capturing the current DOM. Checked before the token is consumed so it stays usable.
+    ensure_pdf_export_navigation_allowed(state)?;
     let target_paths = state.take_authorized_targets(token);
     state.clear_pending_launch_target_if_token(token);
     if state.is_request_stale(stamp) {
@@ -1336,7 +1414,12 @@ pub(crate) fn open_authorized_target_with_stamp(
     };
 
     if paths.len() == 1 {
-        return open_workspace_internal_with_stamp(&paths[0], preferred_file.as_deref(), stamp, state);
+        return open_workspace_internal_with_stamp(
+            &paths[0],
+            preferred_file.as_deref(),
+            stamp,
+            state,
+        );
     }
 
     // Multi-file/folder batch: scan all valid targets in memory first, then commit atomically
@@ -1403,8 +1486,10 @@ pub(crate) fn open_authorized_target_with_stamp(
         match open_target(target_path) {
             Ok(snapshot) => match WorkspaceScope::from_snapshot(&snapshot) {
                 Ok(scope) => {
-                    valid_workspaces =
-                        merge_workspace_list(&valid_workspaces, ActiveWorkspace { scope, snapshot });
+                    valid_workspaces = merge_workspace_list(
+                        &valid_workspaces,
+                        ActiveWorkspace { scope, snapshot },
+                    );
                 }
                 Err(err) => {
                     if first_err.is_none() {
@@ -1458,6 +1543,10 @@ pub(crate) fn open_authorized_target_with_stamp(
     if state.is_request_stale(stamp) || stamp < session.last_committed {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    // Scanning/rendering a multi-file batch can take a while. Re-check the export guard while
+    // holding the session lock so a PDF export that started in the meantime cannot be switched
+    // away from its document between the entry check and this commit.
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let mut merged = session.workspaces.clone();
     for ws in valid_workspaces.iter().rev() {
@@ -1542,7 +1631,11 @@ pub async fn open_sample_workspace(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let res = open_workspace_internal_with_stamp(&samples_dir, None, stamp, &state)?;
-        sync_watcher_from_state(&app, &state, res.document.as_ref().and_then(|d| d.path.as_deref()));
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
         Ok(res)
     })
     .await
@@ -1598,6 +1691,7 @@ pub(crate) fn refresh_active_document_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
     let canonical = resolve_scoped_local_path(
         Path::new(path),
         state,
@@ -1613,15 +1707,13 @@ pub(crate) fn refresh_active_document_with_stamp(
         .find_workspace_for_document(&canonical)
         .ok_or_else(|| "No active workspace contains this document.".to_string())?;
     let dialect = state.current_dialect();
-    let doc = read_document_in_scope_at_section(
-        &canonical,
-        section_index,
-        &owning.scope,
-        &dialect,
-    )
-    .map_err(|err| err.to_string())?;
+    let doc = read_document_in_scope_at_section(&canonical, section_index, &owning.scope, &dialect)
+        .map_err(|err| err.to_string())?;
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
+    }
+    if state.is_pdf_export_in_progress() {
+        return Err(PDF_EXPORT_NAVIGATION_BLOCKED_ERR.to_string());
     }
     Ok(doc)
 }
@@ -1650,6 +1742,7 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
     let current_list = state.get_workspaces();
     if current_list.is_empty() {
         return Err("No active workspace is open.".to_string());
@@ -1659,26 +1752,44 @@ pub(crate) fn refresh_active_workspace_with_stamp(
         Vec::with_capacity(current_list.len());
     for existing in &current_list {
         let root_path = PathBuf::from(&existing.snapshot.root_path);
-        if is_unc_path(&root_path) || !root_path.exists() {
+        if is_unc_path(&root_path)
+            || !root_path.exists()
+            || path_has_reparse_point_component(&root_path)
+        {
             refreshed_map.push((existing.snapshot.kind, root_path, None));
             continue;
         }
         match open_target(&root_path) {
-            Ok(refreshed) => match WorkspaceScope::from_snapshot(&refreshed) {
-                Ok(scope) => {
-                    refreshed_map.push((
-                        existing.snapshot.kind,
-                        root_path,
-                        Some(ActiveWorkspace {
-                            scope,
-                            snapshot: refreshed,
-                        }),
-                    ));
+            Ok(refreshed) => {
+                // An ancestor junction swap makes the same path string resolve to a different
+                // canonical root. Never accept that snapshot: drop the workspace, and let the
+                // merge below clear the active/secondary scope when the active root is gone.
+                if refreshed.kind != existing.snapshot.kind
+                    || !paths_equal(Path::new(&refreshed.root_path), &root_path)
+                {
+                    refreshed_map.push((existing.snapshot.kind, root_path, None));
+                    continue;
                 }
-                Err(_) => {
-                    refreshed_map.push((existing.snapshot.kind, root_path, Some(existing.clone())));
+                match WorkspaceScope::from_snapshot(&refreshed) {
+                    Ok(scope) => {
+                        refreshed_map.push((
+                            existing.snapshot.kind,
+                            root_path,
+                            Some(ActiveWorkspace {
+                                scope,
+                                snapshot: refreshed,
+                            }),
+                        ));
+                    }
+                    Err(_) => {
+                        refreshed_map.push((
+                            existing.snapshot.kind,
+                            root_path,
+                            Some(existing.clone()),
+                        ));
+                    }
                 }
-            },
+            }
             Err(_) => {
                 // Keep existing entry on transient read error (e.g. editor atomic replace).
                 refreshed_map.push((existing.snapshot.kind, root_path, Some(existing.clone())));
@@ -1690,6 +1801,7 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     if state.is_request_stale(stamp) || stamp < session.last_committed {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
     // Merge refreshed snapshots into the *current* workspace list by root path so concurrently
     // opened or closed roots are never wiped out by a background directory refresh.
     let mut merged: Vec<ActiveWorkspace> = Vec::with_capacity(session.workspaces.len());
@@ -1714,7 +1826,9 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     let kept_active = prev_active_root.as_ref().and_then(|(kind, rp)| {
         merged
             .iter()
-            .find(|ws| ws.snapshot.kind == *kind && paths_equal(Path::new(&ws.snapshot.root_path), rp))
+            .find(|ws| {
+                ws.snapshot.kind == *kind && paths_equal(Path::new(&ws.snapshot.root_path), rp)
+            })
             .cloned()
     });
     let active_changed_ws = kept_active.is_none();
@@ -1801,7 +1915,9 @@ pub async fn confirm_relative_markdown(
         let Some(item) = session.pending_relative_link.as_ref().filter(|item| {
             item.stamp.session_epoch == stamp.session_epoch && item.stamp.seq == token
         }) else {
-            return Err("Pending relative link confirmation expired or does not match.".to_string());
+            return Err(
+                "Pending relative link confirmation expired or does not match.".to_string(),
+            );
         };
         (item.target_path.clone(), item.suggested_folder.clone())
     };
@@ -1851,7 +1967,11 @@ pub async fn confirm_relative_markdown(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let res = confirm_relative_markdown_with_stamp(token, open_folder, stamp, &state)?;
-        sync_watcher_from_state(&app, &state, res.document.as_ref().and_then(|d| d.path.as_deref()));
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
         Ok(Some(res))
     })
     .await
@@ -1869,7 +1989,11 @@ pub async fn open_recent_file(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let res = open_recent_file_with_stamp(&path, stamp, &state)?;
-        sync_watcher_from_state(&app, &state, res.document.as_ref().and_then(|d| d.path.as_deref()));
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
         Ok(res)
     })
     .await
@@ -1940,12 +2064,7 @@ pub(crate) fn save_reading_position_with_seq(
     if session.last_position_save_seq.len() >= 256
         && !session.last_position_save_seq.contains_key(&key)
     {
-        if let Some(evict_key) = session
-            .last_position_save_seq
-            .keys()
-            .next()
-            .cloned()
-        {
+        if let Some(evict_key) = session.last_position_save_seq.keys().next().cloned() {
             session.last_position_save_seq.remove(&evict_key);
         }
     }
@@ -2428,7 +2547,9 @@ pub async fn set_window_mode(
             if persist_relaxed == Some(true) {
                 session
                     .store
-                    .update_and_save_relaxed(|persisted| persisted.set_window_preferences(next_prefs))
+                    .update_and_save_relaxed(|persisted| {
+                        persisted.set_window_preferences(next_prefs)
+                    })
                     .map_err(|err| err.to_string())?;
             } else {
                 session
@@ -2560,10 +2681,7 @@ pub async fn set_auto_check_updates(enabled: bool, app: AppHandle) -> Result<boo
     .await
 }
 
-pub(crate) fn set_auto_check_updates_impl(
-    enabled: bool,
-    state: &AppState,
-) -> Result<bool, String> {
+pub(crate) fn set_auto_check_updates_impl(enabled: bool, state: &AppState) -> Result<bool, String> {
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
     session
         .store
@@ -2635,7 +2753,8 @@ pub async fn reset_window_bounds(app: AppHandle) -> Result<(), String> {
 }
 
 fn has_ascii_prefix_ignore_case(raw: &str, prefix: &str) -> bool {
-    raw.len() >= prefix.len() && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    raw.len() >= prefix.len()
+        && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
@@ -2655,8 +2774,7 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
         return Err("External URL contains invalid characters.".to_string());
     }
 
-    let parsed = tauri::Url::parse(trimmed)
-        .map_err(|_| "Malformed external URL.".to_string())?;
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "Malformed external URL.".to_string())?;
 
     match parsed.scheme() {
         "http" | "https" => {
@@ -2665,9 +2783,7 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
             if !(has_ascii_prefix_ignore_case(trimmed, "http://")
                 || has_ascii_prefix_ignore_case(trimmed, "https://"))
             {
-                return Err(
-                    "External HTTP(S) URL must start with http:// or https://.".to_string(),
-                );
+                return Err("External HTTP(S) URL must start with http:// or https://.".to_string());
             }
             let scheme_sep = trimmed
                 .find("://")
@@ -2773,11 +2889,7 @@ pub fn ack_close_event(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn finalize_exit(
-    generation: Option<u64>,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> bool {
+pub fn finalize_exit(generation: Option<u64>, app: AppHandle, state: State<'_, AppState>) -> bool {
     if state.try_finalize_exit(generation) {
         #[cfg(desktop)]
         crate::persist_window_bounds_if_enabled(&app);
@@ -2828,6 +2940,7 @@ pub(crate) fn read_markdown_file_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let canonical = resolve_scoped_local_path(
         Path::new(path),
@@ -2846,13 +2959,9 @@ pub(crate) fn read_markdown_file_with_stamp(
 
     let saved_section = saved_section_for_path(state, &canonical);
     let dialect = state.current_dialect();
-    let document = read_document_in_scope_at_section(
-        &canonical,
-        saved_section,
-        &owning.scope,
-        &dialect,
-    )
-    .map_err(|err| err.to_string())?;
+    let document =
+        read_document_in_scope_at_section(&canonical, saved_section, &owning.scope, &dialect)
+            .map_err(|err| err.to_string())?;
 
     let (position, recent_files) = record_document_open(state, &document, &owning, stamp)?;
 
@@ -2873,6 +2982,7 @@ pub(crate) fn read_document_section_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let canonical = resolve_scoped_local_path(
         Path::new(path),
@@ -2890,13 +3000,9 @@ pub(crate) fn read_document_section_with_stamp(
         .ok_or_else(|| "No active workspace contains this document.".to_string())?;
 
     let dialect = state.current_dialect();
-    let document = read_document_in_scope_at_section(
-        &canonical,
-        Some(section_index),
-        &owning.scope,
-        &dialect,
-    )
-    .map_err(|err| err.to_string())?;
+    let document =
+        read_document_in_scope_at_section(&canonical, Some(section_index), &owning.scope, &dialect)
+            .map_err(|err| err.to_string())?;
 
     let actual_section = document
         .section
@@ -2913,6 +3019,7 @@ pub(crate) fn read_document_section_with_stamp(
     if state.is_request_stale(stamp) || stamp < session.last_committed {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let still_present = session.workspaces.iter().any(|cur| {
         cur.snapshot.kind == owning.snapshot.kind
@@ -2978,6 +3085,7 @@ pub(crate) fn open_relative_markdown_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let canonical_base = resolve_scoped_local_path(
         Path::new(base_path),
@@ -3005,13 +3113,9 @@ pub(crate) fn open_relative_markdown_with_stamp(
                 saved_section_for_path(state, &path)
             };
             let dialect = state.current_dialect();
-            let document = read_document_in_scope_at_section(
-                &path,
-                saved_section,
-                &active.scope,
-                &dialect,
-            )
-            .map_err(|err| err.to_string())?;
+            let document =
+                read_document_in_scope_at_section(&path, saved_section, &active.scope, &dialect)
+                    .map_err(|err| err.to_string())?;
             let (position, recent_files) = record_document_open(state, &document, &active, stamp)?;
 
             Ok(RelativeOpenResponse::Opened {
@@ -3069,6 +3173,7 @@ pub(crate) fn open_relative_markdown_with_stamp(
             if state.is_request_stale(stamp) || stamp < session.last_committed {
                 return Err(STALE_REQUEST_ERR.to_string());
             }
+            ensure_pdf_export_navigation_allowed(state)?;
 
             session.pending_relative_link = Some(PendingRelativeLink {
                 stamp,
@@ -3099,12 +3204,14 @@ pub(crate) fn confirm_relative_markdown_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let pending = {
         let mut session = state.session.lock().map_err(|e| e.to_string())?;
         if state.is_request_stale(stamp) || stamp < session.last_committed {
             return Err(STALE_REQUEST_ERR.to_string());
         }
+        ensure_pdf_export_navigation_allowed(state)?;
         let matches = session.pending_relative_link.as_ref().is_some_and(|item| {
             item.stamp.session_epoch == stamp.session_epoch && item.stamp.seq == token
         });
@@ -3143,6 +3250,7 @@ pub(crate) fn open_recent_file_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let recent_entry = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
@@ -3159,9 +3267,8 @@ pub(crate) fn open_recent_file_with_stamp(
             recent_entry.path
         ));
     }
-    let target_sym = fs::symlink_metadata(target_file).map_err(|_| {
-        format!("Recent file no longer exists: {}", recent_entry.path)
-    })?;
+    let target_sym = fs::symlink_metadata(target_file)
+        .map_err(|_| format!("Recent file no longer exists: {}", recent_entry.path))?;
     if target_sym.file_type().is_symlink() || !target_sym.is_file() {
         return Err("出于安全考虑，不支持打开符号链接或非普通文件。".to_string());
     }
@@ -3172,6 +3279,11 @@ pub(crate) fn open_recent_file_with_stamp(
             "Network (UNC) or device paths are not supported: {}",
             recent_entry.path
         ));
+    }
+    if path_has_reparse_point_component(target_file)
+        || !paths_equal(&canonical_target, Path::new(&recent_entry.path))
+    {
+        return Err("最近记录路径已变化或经过重解析点，已拒绝打开。".to_string());
     }
     let canonical_target_str = normalize_display_path(&canonical_target);
 
@@ -3242,6 +3354,7 @@ fn record_document_open(
     expected_workspace: &ActiveWorkspace,
     stamp: RequestStamp,
 ) -> Result<(Option<ReadingPosition>, Vec<RecentEntry>), String> {
+    ensure_pdf_export_navigation_allowed(state)?;
     let target = WorkspaceTarget {
         kind: expected_workspace.snapshot.kind,
         path: expected_workspace.snapshot.root_path.clone(),
@@ -3251,6 +3364,7 @@ fn record_document_open(
     if state.is_request_stale(stamp) || stamp < session.last_committed {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let still_present = session.workspaces.iter().any(|ws| {
         ws.snapshot.kind == expected_workspace.snapshot.kind
@@ -3309,6 +3423,7 @@ pub(crate) fn open_workspace_internal_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     // If opening a single file that already lives inside an opened Folder workspace, reuse the deepest covering folder.
     if !is_unc_path(path) && path.exists() && path.is_file() {
@@ -3331,13 +3446,9 @@ pub(crate) fn open_workspace_internal_with_stamp(
             let canonical_file_str = normalize_display_path(&canonical_file);
             let saved_section = saved_section_for_path(state, &canonical_file);
             let dialect = state.current_dialect();
-            let document = read_document_in_scope_at_section(
-                &canonical_file,
-                saved_section,
-                &scope,
-                &dialect,
-            )
-            .map_err(|e| e.to_string())?;
+            let document =
+                read_document_in_scope_at_section(&canonical_file, saved_section, &scope, &dialect)
+                    .map_err(|e| e.to_string())?;
 
             let target = WorkspaceTarget {
                 kind: refreshed.kind,
@@ -3352,6 +3463,7 @@ pub(crate) fn open_workspace_internal_with_stamp(
             if state.is_request_stale(stamp) || stamp < session.last_committed {
                 return Err(STALE_REQUEST_ERR.to_string());
             }
+            ensure_pdf_export_navigation_allowed(state)?;
 
             session
                 .store
@@ -3362,7 +3474,10 @@ pub(crate) fn open_workspace_internal_with_stamp(
                         .clone()
                         .unwrap_or_else(|| document.title.clone());
                     persisted.record_open_file(
-                        document.path.clone().unwrap_or_else(|| canonical_file_str.clone()),
+                        document
+                            .path
+                            .clone()
+                            .unwrap_or_else(|| canonical_file_str.clone()),
                         document.title.clone(),
                         file_name,
                         Some(&target),
@@ -3439,6 +3554,7 @@ pub(crate) fn open_workspace_internal_with_stamp(
     if state.is_request_stale(stamp) || stamp < session.last_committed {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     session
         .store
@@ -3503,7 +3619,10 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
         let mut chars = rest.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             return ch.is_ascii_digit() || matches!(ch, '¹' | '²' | '³');
@@ -3533,10 +3652,7 @@ pub(crate) fn validate_new_file_name(raw: &str) -> Result<String, String> {
     }) {
         return Err("文件名包含不支持的字符。".to_string());
     }
-    let stem = trimmed
-        .split_once('.')
-        .map(|(s, _)| s)
-        .unwrap_or(trimmed);
+    let stem = trimmed.split_once('.').map(|(s, _)| s).unwrap_or(trimmed);
     if stem.is_empty() || is_windows_reserved_stem(stem) {
         return Err("文件名是系统保留名称，请换一个名称。".to_string());
     }
@@ -3624,7 +3740,8 @@ pub async fn close_workspace_root(
     let stamp = state.register_request(session_epoch, request_seq);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let res = close_workspace_root_with_stamp(&root_path, active_path.as_deref(), stamp, &state)?;
+        let res =
+            close_workspace_root_with_stamp(&root_path, active_path.as_deref(), stamp, &state)?;
         let next_active_doc = if res.active_changed {
             res.document.as_ref().and_then(|d| d.path.as_deref())
         } else {
@@ -3645,6 +3762,7 @@ pub(crate) fn close_workspace_root_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
     let raw_root = Path::new(root_path);
     if is_unc_path(raw_root) {
         return Err("不支持操作网络路径或设备路径。".to_string());
@@ -3661,6 +3779,7 @@ pub(crate) fn close_workspace_root_with_stamp(
         if state.is_request_stale(stamp) || stamp < session.last_committed {
             return Err(STALE_REQUEST_ERR.to_string());
         }
+        ensure_pdf_export_navigation_allowed(state)?;
 
         let removed_ws = session
             .workspaces
@@ -3675,14 +3794,18 @@ pub(crate) fn close_workspace_root_with_stamp(
             .cloned()
             .collect();
 
-        let removed_active = session.active.as_ref().is_some_and(|a| {
-            paths_equal(Path::new(&a.snapshot.root_path), &target_root)
-        }) || active_canon.as_ref().is_some_and(|ap_canon| {
-            removed_ws
-                .as_ref()
-                .is_some_and(|ws| ws.scope.allows_document(ap_canon))
-                && !remaining.iter().any(|ws| ws.scope.allows_document(ap_canon))
-        });
+        let removed_active = session
+            .active
+            .as_ref()
+            .is_some_and(|a| paths_equal(Path::new(&a.snapshot.root_path), &target_root))
+            || active_canon.as_ref().is_some_and(|ap_canon| {
+                removed_ws
+                    .as_ref()
+                    .is_some_and(|ws| ws.scope.allows_document(ap_canon))
+                    && !remaining
+                        .iter()
+                        .any(|ws| ws.scope.allows_document(ap_canon))
+            });
 
         // Persist BEFORE mutating in-memory `session.workspaces` so save failures roll back cleanly.
         session
@@ -3830,10 +3953,7 @@ pub(crate) fn close_workspace_root_with_stamp(
 }
 
 #[tauri::command]
-pub async fn remove_recent_file(
-    path: String,
-    app: AppHandle,
-) -> Result<Vec<RecentEntry>, String> {
+pub async fn remove_recent_file(path: String, app: AppHandle) -> Result<Vec<RecentEntry>, String> {
     run_blocking(move || {
         let state = app.state::<AppState>();
         remove_recent_file_impl(&path, &state)
@@ -4009,13 +4129,8 @@ pub async fn rename_scoped_file(
     let stamp = state.register_request(session_epoch, request_seq);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let res = rename_scoped_file_with_stamp(
-            &path,
-            &new_name,
-            active_path.as_deref(),
-            stamp,
-            &state,
-        )?;
+        let res =
+            rename_scoped_file_with_stamp(&path, &new_name, active_path.as_deref(), stamp, &state)?;
         let next_active_doc = if res.active_changed {
             res.document.as_ref().and_then(|d| d.path.as_deref())
         } else {
@@ -4037,6 +4152,7 @@ pub(crate) fn rename_scoped_file_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     let valid_name = validate_new_file_name(new_name)?;
     let canonical = validate_mutable_document_target(Path::new(path), state, false)?;
@@ -4106,8 +4222,11 @@ pub(crate) fn rename_scoped_file_with_stamp(
     let new_display = normalize_display_path(&new_canonical);
 
     let current_workspaces = state.get_workspaces();
-    let refreshed_workspaces =
-        rescan_workspaces_after_mutation(&current_workspaces, Some((&canonical, &new_canonical)), None);
+    let refreshed_workspaces = rescan_workspaces_after_mutation(
+        &current_workspaces,
+        Some((&canonical, &new_canonical)),
+        None,
+    );
 
     let new_owning = refreshed_workspaces
         .iter()
@@ -4130,7 +4249,9 @@ pub(crate) fn rename_scoped_file_with_stamp(
                     if old_name != valid_name {
                         let _ = fs::rename(&dest, &canonical);
                     }
-                    return Err(format!("重命名后无法读取该文档（已自动恢复原文件名）：{err}"));
+                    return Err(format!(
+                        "重命名后无法读取该文档（已自动恢复原文件名）：{err}"
+                    ));
                 }
             }
         } else {
@@ -4154,6 +4275,7 @@ pub(crate) fn rename_scoped_file_with_stamp(
     }
 
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    ensure_pdf_export_navigation_allowed(state)?;
     let _ = session.store.update_and_save(|persisted| {
         persisted.rename_file_history(&old_display, &new_display, &valid_name, new_title_opt);
     });
@@ -4169,10 +4291,10 @@ pub(crate) fn rename_scoped_file_with_stamp(
         } else {
             cur_root
         };
-        if let Some(refreshed) = refreshed_workspaces
-            .iter()
-            .find(|ws| ws.snapshot.kind == cur.snapshot.kind && paths_equal(Path::new(&ws.snapshot.root_path), match_root))
-        {
+        if let Some(refreshed) = refreshed_workspaces.iter().find(|ws| {
+            ws.snapshot.kind == cur.snapshot.kind
+                && paths_equal(Path::new(&ws.snapshot.root_path), match_root)
+        }) {
             merged.push(refreshed.clone());
         } else {
             merged.push(cur.clone());
@@ -4300,7 +4422,11 @@ pub(crate) fn rename_scoped_file_with_stamp(
         recent_files: session.store.state().recent_files.clone(),
         favorite_files: session.store.state().favorite_files.clone(),
         active_changed: effective_active_changed,
-        document: if effective_active_changed { next_doc } else { None },
+        document: if effective_active_changed {
+            next_doc
+        } else {
+            None
+        },
         position: pos,
         renamed_path: Some(new_display),
     })
@@ -4314,8 +4440,8 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
         use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
         use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
-            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+            COINIT_DISABLE_OLE1DDE,
         };
         use windows::Win32::UI::Shell::{
             FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
@@ -4335,7 +4461,8 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
             let vol_ok = unsafe { GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut vol_buf) };
             if vol_ok.is_err() {
                 return Err(
-                    "无法确认目标磁盘是否支持系统回收站，已取消删除以防止文件被永久移除。".to_string(),
+                    "无法确认目标磁盘是否支持系统回收站，已取消删除以防止文件被永久移除。"
+                        .to_string(),
                 );
             }
             let mut info = SHQUERYRBINFO {
@@ -4347,7 +4474,7 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
             let query_hr = unsafe { SHQueryRecycleBinW(vol_buf.as_ptr(), &mut info) };
             if query_hr < 0 {
                 return Err(
-                    "目标磁盘不支持系统回收站，已取消删除以防止文件被永久移除。".to_string(),
+                    "目标磁盘不支持系统回收站，已取消删除以防止文件被永久移除。".to_string()
                 );
             }
 
@@ -4389,9 +4516,7 @@ fn move_file_to_recycle_bin(canonical: &Path) -> Result<(), String> {
         };
 
         // SAFETY: Initializes COM STA for `IFileOperation`.
-        let hr = unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-        };
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         if hr == RPC_E_CHANGED_MODE {
             let handle = std::thread::spawn(move || {
                 // SAFETY: Fresh thread has no COM apartment initialized yet.
@@ -4546,8 +4671,7 @@ pub async fn trash_scoped_file(
                     if !path_is_within(target, &mobile_lib_canon) {
                         return Err("仅允许删除已导入到应用书架目录中的副本。".to_string());
                     }
-                    fs::remove_file(target)
-                        .map_err(|err| format!("移除已导入文档失败：{err}"))
+                    fs::remove_file(target).map_err(|err| format!("移除已导入文档失败：{err}"))
                 }
                 #[cfg(desktop)]
                 {
@@ -4594,6 +4718,7 @@ where
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
 
     // Re-validate right before deletion to prevent TOCTOU scope drift or dialog target swap.
     let canonical = validate_trash_target(path, state)?;
@@ -4669,6 +4794,7 @@ where
     }
 
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    ensure_pdf_export_navigation_allowed(state)?;
     let is_current = !state.is_request_stale(stamp) && stamp >= session.last_committed;
     let effective_active_changed = active_changed && is_current;
 
@@ -4690,10 +4816,10 @@ where
         if cur.snapshot.kind == WorkspaceKind::SingleFile && paths_equal(cur_root, &canonical) {
             continue;
         }
-        if let Some(refreshed) = refreshed_workspaces
-            .iter()
-            .find(|ws| ws.snapshot.kind == cur.snapshot.kind && paths_equal(Path::new(&ws.snapshot.root_path), cur_root))
-        {
+        if let Some(refreshed) = refreshed_workspaces.iter().find(|ws| {
+            ws.snapshot.kind == cur.snapshot.kind
+                && paths_equal(Path::new(&ws.snapshot.root_path), cur_root)
+        }) {
             merged.push(refreshed.clone());
         } else {
             merged.push(cur.clone());
@@ -4784,7 +4910,11 @@ where
         recent_files: session.store.state().recent_files.clone(),
         favorite_files: session.store.state().favorite_files.clone(),
         active_changed: effective_active_changed,
-        document: if effective_active_changed { next_doc } else { None },
+        document: if effective_active_changed {
+            next_doc
+        } else {
+            None
+        },
         position: pos,
         renamed_path: None,
     })
@@ -4889,7 +5019,9 @@ pub(crate) fn search_workspace_impl(
         .collect();
     state
         .search_engine
-        .search_workspaces(&pairs, &options, || state.current_search_seq() != search_seq)
+        .search_workspaces(&pairs, &options, || {
+            state.current_search_seq() != search_seq
+        })
         .map_err(|err| err.to_string())
 }
 
@@ -4902,7 +5034,10 @@ pub async fn list_annotations(path: String, app: AppHandle) -> Result<Vec<Annota
     .await
 }
 
-pub(crate) fn list_annotations_impl(path: &str, state: &AppState) -> Result<Vec<Annotation>, String> {
+pub(crate) fn list_annotations_impl(
+    path: &str,
+    state: &AppState,
+) -> Result<Vec<Annotation>, String> {
     let canonical = validate_scoped_annotation_doc(path, state)?;
     let portable_root = resolve_portable_root_for_doc(&canonical, state, false);
     state
@@ -4972,11 +5107,7 @@ pub(crate) fn update_annotation_impl(
 }
 
 #[tauri::command]
-pub async fn delete_annotation(
-    path: String,
-    id: String,
-    app: AppHandle,
-) -> Result<bool, String> {
+pub async fn delete_annotation(path: String, id: String, app: AppHandle) -> Result<bool, String> {
     run_blocking(move || {
         let state = app.state::<AppState>();
         delete_annotation_impl(&path, &id, &state)
@@ -5052,7 +5183,8 @@ fn sanitize_export_file_stem(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| {
-            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
                 '_'
             } else {
                 ch
@@ -5119,8 +5251,8 @@ pub async fn save_annotations_markdown(
     };
 
     run_blocking(move || {
-        reader_core::FileAnnotationStore::write_markdown_export(&dest, &markdown).map_err(|err| {
-            match err {
+        reader_core::FileAnnotationStore::write_markdown_export(&dest, &markdown).map_err(
+            |err| match err {
                 reader_core::CoreError::OutOfScope(_) => {
                     "不支持导出到网络路径、设备路径或包含符号链接的目录。".to_string()
                 }
@@ -5129,8 +5261,8 @@ pub async fn save_annotations_markdown(
                         .to_string()
                 }
                 other => format!("保存导出文件失败：{other}"),
-            }
-        })?;
+            },
+        )?;
         Ok(Some(normalize_display_path(&dest)))
     })
     .await
@@ -5148,7 +5280,10 @@ fn ensure_active_exportable_document(state: &AppState) -> Result<PathBuf, String
 }
 
 #[cfg(any(desktop, test))]
-fn sanitize_pdf_export_file_name(raw_title: Option<&str>, active_doc_path: Option<&Path>) -> String {
+fn sanitize_pdf_export_file_name(
+    raw_title: Option<&str>,
+    active_doc_path: Option<&Path>,
+) -> String {
     let fallback_stem = active_doc_path
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
@@ -5167,7 +5302,8 @@ fn sanitize_pdf_export_file_name(raw_title: Option<&str>, active_doc_path: Optio
     let cleaned: String = without_ext
         .chars()
         .map(|ch| {
-            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
                 '_'
             } else {
                 ch
@@ -5318,8 +5454,9 @@ pub async fn export_authorized_pdf(
         crate::pdf_export::WebView2PdfExporter::new(window)
             .export_pdf_with_guard(&options, guard)
             .map_err(|err| match err {
-                reader_core::CoreError::OutOfScope(_)
-                | reader_core::CoreError::InvalidPath(_) => map_pdf_export_validation_error(err),
+                reader_core::CoreError::OutOfScope(_) | reader_core::CoreError::InvalidPath(_) => {
+                    map_pdf_export_validation_error(err)
+                }
                 other => other.to_string(),
             })?;
         Ok(display_dest)
@@ -5454,12 +5591,8 @@ pub(crate) fn toggle_favorite_file_impl(
     session
         .store
         .update_and_save(|persisted| {
-            added = persisted.toggle_favorite(
-                display,
-                resolved_title,
-                file_name,
-                ws_target.as_ref(),
-            );
+            added =
+                persisted.toggle_favorite(display, resolved_title, file_name, ws_target.as_ref());
         })
         .map_err(|err| err.to_string())?;
 
@@ -5481,7 +5614,11 @@ pub async fn open_favorite_file(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let res = open_favorite_file_with_stamp(&path, stamp, &state)?;
-        sync_watcher_from_state(&app, &state, res.document.as_ref().and_then(|d| d.path.as_deref()));
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
         Ok(res)
     })
     .await
@@ -5495,6 +5632,7 @@ pub(crate) fn open_favorite_file_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
     let favorite_entry = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         session.store.find_favorite(path)
@@ -5521,6 +5659,11 @@ pub(crate) fn open_favorite_file_with_stamp(
     }
 
     let canonical_target = canonicalize_local_path(target_file).map_err(|err| err.to_string())?;
+    if path_has_reparse_point_component(target_file)
+        || !paths_equal(&canonical_target, Path::new(&favorite_entry.path))
+    {
+        return Err("收藏路径已变化或经过重解析点，已拒绝打开。".to_string());
+    }
     let canonical_target_str = normalize_display_path(&canonical_target);
 
     if let Some(owning) = state.find_workspace_for_document(&canonical_target) {
@@ -5646,7 +5789,10 @@ fn read_registry_string_value(
             &mut byte_len,
         )
     };
-    if probe != 0 || !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || byte_len == 0 || byte_len > 8192
+    if probe != 0
+        || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
+        || byte_len == 0
+        || byte_len > 8192
     {
         // SAFETY: Matches the successful `RegOpenKeyExW` call.
         unsafe { RegCloseKey(hkey) };
@@ -5681,7 +5827,11 @@ fn read_registry_string_value(
         .position(|&u| u == 0)
         .map_or(slice, |idx| &slice[..idx]);
     let s = String::from_utf16_lossy(trimmed).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 #[cfg(windows)]
@@ -5747,8 +5897,8 @@ fn shell_execute_verb_optional(verb: Option<&str>, target: &str) -> isize {
     const RPC_E_CHANGED_MODE_HR: i32 = 0x8001_0106_u32 as i32;
 
     let perform = |v: Option<&str>, p: &str| -> isize {
-        let verb_wide: Option<Vec<u16>> = v
-            .map(|verb| verb.encode_utf16().chain(std::iter::once(0)).collect());
+        let verb_wide: Option<Vec<u16>> =
+            v.map(|verb| verb.encode_utf16().chain(std::iter::once(0)).collect());
         let path_wide: Vec<u16> = p.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `path_wide` and, when present, `verb_wide` are null-terminated UTF-16 buffers.
         unsafe {
@@ -5962,7 +6112,9 @@ pub(crate) fn prepare_exported_media_bytes(
     format: &str,
     data: &str,
 ) -> Result<(Vec<u8>, &'static str, &'static str), String> {
-    let max_encoded = (MAX_EXPORT_MEDIA_BYTES / 3).saturating_mul(4).saturating_add(64);
+    let max_encoded = (MAX_EXPORT_MEDIA_BYTES / 3)
+        .saturating_mul(4)
+        .saturating_add(64);
     if data.len() > max_encoded {
         return Err("导出的图表数据超过大小限制（20 MiB）。".to_string());
     }
@@ -5995,7 +6147,8 @@ fn sanitize_media_export_file_name(raw_name: Option<&str>, ext: &str) -> String 
         .filter(|s| !s.is_empty())
         .unwrap_or("mermaid-diagram");
     let stripped = if raw_stem.len() > suffix.len()
-        && raw_stem.as_bytes()[raw_stem.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+        && raw_stem.as_bytes()[raw_stem.len() - suffix.len()..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
     {
         &raw_stem[..raw_stem.len() - suffix.len()]
     } else {
@@ -6004,7 +6157,8 @@ fn sanitize_media_export_file_name(raw_name: Option<&str>, ext: &str) -> String 
     let cleaned: String = stripped
         .chars()
         .map(|ch| {
-            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
                 '_'
             } else {
                 ch
@@ -6012,11 +6166,11 @@ fn sanitize_media_export_file_name(raw_name: Option<&str>, ext: &str) -> String 
         })
         .take(96)
         .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']);
-    let head = trimmed
-        .split_once('.')
-        .map(|(s, _)| s)
-        .unwrap_or(trimmed);
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
+    let head = trimmed.split_once('.').map(|(s, _)| s).unwrap_or(trimmed);
     let base = if trimmed.is_empty() || head.is_empty() || is_windows_reserved_stem(head) {
         "mermaid-diagram"
     } else {
@@ -6190,6 +6344,7 @@ pub(crate) fn read_secondary_document_impl(
     section_index: Option<usize>,
     state: &AppState,
 ) -> Result<RenderedDocument, String> {
+    ensure_pdf_export_navigation_allowed(state)?;
     let canonical = resolve_scoped_local_path(
         Path::new(path),
         state,
@@ -6206,15 +6361,12 @@ pub(crate) fn read_secondary_document_impl(
         .find_workspace_for_document(&canonical)
         .ok_or_else(|| "分屏仅支持打开当前已打开工作区内的文档。".to_string())?;
     let dialect = state.current_dialect();
-    let mut doc = read_document_in_scope_at_section(
-        &canonical,
-        section_index,
-        &owning.scope,
-        &dialect,
-    )
-    .map_err(|err| err.to_string())?;
+    let mut doc =
+        read_document_in_scope_at_section(&canonical, section_index, &owning.scope, &dialect)
+            .map_err(|err| err.to_string())?;
     {
         let session = state.session.lock().map_err(|e| e.to_string())?;
+        ensure_pdf_export_navigation_allowed(state)?;
         let still_open = session.workspaces.iter().any(|ws| {
             ws.scope.allows_document(&canonical)
                 && paths_equal(
@@ -6241,7 +6393,9 @@ pub(crate) fn read_secondary_document_impl(
 
 #[tauri::command]
 pub fn clear_secondary_document(state: State<'_, AppState>) {
-    state.clear_secondary_scope();
+    if !state.is_pdf_export_in_progress() {
+        state.clear_secondary_scope();
+    }
 }
 
 #[tauri::command]
@@ -6468,7 +6622,9 @@ pub(crate) fn apply_sync_backup_bundle(
                 }
                 let matches: Vec<_> = file_index
                     .iter()
-                    .filter(|(_, _, r_key, _)| *r_key == rel_key || r_key.ends_with(&format!("/{rel_key}")))
+                    .filter(|(_, _, r_key, _)| {
+                        *r_key == rel_key || r_key.ends_with(&format!("/{rel_key}"))
+                    })
                     .collect();
                 if matches.len() == 1 {
                     Some(matches[0])
@@ -6557,8 +6713,8 @@ pub async fn export_sync_backup(
 
     let document_count = bundle.documents.len();
     let annotation_count: usize = bundle.documents.iter().map(|d| d.annotations.len()).sum();
-    let payload = serde_json::to_vec_pretty(&bundle)
-        .map_err(|err| format!("序列化备份文件失败：{err}"))?;
+    let payload =
+        serde_json::to_vec_pretty(&bundle).map_err(|err| format!("序列化备份文件失败：{err}"))?;
     if payload.len() > MAX_BACKUP_BYTES {
         return Err("备份数据超过 20 MiB 上限。".to_string());
     }
@@ -6722,6 +6878,37 @@ mod tests {
     use crate::state::CloseIntent;
 
     use super::*;
+
+    /// Create a directory link (Windows junction or Unix symlink) redirecting `link` to `target`.
+    fn create_test_directory_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let created = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            created && link.exists()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok() && link.exists()
+        }
+    }
+
+    #[cfg(windows)]
+    fn remove_test_directory_link(link: &Path) {
+        let _ = fs::remove_dir(link);
+    }
+
+    #[cfg(unix)]
+    fn remove_test_directory_link(link: &Path) {
+        let _ = fs::remove_file(link);
+    }
 
     #[test]
     fn enforces_scope_on_read_and_relative_links_and_switches_workspace_for_recent_files() {
@@ -7035,17 +7222,13 @@ mod tests {
         // Simulate WebView reload without restarting Tauri process -> fresh session_epoch=2
         let boot2 = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
         assert_eq!(boot2.session_epoch, 2);
-        assert_eq!(
-            boot2.workspace.as_ref().unwrap().display_name,
-            "folder-a"
-        );
+        assert_eq!(boot2.workspace.as_ref().unwrap().display_name, "folder-a");
         assert_eq!(boot2.active_document.as_ref().unwrap().title, "A2");
 
         // Late in-flight request from epoch=1 (even with seq=99) must be rejected in epoch=2
         let late_epoch1 = state.register_request(Some(1), Some(99));
-        let stale_err =
-            open_workspace_internal_with_stamp(&folder_b, None, late_epoch1, &state)
-                .expect_err("old epoch request must be rejected after reload");
+        let stale_err = open_workspace_internal_with_stamp(&folder_b, None, late_epoch1, &state)
+            .expect_err("old epoch request must be rejected after reload");
         assert_eq!(stale_err, STALE_REQUEST_ERR);
         assert_eq!(
             state.get_active_workspace().unwrap().snapshot.display_name,
@@ -7054,9 +7237,8 @@ mod tests {
 
         // Fresh navigation in epoch=2 starting with low client seq=2 must succeed immediately!
         let fresh_epoch2 = state.register_request(Some(2), Some(2));
-        let opened_b =
-            open_workspace_internal_with_stamp(&folder_b, None, fresh_epoch2, &state)
-                .expect("fresh navigation in epoch=2 must not be treated as stale");
+        let opened_b = open_workspace_internal_with_stamp(&folder_b, None, fresh_epoch2, &state)
+            .expect("fresh navigation in epoch=2 must not be treated as stale");
         assert_eq!(opened_b.workspace.display_name, "folder-b");
         assert_eq!(opened_b.document.as_ref().unwrap().title, "B1");
     }
@@ -7112,7 +7294,8 @@ mod tests {
 
         let txt_path = docs_dir.join("story.txt");
         let filler = "这是用于填充分节阈值的正文段落文字。\n".repeat(4500);
-        let full_txt = format!("第一章 开始\n{filler}\n第二章 转折\n{filler}\n第三章 尾声\n最终结局段落。\n");
+        let full_txt =
+            format!("第一章 开始\n{filler}\n第二章 转折\n{filler}\n第三章 尾声\n最终结局段落。\n");
         fs::write(&txt_path, full_txt.as_bytes()).unwrap();
 
         let state = AppState::new(state_file.clone());
@@ -7124,13 +7307,9 @@ mod tests {
         assert_eq!(sec0.total, 3);
 
         let stamp = state.register_request(None, None);
-        let switched = read_document_section_with_stamp(
-            &txt_path.to_string_lossy(),
-            2,
-            stamp,
-            &state,
-        )
-        .expect("switch to section 2");
+        let switched =
+            read_document_section_with_stamp(&txt_path.to_string_lossy(), 2, stamp, &state)
+                .expect("switch to section 2");
         assert_eq!(switched.document.section.as_ref().unwrap().index, 2);
         assert!(switched.document.html.contains("最终结局段落。"));
 
@@ -7142,8 +7321,8 @@ mod tests {
 
     #[test]
     fn epub_workspace_opens_switches_chapters_and_restores_saved_chapter() {
-        use std::io::Write;
         use reader_core::DocumentFormat;
+        use std::io::Write;
         use zip::write::SimpleFileOptions;
         use zip::{CompressionMethod, ZipWriter};
 
@@ -7217,13 +7396,9 @@ mod tests {
         assert_eq!(doc0.section.as_ref().unwrap().index, 0);
 
         let stamp = state.register_request(None, None);
-        let switched = read_document_section_with_stamp(
-            &epub_path.to_string_lossy(),
-            1,
-            stamp,
-            &state,
-        )
-        .expect("switch to chapter 1");
+        let switched =
+            read_document_section_with_stamp(&epub_path.to_string_lossy(), 1, stamp, &state)
+                .expect("switch to chapter 1");
         assert_eq!(switched.document.section.as_ref().unwrap().index, 1);
         assert!(switched.document.html.contains("Second chapter body"));
 
@@ -7333,7 +7508,9 @@ mod tests {
             validate_external_url("https://en.wikipedia.org/wiki/O'Brien").unwrap(),
             "https://en.wikipedia.org/wiki/O'Brien"
         );
-        assert!(validate_external_url(&format!("https://example.com/{}", "a".repeat(4100))).is_err());
+        assert!(
+            validate_external_url(&format!("https://example.com/{}", "a".repeat(4100))).is_err()
+        );
 
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
@@ -7382,7 +7559,9 @@ mod tests {
         assert!(validate_external_url("mailto:").is_err());
         assert!(validate_external_url("mailto:   ").is_err());
         assert!(validate_external_url("https://tauri.localhost/").is_err());
-        assert!(validate_external_url(&format!("{}https://example.com", " ".repeat(4097))).is_err());
+        assert!(
+            validate_external_url(&format!("{}https://example.com", " ".repeat(4097))).is_err()
+        );
 
         // Unicode whitespace and C1 control characters are rejected too.
         assert!(validate_external_url("https://example.com/a\u{00a0}b").is_err());
@@ -7430,7 +7609,10 @@ mod tests {
         assert_eq!(saved, RawHtmlPolicy::Sanitized);
 
         let updated = read_markdown_file_impl(&note.to_string_lossy(), &state).unwrap();
-        assert!(updated.document.html.contains("<details><summary>Open</summary>"));
+        assert!(updated
+            .document
+            .html
+            .contains("<details><summary>Open</summary>"));
         assert!(!updated.document.html.contains("<script"));
 
         let reloaded = AppState::new(state_file);
@@ -7782,10 +7964,13 @@ mod tests {
 
         // Out-of-scope refresh must be rejected.
         let outside_stamp = state.register_request(None, None);
-        assert!(
-            refresh_active_document_with_stamp(&outside.to_string_lossy(), None, outside_stamp, &state)
-                .is_err()
-        );
+        assert!(refresh_active_document_with_stamp(
+            &outside.to_string_lossy(),
+            None,
+            outside_stamp,
+            &state
+        )
+        .is_err());
 
         // Creating a new markdown file in docs should appear after refresh_active_workspace.
         let c = docs.join("c.md");
@@ -7794,7 +7979,10 @@ mod tests {
         let refreshed_res = refresh_active_workspace_with_stamp(ws_stamp, &state).unwrap();
         let ws = refreshed_res.workspace.expect("active workspace present");
         assert_eq!(ws.file_count, 3);
-        assert!(contains_file(&ws, &normalize_display_path(&canonical_display_path(&c))));
+        assert!(contains_file(
+            &ws,
+            &normalize_display_path(&canonical_display_path(&c))
+        ));
     }
 
     #[test]
@@ -7838,7 +8026,9 @@ mod tests {
         let close_non_active = reloaded.register_request(None, None);
         let closed = close_workspace_root_with_stamp(
             &single.to_string_lossy(),
-            boot.active_document.as_ref().and_then(|d| d.path.as_deref()),
+            boot.active_document
+                .as_ref()
+                .and_then(|d| d.path.as_deref()),
             close_non_active,
             &reloaded,
         )
@@ -7851,7 +8041,9 @@ mod tests {
         let close_active = reloaded.register_request(None, None);
         let closed2 = close_workspace_root_with_stamp(
             &folder_a.to_string_lossy(),
-            boot.active_document.as_ref().and_then(|d| d.path.as_deref()),
+            boot.active_document
+                .as_ref()
+                .and_then(|d| d.path.as_deref()),
             close_active,
             &reloaded,
         )
@@ -7883,40 +8075,65 @@ mod tests {
 
         // Reject invalid filenames & out-of-scope renames.
         let s1 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&a.to_string_lossy(), "../evil.md", None, s1, &state).is_err());
+        assert!(rename_scoped_file_with_stamp(
+            &a.to_string_lossy(),
+            "../evil.md",
+            None,
+            s1,
+            &state
+        )
+        .is_err());
         let s2 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&a.to_string_lossy(), "alpha.exe", None, s2, &state).is_err());
+        assert!(
+            rename_scoped_file_with_stamp(&a.to_string_lossy(), "alpha.exe", None, s2, &state)
+                .is_err()
+        );
         let s3 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&a.to_string_lossy(), "CON.md", None, s3, &state).is_err());
+        assert!(
+            rename_scoped_file_with_stamp(&a.to_string_lossy(), "CON.md", None, s3, &state)
+                .is_err()
+        );
         let s4 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&a.to_string_lossy(), "beta.md", None, s4, &state).is_err());
+        assert!(
+            rename_scoped_file_with_stamp(&a.to_string_lossy(), "beta.md", None, s4, &state)
+                .is_err()
+        );
         let s5 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&secret.to_string_lossy(), "stolen.md", None, s5, &state).is_err());
+        assert!(rename_scoped_file_with_stamp(
+            &secret.to_string_lossy(),
+            "stolen.md",
+            None,
+            s5,
+            &state
+        )
+        .is_err());
 
         // Rename active alpha.md -> gamma.md
         let a_canon = normalize_display_path(&canonical_display_path(&a));
         let s6 = state.register_request(None, None);
-        let renamed = rename_scoped_file_with_stamp(
-            &a_canon,
-            "gamma.md",
-            Some(&a_canon),
-            s6,
-            &state,
-        )
-        .unwrap();
+        let renamed =
+            rename_scoped_file_with_stamp(&a_canon, "gamma.md", Some(&a_canon), s6, &state)
+                .unwrap();
         assert!(renamed.active_changed);
         let gamma = docs.join("gamma.md");
         assert!(gamma.exists());
         assert!(!a.exists());
-        assert_eq!(renamed.document.as_ref().unwrap().file_name.as_deref(), Some("gamma.md"));
+        assert_eq!(
+            renamed.document.as_ref().unwrap().file_name.as_deref(),
+            Some("gamma.md")
+        );
         assert_eq!(renamed.recent_files[0].file_name, "gamma.md");
 
         // Trash rejects out-of-scope file and folder path.
         let s7 = state.register_request(None, None);
-        assert!(
-            trash_scoped_file_with_deleter(&secret.to_string_lossy(), None, s7, &state, |_| Ok(()))
-                .is_err()
-        );
+        assert!(trash_scoped_file_with_deleter(
+            &secret.to_string_lossy(),
+            None,
+            s7,
+            &state,
+            |_| Ok(())
+        )
+        .is_err());
         let s8 = state.register_request(None, None);
         assert!(
             trash_scoped_file_with_deleter(&docs.to_string_lossy(), None, s8, &state, |_| Ok(()))
@@ -7926,18 +8143,21 @@ mod tests {
         // Trash active gamma.md (using temp fs::remove_file deleter in unit test) falls back to beta.md.
         let gamma_canon = normalize_display_path(&canonical_display_path(&gamma));
         let s9 = state.register_request(None, None);
-        let trashed = trash_scoped_file_with_deleter(
-            &gamma_canon,
-            Some(&gamma_canon),
-            s9,
-            &state,
-            |p| fs::remove_file(p).map_err(|e| e.to_string()),
-        )
-        .unwrap();
+        let trashed =
+            trash_scoped_file_with_deleter(&gamma_canon, Some(&gamma_canon), s9, &state, |p| {
+                fs::remove_file(p).map_err(|e| e.to_string())
+            })
+            .unwrap();
         assert!(trashed.active_changed);
         assert!(!gamma.exists());
-        assert_eq!(trashed.document.as_ref().unwrap().file_name.as_deref(), Some("beta.md"));
-        assert!(trashed.recent_files.iter().all(|r| r.file_name != "gamma.md"));
+        assert_eq!(
+            trashed.document.as_ref().unwrap().file_name.as_deref(),
+            Some("beta.md")
+        );
+        assert!(trashed
+            .recent_files
+            .iter()
+            .all(|r| r.file_name != "gamma.md"));
 
         // Removing beta from recent list does not delete beta.md from disk.
         let b_canon = normalize_display_path(&canonical_display_path(&b));
@@ -8014,7 +8234,9 @@ mod tests {
         perms.set_readonly(true);
         fs::set_permissions(&state_file, perms).unwrap();
         let s5 = state.register_request(None, None);
-        assert!(close_workspace_root_with_stamp(&docs.to_string_lossy(), None, s5, &state).is_err());
+        assert!(
+            close_workspace_root_with_stamp(&docs.to_string_lossy(), None, s5, &state).is_err()
+        );
         let mut restore = fs::metadata(&state_file).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         restore.set_readonly(false);
@@ -8047,7 +8269,9 @@ mod tests {
         let active = state.get_active_workspace().unwrap();
         assert!(active.snapshot.root_path.ends_with("note2.md"));
         assert_eq!(
-            state.get_active_document_path().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+            state
+                .get_active_document_path()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
             Some("note2.md".to_string())
         );
 
@@ -8168,7 +8392,11 @@ mod tests {
         fs::create_dir_all(&dir_b).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        fs::write(dir_a.join("guide.md"), "# Guide\nKeyword horizon appears here.\n").unwrap();
+        fs::write(
+            dir_a.join("guide.md"),
+            "# Guide\nKeyword horizon appears here.\n",
+        )
+        .unwrap();
         fs::write(dir_a.join("notes.txt"), "Another horizon line.\n").unwrap();
         fs::write(dir_a.join("scan.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
         fs::write(dir_b.join("memo.md"), "Folder B horizon match.\n").unwrap();
@@ -8245,7 +8473,12 @@ mod tests {
             &state,
         )
         .unwrap();
-        assert_eq!(list_annotations_impl(&note.to_string_lossy(), &state).unwrap().len(), 1);
+        assert_eq!(
+            list_annotations_impl(&note.to_string_lossy(), &state)
+                .unwrap()
+                .len(),
+            1
+        );
 
         let updated = update_annotation_impl(
             &note.to_string_lossy(),
@@ -8282,7 +8515,9 @@ mod tests {
         assert_eq!(after_rename[0].note, "Updated note");
 
         assert!(delete_annotation_impl(&renamed.to_string_lossy(), &created.id, &state).unwrap());
-        assert!(list_annotations_impl(&renamed.to_string_lossy(), &state).unwrap().is_empty());
+        assert!(list_annotations_impl(&renamed.to_string_lossy(), &state)
+            .unwrap()
+            .is_empty());
 
         // Empty export rejected consistently.
         assert!(
@@ -8342,13 +8577,9 @@ mod tests {
         )
         .unwrap();
         let ts = state.register_request(None, None);
-        trash_scoped_file_with_deleter(
-            &disposable.to_string_lossy(),
-            None,
-            ts,
-            &state,
-            |p| fs::remove_file(p).map_err(|e| e.to_string()),
-        )
+        trash_scoped_file_with_deleter(&disposable.to_string_lossy(), None, ts, &state, |p| {
+            fs::remove_file(p).map_err(|e| e.to_string())
+        })
         .unwrap();
         fs::write(&disposable, "# Reborn\n").unwrap();
         assert!(list_annotations_impl(&disposable.to_string_lossy(), &state)
@@ -8410,7 +8641,9 @@ mod tests {
         let epoch = state.current_session_epoch();
         let token = state.authorize_pdf_export(out_pdf.clone(), note.clone(), epoch);
         assert!(state.take_authorized_pdf_export(token + 999).is_none());
-        let consumed = state.take_authorized_pdf_export(token).expect("valid token");
+        let consumed = state
+            .take_authorized_pdf_export(token)
+            .expect("valid token");
         assert_eq!(consumed.dest_path, out_pdf);
         assert_eq!(consumed.source_doc_path, note);
         assert_eq!(consumed.session_epoch, epoch);
@@ -8430,17 +8663,38 @@ mod tests {
         assert!(state.try_begin_pdf_export().is_some());
 
         // Filename sanitization handles empty, reserved, double-.pdf, and illegal chars.
-        assert_eq!(sanitize_pdf_export_file_name(Some("CON.draft"), None), "document.pdf");
-        assert_eq!(sanitize_pdf_export_file_name(Some("a/b:c*"), None), "a_b_c_.pdf");
-        assert_eq!(sanitize_pdf_export_file_name(Some("report.pdf"), None), "report.pdf");
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("CON.draft"), None),
+            "document.pdf"
+        );
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("a/b:c*"), None),
+            "a_b_c_.pdf"
+        );
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("report.pdf"), None),
+            "report.pdf"
+        );
         assert_eq!(
             sanitize_pdf_export_file_name(None, Some(Path::new("D:/books/essay.md"))),
             "essay.pdf"
         );
-        assert_eq!(sanitize_pdf_export_file_name(Some("   "), None), "document.pdf");
-        assert_eq!(sanitize_pdf_export_file_name(Some("欢迎使用"), None), "欢迎使用.pdf");
-        assert_eq!(sanitize_pdf_export_file_name(Some("笔记.PDF"), None), "笔记.pdf");
-        assert_eq!(sanitize_pdf_export_file_name(Some("CONIN$"), None), "document.pdf");
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("   "), None),
+            "document.pdf"
+        );
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("欢迎使用"), None),
+            "欢迎使用.pdf"
+        );
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("笔记.PDF"), None),
+            "笔记.pdf"
+        );
+        assert_eq!(
+            sanitize_pdf_export_file_name(Some("CONIN$"), None),
+            "document.pdf"
+        );
     }
 
     #[test]
@@ -8511,7 +8765,8 @@ mod tests {
         // read_document_section advances last_position_save_seq so older queued saves cannot revert section.
         let txt_file = repo.join("novel.txt");
         let filler = "这是用于填充分节阈值的正文段落文字。\n".repeat(4500);
-        let content = format!("第一章 开始\n{filler}\n第二章 转折\n{filler}\n第三章 尾声\n最终结局段落。\n");
+        let content =
+            format!("第一章 开始\n{filler}\n第二章 转折\n{filler}\n第三章 尾声\n最终结局段落。\n");
         fs::write(&txt_file, content).unwrap();
         open_workspace_internal(&txt_file, None, &state).unwrap();
         let old_seq = state.next_position_save_seq();
@@ -8709,7 +8964,10 @@ mod tests {
             &state,
         )
         .unwrap();
-        assert!(vault.join(PORTABLE_REED_DIR).join(PORTABLE_ANNOTATIONS_SUBDIR).is_dir());
+        assert!(vault
+            .join(PORTABLE_REED_DIR)
+            .join(PORTABLE_ANNOTATIONS_SUBDIR)
+            .is_dir());
 
         // Backup bundle intentionally excludes raw_html_policy and preserves local policy on import.
         let _ = set_raw_html_policy_impl(RawHtmlPolicy::Omit, &state).unwrap();
@@ -8745,9 +9003,18 @@ mod tests {
     #[test]
     fn v100_audit_regressions_secondary_scope_backup_and_media_name() {
         // Reserved Windows names and leading dots in media exports must sanitize cleanly.
-        assert_eq!(sanitize_media_export_file_name(Some("CON.notes"), "svg"), "mermaid-diagram.svg");
-        assert_eq!(sanitize_media_export_file_name(Some(".env"), "png"), "env.png");
-        assert_eq!(sanitize_media_export_file_name(Some("..."), "svg"), "mermaid-diagram.svg");
+        assert_eq!(
+            sanitize_media_export_file_name(Some("CON.notes"), "svg"),
+            "mermaid-diagram.svg"
+        );
+        assert_eq!(
+            sanitize_media_export_file_name(Some(".env"), "png"),
+            "env.png"
+        );
+        assert_eq!(
+            sanitize_media_export_file_name(Some("..."), "svg"),
+            "mermaid-diagram.svg"
+        );
 
         // Secondary URL tagger must strip pre-existing query strings before appending ?pane=secondary.
         let mut fake_doc = RenderedDocument {
@@ -8773,7 +9040,9 @@ mod tests {
             front_matter: None,
         };
         tag_secondary_document_urls(&mut fake_doc);
-        assert!(fake_doc.html.contains("http://mdasset.localhost/a.png?pane=secondary#frag"));
+        assert!(fake_doc
+            .html
+            .contains("http://mdasset.localhost/a.png?pane=secondary#frag"));
         assert!(!fake_doc.html.contains("evil=1"));
         assert_eq!(
             fake_doc.resource_url.as_deref(),
@@ -8857,7 +9126,8 @@ mod tests {
             zip.start_file("cover.png", opts).unwrap();
             zip.write_all(png_bytes).unwrap();
             zip.start_file("ch1.xhtml", opts).unwrap();
-            zip.write_all(b"<html><body><p>Chapter 1</p></body></html>").unwrap();
+            zip.write_all(b"<html><body><p>Chapter 1</p></body></html>")
+                .unwrap();
             zip.finish().unwrap();
         };
 
@@ -8929,11 +9199,9 @@ mod tests {
             .starts_with("data:image/png;base64,"));
 
         let err_out = get_book_cover_impl(&normalize_display_path(&out_epub), &state).unwrap_err();
-        let err_missing = get_book_cover_impl(
-            &normalize_display_path(&vault.join("missing.epub")),
-            &state,
-        )
-        .unwrap_err();
+        let err_missing =
+            get_book_cover_impl(&normalize_display_path(&vault.join("missing.epub")), &state)
+                .unwrap_err();
         let err_dir = get_book_cover_impl(&normalize_display_path(&vault), &state).unwrap_err();
         assert_eq!(err_out, OPAQUE_COVER_ERR);
         assert_eq!(err_missing, OPAQUE_COVER_ERR);
@@ -9117,7 +9385,9 @@ mod tests {
         assert!(state.find_workspace_for_document(&canon_secret).is_none());
 
         let stamp = state.session.lock().unwrap().last_committed;
-        assert!(read_markdown_file_with_stamp(&secret_doc.to_string_lossy(), stamp, &state).is_err());
+        assert!(
+            read_markdown_file_with_stamp(&secret_doc.to_string_lossy(), stamp, &state).is_err()
+        );
         assert!(read_secondary_document_impl(&secret_doc.to_string_lossy(), None, &state).is_err());
         assert!(toggle_favorite_file_impl(&secret_doc.to_string_lossy(), None, &state).is_err());
 
@@ -9128,7 +9398,10 @@ mod tests {
             &state,
         )
         .expect("relative link requires confirmation");
-        assert!(matches!(rel, RelativeOpenResponse::RequiresConfirmation { .. }));
+        assert!(matches!(
+            rel,
+            RelativeOpenResponse::RequiresConfirmation { .. }
+        ));
 
         // Explicitly opening the hidden file as SingleFile binds to SingleFile, not parent Folder.
         open_workspace_internal(&secret_doc, None, &state).expect("open hidden single file");
@@ -9162,9 +9435,19 @@ mod tests {
 
         // Single-file .txt -> .html / .md must be rejected so mdasset:// cannot escalate.
         let s1 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&txt.to_string_lossy(), "note.html", None, s1, &state).is_err());
+        assert!(rename_scoped_file_with_stamp(
+            &txt.to_string_lossy(),
+            "note.html",
+            None,
+            s1,
+            &state
+        )
+        .is_err());
         let s2 = state.register_request(None, None);
-        assert!(rename_scoped_file_with_stamp(&txt.to_string_lossy(), "note.md", None, s2, &state).is_err());
+        assert!(
+            rename_scoped_file_with_stamp(&txt.to_string_lossy(), "note.md", None, s2, &state)
+                .is_err()
+        );
         assert!(txt.exists());
 
         // Atomic secondary scope generation check prevents resurrection after clear.
@@ -9181,10 +9464,10 @@ mod tests {
         assert!(state.get_secondary_scope().is_none());
 
         // Out-of-scope errors are identical for existing vs nonexistent files (no existence oracle).
-        let err_existing = validate_scoped_annotation_doc(&out_existing.to_string_lossy(), &state)
-            .unwrap_err();
-        let err_missing = validate_scoped_annotation_doc(&out_missing.to_string_lossy(), &state)
-            .unwrap_err();
+        let err_existing =
+            validate_scoped_annotation_doc(&out_existing.to_string_lossy(), &state).unwrap_err();
+        let err_missing =
+            validate_scoped_annotation_doc(&out_missing.to_string_lossy(), &state).unwrap_err();
         assert_eq!(err_existing, err_missing);
     }
 
@@ -9247,9 +9530,12 @@ mod tests {
         assert!(after_del.is_empty());
 
         // Tags CRUD & scope enforcement
-        let tags_map =
-            set_book_tags_impl(&doc_str, vec!["技术".to_string(), " Rust ".to_string()], &state)
-                .unwrap();
+        let tags_map = set_book_tags_impl(
+            &doc_str,
+            vec!["技术".to_string(), " Rust ".to_string()],
+            &state,
+        )
+        .unwrap();
         assert_eq!(tags_map.len(), 1);
         assert_eq!(
             set_book_tags_impl(&out_str, vec!["x".to_string()], &state).unwrap_err(),
@@ -9264,8 +9550,7 @@ mod tests {
             OPAQUE_SCOPE_ERR
         );
         fs::remove_file(&doc).unwrap();
-        let stats_after_del =
-            record_reading_time_impl(&doc_str, "2026-12-22", 20, &state).unwrap();
+        let stats_after_del = record_reading_time_impl(&doc_str, "2026-12-22", 20, &state).unwrap();
         assert_eq!(
             stats_after_del.total_seconds,
             reader_core::MAX_READING_DELTA_SECONDS
@@ -9355,8 +9640,7 @@ mod tests {
         fs::write(&pdf_file, b"%PDF-1.4\n%%EOF\n").unwrap();
 
         let state = AppState::new(root.join("state.json"));
-        open_workspace_internal(&root, Some(&normalize_display_path(&note_a)), &state)
-            .unwrap();
+        open_workspace_internal(&root, Some(&normalize_display_path(&note_a)), &state).unwrap();
 
         // Wikilink resolution
         let stamp = state.register_request(None, None);
@@ -9448,7 +9732,10 @@ mod tests {
         // export refuses to overwrite it and leaves the bytes untouched.
         let tok = state.authorize_pdf_export(pdf_file.clone(), pdf_file.clone(), epoch);
         let err = export_extracted_pdf_pages_impl(tok, make_payload(), &state).unwrap_err();
-        assert!(err.contains("不允许覆盖源 PDF 文档"), "unexpected error: {err}");
+        assert!(
+            err.contains("不允许覆盖源 PDF 文档"),
+            "unexpected error: {err}"
+        );
         assert_eq!(fs::read(&pdf_file).unwrap(), original);
         // The rejected export consumed the single-use token.
         assert!(export_extracted_pdf_pages_impl(tok, make_payload(), &state).is_err());
@@ -9599,7 +9886,13 @@ mod tests {
         assert_eq!(info_a.entry_count, 1);
         let key_a = reader_core::dictionary::dictionary_cache_key(&dict_a).unwrap();
         assert!(state.get_cached_dictionary(&key_a).is_some());
-        assert_eq!(lookup_dictionary_impl("reed", &state).unwrap().entries.len(), 1);
+        assert_eq!(
+            lookup_dictionary_impl("reed", &state)
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
 
         // Setting a non-existent dictionary fails and must leave the old cache + state intact.
         assert!(set_dictionary_file_impl(&root.join("missing.tsv"), &state).is_err());
@@ -9615,16 +9908,15 @@ mod tests {
         assert!(state.get_cached_dictionary(&key_b).is_some());
         assert!(state.get_cached_dictionary(&key_a).is_none());
         assert_eq!(
-            lookup_dictionary_impl("serendipity", &state).unwrap().entries.len(),
+            lookup_dictionary_impl("serendipity", &state)
+                .unwrap()
+                .entries
+                .len(),
             1
         );
 
         // In-place content change is observed on the next lookup (fingerprint mismatch reload).
-        fs::write(
-            &dict_b,
-            "serendipity\t/\t意外发现\nephemeral\t/\t短暂\n",
-        )
-        .unwrap();
+        fs::write(&dict_b, "serendipity\t/\t意外发现\nephemeral\t/\t短暂\n").unwrap();
         let changed = lookup_dictionary_impl("ephemeral", &state).unwrap();
         assert!(changed.configured);
         assert_eq!(changed.entries.len(), 1);
@@ -9665,7 +9957,13 @@ mod tests {
             .store
             .set_dictionary_path(Some(canonical_a));
         let key_a = reader_core::dictionary::dictionary_cache_key(&dict_a).unwrap();
-        assert_eq!(lookup_dictionary_impl("reed", &state).unwrap().entries.len(), 1);
+        assert_eq!(
+            lookup_dictionary_impl("reed", &state)
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
         assert!(state.get_cached_dictionary(&key_a).is_some());
 
         // set: persistence fails -> Err, new dictionary is not cached and A stays active.
@@ -9714,11 +10012,14 @@ mod tests {
 
         // The on-demand resolver (used by async `get_dictionary_info`) returns the info
         // and only now fills the cache.
-        let info = resolve_bootstrap_dictionary_info(&state).expect("dictionary resolves on demand");
+        let info =
+            resolve_bootstrap_dictionary_info(&state).expect("dictionary resolves on demand");
         assert_eq!(info.entry_count, 1);
         assert!(state.get_cached_dictionary(&key).is_some());
         assert_eq!(
-            resolve_bootstrap_dictionary_info(&state).unwrap().entry_count,
+            resolve_bootstrap_dictionary_info(&state)
+                .unwrap()
+                .entry_count,
             1
         );
 
@@ -9728,6 +10029,146 @@ mod tests {
         let boot_after_removal = bootstrap_session_with_samples(None, &state).unwrap();
         assert!(boot_after_removal.dictionary_info.is_none());
         assert!(resolve_bootstrap_dictionary_info(&state).is_none());
+    }
+
+    #[test]
+    fn refresh_active_workspace_rejects_ancestor_junction_root_swap() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("note.md"), "# Original\n").unwrap();
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(&docs, None, &state).unwrap();
+        assert_eq!(state.get_workspaces().len(), 1);
+
+        let replacement = temp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(replacement.join("note.md"), "# Replacement\n").unwrap();
+        fs::rename(&docs, temp.path().join("docs-moved")).unwrap();
+        if !create_test_directory_link(&docs, &replacement) {
+            return;
+        }
+
+        let stamp = state.register_request(None, None);
+        let refreshed = refresh_active_workspace_with_stamp(stamp, &state).unwrap();
+
+        assert!(refreshed.workspaces.is_empty());
+        assert!(refreshed.workspace.is_none());
+        assert!(state.get_workspaces().is_empty());
+        assert!(state.get_active_workspace().is_none());
+        assert!(state.get_active_mdasset_scope().is_none());
+        assert!(state.get_active_document_path().is_none());
+
+        remove_test_directory_link(&docs);
+    }
+
+    #[test]
+    fn recent_and_favorite_opens_reject_ancestor_junction_swap() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("note.md");
+        fs::write(&note, "# Original\n").unwrap();
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(&docs, None, &state).unwrap();
+        toggle_favorite_file_impl(&note.to_string_lossy(), None, &state).unwrap();
+        assert_eq!(
+            state
+                .session
+                .lock()
+                .unwrap()
+                .store
+                .state()
+                .favorite_files
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .session
+                .lock()
+                .unwrap()
+                .store
+                .state()
+                .recent_files
+                .len(),
+            1
+        );
+
+        let replacement = temp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(replacement.join("note.md"), "# Replacement\n").unwrap();
+        fs::rename(&docs, temp.path().join("docs-moved")).unwrap();
+        if !create_test_directory_link(&docs, &replacement) {
+            return;
+        }
+
+        let note_str = note.to_string_lossy().to_string();
+        let recent_stamp = state.register_request(None, None);
+        assert!(open_recent_file_with_stamp(&note_str, recent_stamp, &state).is_err());
+        let favorite_stamp = state.register_request(None, None);
+        assert!(open_favorite_file_with_stamp(&note_str, favorite_stamp, &state).is_err());
+
+        remove_test_directory_link(&docs);
+    }
+
+    #[test]
+    fn bootstrap_rejects_ancestor_junction_targets() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("note.md");
+        fs::write(&note, "# Original\n").unwrap();
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(&docs, None, &state).unwrap();
+        toggle_favorite_file_impl(&note.to_string_lossy(), None, &state).unwrap();
+
+        let replacement = temp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(replacement.join("note.md"), "# Replacement\n").unwrap();
+        fs::rename(&docs, temp.path().join("docs-moved")).unwrap();
+        if !create_test_directory_link(&docs, &replacement) {
+            return;
+        }
+
+        let boot = bootstrap_session_with_samples(None, &state).unwrap();
+        assert!(boot.workspaces.is_empty());
+        assert!(boot.workspace.is_none());
+        assert!(boot.active_document.is_none());
+        assert!(boot.recent_files.is_empty());
+        assert!(boot.favorite_files.is_empty());
+
+        remove_test_directory_link(&docs);
+    }
+
+    #[test]
+    fn authorized_navigation_is_blocked_during_pdf_export_without_consuming_token() {
+        let temp = TempDir::new().unwrap();
+        let first = temp.path().join("first.md");
+        let second = temp.path().join("second.md");
+        fs::write(&first, "# First\n").unwrap();
+        fs::write(&second, "# Second\n").unwrap();
+
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(&first, None, &state).unwrap();
+        let original_active = state.get_active_document_path();
+        let token = state.authorize_target(second.clone());
+        let stamp = state.register_request(None, None);
+        let guard = state.try_begin_pdf_export().expect("export guard");
+
+        assert!(open_authorized_target_with_stamp(token, stamp, &state).is_err());
+        assert_eq!(state.get_active_document_path(), original_active);
+        assert_eq!(
+            state.get_active_document_path(),
+            Some(canonical_display_path(&first))
+        );
+
+        drop(guard);
+        let opened = open_authorized_target_with_stamp(token, stamp, &state).unwrap();
+        assert_eq!(
+            opened.document.and_then(|doc| doc.path),
+            Some(normalize_display_path(&canonical_display_path(&second)))
+        );
     }
 }
 
@@ -9768,9 +10209,8 @@ fn load_dictionary_uncached(
     String,
 > {
     let key = dictionary_key_for_local(path)?;
-    let loaded = std::sync::Arc::new(
-        load_local_dictionary(&key.canonical_ifo).map_err(|e| e.to_string())?,
-    );
+    let loaded =
+        std::sync::Arc::new(load_local_dictionary(&key.canonical_ifo).map_err(|e| e.to_string())?);
     // The cache-key capture and dictionary loader open the source files separately. Re-capture
     // after loading and validate the loader's own stamps so a source swap during that interval
     // cannot associate one dictionary's contents with another version's cache key.
@@ -9849,6 +10289,7 @@ pub(crate) fn open_wikilink_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
+    ensure_pdf_export_navigation_allowed(state)?;
     let canonical_base = resolve_scoped_local_path(
         Path::new(base_path),
         state,
@@ -9880,13 +10321,9 @@ pub(crate) fn open_wikilink_with_stamp(
                 .or_else(|| state.get_active_workspace())
                 .ok_or_else(|| "No active workspace is open.".to_string())?;
             let dialect = state.current_dialect();
-            let document = read_document_in_scope_at_section(
-                &canonical_base,
-                None,
-                &active.scope,
-                &dialect,
-            )
-            .map_err(|err| err.to_string())?;
+            let document =
+                read_document_in_scope_at_section(&canonical_base, None, &active.scope, &dialect)
+                    .map_err(|err| err.to_string())?;
             let (position, recent_files) = record_document_open(state, &document, &active, stamp)?;
             Ok(RelativeOpenResponse::Opened {
                 workspace: active.snapshot,
@@ -9983,9 +10420,8 @@ fn run_backlinks_job(
     expected_epoch: u64,
     state: &AppState,
 ) -> Result<BacklinksResponse, String> {
-    let is_cancelled = || {
-        !state.is_backlinks_job_current(job) || state.current_session_epoch() != expected_epoch
-    };
+    let is_cancelled =
+        || !state.is_backlinks_job_current(job) || state.current_session_epoch() != expected_epoch;
     reader_core::backlinks::find_backlinks_cancellable(canonical, ws_pairs, &is_cancelled)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| STALE_REQUEST_ERR.to_string())
@@ -10071,7 +10507,12 @@ pub async fn pick_pdf_extract_target(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| format!("-p{}", s.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', ' '], "")))
+                    .map(|s| {
+                        format!(
+                            "-p{}",
+                            s.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', ' '], "")
+                        )
+                    })
                     .unwrap_or_else(|| "-pages".to_string());
                 let raw_base = doc_title
                     .as_deref()
@@ -10080,7 +10521,8 @@ pub async fn pick_pdf_extract_target(
                     .or_else(|| active_path.file_stem().and_then(|s| s.to_str()))
                     .unwrap_or("document");
                 let combined = format!("{raw_base}{suffix}");
-                let default_name = sanitize_pdf_export_file_name(Some(&combined), Some(&active_path));
+                let default_name =
+                    sanitize_pdf_export_file_name(Some(&combined), Some(&active_path));
                 Ok((default_name, active_path, epoch))
             })
             .await?
@@ -10159,7 +10601,9 @@ fn export_extracted_pdf_pages_impl(
         }
     }
     if pages.is_empty() || pages.len() > MAX_PDF_EXTRACT_PAGES {
-        return Err(format!("单次提取页数必须在 1–{MAX_PDF_EXTRACT_PAGES} 页之间。"));
+        return Err(format!(
+            "单次提取页数必须在 1–{MAX_PDF_EXTRACT_PAGES} 页之间。"
+        ));
     }
 
     // Bound the total Base64 payload (including per-page padding slack) before decoding a
@@ -10213,11 +10657,13 @@ fn export_extracted_pdf_pages_impl(
 
     let pdf_bytes = build_pdf_from_jpeg_pages(&raster_pages).map_err(|e| e.to_string())?;
     drop(raster_pages);
-    write_safe_export_file(&authorized.dest_path, &["pdf"], &pdf_bytes).map_err(|err| match err {
-        other @ (reader_core::CoreError::OutOfScope(_)
-        | reader_core::CoreError::InvalidPath(_)) => map_pdf_export_validation_error(other),
-        other => format!("写入 PDF 文件失败：{other}"),
-    })?;
+    write_safe_export_file(&authorized.dest_path, &["pdf"], &pdf_bytes).map_err(
+        |err| match err {
+            other @ (reader_core::CoreError::OutOfScope(_)
+            | reader_core::CoreError::InvalidPath(_)) => map_pdf_export_validation_error(other),
+            other => format!("写入 PDF 文件失败：{other}"),
+        },
+    )?;
     Ok(normalize_display_path(&authorized.dest_path))
 }
 
@@ -10275,7 +10721,10 @@ pub async fn pick_dictionary_file(
             .dialog()
             .file()
             .set_title("选择本地离线词典（StarDict / TSV / JSON）")
-            .add_filter("离线词典 (ifo, tsv, txt, json)", &["ifo", "tsv", "txt", "json"]);
+            .add_filter(
+                "离线词典 (ifo, tsv, txt, json)",
+                &["ifo", "tsv", "txt", "json"],
+            );
         #[cfg(any(windows, target_os = "macos"))]
         {
             dialog = dialog.set_parent(&window);
@@ -10318,7 +10767,10 @@ pub async fn clear_dictionary(app: AppHandle) -> Result<(), String> {
     .await
 }
 
-fn lookup_dictionary_impl(term: &str, state: &AppState) -> Result<DictionaryLookupResponse, String> {
+fn lookup_dictionary_impl(
+    term: &str,
+    state: &AppState,
+) -> Result<DictionaryLookupResponse, String> {
     let configured_path = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         session.store.state().dictionary_path.clone()

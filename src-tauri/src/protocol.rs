@@ -1,6 +1,7 @@
+use reader_core::workspace::read_scoped_asset_in_scope;
 use reader_core::{
-    parse_http_range_header, read_scoped_asset, read_scoped_book_asset, read_scoped_pdf_slice,
-    CoreError, PdfRangeRequest, ScopedAsset, WorkspaceScope,
+    parse_http_range_header, read_scoped_book_asset, read_scoped_pdf_slice, CoreError,
+    PdfRangeRequest, ScopedAsset, WorkspaceScope,
 };
 use tauri::http::{header, Method, Response, StatusCode};
 
@@ -19,7 +20,7 @@ pub fn handle_mdasset_request(
     };
 
     let rel_path = uri_path.trim_start_matches('/');
-    build_asset_response(read_scoped_asset(scope.asset_root(), rel_path))
+    build_asset_response(read_scoped_asset_in_scope(&scope, rel_path))
 }
 
 /// Serve strictly scoped embedded images from within container books (EPUB / DOCX / PPTX / MOBI / AZW3) for `bookasset`.
@@ -75,9 +76,12 @@ pub fn handle_pdfdoc_request_checked(
     };
 
     if method == Method::OPTIONS {
-        return with_pdf_cors(Response::builder().status(StatusCode::NO_CONTENT), allow_origin)
-            .body(Vec::new())
-            .expect("static preflight response");
+        return with_pdf_cors(
+            Response::builder().status(StatusCode::NO_CONTENT),
+            allow_origin,
+        )
+        .body(Vec::new())
+        .expect("static preflight response");
     }
 
     if method != Method::GET && method != Method::HEAD {
@@ -307,7 +311,10 @@ mod tests {
             "image/svg+xml"
         );
         assert_eq!(
-            svg_res.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            svg_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
             "default-src 'none'; style-src 'unsafe-inline'; sandbox"
         );
     }
@@ -335,12 +342,8 @@ mod tests {
             StatusCode::METHOD_NOT_ALLOWED
         );
         assert_eq!(
-            handle_mdasset_request(
-                Some(scope.clone()),
-                &Method::GET,
-                "/../outside/secret.png"
-            )
-            .status(),
+            handle_mdasset_request(Some(scope.clone()), &Method::GET, "/../outside/secret.png")
+                .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
@@ -392,7 +395,10 @@ mod tests {
             "image/svg+xml"
         );
         assert_eq!(
-            svg_res.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            svg_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
             "default-src 'none'; style-src 'unsafe-inline'; sandbox"
         );
 
@@ -459,7 +465,9 @@ mod tests {
         );
         assert_eq!(opts.status(), StatusCode::NO_CONTENT);
         assert_eq!(
-            opts.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            opts.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
             "http://tauri.localhost"
         );
 
@@ -503,8 +511,14 @@ mod tests {
 
         let bad_hex = "2e2e2f6f7574736964652f7365637265742e706466"; // "../outside/secret.pdf"
         assert_eq!(
-            handle_pdfdoc_request(Some(scope.clone()), &Method::GET, &format!("/{bad_hex}"), None, None)
-                .status(),
+            handle_pdfdoc_request(
+                Some(scope.clone()),
+                &Method::GET,
+                &format!("/{bad_hex}"),
+                None,
+                None
+            )
+            .status(),
             StatusCode::FORBIDDEN
         );
 
@@ -573,10 +587,7 @@ mod tests {
         let scope = WorkspaceScope::Folder {
             root: reader_core::canonical_display_path(&docs),
         };
-        let hex: String = "sample.docx"
-            .bytes()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hex: String = "sample.docx".bytes().map(|b| format!("{b:02x}")).collect();
 
         let ok = handle_bookasset_request(
             Some(scope.clone()),
@@ -699,11 +710,8 @@ mod tests {
         assert_eq!(ok.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
         assert!(ok.body().starts_with(b"\x89PNG"));
 
-        let blocked_svg = handle_bookasset_request(
-            Some(scope),
-            &Method::GET,
-            &format!("/{hex}/res/2.svg"),
-        );
+        let blocked_svg =
+            handle_bookasset_request(Some(scope), &Method::GET, &format!("/{hex}/res/2.svg"));
         assert_eq!(blocked_svg.status(), StatusCode::FORBIDDEN);
     }
 
@@ -721,15 +729,21 @@ mod tests {
         let scope = WorkspaceScope::Folder {
             root: reader_core::canonical_display_path(&root),
         };
-        let img_res = handle_mdasset_request(Some(scope.clone()), &Method::GET, "/.hidden/secret.png");
+        let img_res =
+            handle_mdasset_request(Some(scope.clone()), &Method::GET, "/.hidden/secret.png");
         assert_eq!(img_res.status(), StatusCode::FORBIDDEN);
 
         let pdf_hex: String = ".hidden/secret.pdf"
             .bytes()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let pdf_res =
-            handle_pdfdoc_request(Some(scope), &Method::GET, &format!("/{pdf_hex}"), None, None);
+        let pdf_res = handle_pdfdoc_request(
+            Some(scope),
+            &Method::GET,
+            &format!("/{pdf_hex}"),
+            None,
+            None,
+        );
         assert_eq!(pdf_res.status(), StatusCode::FORBIDDEN);
 
         // Explicitly opened SingleFile inside a hidden dir still allows reading that exact PDF.
@@ -743,5 +757,58 @@ mod tests {
             None,
         );
         assert_eq!(ok_res.status(), StatusCode::OK);
+    }
+
+    fn create_directory_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            let created = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            created && link.exists()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok() && link.exists()
+        }
+    }
+
+    #[test]
+    fn mdasset_rejects_asset_root_replaced_by_ancestor_junction() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(docs.join("pic.png"), b"\x89PNG\r\n").unwrap();
+        fs::write(outside.join("secret.png"), b"\x89PNG\r\n").unwrap();
+
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&docs),
+        };
+        assert_eq!(
+            handle_mdasset_request(Some(scope.clone()), &Method::GET, "/pic.png").status(),
+            StatusCode::OK
+        );
+
+        // Simulate the root path being renamed and replaced by a junction/symlink to
+        // an attacker-controlled directory that also contains image files.
+        fs::rename(&docs, temp.path().join("docs-moved")).unwrap();
+        if !create_directory_link(&docs, &outside) {
+            return;
+        }
+        let swallowed = handle_mdasset_request(Some(scope), &Method::GET, "/secret.png");
+        assert_eq!(swallowed.status(), StatusCode::FORBIDDEN);
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&docs);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&docs);
     }
 }

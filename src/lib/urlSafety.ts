@@ -29,8 +29,10 @@ function utf8ByteLength(value: string): number {
 }
 
 export function validateSafeExternalUrl(rawHref: string): string | null {
+  // Rust bounds the raw IPC value before trimming so leading/trailing whitespace
+  // cannot bypass the URL length cap. Both lengths are UTF-8 bytes.
+  if (utf8ByteLength(rawHref) > MAX_EXTERNAL_URL_BYTES) return null;
   const trimmed = trimEdgeWhitespace(rawHref);
-  // Rust compares `trimmed.len()` (UTF-8 bytes), not UTF-16 code units.
   if (!trimmed || utf8ByteLength(trimmed) > MAX_EXTERNAL_URL_BYTES) return null;
   if (INVALID_URL_CHAR_RE.test(trimmed)) return null;
   if (!/^(https?:\/\/|mailto:)/i.test(trimmed)) return null;
@@ -38,6 +40,13 @@ export function validateSafeExternalUrl(rawHref: string): string | null {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      // Rust requires an explicit `//` authority after the scheme: `http:host`,
+      // `http:/host`, and `http:///host` must not be reinterpreted by URL parsers.
+      const schemeSep = trimmed.indexOf('://');
+      const authorityHead = schemeSep === -1 ? '' : trimmed.slice(schemeSep + 3);
+      if (!authorityHead || authorityHead.startsWith('/') || authorityHead.startsWith('\\')) {
+        return null;
+      }
       const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
       if (!host || INTERNAL_HOSTS.has(host)) return null;
       return trimmed;

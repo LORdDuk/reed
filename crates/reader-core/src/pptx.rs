@@ -36,6 +36,10 @@ const MAX_TABLE_SPAN: usize = 64;
 const MAX_TOC_TITLE_PROBE_SLIDES: usize = 120;
 const MAX_PPTX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PPTX_DIAGRAMS_PER_SLIDE: usize = 64;
+/// Hard cap on the total rendered output (HTML plus plain text) for one PPTX parse/search
+/// pass. SmartArt diagram text is cached and re-emitted for every slide that references the
+/// same diagram, so it is charged against this budget on every reuse.
+pub const MAX_PPTX_TOTAL_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PptxSearchSection {
@@ -108,6 +112,33 @@ impl PptxBudget {
                 path: path.to_string(),
                 size_bytes: next,
                 limit_bytes: self.limit,
+            });
+        }
+        self.used = next;
+        Ok(())
+    }
+}
+
+/// Shared rendered-output budget for one PPTX parse/search pass. Bounds the total HTML and
+/// plain text materialised by the pass, including every reuse of a cached SmartArt rendering,
+/// so a small archive cannot amplify into unbounded output.
+struct PptxOutputBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl PptxOutputBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: usize, path: &str) -> Result<(), CoreError> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(CoreError::FileTooLarge {
+                path: path.to_string(),
+                size_bytes: next as u64,
+                limit_bytes: self.limit as u64,
             });
         }
         self.used = next;
@@ -292,6 +323,7 @@ pub(crate) fn parse_pptx_from_file(
     let mut plain_total = String::new();
     let mut active_titles: HashMap<usize, String> = HashMap::new();
     let mut diagram_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut output_budget = PptxOutputBudget::new(MAX_PPTX_TOTAL_OUTPUT_BYTES);
 
     if paginated {
         let _ = writeln!(
@@ -328,6 +360,7 @@ pub(crate) fn parse_pptx_from_file(
             paginated,
             &slide_path_to_num,
             &mut budget,
+            &mut output_budget,
             &mut diagram_cache,
         )?;
         allowed_asset_urls.extend(slide_assets);
@@ -339,9 +372,21 @@ pub(crate) fn parse_pptx_from_file(
     }
 
     let sanitized_html = sanitize_pptx_html(&raw_html, &allowed_asset_urls);
+    let rendered_output_bytes = sanitized_html.len().saturating_add(plain_total.len());
+    if rendered_output_bytes > MAX_PPTX_TOTAL_OUTPUT_BYTES {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(pptx_path),
+            size_bytes: rendered_output_bytes as u64,
+            limit_bytes: MAX_PPTX_TOTAL_OUTPUT_BYTES as u64,
+        });
+    }
 
     let mut toc = Vec::with_capacity(total_slides);
     let probe_other_titles = total_slides <= MAX_TOC_TITLE_PROBE_SLIDES;
+    // TOC labels duplicate (possibly probed) slide titles in the serialized document. Charge
+    // them against the same output budget; 2x covers worst-case JSON escaping of the label and
+    // the fixed allowance covers the remaining TocItem fields.
+    let mut toc_output_bytes = 0usize;
     for (slide_0, slide_path) in slide_paths.iter().enumerate() {
         let slide_num = slide_0 + 1;
         let slide_sec = slide_0 / PPTX_SLIDES_PER_SECTION;
@@ -356,12 +401,26 @@ pub(crate) fn parse_pptx_from_file(
             Some(t) if !t.trim().is_empty() => format!("{slide_num}. {}", t.trim()),
             _ => format!("第 {slide_num} 页"),
         };
+        let label_bytes = label.len().saturating_mul(2).saturating_add(128);
+        toc_output_bytes = toc_output_bytes.saturating_add(label_bytes);
+        output_budget.charge(label_bytes, slide_path)?;
         toc.push(TocItem {
             id: format!("pptx-slide-{slide_num}"),
             level: 1,
             title: label,
             line: (slide_0 % PPTX_SLIDES_PER_SECTION) + 1,
             section_index: paginated.then_some(slide_sec),
+        });
+    }
+    let rendered_output_bytes = sanitized_html
+        .len()
+        .saturating_add(plain_total.len())
+        .saturating_add(toc_output_bytes);
+    if rendered_output_bytes > MAX_PPTX_TOTAL_OUTPUT_BYTES {
+        return Err(CoreError::FileTooLarge {
+            path: normalize_display_path(pptx_path),
+            size_bytes: rendered_output_bytes as u64,
+            limit_bytes: MAX_PPTX_TOTAL_OUTPUT_BYTES as u64,
         });
     }
 
@@ -481,6 +540,7 @@ where
     let mut sections = Vec::with_capacity(total_sections);
     let mut first_slide_title: Option<String> = None;
     let mut diagram_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut output_budget = PptxOutputBudget::new(MAX_PPTX_TOTAL_OUTPUT_BYTES);
 
     for sec_idx in 0..total_sections {
         if is_cancelled() {
@@ -503,7 +563,7 @@ where
                     MAX_PPTX_XML_BYTES,
                     &mut budget,
                 ) {
-                    if let Ok((_, plain, title, _)) = render_slide(
+                    match render_slide(
                         &mut archive,
                         &index,
                         slide_path,
@@ -516,10 +576,15 @@ where
                         paginated,
                         &slide_path_to_num,
                         &mut budget,
+                        &mut output_budget,
                         &mut diagram_cache,
                     ) {
-                        slide_plain = plain;
-                        slide_title = title;
+                        Ok((_, plain, title, _)) => {
+                            slide_plain = plain;
+                            slide_title = title;
+                        }
+                        Err(err @ CoreError::FileTooLarge { .. }) => return Err(err),
+                        Err(_) => {}
                     }
                 }
             }
@@ -737,6 +802,7 @@ fn render_slide<R: Read + std::io::Seek>(
     paginated: bool,
     slide_path_to_num: &HashMap<String, usize>,
     budget: &mut PptxBudget,
+    output_budget: &mut PptxOutputBudget,
     diagram_cache: &mut HashMap<String, Option<(String, String)>>,
 ) -> Result<(String, String, Option<String>, HashSet<String>), CoreError> {
     let owned_bytes;
@@ -777,11 +843,17 @@ fn render_slide<R: Read + std::io::Seek>(
         .into_iter()
         .collect();
     diagram_paths.sort();
+    let mut diagram_output_bytes = 0usize;
     for d_path in diagram_paths {
         let entry = diagram_cache
             .entry(d_path.clone())
             .or_insert_with(|| extract_diagram_bullets(archive, index, &d_path, budget));
         if let Some((items_html, items_plain)) = entry {
+            // The rendered items are cached per diagram but re-emitted for every slide that
+            // references it, so charge the reused text on every occurrence.
+            let bytes = items_html.len().saturating_add(items_plain.len());
+            output_budget.charge(bytes, &d_path)?;
+            diagram_output_bytes = diagram_output_bytes.saturating_add(bytes);
             ctx.body_html.push_str(items_html);
             ctx.body_plain.push_str(items_plain);
         }
@@ -834,6 +906,14 @@ fn render_slide<R: Read + std::io::Seek>(
         plain.push('\n');
     }
     html.push_str("</section>\n");
+
+    // Diagram text was charged on each reuse above; charge the rest of this slide's rendered
+    // HTML and plain text so the whole pass has a hard output ceiling.
+    let rest = html
+        .len()
+        .saturating_add(plain.len())
+        .saturating_sub(diagram_output_bytes);
+    output_budget.charge(rest, slide_path)?;
 
     Ok((html, plain, slide_title, ctx.allowed_asset_urls))
 }
@@ -894,10 +974,7 @@ fn render_shape(sp: Node<'_, '_>, ctx: &mut SlideRenderCtx<'_>) {
     if matches!(ph_type, Some("sldNum")) {
         return;
     }
-    let Some(tx_body) = sp
-        .children()
-        .find(|n| tag_is(*n, "txBody"))
-    else {
+    let Some(tx_body) = sp.children().find(|n| tag_is(*n, "txBody")) else {
         return;
     };
 
@@ -933,7 +1010,8 @@ fn render_shape(sp: Node<'_, '_>, ctx: &mut SlideRenderCtx<'_>) {
             continue;
         }
 
-        let is_list = !has_bu_none && (has_bu_auto || has_bu_char || (default_bullet && !is_subtitle));
+        let is_list =
+            !has_bu_none && (has_bu_auto || has_bu_char || (default_bullet && !is_subtitle));
         if is_list && !is_title && !is_subtitle {
             ctx.pending_list.push(SlideListItem {
                 ordered: has_bu_auto,
@@ -1033,7 +1111,9 @@ fn resolve_slide_hyperlink(rid: &str, ctx: &SlideRenderCtx<'_>) -> Option<String
         if let Some(&target_num) = ctx.slide_path_to_num.get(&key) {
             let target_sec = (target_num - 1) / PPTX_SLIDES_PER_SECTION;
             if ctx.paginated && target_sec != ctx.active_section_idx {
-                return Some(format!("#reed-epub-sec:{target_sec}:pptx-slide-{target_num}"));
+                return Some(format!(
+                    "#reed-epub-sec:{target_sec}:pptx-slide-{target_num}"
+                ));
             }
             return Some(format!("#pptx-slide-{target_num}"));
         }
@@ -1258,8 +1338,7 @@ fn render_speaker_notes<R: Read + std::io::Seek>(
     notes_path: &str,
     budget: &mut PptxBudget,
 ) -> Option<(String, String)> {
-    let bytes =
-        read_zip_entry_bounded(archive, index, notes_path, 2 * 1024 * 1024, budget).ok()?;
+    let bytes = read_zip_entry_bounded(archive, index, notes_path, 2 * 1024 * 1024, budget).ok()?;
     let (xml, _) = decode_text_bytes(&bytes);
     let doc = parse_xml_strict(&xml, notes_path).ok()?;
 
@@ -1275,8 +1354,15 @@ fn render_speaker_notes<R: Read + std::io::Seek>(
         };
         for p in tx_body.children().filter(|n| tag_is(*n, "p")) {
             let mut txt = String::new();
-            for r in p.children().filter(|n| tag_is(*n, "r") || tag_is(*n, "fld")) {
-                if let Some(t) = r.children().find(|n| tag_is(*n, "t")).and_then(|n| n.text()) {
+            for r in p
+                .children()
+                .filter(|n| tag_is(*n, "r") || tag_is(*n, "fld"))
+            {
+                if let Some(t) = r
+                    .children()
+                    .find(|n| tag_is(*n, "t"))
+                    .and_then(|n| n.text())
+                {
                     txt.push_str(t);
                 }
             }
@@ -1322,11 +1408,7 @@ fn probe_slide_title<R: Read + std::io::Seek>(
 
 fn extract_tx_body_plain(tx_body: Node<'_, '_>) -> String {
     let mut out = String::new();
-    for (p_idx, p) in tx_body
-        .children()
-        .filter(|n| tag_is(*n, "p"))
-        .enumerate()
-    {
+    for (p_idx, p) in tx_body.children().filter(|n| tag_is(*n, "p")).enumerate() {
         if p_idx > 0 {
             out.push(' ');
         }
@@ -1416,9 +1498,7 @@ fn read_presentation_slides<R: Read + std::io::Seek>(
                 let Some(raw_target) = attr_local(rel, "Target").filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                let rel_type = attr_local(rel, "Type")
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let rel_type = attr_local(rel, "Type").unwrap_or("").to_ascii_lowercase();
                 if !rel_type.ends_with("/slide") {
                     continue;
                 }
@@ -1443,10 +1523,7 @@ fn read_presentation_slides<R: Read + std::io::Seek>(
         };
         if let Some(target) = rel_targets.get(rid) {
             let clean_target = normalize_zip_path(target);
-            if clean_target
-                .to_ascii_lowercase()
-                .starts_with("ppt/slides/")
-            {
+            if clean_target.to_ascii_lowercase().starts_with("ppt/slides/") {
                 if let Some((actual_target, _)) = index.resolve_actual(&clean_target) {
                     slides.push(actual_target);
                 }
@@ -1505,8 +1582,8 @@ fn read_slide_relationships<R: Read + std::io::Seek>(
             continue;
         };
         let rel_type = attr_local(rel, "Type").unwrap_or("").to_ascii_lowercase();
-        let is_external = attr_local(rel, "TargetMode")
-            .is_some_and(|m| m.eq_ignore_ascii_case("external"));
+        let is_external =
+            attr_local(rel, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external"));
 
         if is_external {
             let trimmed = raw_target.trim();
@@ -1539,8 +1616,20 @@ fn sanitize_pptx_html(raw_html: &str, allowed_asset_urls: &HashSet<String>) -> S
     let mut builder = Builder::default();
     builder
         .add_tags([
-            "section", "header", "div", "span", "u", "s", "sub", "sup", "figure", "figcaption",
-            "details", "summary", "hr", "br",
+            "section",
+            "header",
+            "div",
+            "span",
+            "u",
+            "s",
+            "sub",
+            "sup",
+            "figure",
+            "figcaption",
+            "details",
+            "summary",
+            "hr",
+            "br",
         ])
         .add_generic_attributes(["id", "data-sourcepos"])
         .add_tag_attributes("a", ["href", "aria-label"])
@@ -1950,8 +2039,12 @@ mod tests {
         assert_eq!(doc.toc[0].title, "1. 留白 Reed 演示");
         assert!(doc.html.contains("SLIDE 01 / 02"));
         assert!(doc.html.contains("<strong>核心亮点</strong>"));
-        assert!(doc.html.contains("<a href=\"https://github.com/LORdDuk/reed\">GitHub 仓库</a>"));
-        assert!(doc.html.contains("<a href=\"#pptx-slide-2\">跳转第二页</a>"));
+        assert!(doc
+            .html
+            .contains("<a href=\"https://github.com/LORdDuk/reed\">GitHub 仓库</a>"));
+        assert!(doc
+            .html
+            .contains("<a href=\"#pptx-slide-2\">跳转第二页</a>"));
         assert!(!doc.html.contains("javascript:"));
         assert!(doc.html.contains("bookasset"));
         assert!(doc.html.contains("ppt/media/cover.png"));
@@ -2032,9 +2125,19 @@ mod tests {
         assert_eq!(doc.toc.len(), 2);
         assert_eq!(doc.toc[0].title, "1. FileTwo");
         assert_eq!(doc.toc[1].title, "2. FileOne");
-        let two = doc.html.find("FileTwo").expect("second slide title rendered");
-        let one = doc.html.find("FileOne").expect("first slide title rendered");
-        assert!(two < one, "presentation.xml.rels order must win: {}", doc.html);
+        let two = doc
+            .html
+            .find("FileTwo")
+            .expect("second slide title rendered");
+        let one = doc
+            .html
+            .find("FileOne")
+            .expect("first slide title rendered");
+        assert!(
+            two < one,
+            "presentation.xml.rels order must win: {}",
+            doc.html
+        );
         assert!(doc.html.contains("SLIDE 01 / 02"));
     }
 
@@ -2065,14 +2168,19 @@ mod tests {
         pres.push_str("</p:sldIdLst></p:presentation>");
         rels.push_str("</Relationships>");
         entries.push(("ppt/presentation.xml".to_string(), pres.into_bytes()));
-        entries.push(("ppt/_rels/presentation.xml.rels".to_string(), rels.into_bytes()));
-        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        entries.push((
+            "ppt/_rels/presentation.xml.rels".to_string(),
+            rels.into_bytes(),
+        ));
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
         write_zip(&path, &refs);
 
         let doc0 = parse_pptx_file(&path, Some(0), None).expect("deck section 0 parses");
         let doc1 = parse_pptx_file(&path, Some(1), None).expect("deck section 1 parses");
-        let (_, search_sections, _) =
-            extract_pptx_searchable_sections(&path, &|| false).unwrap();
+        let (_, search_sections, _) = extract_pptx_searchable_sections(&path, &|| false).unwrap();
         assert_eq!(search_sections.len(), 2);
         for i in 1..=22usize {
             let sec_idx = (i - 1) / PPTX_SLIDES_PER_SECTION;
@@ -2088,7 +2196,9 @@ mod tests {
 
             let html = if sec_idx == 0 { &doc0.html } else { &doc1.html };
             let marker = format!("id=\"pptx-slide-{i}\"");
-            let pos = html.find(&marker).unwrap_or_else(|| panic!("slide {i} missing"));
+            let pos = html
+                .find(&marker)
+                .unwrap_or_else(|| panic!("slide {i} missing"));
             let tag_end = html[pos..].find('>').unwrap();
             let tag = &html[pos..pos + tag_end];
             assert!(
@@ -2139,10 +2249,19 @@ mod tests {
         }
         slide_rels.push_str("</Relationships>");
         entries.push(("ppt/presentation.xml".to_string(), pres.to_vec()));
-        entries.push(("ppt/_rels/presentation.xml.rels".to_string(), pres_rels.to_vec()));
+        entries.push((
+            "ppt/_rels/presentation.xml.rels".to_string(),
+            pres_rels.to_vec(),
+        ));
         entries.push(("ppt/slides/slide1.xml".to_string(), slide.into_bytes()));
-        entries.push(("ppt/slides/_rels/slide1.xml.rels".to_string(), slide_rels.into_bytes()));
-        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        entries.push((
+            "ppt/slides/_rels/slide1.xml.rels".to_string(),
+            slide_rels.into_bytes(),
+        ));
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
         write_zip(&path, &refs);
 
         let doc = parse_pptx_file(&path, None, None).expect("diagram-heavy deck parses");
@@ -2156,9 +2275,15 @@ mod tests {
             MAX_PPTX_DIAGRAMS_PER_SLIDE,
             "SmartArt references per slide are capped"
         );
-        assert!(!doc.html.contains("DiagMark64"), "references beyond the cap are skipped");
+        assert!(
+            !doc.html.contains("DiagMark64"),
+            "references beyond the cap are skipped"
+        );
         let (_, sections, _) = extract_pptx_searchable_sections(&path, &|| false).unwrap();
-        assert_eq!(sections[0].text.matches("DiagMark").count(), MAX_PPTX_DIAGRAMS_PER_SLIDE);
+        assert_eq!(
+            sections[0].text.matches("DiagMark").count(),
+            MAX_PPTX_DIAGRAMS_PER_SLIDE
+        );
         assert_eq!(sections[0].text.matches("DiagMark00").count(), 1);
 
         // Direct budget test: reads are capped and failed reads leave the budget untouched.
@@ -2248,7 +2373,11 @@ mod tests {
 
         let (_, sections, _) = extract_pptx_searchable_sections(&path, &|| false).unwrap();
         let text = &sections[0].text;
-        assert_eq!(text.matches("SmartArtOnce").count(), 1, "search text: {text}");
+        assert_eq!(
+            text.matches("SmartArtOnce").count(),
+            1,
+            "search text: {text}"
+        );
         assert!(text.contains("ChoiceAltText"), "search text: {text}");
         assert!(!text.contains("FallbackOnlyText"), "search text: {text}");
         assert!(!text.contains("FallbackPicText"), "search text: {text}");

@@ -44,8 +44,8 @@ pub fn cursor_in_lock_handle(
     let center_x = f64::from(win_left) + (f64::from(win_right - win_left) / 2.0);
     let half_w = LOCK_HANDLE_HALF_WIDTH_LOGICAL * eff_scale;
     let top_y = f64::from(win_top) + LOCK_HANDLE_TOP_LOGICAL * eff_scale;
-    let bottom_y = (f64::from(win_top) + LOCK_HANDLE_BOTTOM_LOGICAL * eff_scale)
-        .min(f64::from(win_bottom));
+    let bottom_y =
+        (f64::from(win_top) + LOCK_HANDLE_BOTTOM_LOGICAL * eff_scale).min(f64::from(win_bottom));
 
     let cx = f64::from(cursor_x);
     let cy = f64::from(cursor_y);
@@ -317,7 +317,10 @@ impl WindowModeState {
             .unwrap_or(false)
     }
 
-    pub fn preview_persisted_preferences(&self, patch: &WindowModePatch) -> (WindowPreferences, bool) {
+    pub fn preview_persisted_preferences(
+        &self,
+        patch: &WindowModePatch,
+    ) -> (WindowPreferences, bool) {
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut simulated = guard.snapshot.clone();
         let prev_prefs = simulated.to_preferences();

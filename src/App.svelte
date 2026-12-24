@@ -447,6 +447,7 @@
   let pendingJumpTarget = $state<{ id?: string | null; line?: number | null; token: number } | null>(null);
   let pendingJumpSeq = 0;
   let consumedLaunchToken: number | null = null;
+  let queuedAuthorizedToken: number | null = null;
 
   // v1.5.0: Backlinks, LOG Tail, PDF Extract, Offline Dictionary
   let documentBacklinks = $state<BacklinkEntry[]>([]);
@@ -1185,7 +1186,6 @@
     let unlistenWindowModeChanged: (() => void) | null = null;
     let unlistenWorkspaceChanged: (() => void) | null = null;
     let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
-    let queuedAuthorizedToken: number | null = null;
     consumedLaunchToken = null;
 
     const refreshMaximized = async () => {
@@ -1254,7 +1254,7 @@
           }),
           subscribeOpenAuthorizedTarget((token) => {
             if (!active || token === consumedLaunchToken) return;
-            if (loading) {
+            if (loading || printingPdf) {
               queuedAuthorizedToken = token;
               return;
             }
@@ -1383,13 +1383,7 @@
       } finally {
         if (active) {
           loading = false;
-          if (queuedAuthorizedToken !== null) {
-            const pendingToken = queuedAuthorizedToken;
-            queuedAuthorizedToken = null;
-            if (pendingToken !== consumedLaunchToken) {
-              void loadAuthorizedTarget(pendingToken);
-            }
-          }
+          drainQueuedAuthorizedTarget();
         }
       }
     })();
@@ -1631,7 +1625,9 @@
   }
 
   async function handleToggleLogTail() {
-    if (!activeDocument?.path) return;
+    const doc = activeDocument;
+    const docPath = doc?.path;
+    if (!docPath) return;
     if (logTailEnabled) {
       logTailEnabled = false;
       logTailPaused = false;
@@ -1639,19 +1635,52 @@
     }
     logTailEnabled = true;
     logTailPaused = false;
-    if (activeDocument.section && activeDocument.section.index + 1 < activeDocument.section.total) {
-      await handleSelectSection(activeDocument.section.total - 1, null, false, false, 'end');
+    let ok = true;
+    if (doc.section && doc.section.index + 1 < doc.section.total) {
+      try {
+        ok = await handleSelectSection(doc.section.total - 1, null, false, false, 'end');
+      } catch {
+        ok = false;
+      }
+    }
+    // Tail may have been turned off while the last section was loading.
+    if (!ok || !logTailEnabled || !samePathCI(activeDocument?.path, docPath)) {
+      logTailEnabled = false;
+      logTailPaused = false;
+      return;
     }
     await tick();
+    if (!logTailEnabled || !samePathCI(activeDocument?.path, docPath)) {
+      logTailEnabled = false;
+      logTailPaused = false;
+      return;
+    }
     markdownView?.scrollToBottom();
   }
 
   async function handleResumeLogTail() {
+    const doc = activeDocument;
+    const docPath = doc?.path;
     logTailPaused = false;
-    if (activeDocument?.section && activeDocument.section.index + 1 < activeDocument.section.total) {
-      await handleSelectSection(activeDocument.section.total - 1, null, false, false, 'end');
+    let ok = true;
+    if (doc?.section && doc.section.index + 1 < doc.section.total) {
+      try {
+        ok = await handleSelectSection(doc.section.total - 1, null, false, false, 'end');
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok || !logTailEnabled || !docPath || !samePathCI(activeDocument?.path, docPath)) {
+      logTailEnabled = false;
+      logTailPaused = false;
+      return;
     }
     await tick();
+    if (!logTailEnabled || !samePathCI(activeDocument?.path, docPath)) {
+      logTailEnabled = false;
+      logTailPaused = false;
+      return;
+    }
     markdownView?.scrollToBottom();
   }
 
@@ -2060,6 +2089,7 @@
         await markdownView.restorePrintMermaid(theme).catch(() => {});
       }
       printingPdf = false;
+      drainQueuedAuthorizedTarget();
     }
   }
 
@@ -2097,6 +2127,7 @@
         void markdownView.restorePrintMermaid(theme).catch(() => {});
       }
       printingPdf = false;
+      drainQueuedAuthorizedTarget();
     };
 
     try {
@@ -2964,7 +2995,20 @@
     }
   }
 
+  function drainQueuedAuthorizedTarget() {
+    if (queuedAuthorizedToken === null || loading || printingPdf) return;
+    const pendingToken = queuedAuthorizedToken;
+    queuedAuthorizedToken = null;
+    if (pendingToken !== consumedLaunchToken) {
+      void loadAuthorizedTarget(pendingToken);
+    }
+  }
+
   async function loadAuthorizedTarget(token: number) {
+    if (loading || printingPdf) {
+      queuedAuthorizedToken = token;
+      return;
+    }
     recordCurrentCheckpoint();
     errorMessage = null;
     pendingRelativePrompt = null;
@@ -3042,6 +3086,7 @@
   }
 
   async function handleGoHome() {
+    if (loading || printingPdf) return;
     stopAutoScroll();
     ttsController?.stop();
     await flushCurrentPosition();

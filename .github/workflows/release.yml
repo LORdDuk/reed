@@ -37,18 +37,16 @@ jobs:
           RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $tag = $env:RAW_TAG.Trim()
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
-            throw "Invalid release tag '$tag'. Expected format: vX.Y.Z or vX.Y.Z-prerelease"
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Invalid release tag '$tag'. Expected stable format: vX.Y.Z"
           }
           $version = $Matches[1]
-          $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
 
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Checkout tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
@@ -77,19 +75,20 @@ jobs:
           Write-Host "Verified all manifests match version $expected ($tag)"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: '1.100.1'
           targets: x86_64-pc-windows-msvc
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install frontend dependencies, type-check & test
         run: |
@@ -100,6 +99,11 @@ jobs:
           npm run check:tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check Rust formatting
+        run: |
+          npm run fmt:rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Cargo Clippy
@@ -288,12 +292,8 @@ jobs:
               $editArgs += '--draft=true'
             } else {
               $editArgs += '--draft=false'
-              if ($env:IS_PRERELEASE -eq 'true') {
-                $editArgs += '--prerelease=true'
-              } else {
-                $editArgs += '--prerelease=false'
-                $editArgs += '--latest'
-              }
+              $editArgs += '--prerelease=false'
+              $editArgs += '--latest'
             }
             & gh @editArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -307,8 +307,6 @@ jobs:
             )
             if ($env:IS_DRAFT -eq 'true') {
               $createArgs += '--draft'
-            } elseif ($env:IS_PRERELEASE -eq 'true') {
-              $createArgs += '--prerelease'
             } else {
               $createArgs += '--latest'
             }

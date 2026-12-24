@@ -201,7 +201,10 @@ fn collect_workspace_docs(workspaces: &[(WorkspaceScope, WorkspaceSnapshot)]) ->
             } else {
                 node.name.clone()
             };
-            let relative_lower = relative_posix.to_lowercase();
+            // `relative_posix` is also the display path, so on Windows it keeps the native
+            // `\` separators. Lowercase a POSIX-normalized copy for the root-relative wikilink
+            // lookup: `[[sub/guide]]` must match `sub\Guide.md` there too.
+            let relative_lower = relative_posix.replace('\\', "/").to_lowercase();
             out.push(IndexedDoc {
                 path: p.clone(),
                 path_key: key,
@@ -887,15 +890,29 @@ pub fn find_backlinks_cancellable(
         if is_cancelled() {
             return Ok(None);
         }
+        // Count the attempt before any fallible step: a file that cannot be read, or whose
+        // bytes are not valid UTF-8, must still consume the scan budget. Otherwise a
+        // workspace full of undecodable `.md` files bypasses both caps completely.
+        searched_files += 1;
         let Some(bytes) = read_backlink_file_checked(&doc.path, MAX_DOCUMENT_BYTES) else {
+            // No bytes were returned; charge the on-disk size so repeated failing reads are
+            // not free either.
+            if let Ok(meta) = fs::metadata(&doc.path) {
+                scanned_bytes = scanned_bytes.saturating_add(meta.len());
+            }
+            if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
+                truncated = true;
+            }
             continue;
         };
+        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
+        if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
+            truncated = true;
+        }
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        scanned_bytes = scanned_bytes.saturating_add(text.len() as u64);
         let text = strip_leading_bom(&text);
-        searched_files += 1;
 
         let fallback_title = doc
             .path

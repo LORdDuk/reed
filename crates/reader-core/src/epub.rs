@@ -82,7 +82,9 @@ impl ArchiveEntryIndex {
         if let Some(raw_name) = self.exact.get(&norm) {
             return Some((norm, raw_name.clone()));
         }
-        self.lower_to_actual.get(&norm.to_ascii_lowercase()).cloned()
+        self.lower_to_actual
+            .get(&norm.to_ascii_lowercase())
+            .cloned()
     }
 
     fn resolve(&self, candidate: &str) -> Option<String> {
@@ -214,8 +216,12 @@ fn load_epub_structure_from_file(
     let opf_zip_path = normalize_zip_path(&opf_decoded);
     let opf_dir = zip_parent_dir(&opf_zip_path);
 
-    let opf_bytes =
-        read_zip_entry_bounded(&mut archive, &entry_index, &opf_zip_path, MAX_EPUB_XML_BYTES)?;
+    let opf_bytes = read_zip_entry_bounded(
+        &mut archive,
+        &entry_index,
+        &opf_zip_path,
+        MAX_EPUB_XML_BYTES,
+    )?;
     let (opf_xml, _) = decode_text_bytes(&opf_bytes);
     let opf_clean = replace_common_xml_entities(&opf_xml);
     let opf_doc = parse_xml_doc(&opf_clean, &opf_zip_path)?;
@@ -250,7 +256,9 @@ fn load_epub_structure_from_file(
             let Some(id) = attr_ci(item, "id").map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some(raw_href) = attr_ci(item, "href").map(str::trim).filter(|s| !s.is_empty())
+            let Some(raw_href) = attr_ci(item, "href")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -434,15 +442,7 @@ where
         .generic_attributes(HashSet::new())
         .tag_attributes(HashMap::new())
         .add_clean_content_tags([
-            "script",
-            "style",
-            "head",
-            "title",
-            "noscript",
-            "svg",
-            "template",
-            "iframe",
-            "object",
+            "script", "style", "head", "title", "noscript", "svg", "template", "iframe", "object",
             "embed",
         ]);
 
@@ -458,7 +458,8 @@ where
         if is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        if total_bytes >= MAX_EPUB_SEARCH_TEXT_BYTES || raw_bytes_read >= MAX_EPUB_SEARCH_RAW_BYTES {
+        if total_bytes >= MAX_EPUB_SEARCH_TEXT_BYTES || raw_bytes_read >= MAX_EPUB_SEARCH_RAW_BYTES
+        {
             break;
         }
         let chapter_limit =
@@ -616,7 +617,9 @@ fn decode_basic_html_entities(input: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -764,27 +767,21 @@ pub fn read_scoped_book_asset_with_limit(
         Some(DocumentFormat::Epub) => {
             read_epub_archive_asset_with_limit(&canonical_book, &normalized_entry, max_bytes)
         }
-        Some(DocumentFormat::Docx) => {
-            crate::docx::read_docx_archive_asset_with_limit(
-                &canonical_book,
-                &normalized_entry,
-                max_bytes,
-            )
-        }
-        Some(DocumentFormat::Pptx) => {
-            crate::pptx::read_pptx_archive_asset_with_limit(
-                &canonical_book,
-                &normalized_entry,
-                max_bytes,
-            )
-        }
-        Some(DocumentFormat::Mobi) => {
-            crate::mobi::read_mobi_archive_asset_with_limit(
-                &canonical_book,
-                &normalized_entry,
-                max_bytes,
-            )
-        }
+        Some(DocumentFormat::Docx) => crate::docx::read_docx_archive_asset_with_limit(
+            &canonical_book,
+            &normalized_entry,
+            max_bytes,
+        ),
+        Some(DocumentFormat::Pptx) => crate::pptx::read_pptx_archive_asset_with_limit(
+            &canonical_book,
+            &normalized_entry,
+            max_bytes,
+        ),
+        Some(DocumentFormat::Mobi) => crate::mobi::read_mobi_archive_asset_with_limit(
+            &canonical_book,
+            &normalized_entry,
+            max_bytes,
+        ),
         _ => Err(CoreError::OutOfScope(normalize_display_path(
             &canonical_book,
         ))),
@@ -863,8 +860,12 @@ pub fn extract_epub_cover_image(
     let opf_zip_path = normalize_zip_path(&opf_decoded_path);
     let opf_dir = zip_parent_dir(&opf_zip_path);
 
-    let opf_bytes =
-        read_zip_entry_bounded(&mut archive, &entry_index, &opf_zip_path, MAX_EPUB_XML_BYTES)?;
+    let opf_bytes = read_zip_entry_bounded(
+        &mut archive,
+        &entry_index,
+        &opf_zip_path,
+        MAX_EPUB_XML_BYTES,
+    )?;
     let (opf_xml, _) = decode_text_bytes(&opf_bytes);
     let opf_clean = replace_common_xml_entities(&opf_xml);
     let opf_doc = parse_xml_doc(&opf_clean, &opf_zip_path)?;
@@ -905,7 +906,9 @@ pub fn extract_epub_cover_image(
             let Some(id) = attr_ci(item, "id").map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some(raw_href) = attr_ci(item, "href").map(str::trim).filter(|s| !s.is_empty())
+            let Some(raw_href) = attr_ci(item, "href")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -1021,7 +1024,9 @@ fn resolve_scoped_book_entry(
 ) -> Result<(PathBuf, String), CoreError> {
     let trimmed = request_path.trim_start_matches('/');
     let Some((book_hex, raw_entry_path)) = trimmed.split_once('/') else {
-        return Err(CoreError::InvalidPath("Malformed book asset URL".to_string()));
+        return Err(CoreError::InvalidPath(
+            "Malformed book asset URL".to_string(),
+        ));
     };
     if book_hex.is_empty() || raw_entry_path.is_empty() {
         return Err(CoreError::InvalidPath(
@@ -1160,7 +1165,10 @@ fn read_zip_file_counted<R: std::io::Read>(
 
     let prealloc = usize::try_from(declared_size.min(1024 * 1024)).unwrap_or(4096);
     let mut buf = Vec::with_capacity(prealloc);
-    if let Err(err) = entry.take(max_bytes.saturating_add(1)).read_to_end(&mut buf) {
+    if let Err(err) = entry
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+    {
         let read_bytes = buf.len() as u64;
         return (Err(CoreError::Io(err)), read_bytes);
     }
@@ -1511,8 +1519,10 @@ fn extract_epub3_nav_toc(
         .find(|node| {
             node.is_element()
                 && node.tag_name().name().eq_ignore_ascii_case("nav")
-                && attr_ci(*node, "type")
-                    .is_some_and(|val| val.split_whitespace().any(|t| t.eq_ignore_ascii_case("toc")))
+                && attr_ci(*node, "type").is_some_and(|val| {
+                    val.split_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("toc"))
+                })
         })
         .or_else(|| {
             nav_doc.descendants().find(|node| {
@@ -1599,7 +1609,9 @@ fn walk_epub3_ol(
                 if lvl < MAX_EPUB_TOC_DEPTH {
                     let sub_ols: Vec<Node<'_, '_>> = li_node
                         .children()
-                        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ol"))
+                        .filter(|n| {
+                            n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ol")
+                        })
                         .collect();
                     for sub_ol in sub_ols.into_iter().rev() {
                         stack.push(Epub3Work::Ol(sub_ol, lvl + 1));
@@ -1753,15 +1765,7 @@ fn sanitize_epub_chapter_html(
     let mut builder = Builder::default();
     builder
         .add_clean_content_tags([
-            "head",
-            "title",
-            "noscript",
-            "template",
-            "script",
-            "style",
-            "svg",
-            "iframe",
-            "object",
+            "head", "title", "noscript", "template", "script", "style", "svg", "iframe", "object",
             "embed",
         ])
         .add_tags([
@@ -1884,7 +1888,10 @@ fn rewrite_epub_anchor_href<'u>(
         } else {
             make_epub_anchor_id(active_idx, Some(clean))
         };
-        return Some(Cow::Owned(format!("#{}", percent_encode_segment(&target_id))));
+        return Some(Cow::Owned(format!(
+            "#{}",
+            percent_encode_segment(&target_id)
+        )));
     }
 
     if has_url_scheme(trimmed) || is_protocol_relative_or_backslash_url(trimmed) {
@@ -1985,6 +1992,10 @@ fn extract_html_body_inner(raw: &str) -> &str {
     let bytes = lower.as_bytes();
     let mut i = 0usize;
     let mut body_open_start: Option<usize> = None;
+    // A failed `</head>` search means no closing head tag exists anywhere in the
+    // remaining suffix. Since `i` only moves forward, remember that negative result
+    // instead of rescanning the whole suffix for every repeated unclosed `<head>`.
+    let mut no_closing_head = false;
 
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -1999,11 +2010,15 @@ fn extract_html_body_inner(raw: &str) -> &str {
             }
             continue;
         }
-        if bytes[i..].starts_with(b"<head") && is_tag_name_boundary(bytes.get(i + 5).copied()) {
+        if bytes[i..].starts_with(b"<head")
+            && is_tag_name_boundary(bytes.get(i + 5).copied())
+            && !no_closing_head
+        {
             if let Some((_, close_end)) = find_closing_tag(&lower, i + 5, "head") {
                 i = close_end;
                 continue;
             }
+            no_closing_head = true;
         }
         if bytes[i..].starts_with(b"<body") && is_tag_name_boundary(bytes.get(i + 5).copied()) {
             body_open_start = Some(i);
@@ -2380,10 +2395,7 @@ fn normalize_zip_path(raw: &str) -> String {
 }
 
 fn zip_parent_dir(zip_path: &str) -> &str {
-    zip_path
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or("")
+    zip_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
 fn resolve_zip_relative_path(base_dir: &str, rel: &str) -> String {
@@ -2598,7 +2610,9 @@ mod tests {
         assert!(doc.html.contains("OEBPS/images/cover.png"));
         // Self-closing <a id="selfclosing" /> must not wrap following <p> inside <a>
         assert!(doc.html.contains("<a id=\"epub-s0-selfclosing\"></a>"));
-        assert!(doc.html.contains("<p>正文段落 <a href=\"#reed-epub-sec:1:epub-s1-sec-a\">跳转到第二章</a></p>"));
+        assert!(doc.html.contains(
+            "<p>正文段落 <a href=\"#reed-epub-sec:1:epub-s1-sec-a\">跳转到第二章</a></p>"
+        ));
 
         let ch2 = parse_epub_file(&epub_path, Some(1), Some(temp.path())).expect("parse ch2");
         assert_eq!(ch2.section.as_ref().unwrap().index, 1);
@@ -2643,7 +2657,9 @@ mod tests {
         write_test_epub3(&out_book);
 
         let scope = WorkspaceScope::Folder {
-            root: std::path::PathBuf::from(normalize_display_path(&fs::canonicalize(&docs).unwrap())),
+            root: std::path::PathBuf::from(normalize_display_path(
+                &fs::canonicalize(&docs).unwrap(),
+            )),
         };
         let book_hex = crate::workspace::hex_encode(b"novel.epub");
 
@@ -2660,7 +2676,10 @@ mod tests {
 
         // Disallows .. traversal in ZIP entry or book path
         assert!(matches!(
-            read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/../OEBPS/images/cover.png")),
+            read_scoped_epub_asset(
+                &scope,
+                &format!("/{book_hex}/OEBPS/../OEBPS/images/cover.png")
+            ),
             Err(CoreError::OutOfScope(_))
         ));
         let outside_hex = crate::workspace::hex_encode(b"../outside/secret.epub");
@@ -2755,7 +2774,8 @@ mod tests {
         {
             let file = fs::File::create(&epub_path).unwrap();
             let mut zip = ZipWriter::new(file);
-            let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
             zip.start_file("META-INF\\container.xml", deflated).unwrap();
             zip.write_all(
@@ -2796,7 +2816,8 @@ mod tests {
             )
             .unwrap();
 
-            zip.start_file("OEBPS\\images\\cover.png", deflated).unwrap();
+            zip.start_file("OEBPS\\images\\cover.png", deflated)
+                .unwrap();
             zip.write_all(b"\x89PNG\r\n\x1a\nOK").unwrap();
             zip.finish().unwrap();
         }
@@ -2811,7 +2832,9 @@ mod tests {
 
         let book_hex = crate::workspace::hex_encode(b"edge-cases.epub");
         let scope = WorkspaceScope::Folder {
-            root: std::path::PathBuf::from(normalize_display_path(&fs::canonicalize(temp.path()).unwrap())),
+            root: std::path::PathBuf::from(normalize_display_path(
+                &fs::canonicalize(temp.path()).unwrap(),
+            )),
         };
         let asset = read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/images/cover.png"))
             .expect("backslash zip entry readable via normalized path");
@@ -2840,7 +2863,9 @@ mod tests {
 
         let book_hex = crate::workspace::hex_encode(b"asset-fastpath.epub");
         let scope = WorkspaceScope::Folder {
-            root: PathBuf::from(normalize_display_path(&fs::canonicalize(temp.path()).unwrap())),
+            root: PathBuf::from(normalize_display_path(
+                &fs::canonicalize(temp.path()).unwrap(),
+            )),
         };
 
         let exact = read_scoped_epub_asset(&scope, &format!("/{book_hex}/OEBPS/images/fig.png"))
@@ -2870,32 +2895,29 @@ mod tests {
         assert!(!inner.contains("decoy comment"));
 
         let converted = replace_cover_svg_images(inner);
-        assert!(converted.contains(r#"<figure class="epub-cover"><img src="images/cover.jpg" alt="Cover" /></figure>"#));
+        assert!(converted.contains(
+            r#"<figure class="epub-cover"><img src="images/cover.jpg" alt="Cover" /></figure>"#
+        ));
         assert!(!converted.contains(r#"src="fake.png""#));
         assert!(converted.contains("<svgicon data-x=\"1\"></svgicon>"));
     }
 
     #[test]
     fn rejects_internal_dtd_entities_and_dtd_comment_quote_bypass() {
-        let dtd_quote_bypass = format!(
-            "<!DOCTYPE r [ <!-- ' --> ]>{}<r/>",
-            "<a>".repeat(300)
-        );
+        let dtd_quote_bypass = format!("<!DOCTYPE r [ <!-- ' --> ]>{}<r/>", "<a>".repeat(300));
         assert!(parse_xml_doc(&dtd_quote_bypass, "dtd-quote.xml").is_err());
 
         let dtd_entity = r#"<!DOCTYPE r [ <!ENTITY a "payload"> ]><r>&a;</r>"#;
         assert!(parse_xml_doc(dtd_entity, "dtd-entity.xml").is_err());
 
         // Valid EPUB 2 external DOCTYPE without internal `[` subset remains accepted.
-        let external_doctype =
-            r#"<?xml version="1.0"?><!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "ncx.dtd"><ncx/>"#;
+        let external_doctype = r#"<?xml version="1.0"?><!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "ncx.dtd"><ncx/>"#;
         assert!(parse_xml_doc(external_doctype, "toc.ncx").is_ok());
     }
 
     #[test]
     fn replace_cover_svg_images_handles_unclosed_nested_svg_and_decodes_xml_entities() {
-        let cover_with_amp =
-            r#"<svg><image xlink:href="images/Tom&amp;Jerry.jpg"/></svg>"#;
+        let cover_with_amp = r#"<svg><image xlink:href="images/Tom&amp;Jerry.jpg"/></svg>"#;
         let out = replace_cover_svg_images(cover_with_amp);
         assert_eq!(
             out,
@@ -2908,7 +2930,8 @@ mod tests {
     }
 
     #[test]
-    fn read_zip_file_counted_reports_decompressed_bytes_past_limit_and_epub_search_accounts_for_it() {
+    fn read_zip_file_counted_reports_decompressed_bytes_past_limit_and_epub_search_accounts_for_it()
+    {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
         use zip::{CompressionMethod, ZipWriter};
@@ -2954,7 +2977,8 @@ mod tests {
         // Verify when entry passes declared limit (exact match) we read bytes; small limit counts actual read.
         let mut archive2 = ZipArchive::new(fs::File::open(&epub_path).unwrap()).unwrap();
         let entry2 = archive2.by_name("ch1.xhtml").unwrap();
-        let (res2, counted2) = read_zip_file_counted(entry2, "ch1.xhtml", chapter_html.len() as u64);
+        let (res2, counted2) =
+            read_zip_file_counted(entry2, "ch1.xhtml", chapter_html.len() as u64);
         assert!(res2.is_ok());
         assert_eq!(counted2, chapter_html.len() as u64);
     }
@@ -3104,7 +3128,8 @@ mod tests {
             zip.write_all(br#"<?xml version="1.0"?><html><body><script>const x = '<svg><image href="fake.png"/></svg>';</script><p>Real body text</p></body></html>"#).unwrap();
             zip.finish().unwrap();
         }
-        let doc = parse_epub_file(&epub_path, None, Some(temp.path())).expect("percent-encoded OPF should parse");
+        let doc = parse_epub_file(&epub_path, None, Some(temp.path()))
+            .expect("percent-encoded OPF should parse");
         assert_eq!(doc.title, "Encoded OPF");
         assert!(doc.html.contains("Real body text"));
         assert!(!doc.html.contains("fake.png"));

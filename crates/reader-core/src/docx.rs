@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use ammonia::{Builder, UrlRelative};
 use comrak::Anchorizer;
@@ -195,8 +196,8 @@ struct ListEntry {
 struct RenderContext {
     book_hex: Option<String>,
     search_mode: bool,
-    rels: DocxRelationships,
-    styles: DocxStyles,
+    rels: Arc<DocxRelationships>,
+    styles: Arc<DocxStyles>,
     numbering: DocxNumbering,
     anchorizer: Anchorizer,
     allowed_asset_urls: HashSet<String>,
@@ -212,8 +213,8 @@ impl RenderContext {
     fn new(
         book_hex: Option<String>,
         search_mode: bool,
-        rels: DocxRelationships,
-        styles: DocxStyles,
+        rels: Arc<DocxRelationships>,
+        styles: Arc<DocxStyles>,
         numbering: DocxNumbering,
     ) -> Self {
         Self {
@@ -278,7 +279,10 @@ impl RenderContext {
                 }
             }
 
-            if stack.last().is_none_or(|&(top_lvl, _)| item.level > top_lvl) {
+            if stack
+                .last()
+                .is_none_or(|&(top_lvl, _)| item.level > top_lvl)
+            {
                 let _ = write!(html, "<{tag}>");
                 stack.push((item.level, item.ordered));
             }
@@ -389,9 +393,17 @@ fn parse_docx_from_file_with_threshold(
     let index = DocxArchiveIndex::from_archive(&archive);
 
     let (core_title, core_author) = read_core_metadata(&mut archive, &index);
-    let rels = read_relationships(&mut archive, &index, "word/_rels/document.xml.rels");
-    let fn_rels = read_relationships(&mut archive, &index, "word/_rels/footnotes.xml.rels");
-    let styles = read_styles(&mut archive, &index);
+    let rels = Arc::new(read_relationships(
+        &mut archive,
+        &index,
+        "word/_rels/document.xml.rels",
+    ));
+    let fn_rels = Arc::new(read_relationships(
+        &mut archive,
+        &index,
+        "word/_rels/footnotes.xml.rels",
+    ));
+    let styles = Arc::new(read_styles(&mut archive, &index));
     let numbering = read_numbering(&mut archive, &index);
 
     let book_hex = asset_root
@@ -539,11 +551,8 @@ fn parse_docx_from_file_with_threshold(
             }
         }
         if !bookmark_to_section.is_empty() {
-            raw_html = rewrite_cross_section_bookmark_hrefs(
-                &raw_html,
-                active_idx,
-                &bookmark_to_section,
-            );
+            raw_html =
+                rewrite_cross_section_bookmark_hrefs(&raw_html, active_idx, &bookmark_to_section);
         }
     }
 
@@ -625,8 +634,12 @@ where
     }
     let index = DocxArchiveIndex::from_archive(&archive);
     let (core_title, _) = read_core_metadata(&mut archive, &index);
-    let rels = read_relationships(&mut archive, &index, "word/_rels/document.xml.rels");
-    let styles = read_styles(&mut archive, &index);
+    let rels = Arc::new(read_relationships(
+        &mut archive,
+        &index,
+        "word/_rels/document.xml.rels",
+    ));
+    let styles = Arc::new(read_styles(&mut archive, &index));
     let numbering = read_numbering(&mut archive, &index);
 
     let (doc_bytes, raw_bytes) = read_zip_entry_counted(
@@ -1100,7 +1113,8 @@ fn render_paragraph(p: Node<'_, '_>, ctx: &mut RenderContext, depth: usize) {
 
 #[allow(clippy::too_many_arguments)]
 fn extract_docx_field_hyperlink(instr: &str) -> Option<String> {
-    let trimmed = instr.trim_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+    let trimmed =
+        instr.trim_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
     if !trimmed
         .as_bytes()
         .get(..9)
@@ -1135,9 +1149,9 @@ fn extract_docx_field_hyperlink(instr: &str) -> Option<String> {
     };
 
     let raw_target = if let Some(inner) = rest.strip_prefix('"') {
-        inner.split_once('"').map(|(t, _)| {
-            t.trim_matches(|c: char| c.is_whitespace() || c.is_control())
-        })?
+        inner
+            .split_once('"')
+            .map(|(t, _)| t.trim_matches(|c: char| c.is_whitespace() || c.is_control()))?
     } else {
         rest.split_whitespace()
             .next()?
@@ -1374,7 +1388,11 @@ fn render_inline_children(
                             .map(|id| format!("#{id}"))
                     });
                 if let Some(target) = href {
-                    let _ = write!(html, "<a href=\"{}\">{inner_html}</a>", escape_html(&target));
+                    let _ = write!(
+                        html,
+                        "<a href=\"{}\">{inner_html}</a>",
+                        escape_html(&target)
+                    );
                 } else {
                     html.push_str(&inner_html);
                 }
@@ -1400,15 +1418,16 @@ fn render_inline_children(
                 nested_link_blocked || simple_href.is_some(),
             );
             if let Some(target) = simple_href {
-                let _ = write!(html, "<a href=\"{}\">{inner_html}</a>", escape_html(&target));
+                let _ = write!(
+                    html,
+                    "<a href=\"{}\">{inner_html}</a>",
+                    escape_html(&target)
+                );
             } else {
                 html.push_str(&inner_html);
             }
             plain.push_str(&inner_plain);
-        } else if tag_is(child, "ins")
-            || tag_is(child, "smartTag")
-            || tag_is(child, "moveTo")
-        {
+        } else if tag_is(child, "ins") || tag_is(child, "smartTag") || tag_is(child, "moveTo") {
             render_inline_children(
                 child,
                 ctx,
@@ -1659,17 +1678,15 @@ fn render_run_children(
 }
 
 fn render_embedded_image(node: Node<'_, '_>, ctx: &mut RenderContext) -> Option<(String, String)> {
-    let rel_id = node
-        .descendants()
-        .find_map(|d| {
-            if tag_is(d, "blip") {
-                attr_local(d, "embed")
-            } else if tag_is(d, "imagedata") {
-                attr_rel_id(d)
-            } else {
-                None
-            }
-        })?;
+    let rel_id = node.descendants().find_map(|d| {
+        if tag_is(d, "blip") {
+            attr_local(d, "embed")
+        } else if tag_is(d, "imagedata") {
+            attr_rel_id(d)
+        } else {
+            None
+        }
+    })?;
     let media_path = ctx.rels.images.get(rel_id)?;
     let alt = node
         .descendants()
@@ -1965,7 +1982,8 @@ fn read_relationships<R: Read + std::io::Seek>(
         } else if rel_type.ends_with("/image") && !target_mode.eq_ignore_ascii_case("External") {
             let decoded = percent_decode_str(target).unwrap_or_else(|_| target.to_string());
             let resolved = resolve_docx_word_path(&decoded);
-            if is_safe_docx_media_path(&resolved) && image_mime_for_path(Path::new(&resolved)).is_some()
+            if is_safe_docx_media_path(&resolved)
+                && image_mime_for_path(Path::new(&resolved)).is_some()
             {
                 out.images.insert(id.to_string(), resolved);
             }
@@ -2087,8 +2105,8 @@ fn read_numbering<R: Read + std::io::Seek>(
 fn read_footnotes<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: &DocxArchiveIndex,
-    fn_rels: &DocxRelationships,
-    styles: &DocxStyles,
+    fn_rels: &Arc<DocxRelationships>,
+    styles: &Arc<DocxStyles>,
     book_hex: Option<&str>,
     allowed_asset_urls: &mut HashSet<String>,
 ) -> HashMap<String, String> {
@@ -2113,8 +2131,8 @@ fn read_footnotes<R: Read + std::io::Seek>(
         let mut fn_ctx = RenderContext::new(
             book_hex.map(str::to_string),
             false,
-            fn_rels.clone(),
-            styles.clone(),
+            Arc::clone(fn_rels),
+            Arc::clone(styles),
             DocxNumbering::default(),
         );
         let mut parts = Vec::new();
@@ -2233,7 +2251,17 @@ fn sanitize_docx_html(raw_html: &str, allowed_asset_urls: &HashSet<String>) -> S
     let mut builder = Builder::default();
     builder
         .add_tags([
-            "section", "div", "span", "u", "s", "sub", "sup", "figure", "figcaption", "hr", "br",
+            "section",
+            "div",
+            "span",
+            "u",
+            "s",
+            "sub",
+            "sup",
+            "figure",
+            "figcaption",
+            "hr",
+            "br",
         ])
         .add_generic_attributes(["id", "data-sourcepos"])
         .add_tag_attributes("a", ["href", "aria-label"])
@@ -2255,10 +2283,7 @@ fn sanitize_docx_html(raw_html: &str, allowed_asset_urls: &HashSet<String>) -> S
             if attribute == "id" {
                 let trimmed = value.trim();
                 if trimmed.is_empty()
-                    || matches!(
-                        trimmed,
-                        "app" | "close-dialog-title" | "close-dialog-desc"
-                    )
+                    || matches!(trimmed, "app" | "close-dialog-title" | "close-dialog-desc")
                     || trimmed.starts_with("reed-mmd-")
                     || trimmed.starts_with("dreed-mmd-")
                 {
@@ -2301,8 +2326,7 @@ fn is_allowed_external_href(raw: &str) -> bool {
     {
         return false;
     }
-    ammonia::Url::parse(raw)
-        .is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
+    ammonia::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
 }
 
 fn flag_enabled(r_pr: Option<Node<'_, '_>>, name: &str) -> bool {
@@ -2625,11 +2649,15 @@ mod tests {
         assert_eq!(ok.mime_type, "image/png");
         assert!(ok.bytes.starts_with(b"\x89PNG"));
 
-        assert!(read_docx_archive_asset_with_limit(&path, "word/document.xml", 1024 * 1024).is_err());
         assert!(
-            read_docx_archive_asset_with_limit(&path, "word/media/../document.xml", 1024 * 1024)
-                .is_err()
+            read_docx_archive_asset_with_limit(&path, "word/document.xml", 1024 * 1024).is_err()
         );
+        assert!(read_docx_archive_asset_with_limit(
+            &path,
+            "word/media/../document.xml",
+            1024 * 1024
+        )
+        .is_err());
     }
 
     #[test]
@@ -2801,7 +2829,9 @@ mod tests {
         let doc = parse_docx_file(&path, None, None).unwrap();
         assert!(doc.html.contains("href=\"https://example.com/simple\""));
         assert!(doc.html.contains("SimpleLink"));
-        assert!(doc.html.contains("href=\"https://github.com/LORdDuk/reed\""));
+        assert!(doc
+            .html
+            .contains("href=\"https://github.com/LORdDuk/reed\""));
         assert!(doc.html.contains("ComplexLink"));
         assert!(!doc.html.contains("javascript:alert(1)"));
         assert!(doc.html.contains("BadFieldLink"));
@@ -2934,9 +2964,13 @@ mod tests {
 
         let doc = parse_docx_file(&path, None, Some(temp.path())).expect("footnote parse");
         let expected_key = make_docx_safe_id("", "1\"><x").unwrap();
-        assert!(doc.html.contains(&format!("id=\"docx-fnref-{expected_key}\"")));
+        assert!(doc
+            .html
+            .contains(&format!("id=\"docx-fnref-{expected_key}\"")));
         assert!(doc.html.contains(&format!("id=\"docx-fn-{expected_key}\"")));
-        assert!(doc.html.contains(&format!("href=\"#docx-fnref-{expected_key}\"")));
+        assert!(doc
+            .html
+            .contains(&format!("href=\"#docx-fnref-{expected_key}\"")));
         assert!(doc.html.contains("word/media/fn_pic.png"));
         assert!(!doc.html.contains("<x"));
     }
@@ -3038,7 +3072,9 @@ mod tests {
         let no_raster = temp.path().join("no_raster.docx");
         write_zip_entries(&no_raster, &[("word/media/only.svg", b"<svg/>")]);
         let no_raster = crate::workspace::canonical_display_path(&no_raster);
-        assert!(extract_docx_cover_image(&no_raster, 1024).unwrap().is_none());
+        assert!(extract_docx_cover_image(&no_raster, 1024)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -3118,19 +3154,24 @@ mod tests {
 
         let doc = parse_docx_file(&path, None, Some(temp.path())).expect("nested fields parse");
         assert!(
-            doc.html.contains(
-                "<a href=\"https://example.com/nested\">NestedDisplay</a>"
-            ),
+            doc.html
+                .contains("<a href=\"https://example.com/nested\">NestedDisplay</a>"),
             "nested field display should stay inside the outer hyperlink: {}",
             doc.html
         );
-        assert!(!doc.html.contains("PAGELEAK"), "instruction text must not leak");
         assert!(
-            doc.html.contains("<a href=\"https://example.com/ins\">InsDisplaySdtDisplay</a>"),
+            !doc.html.contains("PAGELEAK"),
+            "instruction text must not leak"
+        );
+        assert!(
+            doc.html
+                .contains("<a href=\"https://example.com/ins\">InsDisplaySdtDisplay</a>"),
             "ins/sdt display must render inside the field hyperlink: {}",
             doc.html
         );
-        assert!(doc.html.contains("<a href=\"https://example.com/tab\">TabDisplay</a>"));
+        assert!(doc
+            .html
+            .contains("<a href=\"https://example.com/tab\">TabDisplay</a>"));
     }
 
     #[test]

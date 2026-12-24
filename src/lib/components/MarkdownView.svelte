@@ -1478,7 +1478,9 @@
     const onDocKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' && (selectionPill || annotationPopover)) {
-        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+        if (
+          document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-layer]') !== null
+        ) {
           return;
         }
         event.preventDefault();

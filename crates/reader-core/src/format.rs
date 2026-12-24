@@ -129,7 +129,10 @@ fn has_extension_ci(path: &Path, expected: &str) -> bool {
 
 /// Return true if `path` has a supported Markdown extension (including `.mdx`).
 pub fn is_markdown_file(path: &Path) -> bool {
-    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Markdown))
+    matches!(
+        DocumentFormat::from_path(path),
+        Some(DocumentFormat::Markdown)
+    )
 }
 
 /// Return true if `path` has an `.mdx` extension.
@@ -152,7 +155,10 @@ pub fn is_log_file(path: &Path) -> bool {
 
 /// Return true if `path` has a supported tabular (`.csv` / `.tsv`) extension.
 pub fn is_tabular_file(path: &Path) -> bool {
-    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Tabular))
+    matches!(
+        DocumentFormat::from_path(path),
+        Some(DocumentFormat::Tabular)
+    )
 }
 
 /// Return true if `path` has a `.tsv` extension.
@@ -211,23 +217,56 @@ mod tests {
 
     #[test]
     fn recognizes_phase1_extensions_case_insensitively() {
-        assert_eq!(DocumentFormat::from_path(Path::new("guide.MDX")), Some(DocumentFormat::Markdown));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("guide.MDX")),
+            Some(DocumentFormat::Markdown)
+        );
         assert!(is_mdx_file(Path::new("guide.MDX")));
-        assert_eq!(DocumentFormat::from_path(Path::new("app.LOG")), Some(DocumentFormat::PlainText));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("app.LOG")),
+            Some(DocumentFormat::PlainText)
+        );
         assert!(is_log_file(Path::new("app.log")));
-        assert_eq!(DocumentFormat::from_path(Path::new("data.csv")), Some(DocumentFormat::Tabular));
-        assert_eq!(DocumentFormat::from_path(Path::new("data.TSV")), Some(DocumentFormat::Tabular));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("data.csv")),
+            Some(DocumentFormat::Tabular)
+        );
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("data.TSV")),
+            Some(DocumentFormat::Tabular)
+        );
         assert!(is_tsv_file(Path::new("data.TSV")));
-        assert_eq!(DocumentFormat::from_path(Path::new("page.html")), Some(DocumentFormat::Html));
-        assert_eq!(DocumentFormat::from_path(Path::new("page.HTM")), Some(DocumentFormat::Html));
-        assert_eq!(DocumentFormat::from_path(Path::new("doc.DOCX")), Some(DocumentFormat::Docx));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("page.html")),
+            Some(DocumentFormat::Html)
+        );
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("page.HTM")),
+            Some(DocumentFormat::Html)
+        );
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("doc.DOCX")),
+            Some(DocumentFormat::Docx)
+        );
         assert!(is_docx_file(Path::new("doc.docx")));
-        assert_eq!(DocumentFormat::from_path(Path::new("sheet.XLSX")), Some(DocumentFormat::Xlsx));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("sheet.XLSX")),
+            Some(DocumentFormat::Xlsx)
+        );
         assert!(is_xlsx_file(Path::new("sheet.xlsx")));
-        assert_eq!(DocumentFormat::from_path(Path::new("deck.PPTX")), Some(DocumentFormat::Pptx));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("deck.PPTX")),
+            Some(DocumentFormat::Pptx)
+        );
         assert!(is_pptx_file(Path::new("deck.pptx")));
-        assert_eq!(DocumentFormat::from_path(Path::new("book.mobi")), Some(DocumentFormat::Mobi));
-        assert_eq!(DocumentFormat::from_path(Path::new("book.AZW3")), Some(DocumentFormat::Mobi));
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("book.mobi")),
+            Some(DocumentFormat::Mobi)
+        );
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("book.AZW3")),
+            Some(DocumentFormat::Mobi)
+        );
         assert!(is_mobi_file(Path::new("book.mobi")));
         assert!(is_azw3_file(Path::new("book.AZW3")));
         assert!(!is_azw3_file(Path::new("book.mobi")));

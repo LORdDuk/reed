@@ -10,9 +10,9 @@ mod updater;
 mod watcher;
 mod window_mode;
 
-use tauri::Manager;
 #[cfg(desktop)]
 use tauri::Emitter;
+use tauri::Manager;
 
 use crate::state::AppState;
 #[cfg(desktop)]
@@ -51,7 +51,10 @@ fn resolve_pane_route(query: Option<&str>) -> Result<bool, ()> {
 fn forbidden_pane_response() -> tauri::http::Response<Vec<u8>> {
     tauri::http::Response::builder()
         .status(tauri::http::StatusCode::FORBIDDEN)
-        .header(tauri::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(
+            tauri::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )
         .header(tauri::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(b"Invalid pane routing parameter".to_vec())
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
@@ -170,8 +173,9 @@ pub fn run() {
                     .map(|v| v.to_str().map(str::to_string).map_err(|_| ()));
                 tauri::async_runtime::spawn_blocking(move || {
                     let range_ref = range_hdr.as_ref().map(|res| res.as_deref().map_err(|_| ()));
-                    let origin_ref =
-                        origin_hdr.as_ref().map(|res| res.as_deref().map_err(|_| ()));
+                    let origin_ref = origin_hdr
+                        .as_ref()
+                        .map(|res| res.as_deref().map_err(|_| ()));
                     let response = protocol::handle_pdfdoc_request_checked(
                         scope, &method, &uri_path, range_ref, origin_ref,
                     );
@@ -268,7 +272,8 @@ pub fn run() {
                                 })
                                 .collect();
                             if is_window_rect_visible_on_monitors(x, y, phys_w, phys_h, &monitors) {
-                                let _ = main_window.set_position(tauri::PhysicalPosition::new(x, y));
+                                let _ =
+                                    main_window.set_position(tauri::PhysicalPosition::new(x, y));
                             }
                         }
                         if bounds.maximized {
@@ -307,62 +312,63 @@ pub fn run() {
         });
 
     #[cfg(desktop)]
-    let builder = builder
-        .on_window_event(|window, event| match event {
-            tauri::WindowEvent::ThemeChanged(_) => {
-                tray::refresh_tray_icon(window.app_handle());
-            }
-            tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if window.label() == "main" {
-                    if let Some(wm) = window.app_handle().try_state::<window_mode::WindowModeState>()
-                    {
-                        wm.set_scale_factor(*scale_factor);
-                    }
+    let builder = builder.on_window_event(|window, event| match event {
+        tauri::WindowEvent::ThemeChanged(_) => {
+            tray::refresh_tray_icon(window.app_handle());
+        }
+        tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            if window.label() == "main" {
+                if let Some(wm) = window
+                    .app_handle()
+                    .try_state::<window_mode::WindowModeState>()
+                {
+                    wm.set_scale_factor(*scale_factor);
                 }
             }
-            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
-                if window.label() == "main" {
-                    capture_live_window_bounds(window.app_handle());
-                }
+        }
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+            if window.label() == "main" {
+                capture_live_window_bounds(window.app_handle());
             }
-            tauri::WindowEvent::Focused(false) => {
-                if window.label() == "main" {
-                    persist_window_bounds_if_enabled(window.app_handle());
-                }
-            }
-            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                if window.label() == "main" {
-                    handle_authorized_drop(window.app_handle(), paths);
-                }
-            }
-            tauri::WindowEvent::CloseRequested { api, .. } => {
-                if window.label() != "main" {
-                    return;
-                }
+        }
+        tauri::WindowEvent::Focused(false) => {
+            if window.label() == "main" {
                 persist_window_bounds_if_enabled(window.app_handle());
-                if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    match state.resolve_window_close_intent() {
-                        CloseIntent::AllowExit => {}
-                        CloseIntent::PromptUser => {
-                            api.prevent_close();
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            let _ = window.emit("reed://close-requested", ());
-                        }
-                        CloseIntent::HideToTray => {
-                            api.prevent_close();
-                            let _ = window.emit("reed://request-hide-to-tray", ());
-                        }
-                        CloseIntent::RequestFlushAndExit => {
-                            api.prevent_close();
-                            tray::begin_graceful_exit(window.app_handle());
-                        }
+            }
+        }
+        tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+            if window.label() == "main" {
+                handle_authorized_drop(window.app_handle(), paths);
+            }
+        }
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if window.label() != "main" {
+                return;
+            }
+            persist_window_bounds_if_enabled(window.app_handle());
+            if let Some(state) = window.app_handle().try_state::<AppState>() {
+                match state.resolve_window_close_intent() {
+                    CloseIntent::AllowExit => {}
+                    CloseIntent::PromptUser => {
+                        api.prevent_close();
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        let _ = window.emit("reed://close-requested", ());
+                    }
+                    CloseIntent::HideToTray => {
+                        api.prevent_close();
+                        let _ = window.emit("reed://request-hide-to-tray", ());
+                    }
+                    CloseIntent::RequestFlushAndExit => {
+                        api.prevent_close();
+                        tray::begin_graceful_exit(window.app_handle());
                     }
                 }
             }
-            _ => {}
-        });
+        }
+        _ => {}
+    });
 
     builder
         .invoke_handler(tauri::generate_handler![
@@ -588,13 +594,27 @@ mod tests {
     #[test]
     fn window_rect_visibility_checks_monitors_and_titlebar() {
         let monitors = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
-        assert!(is_window_rect_visible_on_monitors(100, 100, 1280, 820, &monitors));
-        assert!(is_window_rect_visible_on_monitors(2000, 40, 1280, 820, &monitors));
+        assert!(is_window_rect_visible_on_monitors(
+            100, 100, 1280, 820, &monitors
+        ));
+        assert!(is_window_rect_visible_on_monitors(
+            2000, 40, 1280, 820, &monitors
+        ));
         // Off-screen after secondary monitor disconnected
-        assert!(!is_window_rect_visible_on_monitors(2000, 40, 1280, 820, &[(0, 0, 1920, 1080)]));
+        assert!(!is_window_rect_visible_on_monitors(
+            2000,
+            40,
+            1280,
+            820,
+            &[(0, 0, 1920, 1080)]
+        ));
         // Titlebar dragged far above top edge
-        assert!(!is_window_rect_visible_on_monitors(100, -120, 1280, 820, &monitors));
+        assert!(!is_window_rect_visible_on_monitors(
+            100, -120, 1280, 820, &monitors
+        ));
         // Mostly off-screen horizontally
-        assert!(!is_window_rect_visible_on_monitors(3780, 100, 1280, 820, &monitors));
+        assert!(!is_window_rect_visible_on_monitors(
+            3780, 100, 1280, 820, &monitors
+        ));
     }
 }

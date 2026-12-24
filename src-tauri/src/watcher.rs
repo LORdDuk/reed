@@ -82,10 +82,7 @@ fn normalized_signature(roots: &[WatchRoot]) -> Vec<(u8, String)> {
 }
 
 fn is_stopped(stop_rx: &mpsc::Receiver<()>) -> bool {
-    matches!(
-        stop_rx.try_recv(),
-        Ok(()) | Err(TryRecvError::Disconnected)
-    )
+    matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected))
 }
 
 impl WorkspaceWatcherState {
@@ -158,7 +155,10 @@ impl WorkspaceWatcherState {
 
         let mut folder_roots: Vec<PathBuf> = Vec::new();
         for folder in raw_folders {
-            if folder_roots.iter().any(|outer| path_is_within(&folder, outer)) {
+            if folder_roots
+                .iter()
+                .any(|outer| path_is_within(&folder, outer))
+            {
                 continue;
             }
             folder_roots.push(folder);
@@ -257,10 +257,8 @@ impl WorkspaceWatcherState {
                         if is_stopped(&stop_rx) {
                             break;
                         }
-                        let current_active = active_file_thread
-                            .lock()
-                            .ok()
-                            .and_then(|slot| slot.clone());
+                        let current_active =
+                            active_file_thread.lock().ok().and_then(|slot| slot.clone());
                         if let Some(classified) = classify_watch_events(
                             &watched_roots,
                             current_active.as_deref(),

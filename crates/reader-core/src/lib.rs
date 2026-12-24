@@ -70,12 +70,11 @@ pub use mobi::{
     MAX_MOBI_TEXT_BYTES,
 };
 pub use pdf::{
-    build_pdf_from_jpeg_pages, parse_http_range_header, parse_jpeg_dimensions,
-    parse_pdf_metadata, parse_pdf_page_ranges, pdf_doc_url, read_scoped_pdf_slice,
-    validate_pdf_export_path, PdfExportStage, PdfRangeRequest, PdfRasterPage, ScopedPdfSlice,
-    MAX_PDF_BYTES, MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES,
-    MAX_PDF_EXTRACT_TOTAL_BYTES, MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES,
-    PDF_PROTOCOL_SCHEME,
+    build_pdf_from_jpeg_pages, parse_http_range_header, parse_jpeg_dimensions, parse_pdf_metadata,
+    parse_pdf_page_ranges, pdf_doc_url, read_scoped_pdf_slice, validate_pdf_export_path,
+    PdfExportStage, PdfRangeRequest, PdfRasterPage, ScopedPdfSlice, MAX_PDF_BYTES,
+    MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
+    MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES, PDF_PROTOCOL_SCHEME,
 };
 pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,
@@ -101,18 +100,16 @@ pub use tabular::{
 pub use workspace::{
     asset_url_for_relative_posix, canonical_display_path, canonicalize_local_path, contains_file,
     decode_base64_standard, encode_base64_standard, image_mime_for_path, inspect_relative_markdown,
-    is_unc_path,
-    normalize_display_path, open_target, open_target_with_limit, open_target_with_limits,
-    path_has_ignored_dir_relative_to, path_is_within, paths_equal, percent_decode_str,
-    percent_encode_path_segments, read_document, read_document_in_scope,
+    is_unc_path, normalize_display_path, open_target, open_target_with_limit,
+    open_target_with_limits, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
+    percent_decode_str, percent_encode_path_segments, read_document, read_document_in_scope,
     read_document_in_scope_at_section, read_document_in_scope_with_limit, read_file_bounded,
     read_scoped_asset, read_scoped_asset_with_limit, reject_symlink_components_under,
-    resolve_relative_markdown,
-    rewrite_relative_image, should_ignore_dir, strip_prefix_components, validate_exported_svg,
-    write_safe_export_file, ImageRewrite,
-    RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode,
-    WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES,
-    MAX_EXPORT_MEDIA_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
+    resolve_relative_markdown, rewrite_relative_image, should_ignore_dir, strip_prefix_components,
+    validate_exported_svg, write_safe_export_file, ImageRewrite, RelativeMarkdownResolution,
+    ScanLimits, ScopedAsset, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
+    ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES, MAX_EXPORT_MEDIA_BYTES,
+    MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
 };
 pub use xlsx::{
     parse_xlsx_file, MAX_XLSX_BYTES, MAX_XLSX_COLUMNS, MAX_XLSX_ENTRIES, MAX_XLSX_ROWS_PER_SHEET,

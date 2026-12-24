@@ -191,6 +191,29 @@ pub(crate) fn sha256_hex(input: &[u8]) -> String {
     out
 }
 
+/// Domain separator for the collision-only portable sidecar names. It is used only when the
+/// primary lowercase-hash slot belongs to another document, so case variants on a
+/// case-sensitive filesystem can never overwrite or delete each other.
+const PORTABLE_ANNOTATION_COLLISION_DOMAIN: &[u8] = b"reed.portable-annotations.collision\0";
+
+/// Escape hash used when a case-sensitive filesystem holds both `Note.md` and `note.md` and
+/// the primary lowercase-hash slot belongs to another variant.
+fn collision_portable_annotation_sidecar_hash(rel_posix: &str) -> String {
+    let mut input =
+        Vec::with_capacity(PORTABLE_ANNOTATION_COLLISION_DOMAIN.len() + rel_posix.len());
+    input.extend_from_slice(PORTABLE_ANNOTATION_COLLISION_DOMAIN);
+    input.extend_from_slice(rel_posix.as_bytes());
+    sha256_hex(&input)
+}
+
+/// Primary portable sidecar hash, compatible with sidecars written before collision handling.
+/// The lowercase hash keeps annotations attached across case-only renames on case-insensitive
+/// filesystems; on case-sensitive filesystems a colliding variant is diverted to a
+/// domain-separated collision slot after checking the stored `doc_path`.
+fn portable_annotation_sidecar_hash(rel_posix: &str) -> String {
+    sha256_hex(rel_posix.to_lowercase().as_bytes())
+}
+
 /// File-backed sidecar annotation store implementing `AnnotationStore`.
 #[derive(Debug)]
 pub struct FileAnnotationStore {
@@ -271,7 +294,8 @@ impl FileAnnotationStore {
 
     fn sanitize_document_annotations(mut doc: DocumentAnnotations) -> DocumentAnnotations {
         let mut by_id: HashMap<String, usize> = HashMap::new();
-        let mut cleaned: Vec<Annotation> = Vec::with_capacity(doc.annotations.len().min(MAX_ANNOTATIONS_PER_DOC));
+        let mut cleaned: Vec<Annotation> =
+            Vec::with_capacity(doc.annotations.len().min(MAX_ANNOTATIONS_PER_DOC));
         for raw_ann in doc.annotations.drain(..) {
             let id = raw_ann.id.trim();
             if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
@@ -329,19 +353,16 @@ impl FileAnnotationStore {
         if dest_str.ends_with('/') || dest_str.ends_with('\\') {
             return Err(CoreError::InvalidPath(normalize_display_path(dest)));
         }
-        if dest
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if dest.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(CoreError::OutOfScope(normalize_display_path(dest)));
         }
 
         let file_name_os = dest
             .file_name()
             .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(dest)))?;
-        let file_name = file_name_os
-            .to_str()
-            .ok_or_else(|| CoreError::InvalidPath("Export file name is not valid UTF-8".to_string()))?;
+        let file_name = file_name_os.to_str().ok_or_else(|| {
+            CoreError::InvalidPath("Export file name is not valid UTF-8".to_string())
+        })?;
         validate_export_file_name(file_name)?;
 
         let raw_parent = match dest.parent() {
@@ -374,7 +395,9 @@ impl FileAnnotationStore {
 
         let canon_parent = canonicalize_local_path(raw_parent)?;
         if !canon_parent.is_dir() {
-            return Err(CoreError::InvalidPath(normalize_display_path(&canon_parent)));
+            return Err(CoreError::InvalidPath(normalize_display_path(
+                &canon_parent,
+            )));
         }
 
         let safe_dest = canon_parent.join(file_name);
@@ -452,7 +475,9 @@ impl FileAnnotationStore {
             }
         }
         let canon_ann = canonicalize_local_path(ann_dir)?;
-        let expected = canon_root.join(PORTABLE_REED_DIR).join(PORTABLE_ANNOTATIONS_SUBDIR);
+        let expected = canon_root
+            .join(PORTABLE_REED_DIR)
+            .join(PORTABLE_ANNOTATIONS_SUBDIR);
         if path_compare_key(&normalize_display_path(&canon_ann))
             != path_compare_key(&normalize_display_path(&expected))
         {
@@ -528,7 +553,13 @@ impl FileAnnotationStore {
     }
 
     /// Resolve the portable sidecar path `<workspace_root>/.reed/annotations/<sha256>.json`
-    /// keyed by the case-insensitive relative POSIX path inside `workspace_root`.
+    /// for a document inside `workspace_root`.
+    ///
+    /// Sidecars are keyed by the lowercased relative POSIX path, which is compatible with
+    /// pre-existing sidecars and stays stable across case-only renames on case-insensitive
+    /// filesystems. The stored `doc_path` attributes the file to one exact document; on a
+    /// case-sensitive filesystem a colliding case variant gets a distinct, domain-separated
+    /// collision slot instead of sharing, overwriting, or deleting the other's sidecar.
     pub fn portable_sidecar_for(
         doc_path: &Path,
         workspace_root: &Path,
@@ -554,8 +585,32 @@ impl FileAnnotationStore {
             return Ok(None);
         }
         let ann_dir = Self::validate_portable_annotations_dir(&canon_root)?;
-        let hash = sha256_hex(rel_posix.to_lowercase().as_bytes());
-        let sidecar_path = ann_dir.join(format!("{hash}.json"));
+        let primary_sidecar = ann_dir.join(format!(
+            "{}.json",
+            portable_annotation_sidecar_hash(&rel_posix)
+        ));
+        let collision_sidecar = ann_dir.join(format!(
+            "{}.json",
+            collision_portable_annotation_sidecar_hash(&rel_posix)
+        ));
+        // Symlinks/directories at the primary slot must reach the rejection check below rather
+        // than silently falling through to another slot.
+        let primary_is_unsafe = fs::symlink_metadata(&primary_sidecar)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir());
+        let primary_belongs = primary_is_unsafe
+            || (primary_sidecar.exists()
+                && Self::portable_sidecar_belongs_to(&primary_sidecar, &rel_posix));
+        let sidecar_path = if primary_belongs {
+            primary_sidecar
+        } else if collision_sidecar.exists() {
+            collision_sidecar
+        } else if primary_sidecar.exists() {
+            // The primary slot is attributable to another case variant. Never share it; write
+            // this document's annotations to a collision-only slot.
+            collision_sidecar
+        } else {
+            primary_sidecar
+        };
         match fs::symlink_metadata(&sidecar_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || meta.is_dir() {
@@ -566,6 +621,33 @@ impl FileAnnotationStore {
             Err(err) => return Err(CoreError::Io(err)),
         }
         Ok(Some((ann_dir, sidecar_path, rel_posix)))
+    }
+
+    /// The primary sidecar hash can collide between case variants on a case-sensitive
+    /// filesystem. Trust it for this document only when its recorded `doc_path` names this
+    /// relative path; on Windows the filesystem is case-insensitive, so a case-only rename
+    /// still refers to the same document and must keep its annotations.
+    fn portable_sidecar_belongs_to(sidecar_path: &Path, rel_posix: &str) -> bool {
+        let Ok(meta) = fs::symlink_metadata(sidecar_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Ok(Some((raw, _))) = Self::read_file_bounded(sidecar_path) else {
+            return false;
+        };
+        let Ok(doc) = serde_json::from_str::<DocumentAnnotations>(&raw) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            path_compare_key(&doc.doc_path) == path_compare_key(rel_posix)
+        }
+        #[cfg(not(windows))]
+        {
+            doc.doc_path == rel_posix
+        }
     }
 
     fn sanitize_anchor(anchor: &AnnotationAnchor) -> Option<AnnotationAnchor> {
@@ -710,7 +792,11 @@ impl FileAnnotationStore {
         let id = loop {
             let seq = self.id_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let candidate = format!("ann-{now_ms}-{seq}");
-            if !doc.annotations.iter().any(|existing| existing.id == candidate) {
+            if !doc
+                .annotations
+                .iter()
+                .any(|existing| existing.id == candidate)
+            {
                 break candidate;
             }
         };
@@ -1103,7 +1189,10 @@ impl FileAnnotationStore {
             return Ok(Vec::new());
         };
         for (scanned, entry_res) in entries.enumerate() {
-            if results.len() >= MAX_BACKUP_DOCUMENTS || scanned >= max_entries || total_bytes >= MAX_BACKUP_BYTES {
+            if results.len() >= MAX_BACKUP_DOCUMENTS
+                || scanned >= max_entries
+                || total_bytes >= MAX_BACKUP_BYTES
+            {
                 break;
             }
             let Ok(entry) = entry_res else { continue };
@@ -1154,17 +1243,16 @@ impl FileAnnotationStore {
         let ann_dir = Self::validate_portable_annotations_dir(&canon_root)?;
         let root_str = normalize_display_path(&canon_root);
         let sidecars = Self::read_sidecars_from_dir(&ann_dir)?;
-        Ok(sidecars.into_iter().map(|doc| (root_str.clone(), doc)).collect())
+        Ok(sidecars
+            .into_iter()
+            .map(|doc| (root_str.clone(), doc))
+            .collect())
     }
 }
 
 impl AnnotationStore for FileAnnotationStore {
     fn list_for_file(&self, path: &Path) -> Result<Vec<AnnotationAnchor>, CoreError> {
-        Ok(self
-            .list(path)?
-            .into_iter()
-            .map(|ann| ann.anchor)
-            .collect())
+        Ok(self.list(path)?.into_iter().map(|ann| ann.anchor).collect())
     }
 }
 
@@ -1185,7 +1273,10 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
         let mut chars = rest.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             return ch.is_ascii_digit() || matches!(ch, '¹' | '²' | '³');
@@ -1209,7 +1300,10 @@ fn validate_export_file_name(file_name: &str) -> Result<(), CoreError> {
             "Invalid export file name: {file_name}"
         )));
     }
-    let stem = file_name.split_once('.').map(|(s, _)| s).unwrap_or(file_name);
+    let stem = file_name
+        .split_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
     if stem.is_empty() || is_windows_reserved_name(stem) {
         return Err(CoreError::InvalidPath(format!(
             "Reserved export file name: {file_name}"
@@ -1520,7 +1614,9 @@ mod tests {
             )
             .is_err());
         assert_eq!(fs::read_to_string(&sidecar).unwrap(), "{corrupted json");
-        assert!(store.rename_document(&doc, &temp.path().join("moved.md")).is_err());
+        assert!(store
+            .rename_document(&doc, &temp.path().join("moved.md"))
+            .is_err());
         assert!(sidecar.exists());
 
         // Tail truncation preserves trailing characters closest to exact match.
@@ -1781,12 +1877,16 @@ mod tests {
                 "in reed dir".to_string(),
             )
             .unwrap();
-        let ann_dir = root.join(PORTABLE_REED_DIR).join(PORTABLE_ANNOTATIONS_SUBDIR);
+        let ann_dir = root
+            .join(PORTABLE_REED_DIR)
+            .join(PORTABLE_ANNOTATIONS_SUBDIR);
         assert!(ann_dir.is_dir());
         assert_eq!(store.list_with_root(&doc, Some(&root)).unwrap().len(), 2);
 
         // Deleting the seeded annotation removes it from both portable and app-data stores (no resurrection).
-        assert!(store.delete_with_root(&doc, Some(&root), &seeded.id).unwrap());
+        assert!(store
+            .delete_with_root(&doc, Some(&root), &seeded.id)
+            .unwrap());
         assert_eq!(store.list_with_root(&doc, Some(&root)).unwrap().len(), 1);
         assert!(store.list_with_root(&doc, None).unwrap().is_empty());
 
@@ -1825,8 +1925,13 @@ mod tests {
         assert_eq!(all_portable[0].1.annotations.len(), 2);
 
         // Delete remaining removes portable sidecar cleanly.
-        assert!(store.remove_document_with_root(&renamed, Some(&root)).unwrap());
-        assert!(store.list_with_root(&renamed, Some(&root)).unwrap().is_empty());
+        assert!(store
+            .remove_document_with_root(&renamed, Some(&root))
+            .unwrap());
+        assert!(store
+            .list_with_root(&renamed, Some(&root))
+            .unwrap()
+            .is_empty());
 
         // Symlinked `.reed` dir must be rejected when creating portable dir.
         #[cfg(unix)]
@@ -1965,7 +2070,8 @@ mod tests {
     }
 
     #[test]
-    fn moving_out_of_portable_root_preserves_authoritative_portable_sidecar_over_stale_app_shadow() {
+    fn moving_out_of_portable_root_preserves_authoritative_portable_sidecar_over_stale_app_shadow()
+    {
         let temp = TempDir::new().unwrap();
         let store = FileAnnotationStore::new(temp.path().join("app-ann"));
         let root = temp.path().join("ws");
@@ -1987,8 +2093,9 @@ mod tests {
             )
             .unwrap();
         // Seed newer authoritative portable sidecar directly (without deleting AppData shadow).
-        let (p_dir, p_path, p_rel) =
-            FileAnnotationStore::portable_sidecar_for(&doc, &root).unwrap().unwrap();
+        let (p_dir, p_path, p_rel) = FileAnnotationStore::portable_sidecar_for(&doc, &root)
+            .unwrap()
+            .unwrap();
         let p_doc = DocumentAnnotations {
             version: ANNOTATION_SCHEMA_VERSION,
             doc_path: p_rel,

@@ -16,7 +16,6 @@ use crate::mobi::{extract_mobi_searchable_sections_from_file, MAX_MOBI_SEARCH_BY
 use crate::plaintext::extract_txt_searchable_sections;
 use crate::pptx::{extract_pptx_searchable_sections_from_file, MAX_PPTX_SEARCH_BYTES};
 use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
-use crate::xlsx::{extract_xlsx_searchable_sections_from_file, MAX_XLSX_SEARCH_BYTES};
 use crate::workspace::{
     canonical_display_path, canonicalize_local_path, is_unc_path, normalize_display_path,
     open_target, open_verified_canonical_file, path_compare_key, path_has_ignored_dir_relative_to,
@@ -24,6 +23,7 @@ use crate::workspace::{
     strip_prefix_components, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot,
     MAX_DOCUMENT_BYTES,
 };
+use crate::xlsx::{extract_xlsx_searchable_sections_from_file, MAX_XLSX_SEARCH_BYTES};
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1_000;
@@ -126,8 +126,13 @@ enum SearchFileIdentity {
         change_time_seconds: i64,
         change_time_nanoseconds: i64,
     },
-    Windows { volume_serial: u32, file_index: u64 },
-    Fallback { created: Option<SystemTime> },
+    Windows {
+        volume_serial: u32,
+        file_index: u64,
+    },
+    Fallback {
+        created: Option<SystemTime>,
+    },
 }
 
 fn search_file_identity(file: &File) -> Option<SearchFileIdentity> {
@@ -292,9 +297,9 @@ impl WorkspaceSearchEngine {
                 for (_, snap) in workspaces {
                     if snap.kind == WorkspaceKind::Folder {
                         let ws_root = Path::new(&snap.root_path);
-                        if strip_prefix_components(raw_path, ws_root)
-                            .is_some_and(|rel| reject_symlink_components_under(ws_root, &rel).is_err())
-                        {
+                        if strip_prefix_components(raw_path, ws_root).is_some_and(|rel| {
+                            reject_symlink_components_under(ws_root, &rel).is_err()
+                        }) {
                             return Ok(empty_response(query, start_time));
                         }
                     }
@@ -341,8 +346,9 @@ impl WorkspaceSearchEngine {
                 }
                 // Reject symlinks (leaf & intermediate dirs) before canonicalizing to avoid UNC dereference.
                 if snapshot.kind == WorkspaceKind::Folder
-                    && strip_prefix_components(node_path, &ws_root_canon)
-                        .is_some_and(|rel| reject_symlink_components_under(&ws_root_canon, &rel).is_err())
+                    && strip_prefix_components(node_path, &ws_root_canon).is_some_and(|rel| {
+                        reject_symlink_components_under(&ws_root_canon, &rel).is_err()
+                    })
                 {
                     continue;
                 }
@@ -489,7 +495,12 @@ impl WorkspaceSearchEngine {
                         break 'outer;
                     }
                     total_hits += file_hits.len();
-                    if file_hits.len() < file_matched_lines && remaining_global < max_hits_per_file {
+                    // A hit is emitted once per matching line (not per occurrence), so compare
+                    // against matched lines: a single line with repeated occurrences is fully
+                    // represented and must not be reported as truncated. Whenever the returned
+                    // hits omit matching lines — including the per-file `max_hits_per_file`
+                    // cap, not only a nearly exhausted global limit — the result is partial.
+                    if file_hits.len() < file_matched_lines {
                         truncated = true;
                     }
                     let relative_path = if snapshot.kind == WorkspaceKind::Folder {
@@ -580,9 +591,7 @@ impl SearchEngine for WorkspaceSearchEngine {
             {
                 continue;
             }
-            if is_unc_path(p)
-                || fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
-            {
+            if is_unc_path(p) || fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
             }
             let Ok(doc_canon) = canonicalize_local_path(p) else {
@@ -1012,12 +1021,8 @@ where
                 continue;
             }
             let line_no = section.start_line.saturating_add(rel_idx);
-            let (match_count, first_span) = find_match_count_and_first(
-                line,
-                query,
-                folded_query,
-                case_sensitive,
-            );
+            let (match_count, first_span) =
+                find_match_count_and_first(line, query, folded_query, case_sensitive);
             if match_count == 0 {
                 continue;
             }
@@ -1053,7 +1058,9 @@ where
 
 fn fold_char_for_search(ch: char) -> impl Iterator<Item = char> {
     let normalized = if ch == 'ς' { 'σ' } else { ch };
-    normalized.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
+    normalized
+        .to_lowercase()
+        .map(|c| if c == 'ς' { 'σ' } else { c })
 }
 
 fn fold_for_search(input: &str) -> String {
@@ -1595,10 +1602,26 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
     #[test]
     fn searches_phase1_formats_and_respects_format_filter() {
         let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("notes.mdx"), "import X from 'x'\n\n# MDX\nphaseone_token mdx\n").unwrap();
-        fs::write(temp.path().join("app.log"), "2026-12-21 [INFO] phaseone_token log\n").unwrap();
-        fs::write(temp.path().join("data.csv"), "k,v\nrow1,phaseone_token csv\n").unwrap();
-        fs::write(temp.path().join("data.tsv"), "k\tv\nrow1\tphaseone_token tsv\n").unwrap();
+        fs::write(
+            temp.path().join("notes.mdx"),
+            "import X from 'x'\n\n# MDX\nphaseone_token mdx\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("app.log"),
+            "2026-12-21 [INFO] phaseone_token log\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("data.csv"),
+            "k,v\nrow1,phaseone_token csv\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("data.tsv"),
+            "k\tv\nrow1\tphaseone_token tsv\n",
+        )
+        .unwrap();
         fs::write(
             temp.path().join("page.html"),
             "<html><head><title>HTML Doc</title><script>var s='phaseone_token_script';</script></head><body><p>phaseone_token html</p></body></html>",
@@ -1696,7 +1719,8 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
     fn searches_mobi_and_respects_mobi_format_filter() {
         let temp = TempDir::new().unwrap();
         let mobi_path = temp.path().join("novel.mobi");
-        let body = b"<html><body><h1>Ch1</h1><p>Hello phasethree_mobi_needle text</p></body></html>";
+        let body =
+            b"<html><body><h1>Ch1</h1><p>Hello phasethree_mobi_needle text</p></body></html>";
         let mut rec0 = vec![0u8; 248];
         rec0[0..2].copy_from_slice(&1u16.to_be_bytes()); // uncompressed
         rec0[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());

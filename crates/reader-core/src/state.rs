@@ -717,11 +717,7 @@ impl PersistedState {
             .retain(|k, _| !matches_lexical(k));
         self.opened_targets
             .retain(|t| !(t.kind == WorkspaceKind::SingleFile && matches(&t.path)));
-        if self
-            .last_active_file
-            .as_deref()
-            .is_some_and(matches)
-        {
+        if self.last_active_file.as_deref().is_some_and(matches) {
             self.last_active_file = None;
         }
         if self
@@ -747,7 +743,10 @@ impl PersistedState {
         let matches_old = |candidate: &str| {
             let ck = persisted_path_compare_key(candidate);
             let rk = path_compare_key(candidate);
-            ck == old_canonical_key || rk == old_raw_key || ck == old_raw_key || rk == old_canonical_key
+            ck == old_canonical_key
+                || rk == old_raw_key
+                || ck == old_raw_key
+                || rk == old_canonical_key
         };
         let matches_old_lexical = |candidate: &str| {
             let rk = path_compare_key(candidate);
@@ -768,7 +767,9 @@ impl PersistedState {
                 if entry.workspace_kind == Some(WorkspaceKind::SingleFile) {
                     entry.workspace_root = Some(normalized_new.clone());
                 }
-            } else if evict_dest_orphan && persisted_path_compare_key(&entry.path) == new_canonical_key {
+            } else if evict_dest_orphan
+                && persisted_path_compare_key(&entry.path) == new_canonical_key
+            {
                 // Evict stale orphaned recent entry already at the destination path.
                 continue;
             }
@@ -799,7 +800,9 @@ impl PersistedState {
                 if entry.workspace_kind == Some(WorkspaceKind::SingleFile) {
                     entry.workspace_root = Some(normalized_new.clone());
                 }
-            } else if evict_dest_orphan && persisted_path_compare_key(&entry.path) == new_canonical_key {
+            } else if evict_dest_orphan
+                && persisted_path_compare_key(&entry.path) == new_canonical_key
+            {
                 // Evict stale orphaned favorite already at the destination path.
                 continue;
             }
@@ -881,7 +884,8 @@ impl PersistedState {
         }
         let cleaned_tags = sanitize_book_tags(&moved_tags);
         if !cleaned_tags.is_empty() {
-            self.book_tags.insert(new_canonical_key.clone(), cleaned_tags);
+            self.book_tags
+                .insert(new_canonical_key.clone(), cleaned_tags);
         }
 
         // Migrate per-document reading time, evicting any stale orphan at destination.
@@ -899,7 +903,9 @@ impl PersistedState {
             }
         }
         if new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key {
-            self.reading_stats.document_seconds.remove(&new_canonical_key);
+            self.reading_stats
+                .document_seconds
+                .remove(&new_canonical_key);
         }
         if moved_seconds > 0 {
             self.reading_stats
@@ -907,11 +913,7 @@ impl PersistedState {
                 .insert(new_canonical_key.clone(), moved_seconds);
         }
 
-        if self
-            .last_active_file
-            .as_deref()
-            .is_some_and(matches_old)
-        {
+        if self.last_active_file.as_deref().is_some_and(matches_old) {
             self.last_active_file = Some(normalized_new.clone());
         }
 
@@ -923,10 +925,9 @@ impl PersistedState {
         let mut deduped: Vec<WorkspaceTarget> = Vec::with_capacity(self.opened_targets.len());
         for target in self.opened_targets.drain(..) {
             let key = path_compare_key(&target.path);
-            if !deduped
-                .iter()
-                .any(|existing| existing.kind == target.kind && path_compare_key(&existing.path) == key)
-            {
+            if !deduped.iter().any(|existing| {
+                existing.kind == target.kind && path_compare_key(&existing.path) == key
+            }) {
                 deduped.push(target);
             }
         }
@@ -1237,11 +1238,7 @@ impl PersistedState {
                 *target = target.saturating_add(legacy);
             }
         }
-        let doc_entry = self
-            .reading_stats
-            .document_seconds
-            .entry(key)
-            .or_insert(0);
+        let doc_entry = self.reading_stats.document_seconds.entry(key).or_insert(0);
         *doc_entry = doc_entry.saturating_add(clamped);
         self.prune_reading_stats();
     }
@@ -1289,13 +1286,13 @@ impl PersistedState {
                 self.opened_targets.push(last);
             }
         }
-        let mut deduped_targets: Vec<WorkspaceTarget> = Vec::with_capacity(self.opened_targets.len());
+        let mut deduped_targets: Vec<WorkspaceTarget> =
+            Vec::with_capacity(self.opened_targets.len());
         for target in self.opened_targets.drain(..) {
             let key = path_compare_key(&target.path);
-            if !deduped_targets
-                .iter()
-                .any(|existing| existing.kind == target.kind && path_compare_key(&existing.path) == key)
-            {
+            if !deduped_targets.iter().any(|existing| {
+                existing.kind == target.kind && path_compare_key(&existing.path) == key
+            }) {
                 deduped_targets.push(target);
             }
         }
@@ -1480,11 +1477,7 @@ fn sanitize_bookmark_entry(mut entry: BookmarkEntry) -> BookmarkEntry {
         .filter(|ch| !ch.is_control() && !ch.is_whitespace())
         .take(64)
         .collect();
-    let cleaned_label: String = entry
-        .label
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect();
+    let cleaned_label: String = entry.label.chars().filter(|ch| !ch.is_control()).collect();
     let trimmed_label = cleaned_label.trim();
     entry.label = if trimmed_label.is_empty() {
         "书签".to_string()
@@ -1536,7 +1529,11 @@ fn dedup_and_bound_bookmarks(entries: Vec<BookmarkEntry>) -> Vec<BookmarkEntry> 
         }
     }
     let mut list: Vec<BookmarkEntry> = by_id.into_values().collect();
-    list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    list.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     list.truncate(MAX_BOOKMARKS_PER_DOC);
     list
 }
@@ -1620,10 +1617,7 @@ fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 1.0));
     position.active_heading_id = position.active_heading_id.and_then(|raw| {
-        let cleaned: String = raw
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .collect();
+        let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             None
@@ -1931,9 +1925,7 @@ mod tests {
         let lookup_key = "c:/docs/intro.md";
         #[cfg(not(windows))]
         let lookup_key = r"C:\Docs\Intro.md";
-        let pos = reloaded
-            .get_position(lookup_key)
-            .expect("position exists");
+        let pos = reloaded.get_position(lookup_key).expect("position exists");
         assert!((pos.scroll_top - 420.5).abs() < f64::EPSILON);
         assert!((pos.scroll_ratio - 1.0).abs() < f64::EPSILON);
         assert_eq!(pos.active_heading_id.as_deref(), Some("intro"));
@@ -2112,7 +2104,11 @@ mod tests {
         fs::write(&note, "# Note\n").unwrap();
 
         let canonical_note = normalize_display_path(&canonical_display_path(&note));
-        let alias_note = sub_dir.join("..").join("note.md").to_string_lossy().into_owned();
+        let alias_note = sub_dir
+            .join("..")
+            .join("note.md")
+            .to_string_lossy()
+            .into_owned();
 
         let state_path = temp.path().join("alias-state.json");
         let legacy = PersistedState {
@@ -2274,7 +2270,10 @@ mod tests {
         let reloaded = StateStore::load(state_path.clone());
         assert_eq!(reloaded.state().theme, ThemeMode::Dark);
         assert_eq!(
-            reloaded.get_position(r"C:\Docs\Story.md").unwrap().scroll_top,
+            reloaded
+                .get_position(r"C:\Docs\Story.md")
+                .unwrap()
+                .scroll_top,
             240.0
         );
 
@@ -2329,7 +2328,9 @@ mod tests {
             })
             .expect("save canonicalized alias entry");
 
-        let found_by_canonical = store.find_recent(&canonical_note).expect("find by canonical");
+        let found_by_canonical = store
+            .find_recent(&canonical_note)
+            .expect("find by canonical");
         assert_eq!(found_by_canonical.path, canonical_note);
         assert!(store.find_recent(&alias_note).is_some());
 
@@ -2452,7 +2453,10 @@ mod tests {
 
         assert_eq!(store.state().opened_targets.len(), 3);
         let renamed_str = normalize_display_path(&renamed_inside);
-        assert_eq!(store.state().last_active_file.as_deref(), Some(renamed_str.as_str()));
+        assert_eq!(
+            store.state().last_active_file.as_deref(),
+            Some(renamed_str.as_str())
+        );
         assert_eq!(store.state().recent_files[0].file_name, "handbook.md");
         assert!(store.get_position(&renamed_str).is_some());
         assert!(store.get_position(&inside_str).is_none());
@@ -2535,7 +2539,11 @@ mod tests {
 
         assert!(store.get_position(&renamed_str).is_none());
         assert_eq!(
-            store.state().last_target.as_ref().map(|t| (t.kind, t.path.as_str())),
+            store
+                .state()
+                .last_target
+                .as_ref()
+                .map(|t| (t.kind, t.path.as_str())),
             Some((WorkspaceKind::Folder, docs_str.as_str()))
         );
 
@@ -2825,8 +2833,12 @@ mod tests {
         let gone = dicts.join("gone.ifo");
         state.dictionary_path = Some(gone.to_string_lossy().into_owned());
         state.migrate_and_deduplicate();
-        let expected_gone = normalize_display_path(&canonical_display_path(&dicts).join("gone.ifo"));
-        assert_eq!(state.dictionary_path.as_deref(), Some(expected_gone.as_str()));
+        let expected_gone =
+            normalize_display_path(&canonical_display_path(&dicts).join("gone.ifo"));
+        assert_eq!(
+            state.dictionary_path.as_deref(),
+            Some(expected_gone.as_str())
+        );
 
         // Empty / whitespace-only values are cleared.
         for empty in ["", "   ", "\t\r\n"] {
@@ -2862,7 +2874,10 @@ mod tests {
         let corrupt_store = StateStore::load(corrupt_path.clone());
         assert_eq!(corrupt_store.state().theme, ThemeMode::System);
         let backup_path = temp.path().join("reader-state.json.corrupt");
-        assert_eq!(fs::read_to_string(&backup_path).unwrap(), "{ not valid json");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "{ not valid json"
+        );
 
         // 2. SingleFile target inside an ignored subdir survives migrate_and_deduplicate.
         let folder = temp.path().join("notes");
@@ -3009,7 +3024,10 @@ mod tests {
         // Reading stats: clamp delta > MAX_READING_DELTA_SECONDS, ignore invalid date keys, prune >90 days.
         st.record_reading_time(src, "2026-12-22", 500);
         st.record_reading_time(src, "bad-date", 30);
-        assert_eq!(st.reading_stats.total_seconds, MAX_READING_DELTA_SECONDS + 30);
+        assert_eq!(
+            st.reading_stats.total_seconds,
+            MAX_READING_DELTA_SECONDS + 30
+        );
         assert_eq!(
             st.reading_stats.daily_seconds.get("2026-12-22").copied(),
             Some(MAX_READING_DELTA_SECONDS)
@@ -3024,12 +3042,20 @@ mod tests {
 
         // Rename migrates bookmarks, tags, and per-doc reading seconds while evicting dst orphans.
         let dst_key = persisted_path_compare_key(dst);
-        st.book_tags.insert(dst_key.clone(), vec!["Orphan".to_string()]);
+        st.book_tags
+            .insert(dst_key.clone(), vec!["Orphan".to_string()]);
         st.rename_file_history(src, dst, "dst.epub", None);
         assert!(st.get_bookmarks(src).is_empty());
         assert_eq!(st.get_bookmarks(dst).len(), MAX_BOOKMARKS_PER_DOC - 1);
         assert_eq!(st.book_tags.get(&dst_key), Some(&saved_tags));
-        assert!(st.reading_stats.document_seconds.get(&dst_key).copied().unwrap_or(0) > 0);
+        assert!(
+            st.reading_stats
+                .document_seconds
+                .get(&dst_key)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
 
         // Remove clears per-doc records but preserves total historical duration.
         let total_before = st.reading_stats.total_seconds;

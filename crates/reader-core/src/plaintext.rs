@@ -53,7 +53,10 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, String) {
     }
 
     if let Ok(utf8) = std::str::from_utf8(bytes) {
-        return (normalize_line_endings(Cow::Borrowed(utf8)), "UTF-8".to_string());
+        return (
+            normalize_line_endings(Cow::Borrowed(utf8)),
+            "UTF-8".to_string(),
+        );
     }
 
     if let Some(utf16_enc) = detect_bomless_utf16(bytes) {
@@ -964,9 +967,11 @@ fn pick_long_line_split(slice: &str, target_bytes: usize) -> usize {
         return cap;
     }
     let window_start = floor_utf8_boundary(slice, cap.saturating_sub(128));
-    if let Some((rel_idx, ch)) = slice[window_start..cap].char_indices().rev().find(|&(_, ch)| {
-        matches!(ch, '。' | '！' | '？' | '；' | '，' | '、' | ' ' | '\t')
-    }) {
+    if let Some((rel_idx, ch)) = slice[window_start..cap]
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| matches!(ch, '。' | '！' | '？' | '；' | '，' | '、' | ' ' | '\t'))
+    {
         let split_at = window_start + rel_idx + ch.len_utf8();
         if split_at > 0 {
             return split_at;
@@ -1040,7 +1045,9 @@ fn detect_txt_heading(trimmed: &str) -> Option<(u8, String)> {
         return None;
     }
 
-    if trimmed.ends_with(['。', '！', '？', '；', '，', ',', ';', '.', '”', '’', '"', ')']) {
+    if trimmed.ends_with([
+        '。', '！', '？', '；', '，', ',', ';', '.', '”', '’', '"', ')',
+    ]) {
         // Allow closing parens only if the heading itself is structured, keep punctuation strict for prose.
         let ends_with_prose = trimmed.ends_with(['。', '！', '？', '；', '，', ',', ';', '.']);
         if ends_with_prose {
@@ -1132,7 +1139,9 @@ fn match_english_numbered_heading(s: &str) -> Option<u8> {
     let mut chars = after.chars().peekable();
     let mut num_len = 0usize;
     while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() || matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'i' | 'v' | 'x' | 'l' | 'c') {
+        if c.is_ascii_digit()
+            || matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'i' | 'v' | 'x' | 'l' | 'c')
+        {
             chars.next();
             num_len += 1;
         } else {
@@ -1152,7 +1161,16 @@ fn match_english_numbered_heading(s: &str) -> Option<u8> {
 
 fn match_standalone_section_keyword(s: &str) -> bool {
     const CN_KEYWORDS: &[&str] = &[
-        "序", "序言", "自序", "前言", "引子", "楔子", "尾声", "后记", "番外", "完本感言",
+        "序",
+        "序言",
+        "自序",
+        "前言",
+        "引子",
+        "楔子",
+        "尾声",
+        "后记",
+        "番外",
+        "完本感言",
     ];
     for kw in CN_KEYWORDS {
         if s == *kw {
@@ -1166,7 +1184,13 @@ fn match_standalone_section_keyword(s: &str) -> bool {
     }
 
     let lower = s.to_ascii_lowercase();
-    const EN_KEYWORDS: &[&str] = &["prologue", "epilogue", "preface", "introduction", "appendix"];
+    const EN_KEYWORDS: &[&str] = &[
+        "prologue",
+        "epilogue",
+        "preface",
+        "introduction",
+        "appendix",
+    ];
     for kw in EN_KEYWORDS {
         if lower == *kw {
             return true;
@@ -1184,9 +1208,31 @@ fn is_cn_or_digit_numeral(ch: char) -> bool {
     ch.is_ascii_digit()
         || matches!(
             ch,
-            '零' | '〇' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
-                | '十' | '百' | '千' | '万' | '壹' | '贰' | '叁' | '肆' | '伍' | '陆'
-                | '柒' | '捌' | '玖' | '拾'
+            '零' | '〇'
+                | '一'
+                | '二'
+                | '两'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+                | '万'
+                | '壹'
+                | '贰'
+                | '叁'
+                | '肆'
+                | '伍'
+                | '陆'
+                | '柒'
+                | '捌'
+                | '玖'
+                | '拾'
         )
 }
 
@@ -1248,7 +1294,8 @@ mod tests {
                    Chapter 2 Quiet Paper\n\
                    后记：未完待续\n";
 
-        let doc = parse_plain_text_bytes(src.as_bytes(), Some(Path::new("C:/book/story.txt")), None);
+        let doc =
+            parse_plain_text_bytes(src.as_bytes(), Some(Path::new("C:/book/story.txt")), None);
         assert_eq!(doc.format, DocumentFormat::PlainText);
         assert_eq!(doc.title, "story");
         assert_eq!(doc.toc.len(), 5);
@@ -1261,7 +1308,9 @@ mod tests {
         assert_eq!(doc.toc[4].title, "后记：未完待续");
 
         assert!(!doc.html.contains("<script>"));
-        assert!(doc.html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+        assert!(doc
+            .html
+            .contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
         for item in &doc.toc {
             assert!(doc.html.contains(&format!("id=\"{}\"", item.id)));
         }
@@ -1313,7 +1362,11 @@ mod tests {
         src.push_str(&"\n".repeat(2_000_000));
         src.push_str("第二章 结尾\n正文。\n");
 
-        let doc = parse_plain_text_bytes(src.as_bytes(), Some(Path::new("C:/book/newlines.txt")), None);
+        let doc = parse_plain_text_bytes(
+            src.as_bytes(),
+            Some(Path::new("C:/book/newlines.txt")),
+            None,
+        );
         assert!(doc.toc.len() < 64);
         assert!(doc.toc[0].title.starts_with("第一章 开始"));
         assert_eq!(doc.toc.last().unwrap().title, "第二章 结尾");
@@ -1330,7 +1383,10 @@ mod tests {
             2048,
             1024,
         );
-        let info = sec0.section.as_ref().expect("single huge line must paginate");
+        let info = sec0
+            .section
+            .as_ref()
+            .expect("single huge line must paginate");
         assert!(info.total >= 4);
         assert!(!sec0.html.is_empty());
 
@@ -1395,13 +1451,31 @@ mod tests {
 
     #[test]
     fn detects_log_levels_with_strict_boundaries_and_stack_trace_inheritance() {
-        assert_eq!(detect_log_level("2026-12-23 [ERROR] boom").map(|x| x.0), Some("error"));
-        assert_eq!(detect_log_level("level=warn msg=slow").map(|x| x.0), Some("warn"));
-        assert_eq!(detect_log_level("{\"level\":\"info\",\"msg\":\"ok\"}").map(|x| x.0), Some("info"));
-        assert_eq!(detect_log_level("E/AndroidRuntime: crash").map(|x| x.0), Some("error"));
-        assert_eq!(detect_log_level("2026-12-23 DEBUG trace id").map(|x| x.0), Some("debug"));
+        assert_eq!(
+            detect_log_level("2026-12-23 [ERROR] boom").map(|x| x.0),
+            Some("error")
+        );
+        assert_eq!(
+            detect_log_level("level=warn msg=slow").map(|x| x.0),
+            Some("warn")
+        );
+        assert_eq!(
+            detect_log_level("{\"level\":\"info\",\"msg\":\"ok\"}").map(|x| x.0),
+            Some("info")
+        );
+        assert_eq!(
+            detect_log_level("E/AndroidRuntime: crash").map(|x| x.0),
+            Some("error")
+        );
+        assert_eq!(
+            detect_log_level("2026-12-23 DEBUG trace id").map(|x| x.0),
+            Some("debug")
+        );
         // Boundary non-matches
-        assert_eq!(detect_log_level("information error_count warningLabel debugged"), None);
+        assert_eq!(
+            detect_log_level("information error_count warningLabel debugged"),
+            None
+        );
         // UTF-8 safety around multibyte characters (60 CJK chars = 180 bytes -> boundary falls on char boundary)
         let zh = format!("{} [ERROR] 故障", "中文".repeat(25));
         let hit = detect_log_level(&zh).expect("detect level after multibyte chars");
@@ -1416,7 +1490,9 @@ mod tests {
         let doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/err.log")), None);
         assert!(doc.html.contains("class=\"reed-log-line is-log-cont\" data-log-level=\"error\" data-sourcepos=\"2:1-2:1\""));
         assert!(doc.html.contains("class=\"reed-log-line is-log-cont\" data-log-level=\"error\" data-sourcepos=\"3:1-3:1\""));
-        assert!(doc.html.contains("<div class=\"reed-log-line\" data-sourcepos=\"4:1-4:1\">"));
+        assert!(doc
+            .html
+            .contains("<div class=\"reed-log-line\" data-sourcepos=\"4:1-4:1\">"));
     }
 
     #[test]
@@ -1427,15 +1503,22 @@ mod tests {
             "拦截 http://mdasset.localhost/secret.png 与 <script>alert(1)</script>\n",
         );
         let doc = parse_plain_text_bytes(txt.as_bytes(), Some(Path::new("C:/doc/links.txt")), None);
-        assert!(doc.html.contains("<a href=\"https://en.wikipedia.org/wiki/Rust_(programming_language)\">"));
-        assert!(doc.html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\">"));
+        assert!(doc
+            .html
+            .contains("<a href=\"https://en.wikipedia.org/wiki/Rust_(programming_language)\">"));
+        assert!(doc
+            .html
+            .contains("<a href=\"https://example.com/a?x=1&amp;y=2\">"));
         assert!(!doc.html.contains("href=\"http://mdasset.localhost"));
         assert!(!doc.html.contains("<script>"));
         assert!(doc.html.contains("&lt;script&gt;"));
 
         let log = "2026-12-23 [INFO] callback https://github.com/LORdDuk/reed ok\n";
-        let log_doc = parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/url.log")), None);
-        assert!(log_doc.html.contains("<a href=\"https://github.com/LORdDuk/reed\">"));
+        let log_doc =
+            parse_plain_text_bytes(log.as_bytes(), Some(Path::new("C:/logs/url.log")), None);
+        assert!(log_doc
+            .html
+            .contains("<a href=\"https://github.com/LORdDuk/reed\">"));
     }
 
     #[test]
@@ -1473,9 +1556,9 @@ mod tests {
         let mut balanced = String::from("(https://example.com/a(b)c)");
         balanced.push_str(&"]".repeat(4096));
         let html = escape_html_with_links(&balanced);
-        assert!(html.contains(
-            "<a href=\"https://example.com/a(b)c\">https://example.com/a(b)c</a>"
-        ));
+        assert!(
+            html.contains("<a href=\"https://example.com/a(b)c\">https://example.com/a(b)c</a>")
+        );
 
         // URLs above the 4096-byte cap are not linkified.
         let long = format!("https://example.com/{}", "a".repeat(5000));
@@ -1509,7 +1592,10 @@ mod tests {
         );
 
         // Severity words inside URLs or path segments are ignored.
-        assert_eq!(detect_log_level("GET https://example.com/error/500 ok"), None);
+        assert_eq!(
+            detect_log_level("GET https://example.com/error/500 ok"),
+            None
+        );
         assert_eq!(detect_log_level("GET /api/error/500 done"), None);
         assert_eq!(detect_log_level("open C:\\logs\\warn\\app.log ok"), None);
         // A URL before the real token does not shadow it.
@@ -1540,14 +1626,26 @@ mod tests {
             "<a href=\"https://example.com/info/warn/debug\">https://example.com/info/warn/debug</a>"
         ));
         assert!(doc.html.contains("reed-log-badge is-error\">ERROR</span>"));
-        assert!(doc.html.contains("data-log-level=\"error\" data-sourcepos=\"1:1-1:1\""));
-        assert!(doc.html.contains("data-log-level=\"info\" data-sourcepos=\"2:1-2:1\""));
-        assert!(doc.html.contains("data-log-level=\"error\" data-sourcepos=\"3:1-3:1\""));
+        assert!(doc
+            .html
+            .contains("data-log-level=\"error\" data-sourcepos=\"1:1-1:1\""));
+        assert!(doc
+            .html
+            .contains("data-log-level=\"info\" data-sourcepos=\"2:1-2:1\""));
+        assert!(doc
+            .html
+            .contains("data-log-level=\"error\" data-sourcepos=\"3:1-3:1\""));
         // `I/O [ERROR]` is an error line, never an info line.
-        assert!(!doc.html.contains("data-log-level=\"info\" data-sourcepos=\"3:1-3:1\""));
-        assert!(!doc.html.contains("data-log-level=\"info\" data-sourcepos=\"1:1-1:1\""));
+        assert!(!doc
+            .html
+            .contains("data-log-level=\"info\" data-sourcepos=\"3:1-3:1\""));
+        assert!(!doc
+            .html
+            .contains("data-log-level=\"info\" data-sourcepos=\"1:1-1:1\""));
         // The URL-only line has no badge and stays a complete link.
-        assert!(!doc.html.contains("data-log-level=\"info\" data-sourcepos=\"4:1-4:1\""));
+        assert!(!doc
+            .html
+            .contains("data-log-level=\"info\" data-sourcepos=\"4:1-4:1\""));
         assert!(doc.html.contains(
             "<a href=\"https://example.com/error/only\">https://example.com/error/only</a>"
         ));

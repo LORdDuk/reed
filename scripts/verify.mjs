@@ -25,6 +25,7 @@ const allSteps = [
   ...(!fast
     ? [{ group: 'fe', label: 'vite build (npm run build)', args: ['run', 'build'] }]
     : []),
+  { group: 'rust', label: 'cargo fmt check (npm run fmt:rust)', args: ['run', 'fmt:rust'] },
   { group: 'rust', label: 'cargo clippy (npm run lint:rust)', args: ['run', 'lint:rust'] },
   { group: 'rust', label: 'cargo test (npm run test:rust)', args: ['run', 'test:rust'] },
 ];

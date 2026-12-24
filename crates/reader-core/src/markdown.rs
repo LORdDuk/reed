@@ -293,10 +293,10 @@ fn preprocess_mdx_source(source: &str) -> String {
             || line.starts_with("export {")
             || line.starts_with("export * ");
         if is_top_level_esm {
-            let starts_multiline_braces =
-                (line.starts_with("import ") || line.starts_with("export {"))
-                    && line.contains('{')
-                    && !line.contains('}');
+            let starts_multiline_braces = (line.starts_with("import ")
+                || line.starts_with("export {"))
+                && line.contains('{')
+                && !line.contains('}');
             if starts_multiline_braces {
                 in_multiline_esm = true;
                 multiline_esm_count = 1;
@@ -349,19 +349,8 @@ fn sanitize_markdown_html(
     let mut builder = Builder::default();
     builder
         .add_clean_content_tags([
-            "script",
-            "style",
-            "iframe",
-            "object",
-            "embed",
-            "applet",
-            "form",
-            "textarea",
-            "select",
-            "button",
-            "noscript",
-            "template",
-            "svg",
+            "script", "style", "iframe", "object", "embed", "applet", "form", "textarea", "select",
+            "button", "noscript", "template", "svg",
         ])
         .add_tags([
             "details",
@@ -449,10 +438,7 @@ fn sanitize_markdown_html(
             if attribute == "id" {
                 let trimmed = value.trim();
                 if trimmed.is_empty()
-                    || matches!(
-                        trimmed,
-                        "app" | "close-dialog-title" | "close-dialog-desc"
-                    )
+                    || matches!(trimmed, "app" | "close-dialog-title" | "close-dialog-desc")
                     || trimmed.starts_with("reed-mmd-")
                     || trimmed.starts_with("dreed-mmd-")
                 {
@@ -498,8 +484,7 @@ fn sanitize_markdown_html(
                         token.strip_prefix("language-").is_some_and(|lang| {
                             !lang.is_empty()
                                 && lang.chars().all(|c| {
-                                    c.is_ascii_alphanumeric()
-                                        || matches!(c, '-' | '_' | '+' | '#')
+                                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#')
                                 })
                         })
                     })
@@ -685,7 +670,10 @@ fn push_unique_tag(tags: &mut Vec<String>, raw_tag: &str) {
     if cleaned.is_empty() {
         return;
     }
-    if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(cleaned)) {
+    if !tags
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(cleaned))
+    {
         tags.push(cleaned.to_string());
     }
 }
@@ -843,7 +831,13 @@ fn parse_front_matter_yaml(raw_fm: &str) -> Option<DocumentFrontMatter> {
             block_lines.clear();
             let capped: String = joined.trim().chars().take(MAX_BLOCK_SCALAR_CHARS).collect();
             if !capped.is_empty() {
-                apply_front_matter_entry(fm, &prev_key, Some(capped), Vec::new(), has_explicit_date);
+                apply_front_matter_entry(
+                    fm,
+                    &prev_key,
+                    Some(capped),
+                    Vec::new(),
+                    has_explicit_date,
+                );
             }
         }
     };
@@ -858,10 +852,7 @@ fn parse_front_matter_yaml(raw_fm: &str) -> Option<DocumentFrontMatter> {
 
         if block_key.is_some() {
             if is_indented {
-                if block_lines
-                    .iter()
-                    .map(|s| s.len() + 1)
-                    .sum::<usize>()
+                if block_lines.iter().map(|s| s.len() + 1).sum::<usize>()
                     < MAX_BLOCK_SCALAR_CHARS * 4
                 {
                     block_lines.push(trimmed_start.trim_end().to_string());
@@ -871,7 +862,12 @@ fn parse_front_matter_yaml(raw_fm: &str) -> Option<DocumentFrontMatter> {
                 block_lines.push(String::new());
                 continue;
             } else {
-                flush_block(&mut fm, &mut block_key, &mut block_lines, &mut has_explicit_date);
+                flush_block(
+                    &mut fm,
+                    &mut block_key,
+                    &mut block_lines,
+                    &mut has_explicit_date,
+                );
             }
         }
 
@@ -902,7 +898,8 @@ fn parse_front_matter_yaml(raw_fm: &str) -> Option<DocumentFrontMatter> {
         }
 
         if is_indented {
-            if pending_key.is_some() && !pending_is_nested_mapping && pending_list_indent.is_none() {
+            if pending_key.is_some() && !pending_is_nested_mapping && pending_list_indent.is_none()
+            {
                 // Nested mapping under `pending_key` (e.g. `author:\n  name: Alice\n  links:\n    - url`).
                 pending_is_nested_mapping = true;
             }
@@ -953,7 +950,12 @@ fn parse_front_matter_yaml(raw_fm: &str) -> Option<DocumentFrontMatter> {
         }
     }
 
-    flush_block(&mut fm, &mut block_key, &mut block_lines, &mut has_explicit_date);
+    flush_block(
+        &mut fm,
+        &mut block_key,
+        &mut block_lines,
+        &mut has_explicit_date,
+    );
     if let Some(prev_key) = pending_key.take() {
         if !pending_is_nested_mapping {
             apply_front_matter_entry(
@@ -1181,8 +1183,14 @@ mod tests {
             .expect("parse sanitized html");
 
         assert_eq!(doc.dialect.raw_html_policy, RawHtmlPolicy::Sanitized);
-        assert!(doc.html.contains("<details open=\"\"><summary>More</summary>") || doc.html.contains("<details open><summary>More</summary>"));
-        assert!(doc.html.contains("<kbd>Ctrl</kbd><sub>2</sub><mark>hi</mark>"));
+        assert!(
+            doc.html
+                .contains("<details open=\"\"><summary>More</summary>")
+                || doc.html.contains("<details open><summary>More</summary>")
+        );
+        assert!(doc
+            .html
+            .contains("<kbd>Ctrl</kbd><sub>2</sub><mark>hi</mark>"));
         assert!(doc.html.contains("mdasset.localhost/pic.png"));
         assert!(doc.html.contains("width=\"200\""));
         assert!(doc.html.contains("type=\"checkbox\""));
@@ -1335,10 +1343,7 @@ custom_key: hello world\n\
 
         assert!(doc.stats.cjk_chars > 0);
         assert!(doc.stats.latin_words >= 2);
-        assert_eq!(
-            doc.stats.words,
-            doc.stats.cjk_chars + doc.stats.latin_words
-        );
+        assert_eq!(doc.stats.words, doc.stats.cjk_chars + doc.stats.latin_words);
         assert!(doc.stats.reading_minutes >= 1);
         assert!(!doc.html.contains("Frontmatter Title"));
     }
@@ -1412,8 +1417,12 @@ custom_key: hello world\n\
             "import fs from 'node:fs'\n",
             "```\n",
         );
-        let doc = parse_markdown(mdx, Some(Path::new("C:/docs/demo.mdx")), &MarkdownDialect::default())
-            .expect("parse mdx");
+        let doc = parse_markdown(
+            mdx,
+            Some(Path::new("C:/docs/demo.mdx")),
+            &MarkdownDialect::default(),
+        )
+        .expect("parse mdx");
         assert_eq!(doc.format, DocumentFormat::Markdown);
         assert!(doc.dialect.name.contains("MDX"));
         assert!(!doc.html.contains("Chart.jsx"));
@@ -1431,9 +1440,12 @@ custom_key: hello world\n\
             "\n",
             "# Multi Heading\n",
         );
-        let doc2 =
-            parse_markdown(multiline, Some(Path::new("C:/docs/multi.mdx")), &MarkdownDialect::default())
-                .expect("parse multiline mdx");
+        let doc2 = parse_markdown(
+            multiline,
+            Some(Path::new("C:/docs/multi.mdx")),
+            &MarkdownDialect::default(),
+        )
+        .expect("parse multiline mdx");
         assert!(!doc2.html.contains("Card"));
         assert!(!doc2.html.contains("Badge"));
         assert_eq!(doc2.toc[0].title, "Multi Heading");
@@ -1456,7 +1468,9 @@ custom_key: hello world\n\
         // comrak percent-encodes non-ASCII characters inside href via escape_href()
         assert!(
             doc.html.contains("href=\"#本地标题\"")
-                || doc.html.contains("href=\"#%E6%9C%AC%E5%9C%B0%E6%A0%87%E9%A2%98\"")
+                || doc
+                    .html
+                    .contains("href=\"#%E6%9C%AC%E5%9C%B0%E6%A0%87%E9%A2%98\"")
         );
         assert!(doc.html.contains("[[not-a-link]]</code>"));
         assert!(doc.html.contains("[[fenced-not-a-link]]"));

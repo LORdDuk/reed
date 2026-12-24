@@ -54,7 +54,9 @@ pub fn parse_pdf_page_ranges(spec: &str, total_pages: u32) -> Result<Vec<u32>, C
     }
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::Render("请输入要提取的页码范围，例如 1-3, 5。".to_string()));
+        return Err(CoreError::Render(
+            "请输入要提取的页码范围，例如 1-3, 5。".to_string(),
+        ));
     }
 
     let mut seen = std::collections::HashSet::new();
@@ -122,7 +124,9 @@ pub fn parse_pdf_page_ranges(spec: &str, total_pages: u32) -> Result<Vec<u32>, C
 /// 4 components, and collect the Adobe APP14 transform code when present.
 fn parse_jpeg_info(jpeg: &[u8]) -> Result<JpegInfo, CoreError> {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
-        return Err(CoreError::Render("无效的 JPEG 图像数据（缺少 SOI 文件头）。".to_string()));
+        return Err(CoreError::Render(
+            "无效的 JPEG 图像数据（缺少 SOI 文件头）。".to_string(),
+        ));
     }
     let mut pos = 2usize;
     let mut adobe_transform: Option<u8> = None;
@@ -245,7 +249,9 @@ pub fn build_pdf_from_jpeg_pages(pages: &[PdfRasterPage]) -> Result<Vec<u8>, Cor
         }
         total_jpeg_bytes = total_jpeg_bytes.saturating_add(page.jpeg_bytes.len());
         if total_jpeg_bytes > MAX_PDF_EXTRACT_TOTAL_BYTES {
-            return Err(CoreError::Render("提取页面总数据量超出 64 MiB 上限。".to_string()));
+            return Err(CoreError::Render(
+                "提取页面总数据量超出 64 MiB 上限。".to_string(),
+            ));
         }
         let info = parse_jpeg_info(&page.jpeg_bytes)?;
         validated.push(ValidatedRasterPage {
@@ -528,7 +534,9 @@ pub(crate) fn read_scoped_pdf_slice_with_full_limit(
 ) -> Result<ScopedPdfSlice, CoreError> {
     let hex_token = request_path.trim_matches('/');
     if hex_token.is_empty() || hex_token.contains('/') {
-        return Err(CoreError::InvalidPath("Malformed PDF resource path".to_string()));
+        return Err(CoreError::InvalidPath(
+            "Malformed PDF resource path".to_string(),
+        ));
     }
 
     let pdf_rel_posix = hex_decode_utf8(hex_token)?;
@@ -563,10 +571,14 @@ pub(crate) fn read_scoped_pdf_slice_with_full_limit(
         .map_err(CoreError::Io)?;
 
     if !canonical_pdf.is_file() {
-        return Err(CoreError::InvalidPath(normalize_display_path(&canonical_pdf)));
+        return Err(CoreError::InvalidPath(normalize_display_path(
+            &canonical_pdf,
+        )));
     }
     if !scope.allows_document(&canonical_pdf) || !is_pdf_file(&canonical_pdf) {
-        return Err(CoreError::OutOfScope(normalize_display_path(&canonical_pdf)));
+        return Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_pdf,
+        )));
     }
 
     let mut file = crate::workspace::open_verified_canonical_file(&canonical_pdf)?;
@@ -701,7 +713,10 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
         let mut chars = rest.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             return ch.is_ascii_digit() || matches!(ch, '¹' | '²' | '³');
@@ -760,9 +775,9 @@ pub fn validate_pdf_export_path(dest: &Path) -> Result<PathBuf, CoreError> {
     let file_name_os = dest
         .file_name()
         .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(dest)))?;
-    let file_name = file_name_os
-        .to_str()
-        .ok_or_else(|| CoreError::InvalidPath("PDF export file name is not valid UTF-8".to_string()))?;
+    let file_name = file_name_os.to_str().ok_or_else(|| {
+        CoreError::InvalidPath("PDF export file name is not valid UTF-8".to_string())
+    })?;
     validate_pdf_export_file_name(file_name)?;
 
     let raw_parent = dest
@@ -772,10 +787,7 @@ pub fn validate_pdf_export_path(dest: &Path) -> Result<PathBuf, CoreError> {
     if is_unc_path(raw_parent) {
         return Err(CoreError::OutOfScope(normalize_display_path(raw_parent)));
     }
-    if dest
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if dest.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(CoreError::OutOfScope(normalize_display_path(dest)));
     }
 
@@ -801,7 +813,9 @@ pub fn validate_pdf_export_path(dest: &Path) -> Result<PathBuf, CoreError> {
 
     let canon_parent = canonicalize_local_path(raw_parent)?;
     if !canon_parent.is_dir() {
-        return Err(CoreError::InvalidPath(normalize_display_path(&canon_parent)));
+        return Err(CoreError::InvalidPath(normalize_display_path(
+            &canon_parent,
+        )));
     }
 
     let safe_dest = canon_parent.join(file_name);
@@ -1111,9 +1125,18 @@ mod tests {
         // SingleFile scope restricts to that single PDF only
         let single_scope = WorkspaceScope::from_single_file(&in_pdf).unwrap();
         let other_hex = hex_encode(b"other.pdf");
-        assert!(read_scoped_pdf_slice(&single_scope, &format!("/{guide_hex}"), PdfRangeRequest::Head).is_ok());
+        assert!(read_scoped_pdf_slice(
+            &single_scope,
+            &format!("/{guide_hex}"),
+            PdfRangeRequest::Head
+        )
+        .is_ok());
         assert!(matches!(
-            read_scoped_pdf_slice(&single_scope, &format!("/{other_hex}"), PdfRangeRequest::Head),
+            read_scoped_pdf_slice(
+                &single_scope,
+                &format!("/{other_hex}"),
+                PdfRangeRequest::Head
+            ),
             Err(CoreError::OutOfScope(_))
         ));
     }
@@ -1272,7 +1295,10 @@ mod tests {
 
     #[test]
     fn parses_pdf_page_ranges_with_dedupe_and_bounds() {
-        assert_eq!(parse_pdf_page_ranges("1-3, 5, 2-4，8", 10).unwrap(), vec![1, 2, 3, 5, 4, 8]);
+        assert_eq!(
+            parse_pdf_page_ranges("1-3, 5, 2-4，8", 10).unwrap(),
+            vec![1, 2, 3, 5, 4, 8]
+        );
         assert_eq!(parse_pdf_page_ranges("2～3; 6", 6).unwrap(), vec![2, 3, 6]);
         assert!(parse_pdf_page_ranges("", 10).is_err());
         assert!(parse_pdf_page_ranges("0", 10).is_err());
@@ -1396,9 +1422,9 @@ mod tests {
         assert_eq!(parse_jpeg_dimensions(&cmyk).unwrap(), (2, 2));
         let pdf = build_pdf_from_jpeg_pages(&[raster_page(cmyk)]).unwrap();
         let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains(
-            "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /BitsPerComponent 8"
-        ));
+        assert!(
+            text.contains("/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /BitsPerComponent 8")
+        );
         assert!(!text.contains("/DeviceRGB"));
         assert!(!text.contains("/DeviceGray"));
 
@@ -1418,14 +1444,12 @@ mod tests {
         late_adobe.splice(eoi_at..eoi_at, app14);
         let pdf = build_pdf_from_jpeg_pages(&[raster_page(late_adobe)]).unwrap();
         let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains(
-            "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /BitsPerComponent 8"
-        ));
+        assert!(
+            text.contains("/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0] /BitsPerComponent 8")
+        );
 
         // Lossless / hierarchical / arithmetic SOF variants are rejected outright.
-        for marker in [
-            0xC3u8, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
-        ] {
+        for marker in [0xC3u8, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF] {
             let bad = build_test_jpeg(marker, 2, 2, 3, None);
             assert!(
                 parse_jpeg_dimensions(&bad).is_err(),

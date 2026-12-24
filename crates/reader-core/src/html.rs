@@ -252,17 +252,16 @@ fn sanitize_offline_html(
         .add_tag_attributes("td", ["align", "colspan", "rowspan"])
         .add_tag_attributes("th", ["align", "colspan", "rowspan"])
         .add_tag_attributes("ol", ["start"])
-        .url_schemes(HashSet::from(["http", "https", "mailto", "mdasset", "data"]))
+        .url_schemes(HashSet::from([
+            "http", "https", "mailto", "mdasset", "data",
+        ]))
         .url_relative(UrlRelative::PassThrough)
         .link_rel(None)
         .attribute_filter(move |element, attribute, value| -> Option<Cow<'_, str>> {
             if attribute == "id" {
                 let trimmed = value.trim();
                 if trimmed.is_empty()
-                    || matches!(
-                        trimmed,
-                        "app" | "close-dialog-title" | "close-dialog-desc"
-                    )
+                    || matches!(trimmed, "app" | "close-dialog-title" | "close-dialog-desc")
                     || trimmed.starts_with("reed-mmd-")
                     || trimmed.starts_with("dreed-mmd-")
                 {
@@ -300,8 +299,7 @@ fn sanitize_offline_html(
                         token.strip_prefix("language-").is_some_and(|lang| {
                             !lang.is_empty()
                                 && lang.chars().all(|c| {
-                                    c.is_ascii_alphanumeric()
-                                        || matches!(c, '-' | '_' | '+' | '#')
+                                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#')
                                 })
                         })
                     })

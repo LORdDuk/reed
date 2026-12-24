@@ -43,10 +43,14 @@
   let localSearchSeq = 0;
   let previouslyFocused: HTMLElement | null = null;
 
+  const currentResponse = $derived(
+    response !== null && response.query === query.trim() ? response : null,
+  );
+
   const flatHits = $derived.by(() => {
-    if (!response) return [] as SearchHit[];
+    if (!currentResponse) return [] as SearchHit[];
     const list: SearchHit[] = [];
-    for (const group of response.groups) {
+    for (const group of currentResponse.groups) {
       for (const hit of group.hits) {
         list.push(hit);
       }
@@ -95,6 +99,8 @@
       return;
     }
 
+    response = null;
+    selectedIndex = 0;
     searching = true;
     try {
       const res = await searchWorkspace({
@@ -105,6 +111,7 @@
         limit: 200,
       });
       if (mySeq !== localSearchSeq) return;
+      if (res.query !== trimmed || trimmed !== query.trim()) return;
       response = res;
       selectedIndex = 0;
     } catch (err) {
@@ -139,7 +146,7 @@
 
   function chooseHit(hit: SearchHit) {
     if (searching || debounceTimer !== null) return;
-    const q = response?.query || query.trim();
+    const q = currentResponse?.query || query.trim();
     onClose();
     onSelectHit(hit, q, caseSensitive);
   }
@@ -179,6 +186,8 @@
       isComposing = false;
       clearDebounce();
       localSearchSeq += 1;
+      response = null;
+      searching = false;
       return;
     }
     isComposing = false;
@@ -189,6 +198,7 @@
     rootFilter = initRoot;
     errorMsg = null;
     selectedIndex = 0;
+    response = null;
     previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
@@ -294,10 +304,10 @@
   });
 
   function hitGlobalIndex(groupIdx: number, localIdx: number): number {
-    if (!response) return -1;
+    if (!currentResponse) return -1;
     let offset = 0;
     for (let i = 0; i < groupIdx; i += 1) {
-      offset += response.groups[i].hits.length;
+      offset += currentResponse.groups[i].hits.length;
     }
     return offset + localIdx;
   }
@@ -421,14 +431,14 @@
           <div class="ws-error" role="alert">{errorMsg}</div>
         {:else if !query.trim()}
           <div class="ws-empty">输入关键字搜索 Markdown、TXT 和 EPUB 正文内容。</div>
-        {:else if searching && !response}
+        {:else if searching && !currentResponse}
           <div class="ws-empty">正在检索工作区...</div>
-        {:else if response && response.groups.length === 0}
+        {:else if currentResponse && currentResponse.groups.length === 0}
           <div class="ws-empty">
-            {searching ? '正在检索工作区...' : `没有找到包含「${response.query}」的内容`}
+            {searching ? '正在检索工作区...' : `没有找到包含「${currentResponse.query}」的内容`}
           </div>
-        {:else if response}
-          {#each response.groups as group, gIdx (group.path)}
+        {:else if currentResponse}
+          {#each currentResponse.groups as group, gIdx (group.path)}
             <section class="ws-group">
               <div class="ws-group-header">
                 <div class="ws-group-meta">
@@ -466,17 +476,17 @@
         {/if}
       </div>
 
-      {#if response && query.trim()}
+      {#if currentResponse && query.trim()}
         <div class="ws-footer">
           <span>
-            {response.matchedFiles} 个文件共 {response.totalHits} 条结果（已扫描 {response.searchedFiles} 个文件 · {response.elapsedMs} ms）
+            {currentResponse.matchedFiles} 个文件共 {currentResponse.totalHits} 条结果（已扫描 {currentResponse.searchedFiles} 个文件 · {currentResponse.elapsedMs} ms）
             {#if searching} · 更新中...{/if}
           </span>
           <span class="ws-footer-notes">
-            {#if response.truncated}
+            {#if currentResponse.truncated}
               已达到结果上限，请缩小关键字或格式范围
-            {:else if response.skippedPdfFiles > 0}
-              已跳过 {response.skippedPdfFiles} 个 PDF 文件（暂仅支持文内查找）
+            {:else if currentResponse.skippedPdfFiles > 0}
+              已跳过 {currentResponse.skippedPdfFiles} 个 PDF 文件（暂仅支持文内查找）
             {/if}
           </span>
         </div>

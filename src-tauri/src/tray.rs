@@ -61,9 +61,10 @@ fn is_system_taskbar_light(window: Option<&WebviewWindow>) -> bool {
             RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
         };
 
-        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
-            .encode_utf16()
-            .collect();
+        let subkey: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
         let value_name: Vec<u16> = "SystemUsesLightTheme\0".encode_utf16().collect();
         let mut data: u32 = 0;
         let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
@@ -174,7 +175,13 @@ pub fn setup_tray(app: &App) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let menu = Menu::with_items(
         app,
-        &[&show_item, &unlock_item, &reset_item, &separator, &quit_item],
+        &[
+            &show_item,
+            &unlock_item,
+            &reset_item,
+            &separator,
+            &quit_item,
+        ],
     )
     .map_err(|err| err.to_string())?;
 

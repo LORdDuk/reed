@@ -655,11 +655,14 @@ fn english_inflection_candidates(lower: &str) -> Vec<String> {
     if w.len() >= 4 && w.ends_with("ied") {
         cands.push(format!("{}y", &w[..w.len() - 3]));
     }
-    if w.len() >= 4 && w.ends_with("es") {
-        cands.push(w[..w.len() - 2].to_string());
-    }
+    // Plural candidates: `-es` is not always the suffix. `cares` is care + s (not car + es)
+    // and `notes` is note + s (not not + es), so try the plain `-s` stem first; the `-es`
+    // stem stays in the list as the fallback for genuine `-es` plurals (`boxes`, `watches`).
     if w.len() >= 3 && w.ends_with('s') && !w.ends_with("ss") {
         cands.push(w[..w.len() - 1].to_string());
+    }
+    if w.len() >= 4 && w.ends_with("es") {
+        cands.push(w[..w.len() - 2].to_string());
     }
     if w.len() >= 4 && w.ends_with("ed") {
         let base = &w[..w.len() - 2];

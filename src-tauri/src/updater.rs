@@ -37,8 +37,8 @@ const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
 
 #[cfg(desktop)]
 fn validate_update_download_url(raw: &str) -> Result<(), String> {
-    let parsed = tauri::Url::parse(raw.trim())
-        .map_err(|_| "更新包下载地址格式无效。".to_string())?;
+    let parsed =
+        tauri::Url::parse(raw.trim()).map_err(|_| "更新包下载地址格式无效。".to_string())?;
     if parsed.scheme() != "https" {
         return Err("更新包下载地址必须使用 HTTPS。".to_string());
     }
@@ -244,14 +244,9 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
     validate_update_download_url(update.download_url.as_str())?;
 
     let latest_version = update.version.clone();
-    let pub_date = update.date.map(|d| {
-        format!(
-            "{:04}-{:02}-{:02}",
-            d.year(),
-            d.month() as u8,
-            d.day()
-        )
-    });
+    let pub_date = update
+        .date
+        .map(|d| format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day()));
     let notes = update
         .body
         .clone()
@@ -360,8 +355,8 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
                 let should_emit = match (last_emitted_bytes.lock(), last_emitted_at.lock()) {
                     (Ok(mut last_b), Ok(mut last_t)) => {
                         let first = last_t.is_none();
-                        let time_elapsed = last_t
-                            .is_some_and(|t| t.elapsed() >= PROGRESS_THROTTLE_INTERVAL);
+                        let time_elapsed =
+                            last_t.is_some_and(|t| t.elapsed() >= PROGRESS_THROTTLE_INTERVAL);
                         let bytes_elapsed =
                             current.saturating_sub(*last_b) >= PROGRESS_THROTTLE_BYTES;
                         let complete = content_length.is_some_and(|tot| current >= tot);
@@ -410,7 +405,13 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
         .ok()
         .and_then(|g| *g)
         .unwrap_or(bytes.len() as u64);
-    emit_progress(&app, token, "installing", bytes.len() as u64, Some(total_len));
+    emit_progress(
+        &app,
+        token,
+        "installing",
+        bytes.len() as u64,
+        Some(total_len),
+    );
 
     let app_state = app.state::<AppState>();
     app_state.allow_immediate_exit();
@@ -487,7 +488,10 @@ mod tests {
             build_release_url("0.6.3/../../evil"),
             "https://github.com/LORdDuk/reed/releases/latest"
         );
-        assert_eq!(build_release_url(""), "https://github.com/LORdDuk/reed/releases/latest");
+        assert_eq!(
+            build_release_url(""),
+            "https://github.com/LORdDuk/reed/releases/latest"
+        );
         assert_eq!(
             build_release_url("0.6.3?foo=bar"),
             "https://github.com/LORdDuk/reed/releases/latest"
@@ -504,7 +508,9 @@ mod tests {
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         )
         .is_ok());
-        assert!(validate_update_download_url("http://github.com/LORdDuk/reed/releases/a.exe").is_err());
+        assert!(
+            validate_update_download_url("http://github.com/LORdDuk/reed/releases/a.exe").is_err()
+        );
         assert!(validate_update_download_url("https://evil.example/Reed.exe").is_err());
     }
 }

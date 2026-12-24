@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(mobile)]
+use reader_core::MAX_OPENED_WORKSPACES;
 use reader_core::{
-    is_supported_document_file, normalize_display_path, MAX_DOCX_BYTES, MAX_DOCUMENT_BYTES,
+    is_supported_document_file, normalize_display_path, MAX_DOCUMENT_BYTES, MAX_DOCX_BYTES,
     MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES, MAX_PDF_BYTES, MAX_PPTX_BYTES,
     MAX_TABULAR_BYTES, MAX_TXT_BYTES, MAX_XLSX_BYTES,
 };
-#[cfg(mobile)]
-use reader_core::MAX_OPENED_WORKSPACES;
 use tempfile::NamedTempFile;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -21,7 +21,12 @@ static UNIQUE_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum permitted imported byte length aligned with `reader-core` limits.
 pub fn max_import_bytes_for_ext(ext: &str) -> u64 {
-    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+    match ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "md" | "markdown" | "mdown" | "mkd" | "mdx" => MAX_DOCUMENT_BYTES,
         "txt" | "log" => MAX_TXT_BYTES,
         "csv" | "tsv" => MAX_TABULAR_BYTES,
@@ -101,8 +106,7 @@ fn sanitize_segment_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
                 '_'
             } else {
@@ -213,8 +217,8 @@ fn ensure_library_dir_safe(library_dir: &Path) -> Result<(), String> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(library_dir).map_err(|e| format!("无法创建书架目录：{e}"))?;
-            let meta = fs::symlink_metadata(library_dir)
-                .map_err(|e| format!("无法校验书架目录：{e}"))?;
+            let meta =
+                fs::symlink_metadata(library_dir).map_err(|e| format!("无法校验书架目录：{e}"))?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err("书架目录异常（不允许使用符号链接或非目录）。".to_string());
             }
@@ -435,7 +439,10 @@ pub fn read_mobile_picked_file_bounded(
         .read_to_end(&mut buf)
         .map_err(|err| format!("读取文件失败：{err}"))?;
     if buf.len() > max_bytes {
-        return Err(format!("文件超过大小上限（{} MiB）。", max_bytes / (1024 * 1024)));
+        return Err(format!(
+            "文件超过大小上限（{} MiB）。",
+            max_bytes / (1024 * 1024)
+        ));
     }
     Ok(buf)
 }
@@ -503,7 +510,9 @@ mod tests {
         assert!(extract_imported_file_name("file:///bad:name*%3F.exe", b"hello").is_err());
         assert!(extract_imported_file_name("file:///malware.exe", b"hello").is_err());
         assert!(extract_imported_file_name("file:///photo.jpg", b"\xff\xd8\xff\xe0").is_err());
-        assert!(extract_imported_file_name("content://provider/document/blob", b"abc\x00def").is_err());
+        assert!(
+            extract_imported_file_name("content://provider/document/blob", b"abc\x00def").is_err()
+        );
         assert_eq!(
             extract_imported_file_name("   ", b"%PDF-1.5").unwrap(),
             "document.pdf"
@@ -588,10 +597,22 @@ mod tests {
         )
         .unwrap();
 
-        assert!(p_docx.ends_with("42.docx"), "expected .docx, got {p_docx:?}");
-        assert!(p_xlsx.ends_with("42.xlsx"), "expected .xlsx, got {p_xlsx:?}");
-        assert!(p_pptx.ends_with("42.pptx"), "expected .pptx, got {p_pptx:?}");
-        assert!(p_epub.ends_with("42.epub"), "expected .epub, got {p_epub:?}");
+        assert!(
+            p_docx.ends_with("42.docx"),
+            "expected .docx, got {p_docx:?}"
+        );
+        assert!(
+            p_xlsx.ends_with("42.xlsx"),
+            "expected .xlsx, got {p_xlsx:?}"
+        );
+        assert!(
+            p_pptx.ends_with("42.pptx"),
+            "expected .pptx, got {p_pptx:?}"
+        );
+        assert!(
+            p_epub.ends_with("42.epub"),
+            "expected .epub, got {p_epub:?}"
+        );
     }
 
     #[test]

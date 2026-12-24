@@ -9,6 +9,16 @@ on:
     paths:
       - 'crates/reader-core/**'
       - 'src-tauri/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'package*.json'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+      - 'svelte.config.js'
+      - 'index.html'
+      - 'public/**'
       - '.github/workflows/android.yml'
   pull_request:
     branches:
@@ -16,6 +26,16 @@ on:
     paths:
       - 'crates/reader-core/**'
       - 'src-tauri/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'package*.json'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+      - 'svelte.config.js'
+      - 'index.html'
+      - 'public/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
@@ -32,21 +52,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
 
       - name: Setup Rust toolchain (Android aarch64)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: '1.100.1'
           targets: aarch64-linux-android
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install frontend dependencies & build dist
         run: |
@@ -64,16 +85,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
 
       - name: Setup Java 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
@@ -95,12 +116,13 @@ jobs:
           echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain (Android aarch64)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: '1.100.1'
           targets: aarch64-linux-android
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install frontend dependencies
         run: npm ci
@@ -120,7 +142,18 @@ jobs:
           find "$RES_DIR" -type f -name 'ic_launcher*' | sort
 
       - name: Build Android APK (aarch64 release split-per-abi)
-        run: npx tauri android build --apk --split-per-abi --target aarch64 --ci
+        run: |
+          set -euo pipefail
+          # prepare-android-cargo.mjs temporarily edits tracked src-tauri/Cargo.toml.
+          # Restore on every exit path (success or failure) so the change never leaks.
+          trap 'node scripts/prepare-android-cargo.mjs --restore' EXIT
+          npx tauri android build --apk --split-per-abi --target aarch64 --ci
+
+      - name: Restore tracked src-tauri/Cargo.toml (always)
+        if: ${{ always() }}
+        run: |
+          node scripts/prepare-android-cargo.mjs --restore
+          git diff --exit-code -- src-tauri/Cargo.toml
 
       - name: Zipalign & sign release APK
         env:
@@ -189,7 +222,7 @@ jobs:
           ls -lh "$OUT_APK"
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reed-android-aarch64-apk
           path: dist-apk/*.apk

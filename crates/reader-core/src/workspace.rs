@@ -47,7 +47,14 @@ impl Default for ScanLimits {
     }
 }
 
-const IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "__pycache__"];
+const IGNORED_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "__pycache__",
+];
 
 /// Whether the user opened a single Markdown file or a folder workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,7 +209,10 @@ pub fn normalize_display_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     {
-        if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\unc\")) {
+        if raw
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\unc\"))
+        {
             return format!(r"\\{}", &raw[8..]);
         }
         if let Some(stripped) = raw.strip_prefix(r"\\?\") {
@@ -291,7 +301,8 @@ fn same_file_handle(left: &fs::File, right: &fs::File) -> bool {
         let mut left_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
         let mut right_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
         let left_ok = unsafe { GetFileInformationByHandle(left.as_raw_handle(), &mut left_info) };
-        let right_ok = unsafe { GetFileInformationByHandle(right.as_raw_handle(), &mut right_info) };
+        let right_ok =
+            unsafe { GetFileInformationByHandle(right.as_raw_handle(), &mut right_info) };
         left_ok != 0
             && right_ok != 0
             && left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
@@ -967,6 +978,57 @@ pub fn read_scoped_asset_with_limit(
     request_path: &str,
     max_bytes: u64,
 ) -> Result<ScopedAsset, CoreError> {
+    let canonical_root = fs::canonicalize(asset_root)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(|_| CoreError::NotFound(normalize_display_path(asset_root)))?;
+    read_scoped_asset_under_canonical_root(&canonical_root, request_path, max_bytes)
+        .map(|(_, asset)| asset)
+}
+
+/// Read an image asset for the `mdasset` protocol through the full [`WorkspaceScope`].
+///
+/// `read_scoped_asset_with_limit` re-canonicalizes its `asset_root` argument, so a root that was
+/// renamed and replaced by a junction/symlink would re-anchor the boundary to the new target.
+/// This variant keeps the scope's stored canonical root authoritative: it rejects the request
+/// when the stored root no longer canonicalizes to itself, then applies
+/// [`WorkspaceScope::allows_asset`] to the resolved canonical asset path.
+pub fn read_scoped_asset_in_scope(
+    scope: &WorkspaceScope,
+    request_path: &str,
+) -> Result<ScopedAsset, CoreError> {
+    read_scoped_asset_in_scope_with_limit(scope, request_path, MAX_ASSET_BYTES)
+}
+
+/// Scope-aware image asset read with a configurable byte limit.
+pub fn read_scoped_asset_in_scope_with_limit(
+    scope: &WorkspaceScope,
+    request_path: &str,
+    max_bytes: u64,
+) -> Result<ScopedAsset, CoreError> {
+    let stored_root = scope.asset_root();
+    let canonical_root = fs::canonicalize(stored_root)
+        .map(|p| PathBuf::from(normalize_display_path(&p)))
+        .map_err(|_| CoreError::NotFound(normalize_display_path(stored_root)))?;
+    if is_unc_path(&canonical_root) || !paths_equal(&canonical_root, stored_root) {
+        return Err(CoreError::OutOfScope(normalize_display_path(stored_root)));
+    }
+    let (canonical_asset, asset) =
+        read_scoped_asset_under_canonical_root(&canonical_root, request_path, max_bytes)?;
+    if !scope.allows_asset(&canonical_asset) {
+        return Err(CoreError::OutOfScope(normalize_display_path(
+            &canonical_asset,
+        )));
+    }
+    Ok(asset)
+}
+
+/// Validate `request_path` relative to an already-canonical asset root and read the asset.
+/// Returns the canonical asset path alongside the payload for callers that need it.
+fn read_scoped_asset_under_canonical_root(
+    canonical_root: &Path,
+    request_path: &str,
+    max_bytes: u64,
+) -> Result<(PathBuf, ScopedAsset), CoreError> {
     let trimmed = request_path.trim_start_matches('/');
     if trimmed.is_empty() {
         return Err(CoreError::InvalidPath("Empty asset path".to_string()));
@@ -977,18 +1039,17 @@ pub fn read_scoped_asset_with_limit(
     if rel_path.is_absolute()
         || decoded.starts_with('/')
         || decoded.starts_with('\\')
-        || rel_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return Err(CoreError::OutOfScope(decoded));
     }
 
-    let canonical_root = fs::canonicalize(asset_root)
-        .map(|p| PathBuf::from(normalize_display_path(&p)))
-        .map_err(|_| CoreError::NotFound(normalize_display_path(asset_root)))?;
-
-    reject_symlink_components_under(&canonical_root, rel_path)?;
+    reject_symlink_components_under(canonical_root, rel_path)?;
 
     let candidate = canonical_root.join(rel_path);
     if !candidate.exists() {
@@ -999,8 +1060,8 @@ pub fn read_scoped_asset_with_limit(
         .map(|p| PathBuf::from(normalize_display_path(&p)))
         .map_err(CoreError::Io)?;
 
-    if !path_is_within(&canonical_asset, &canonical_root)
-        || path_has_ignored_dir_relative_to(&canonical_asset, &canonical_root)
+    if !path_is_within(&canonical_asset, canonical_root)
+        || path_has_ignored_dir_relative_to(&canonical_asset, canonical_root)
     {
         return Err(CoreError::OutOfScope(normalize_display_path(
             &canonical_asset,
@@ -1021,7 +1082,7 @@ pub fn read_scoped_asset_with_limit(
     };
 
     let bytes = read_file_bounded(&canonical_asset, max_bytes)?;
-    Ok(ScopedAsset { bytes, mime_type })
+    Ok((canonical_asset, ScopedAsset { bytes, mime_type }))
 }
 
 pub fn asset_url_for_relative_posix(rel_posix: &str) -> String {
@@ -1228,8 +1289,10 @@ fn has_localhost_host_prefix(lower: &str, host: &str) -> bool {
 pub(crate) fn is_internal_protocol_url(value: &str) -> bool {
     let cleaned = preprocess_whatwg_url(value);
     if let Ok(parsed) = ammonia::Url::parse(&cleaned) {
-        return matches!(parsed.scheme(), "mdasset" | "bookasset" | "pdfdoc" | "tauri")
-            || parsed.host_str().is_some_and(is_internal_protocol_host);
+        return matches!(
+            parsed.scheme(),
+            "mdasset" | "bookasset" | "pdfdoc" | "tauri"
+        ) || parsed.host_str().is_some_and(is_internal_protocol_host);
     }
     let lower = cleaned.to_ascii_lowercase();
     lower.starts_with("mdasset:")
@@ -1380,7 +1443,10 @@ fn normalize_path_key_base(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     #[cfg(windows)]
     {
-        if normalized.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/")) {
+        if normalized
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/"))
+        {
             normalized = format!("//{}", &normalized[8..]);
         } else if let Some(stripped) = normalized.strip_prefix("//?/") {
             normalized = stripped.to_string();
@@ -1575,7 +1641,10 @@ fn is_windows_reserved_export_name(stem: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
         let mut chars = rest.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             return ch.is_ascii_digit() || matches!(ch, '¹' | '²' | '³');
@@ -1586,8 +1655,7 @@ fn is_windows_reserved_export_name(stem: &str) -> bool {
 
 /// Pure-Rust RFC 4648 standard Base64 encoder (with `=` padding).
 pub fn encode_base64_standard(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as usize;
@@ -1703,10 +1771,7 @@ pub fn write_safe_export_file(
     if dest_str.ends_with('/') || dest_str.ends_with('\\') {
         return Err(CoreError::InvalidPath(normalize_display_path(dest)));
     }
-    if dest
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if dest.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(CoreError::OutOfScope(normalize_display_path(dest)));
     }
 
@@ -1746,7 +1811,11 @@ pub fn write_safe_export_file(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    if ext.is_empty() || !allowed_exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)) {
+    if ext.is_empty()
+        || !allowed_exts
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
         return Err(CoreError::InvalidPath(format!(
             "Disallowed export extension: {file_name}"
         )));
@@ -1781,7 +1850,9 @@ pub fn write_safe_export_file(
 
     let canon_parent = canonicalize_local_path(raw_parent)?;
     if !canon_parent.is_dir() {
-        return Err(CoreError::InvalidPath(normalize_display_path(&canon_parent)));
+        return Err(CoreError::InvalidPath(normalize_display_path(
+            &canon_parent,
+        )));
     }
 
     let safe_dest = canon_parent.join(file_name);
@@ -2020,7 +2091,9 @@ fn is_allowed_svg_attr_namespace(ns: Option<&str>) -> bool {
 /// Validate exported SVG markup strictly before persisting to disk.
 pub fn validate_exported_svg(raw: &str) -> Result<Vec<u8>, CoreError> {
     if raw.len() > MAX_EXPORT_MEDIA_BYTES {
-        return Err(CoreError::Render("导出的 SVG 文件超过大小限制（20 MiB）。".to_string()));
+        return Err(CoreError::Render(
+            "导出的 SVG 文件超过大小限制（20 MiB）。".to_string(),
+        ));
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2044,7 +2117,9 @@ pub fn validate_exported_svg(raw: &str) -> Result<Vec<u8>, CoreError> {
     if !root.tag_name().name().eq_ignore_ascii_case("svg")
         || !is_allowed_svg_namespace(root.tag_name().namespace())
     {
-        return Err(CoreError::Render("导出的 SVG 根节点必须是 <svg>。".to_string()));
+        return Err(CoreError::Render(
+            "导出的 SVG 根节点必须是 <svg>。".to_string(),
+        ));
     }
     for node in doc.descendants().filter(|n| n.is_element()) {
         let tag = node.tag_name().name();
@@ -2269,13 +2344,9 @@ mod tests {
         assert!(matches!(bin_err, CoreError::InvalidPath(_)));
 
         // Size limit rejects oversized files before loading full content
-        let size_err = read_document_in_scope_with_limit(
-            &target_md,
-            &scope,
-            &MarkdownDialect::default(),
-            3,
-        )
-        .expect_err("must reject oversized document");
+        let size_err =
+            read_document_in_scope_with_limit(&target_md, &scope, &MarkdownDialect::default(), 3)
+                .expect_err("must reject oversized document");
         assert!(matches!(size_err, CoreError::FileTooLarge { .. }));
     }
 
@@ -2411,13 +2482,9 @@ mod tests {
         assert_eq!(snapshot.tree[0].format, Some(DocumentFormat::PlainText));
 
         let scope = WorkspaceScope::from_snapshot(&snapshot).expect("scope");
-        let doc = read_document_in_scope_at_section(
-            &txt_path,
-            None,
-            &scope,
-            &MarkdownDialect::default(),
-        )
-        .expect("read gbk txt");
+        let doc =
+            read_document_in_scope_at_section(&txt_path, None, &scope, &MarkdownDialect::default())
+                .expect("read gbk txt");
         assert_eq!(doc.format, DocumentFormat::PlainText);
         assert_eq!(doc.encoding.as_deref(), Some("GB18030"));
         assert!(doc.html.contains("清晨读一本旧书。"));
@@ -2430,7 +2497,9 @@ mod tests {
         assert!(is_unc_path(Path::new("//server/share/doc.md")));
         assert!(is_unc_path(Path::new(r"\\?\UNC\server\share\doc.md")));
         assert!(is_unc_path(Path::new(r"\\?\unc\server\share\doc.md")));
-        assert!(is_unc_path(Path::new(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\share\doc.md")));
+        assert!(is_unc_path(Path::new(
+            r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\share\doc.md"
+        )));
         assert!(is_unc_path(Path::new(r"\\?\pipe\test")));
         assert!(is_unc_path(Path::new(r"\\.\pipe\test")));
         assert!(!is_unc_path(Path::new(r"C:\docs\a.md")));
@@ -2445,8 +2514,10 @@ mod tests {
         let err = open_target(Path::new(r"\\127.0.0.1\share\doc.md"))
             .expect_err("UNC target must be rejected before probing");
         assert!(matches!(err, CoreError::OutOfScope(_)));
-        let globalroot_err = open_target(Path::new(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\share\doc.md"))
-            .expect_err("verbatim GLOBALROOT target must be rejected before probing");
+        let globalroot_err = open_target(Path::new(
+            r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\share\doc.md",
+        ))
+        .expect_err("verbatim GLOBALROOT target must be rejected before probing");
         assert!(matches!(globalroot_err, CoreError::OutOfScope(_)));
     }
 
@@ -2474,7 +2545,10 @@ mod tests {
 
         assert!(matches!(existing_err, CoreError::InvalidPath(_)));
         assert!(matches!(missing_err, CoreError::InvalidPath(_)));
-        assert!(!existing_err.to_string().contains("outside/secret.bin") || existing_err.to_string().contains("../outside/secret.bin"));
+        assert!(
+            !existing_err.to_string().contains("outside/secret.bin")
+                || existing_err.to_string().contains("../outside/secret.bin")
+        );
         assert!(!existing_err
             .to_string()
             .contains(&normalize_display_path(&secret_bin)));
@@ -2518,8 +2592,13 @@ mod tests {
     #[test]
     fn strip_prefix_rejects_parent_dir_and_ignored_dir_check_and_canonicalize_local_blocks_unc() {
         let root = Path::new(r"C:\Workspace");
-        assert!(!path_is_within(Path::new(r"C:\Workspace\..\secret.md"), root));
-        assert!(strip_prefix_components(Path::new(r"C:\Workspace\sub\..\secret.md"), root).is_none());
+        assert!(!path_is_within(
+            Path::new(r"C:\Workspace\..\secret.md"),
+            root
+        ));
+        assert!(
+            strip_prefix_components(Path::new(r"C:\Workspace\sub\..\secret.md"), root).is_none()
+        );
         assert!(path_is_within(Path::new(r"C:\Workspace\sub\note.md"), root));
 
         assert!(path_has_ignored_dir_relative_to(
@@ -2575,8 +2654,12 @@ mod tests {
 
     #[test]
     fn internal_protocol_url_blocks_trailing_dot_hosts() {
-        assert!(is_internal_protocol_url("http://mdasset.localhost./pic.png"));
-        assert!(is_internal_protocol_url("https://bookasset.localhost../a/b.png"));
+        assert!(is_internal_protocol_url(
+            "http://mdasset.localhost./pic.png"
+        ));
+        assert!(is_internal_protocol_url(
+            "https://bookasset.localhost../a/b.png"
+        ));
         assert!(is_internal_protocol_url("//pdfdoc.localhost./doc.pdf"));
         assert!(!is_internal_protocol_url("https://example.com/pic.png"));
     }
@@ -2597,7 +2680,10 @@ mod tests {
             r"\\tauri.localhost\x",
             r"/\tauri.localhost/x",
         ] {
-            assert!(is_internal_protocol_url(blocked), "expected blocked: {blocked}");
+            assert!(
+                is_internal_protocol_url(blocked),
+                "expected blocked: {blocked}"
+            );
         }
         for allowed in [
             "https://tauri.localhost.evil.example/x",
@@ -2606,7 +2692,10 @@ mod tests {
             "tauri.localhost.example.com/x",
             "https://example.com/pic.png",
         ] {
-            assert!(!is_internal_protocol_url(allowed), "expected allowed: {allowed}");
+            assert!(
+                !is_internal_protocol_url(allowed),
+                "expected allowed: {allowed}"
+            );
         }
 
         // Image protocol checks must agree with the internal-host list.
@@ -2622,8 +2711,12 @@ mod tests {
                 "expected disallowed image: {disallowed_image}"
             );
         }
-        assert!(!is_disallowed_markdown_image_protocol("https://example.com/x.png"));
-        assert!(!is_disallowed_markdown_image_protocol("mdasset://localhost/x.png"));
+        assert!(!is_disallowed_markdown_image_protocol(
+            "https://example.com/x.png"
+        ));
+        assert!(!is_disallowed_markdown_image_protocol(
+            "mdasset://localhost/x.png"
+        ));
     }
 
     #[test]
@@ -2707,7 +2800,10 @@ mod tests {
         fs::write(&fake, b"this is not a zip archive").unwrap();
         let fake_err = read_document_in_scope_with_limit(&fake, &scope, &dialect, 4)
             .expect_err("oversized invalid container must be rejected by size first");
-        assert!(matches!(fake_err, CoreError::FileTooLarge { limit_bytes: 4, .. }));
+        assert!(matches!(
+            fake_err,
+            CoreError::FileTooLarge { limit_bytes: 4, .. }
+        ));
     }
 
     #[test]
@@ -2736,9 +2832,18 @@ mod tests {
         );
         assert!(decode_base64_standard("not!valid").is_err());
         assert!(decode_base64_standard("abc").is_err());
-        assert!(decode_base64_standard("AB==").is_err(), "non-zero pad bits must fail");
-        assert!(decode_base64_standard("AAB=").is_err(), "non-zero pad bits must fail");
-        assert!(decode_base64_standard("AA==AAAA").is_err(), "mid-stream padding must fail");
+        assert!(
+            decode_base64_standard("AB==").is_err(),
+            "non-zero pad bits must fail"
+        );
+        assert!(
+            decode_base64_standard("AAB=").is_err(),
+            "non-zero pad bits must fail"
+        );
+        assert!(
+            decode_base64_standard("AA==AAAA").is_err(),
+            "mid-stream padding must fail"
+        );
 
         let good_svg = temp.path().join("chart.svg");
         write_safe_export_file(&good_svg, &["svg"], b"<svg></svg>").expect("write svg");
@@ -2797,26 +2902,61 @@ mod tests {
         assert!(validate_exported_svg("<svg><foreignObject/></svg>").is_err());
         assert!(validate_exported_svg(r#"<svg onload="alert(1)"/>"#).is_err());
         assert!(validate_exported_svg(r#"<svg><a href="javascript:alert(1)"/></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><image href="https://evil.example/x.png"/></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>"#).is_err());
+        assert!(
+            validate_exported_svg(r#"<svg><image href="https://evil.example/x.png"/></svg>"#)
+                .is_err()
+        );
+        assert!(validate_exported_svg(
+            r#"<svg><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>"#
+        )
+        .is_err());
         assert!(validate_exported_svg("<!DOCTYPE svg [<!ENTITY x 'y'>]><svg/>").is_err());
         // XML processing instruction
-        assert!(validate_exported_svg(r#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg/>"#).is_err());
+        assert!(validate_exported_svg(
+            r#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg/>"#
+        )
+        .is_err());
         // SMIL & non-allowlisted elements
-        assert!(validate_exported_svg(r#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><set attributeName="onbegin" to="alert(1)"/></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><feImage href="https://evil.example/x.png"/></svg>"#).is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#
+        )
+        .is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><set attributeName="onbegin" to="alert(1)"/></svg>"#
+        )
+        .is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><feImage href="https://evil.example/x.png"/></svg>"#
+        )
+        .is_err());
         // Embedded XHTML namespace
         assert!(validate_exported_svg(r#"<svg xmlns="http://www.w3.org/2000/svg"><div xmlns="http://www.w3.org/1999/xhtml"/></svg>"#).is_err());
         // Disallowed href forms
-        assert!(validate_exported_svg(r#"<svg><use href="data:image/png;base64,AAAA"/></svg>"#).is_err());
+        assert!(
+            validate_exported_svg(r#"<svg><use href="data:image/png;base64,AAAA"/></svg>"#)
+                .is_err()
+        );
         assert!(validate_exported_svg(r#"<svg><a href="relative/file.html"/></svg>"#).is_err());
         assert!(validate_exported_svg(r##"<svg><a href="#"/></svg>"##).is_err());
         // Unsafe CSS in <style> and attributes (including escape/comment obfuscation)
-        assert!(validate_exported_svg(r#"<svg><style>@import url("https://evil.example/a.css");</style></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><style>path{fill:url(https://evil.example/a.png)}</style></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><path style="filter:url(https://evil.example/f.svg#x)"/></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><style>path{fill:url(\68ttps://evil.example/a.png)}</style></svg>"#).is_err());
-        assert!(validate_exported_svg(r#"<svg><style>path{/* unclosed comment</style></svg>"#).is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><style>@import url("https://evil.example/a.css");</style></svg>"#
+        )
+        .is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><style>path{fill:url(https://evil.example/a.png)}</style></svg>"#
+        )
+        .is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><path style="filter:url(https://evil.example/f.svg#x)"/></svg>"#
+        )
+        .is_err());
+        assert!(validate_exported_svg(
+            r#"<svg><style>path{fill:url(\68ttps://evil.example/a.png)}</style></svg>"#
+        )
+        .is_err());
+        assert!(
+            validate_exported_svg(r#"<svg><style>path{/* unclosed comment</style></svg>"#).is_err()
+        );
     }
 }

@@ -2433,8 +2433,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("demo.mobi");
         write_palmdb(&path, "demo", &[rec0, compressed, png]);
+        let path = crate::workspace::canonical_display_path(&path);
+        let asset_root = crate::workspace::canonical_display_path(temp.path());
 
-        let doc0 = parse_mobi_file(&path, Some(0), Some(temp.path())).expect("parse mobi ch0");
+        let doc0 = parse_mobi_file(&path, Some(0), Some(&asset_root)).expect("parse mobi ch0");
         assert_eq!(doc0.format, DocumentFormat::Mobi);
         assert_eq!(doc0.title, title_utf8);
         assert!(doc0.html.contains("作者：林间作者"));
@@ -2446,7 +2448,7 @@ mod tests {
         assert_eq!(sec0.total, 2);
         assert_eq!(sec0.index, 0);
 
-        let doc1 = parse_mobi_file(&path, Some(1), Some(temp.path())).expect("parse mobi ch1");
+        let doc1 = parse_mobi_file(&path, Some(1), Some(&asset_root)).expect("parse mobi ch1");
         assert!(doc1.html.contains("SecretNeedleMobi"));
 
         // Verify direct asset extraction.
@@ -2710,6 +2712,7 @@ mod tests {
                 b"NOT_AN_IMAGE".to_vec(),
             ],
         );
+        let combo_path = crate::workspace::canonical_display_path(&combo_path);
         let cover = extract_mobi_cover_image(&combo_path, 1024 * 1024)
             .unwrap()
             .expect("combo should fall back cleanly to rec0 image base + offset");
@@ -2926,6 +2929,7 @@ mod tests {
         let rec0_bmp = build_mobi_record0(1, ch_bmp.len() as u32, 1, 0, 6, 2, u32::MAX, u32::MAX, None, 0, "BMPBook", &[(201, &cover_zero)]);
         let bmp_path = temp.path().join("bmp.mobi");
         write_palmdb(&bmp_path, "bmpbook", &[rec0_bmp, ch_bmp, bmp.clone()]);
+        let bmp_path = crate::workspace::canonical_display_path(&bmp_path);
         let bmp_doc = parse_mobi_file(&bmp_path, None, Some(temp.path())).unwrap();
         assert!(bmp_doc.html.contains("res/1.bmp"), "html missing res/1.bmp: {}", bmp_doc.html);
         let bmp_asset = read_mobi_archive_asset_with_limit(&bmp_path, "res/1.bmp", 1024).unwrap();

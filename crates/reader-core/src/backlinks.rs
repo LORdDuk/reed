@@ -1366,6 +1366,8 @@ mod tests {
         fs::write(&unicode_src, "# Unicode Src\n[[ärger]]\n[u](ärger.md)\n").unwrap();
 
         let ws = make_workspace(temp.path());
+        let target = crate::workspace::canonical_display_path(&target);
+        let wiki_src = crate::workspace::canonical_display_path(&wiki_src);
 
         match resolve_wikilink_target(&wiki_src, "deep/sub/targetnote", &ws).unwrap() {
             WikilinkResolution::InWorkspace { path, .. } => {

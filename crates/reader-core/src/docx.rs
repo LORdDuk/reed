@@ -2598,13 +2598,15 @@ mod tests {
         let entries = sample_docx_entries();
         let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
         write_zip_entries(&path, &refs);
+        let path = crate::workspace::canonical_display_path(&path);
+        let asset_root = crate::workspace::canonical_display_path(temp.path());
 
         let file = crate::workspace::open_verified_canonical_file(&path)
             .expect("open verified DOCX file handle");
         fs::remove_file(&path).expect("remove original DOCX pathname");
         fs::write(&path, b"not a DOCX archive").expect("replace DOCX pathname");
 
-        let doc = parse_docx_from_file(file, &path, None, Some(temp.path()))
+        let doc = parse_docx_from_file(file, &path, None, Some(&asset_root))
             .expect("parse the verified archive handle");
         assert_eq!(doc.title, "Reed DOCX Demo");
     }
@@ -2616,6 +2618,7 @@ mod tests {
         let entries = sample_docx_entries();
         let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
         write_zip_entries(&path, &refs);
+        let path = crate::workspace::canonical_display_path(&path);
 
         let ok = read_docx_archive_asset_with_limit(&path, "word/media/chart.png", 1024 * 1024)
             .expect("media allowed");
@@ -3022,6 +3025,7 @@ mod tests {
                 ("word/media/03_cover.png", &cover_bytes),
             ],
         );
+        let with_cover = crate::workspace::canonical_display_path(&with_cover);
         let got = extract_docx_cover_image(&with_cover, 1024)
             .unwrap()
             .expect("cover extracted");
@@ -3033,6 +3037,7 @@ mod tests {
 
         let no_raster = temp.path().join("no_raster.docx");
         write_zip_entries(&no_raster, &[("word/media/only.svg", b"<svg/>")]);
+        let no_raster = crate::workspace::canonical_display_path(&no_raster);
         assert!(extract_docx_cover_image(&no_raster, 1024).unwrap().is_none());
     }
 

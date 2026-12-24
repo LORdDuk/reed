@@ -2984,6 +2984,7 @@ mod tests {
             zip.write_all(png_bytes).unwrap();
             zip.finish().unwrap();
         }
+        let epub3_path = crate::workspace::canonical_display_path(&epub3_path);
         let cover3 = extract_epub_cover_image(&epub3_path, 1024 * 1024)
             .unwrap()
             .expect("epub3 cover");
@@ -3003,6 +3004,7 @@ mod tests {
             zip.write_all(png_bytes).unwrap();
             zip.finish().unwrap();
         }
+        let epub2_path = crate::workspace::canonical_display_path(&epub2_path);
         let cover2 = extract_epub_cover_image(&epub2_path, 1024 * 1024)
             .unwrap()
             .expect("epub2 cover");

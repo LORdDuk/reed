@@ -1941,8 +1941,10 @@ mod tests {
                 ("ppt/media/cover.png", png),
             ],
         );
+        let path = crate::workspace::canonical_display_path(&path);
+        let asset_root = crate::workspace::canonical_display_path(temp.path());
 
-        let doc = parse_pptx_file(&path, None, Some(temp.path())).unwrap();
+        let doc = parse_pptx_file(&path, None, Some(&asset_root)).unwrap();
         assert_eq!(doc.format, DocumentFormat::Pptx);
         assert_eq!(doc.toc.len(), 2);
         assert_eq!(doc.toc[0].title, "1. 留白 Reed 演示");
@@ -1979,6 +1981,7 @@ mod tests {
                 ("ppt/slides/slide1.xml", b"<!DOCTYPE x><p:sld/>"),
             ],
         );
+        let path = crate::workspace::canonical_display_path(&path);
 
         assert!(read_pptx_archive_asset_with_limit(&path, "ppt/media/evil.svg", 1024).is_err());
         assert!(read_pptx_archive_asset_with_limit(&path, "ppt/slides/slide1.xml", 1024).is_err());
@@ -2297,6 +2300,7 @@ mod tests {
             &fake,
             &[("ppt/media/cover.avif", b"not-an-avif-image-payload-at-all")],
         );
+        let fake = crate::workspace::canonical_display_path(&fake);
         assert!(
             extract_pptx_cover_image(&fake, 1024).unwrap().is_none(),
             "fake AVIF cover must be rejected"
@@ -2304,6 +2308,7 @@ mod tests {
 
         let real = temp.path().join("real_cover.pptx");
         write_zip(&real, &[("ppt/media/cover.avif", &avif)]);
+        let real = crate::workspace::canonical_display_path(&real);
         let cover = extract_pptx_cover_image(&real, 1024)
             .unwrap()
             .expect("valid AVIF cover accepted");

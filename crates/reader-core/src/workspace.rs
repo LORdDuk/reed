@@ -2760,6 +2760,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let p = temp.path().join("sample.txt");
         fs::write(&p, b"12345").unwrap();
+        let p = canonical_display_path(&p);
         assert_eq!(read_file_bounded(&p, 5).unwrap(), b"12345");
         assert!(matches!(
             read_file_bounded(&p, 4),
@@ -2776,6 +2777,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("sample.txt");
         fs::write(&path, b"workspace content").unwrap();
+        let path = canonical_display_path(&path);
 
         let file = open_verified_canonical_file(&path).expect("open verified file handle");
         fs::remove_file(&path).expect("remove original pathname");

@@ -676,6 +676,7 @@ fn pptx_alternate_content_is_not_duplicated_and_avif_cover_checks_ftyp() {
     // #37: fake AVIF cover (wrong ftyp) is rejected; a real ftyp avif box is accepted.
     let fake = temp.path().join("fake-cover.pptx");
     write_zip(&fake, &[("ppt/media/cover.avif", b"not-an-avif-image-payload-at-all")]);
+    let fake = reader_core::canonical_display_path(&fake);
     assert!(
         reader_core::extract_pptx_cover_image(&fake, 4096).unwrap().is_none(),
         "fake AVIF cover must be rejected"
@@ -688,6 +689,7 @@ fn pptx_alternate_content_is_not_duplicated_and_avif_cover_checks_ftyp() {
     avif.extend_from_slice(b"mif1avif");
     let real = temp.path().join("real-cover.pptx");
     write_zip(&real, &[("ppt/media/cover.avif", avif.as_slice())]);
+    let real = reader_core::canonical_display_path(&real);
     let cover = reader_core::extract_pptx_cover_image(&real, 4096)
         .unwrap()
         .expect("valid AVIF cover accepted");

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./assets/logo.svg" width="72" alt="留白 · Reed" />
+<img src="./src-tauri/icons/128x128@2x.png" width="72" alt="留白 · Reed" />
 
 # 留白 · Reed
 
@@ -11,9 +11,9 @@
 [![Version](https://img.shields.io/badge/version-v1.5.3-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
-[![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#本地开发)
+[![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
 
-[简介](#简介) · [支持格式](#支持格式) · [核心特性](#核心特性) · [下载与使用](#下载与使用) · [常用快捷键](#常用快捷键) · [本地开发](#本地开发) · [未来规划](#未来规划)
+[简介](#简介) · [支持格式](#支持格式) · [核心特性](#核心特性) · [下载与使用](#下载与使用) · [常用快捷键](#常用快捷键) · [历史版本](#历史版本)
 
 </div>
 
@@ -50,15 +50,13 @@
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本（当前为 **v1.5.3**）：
+前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.5.3**：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| `Reed_1.5.3_x64-setup.exe` | Windows x64 安装包（NSIS，支持应用内自动更新） |
-| `reed-v1.5.3-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） |
-| `reed-android-aarch64-apk` | Android `arm64-v8a` APK（随大版本或手动触发 Actions 构建） |
-
-> Windows 端需要 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装）。
+| `Reed_1.5.3_x64-setup.exe` | Windows x64 安装包 |
+| `reed-v1.5.3-win-x64-portable.zip` | Windows x64 绿色便携版 |
+| `reed-android-aarch64-apk` | Android `arm64-v8a` APK |
 
 ## 常用快捷键
 
@@ -77,47 +75,10 @@
 | `Alt + ← / →` | 阅读历史后退 / 前进 |
 | `Ctrl + /` | 查看完整快捷键列表 |
 
-## 本地开发
-
-环境要求：Node.js 22+、Rust 工具链（Windows 需可用链接器与 WebView2 Runtime）。
-
-```powershell
-npm ci                                   # 安装前端依赖
-npm run tauri dev                        # 启动桌面开发窗口
-npm run verify                           # 完整门禁（类型、测试、构建、fmt、clippy、cargo test）
-npx tauri build --bundles nsis -- --locked  # 打包 Windows NSIS 安装包
-```
+## 历史版本
 
 <details>
-<summary>更多构建说明（Android / 无签名本地打包）</summary>
-
-本地未配置 `TAURI_SIGNING_PRIVATE_KEY` 打包时，可附加 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 跳过更新器签名产物生成。
-
-Android 目标交叉检查与 APK 构建（需 JDK 17 + Android SDK/NDK）：
-
-```powershell
-node scripts/run-cargo.mjs check -p reader-core --target aarch64-linux-android
-try {
-  node scripts/prepare-android-cargo.mjs
-  npx tauri android init --ci
-  npx tauri android build --apk --target aarch64
-} finally {
-  node scripts/prepare-android-cargo.mjs --restore
-}
-```
-
-> `scripts/prepare-android-cargo.mjs` 会临时修改 `src-tauri/Cargo.toml`，构建结束后务必执行 `--restore` 还原。
-
-</details>
-
-## 未来规划
-
-- **近期 `v1.6.x`（体验打磨与知识联动增强）**：延续开始界面重构（续读进度条与拖拽引导优化）；书架增加格式与目录快捷筛选、批量标签与自定义元信息；增强全文检索上下文与 PDF 跨文档搜索；完善双链别名 / 块引用与全局批注聚合浏览导出。
-- **中期 `v1.7.x`（架构减负、格式深修与 Android 对齐）**：按领域模块化拆分 `App.svelte` 与 `commands.rs` 以降低回归风险；优化 EPUB / PDF 搜索定位与长文档虚拟化、XLSX 多表与公式展示，探索可选 Markdown 轻校对与批注回写；Android 端补齐书架首页、批注、书签与双链能力。
-- **长期 `v2.0`（跨桌面平台、轻量扩展与本地优先同步）**：适配 macOS 与 Linux 桌面打包（`.dmg` / `AppImage` / `.deb`）；基于 `reader-core` 扩展槽开放主题包、排版预设、词典与解析器扩展；探索零账号、本地优先的 WebDAV / 同步目录（iCloud / OneDrive / Syncthing / Git）进度与批注无冲突合并同步。
-
-<details>
-<summary>历史版本记录（v0.1.0 – v1.5.3）</summary>
+<summary>展开查看历史版本记录（v0.1.0 – v1.5.3）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
 

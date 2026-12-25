@@ -29,6 +29,7 @@
 
   let query = $state('');
   let caseSensitive = $state(false);
+  let showContext = $state(true);
   let formatFilter = $state<DocumentFormat | null>(null);
   let rootFilter = $state<string | null>(null);
   let response = $state<WorkspaceSearchResponse | null>(null);
@@ -78,6 +79,7 @@
     { id: 'pptx', label: 'PPTX' },
     { id: 'epub', label: 'EPUB' },
     { id: 'mobi', label: 'MOBI' },
+    { id: 'pdf', label: 'PDF' },
   ];
 
   function clearDebounce() {
@@ -369,6 +371,17 @@
       </div>
 
       <div class="ws-filters">
+        <button
+          type="button"
+          class="chip-btn"
+          class:active={showContext}
+          aria-pressed={showContext}
+          onclick={() => {
+            showContext = !showContext;
+          }}
+        >
+          显示上下文
+        </button>
         <div class="format-chips" role="group" aria-label="文档格式筛选">
           {#each formatOptions as opt}
             <button
@@ -455,6 +468,13 @@
                 {#each group.hits as hit, hIdx (`${hit.path}:${hit.sectionIndex ?? 'd'}:${hit.line}:${hIdx}`)}
                   {@const globalIdx = hitGlobalIndex(gIdx, hIdx)}
                   <li role="option" aria-selected={globalIdx === selectedIndex}>
+                    {#if showContext && hit.contextBefore?.length}
+                      <div class="ws-hit-context ws-hit-context-before" aria-hidden="true">
+                        {#each hit.contextBefore as ctxLine, cIdx (cIdx)}
+                          <div class="hit-context-line">{ctxLine}</div>
+                        {/each}
+                      </div>
+                    {/if}
                     <button
                       type="button"
                       class="ws-hit-row"
@@ -463,11 +483,23 @@
                       onmouseenter={() => (selectedIndex = globalIdx)}
                       onclick={() => chooseHit(hit)}
                     >
-                      <span class="ws-hit-loc">{formatHitLocation(hit)}</span>
+                      <span class="ws-hit-loc">
+                        {#if hit.page != null}
+                          <span class="ws-hit-page">第 {hit.page} 页</span>
+                        {/if}
+                        {formatHitLocation(hit)}
+                      </span>
                       <span class="ws-hit-snippet">
                         {hit.snippetBefore}<mark class="ws-hit-mark">{hit.snippetMatch}</mark>{hit.snippetAfter}
                       </span>
                     </button>
+                    {#if showContext && hit.contextAfter?.length}
+                      <div class="ws-hit-context ws-hit-context-after" aria-hidden="true">
+                        {#each hit.contextAfter as ctxLine, cIdx (cIdx)}
+                          <div class="hit-context-line">{ctxLine}</div>
+                        {/each}
+                      </div>
+                    {/if}
                   </li>
                 {/each}
               </ul>
@@ -486,7 +518,7 @@
             {#if currentResponse.truncated}
               已达到结果上限，请缩小关键字或格式范围
             {:else if currentResponse.skippedPdfFiles > 0}
-              已跳过 {currentResponse.skippedPdfFiles} 个 PDF 文件（暂仅支持文内查找）
+              另有 {currentResponse.skippedPdfFiles} 个扫描版或加密 PDF 无可检索文本层
             {/if}
           </span>
         </div>
@@ -769,9 +801,48 @@
     font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
     flex-shrink: 0;
     min-width: 58px;
+  }
+
+  .ws-hit-page {
+    font-size: calc(10px * var(--ui-font-scale, 1));
+    font-weight: 500;
+    line-height: 1.35;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--text-accent) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--text-accent) 28%, transparent);
+    color: var(--text-accent);
+    white-space: nowrap;
+  }
+
+  .ws-hit-context {
+    padding: 0 10px 0 calc(10px + 68px);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ws-hit-context-before {
+    padding-top: 2px;
+  }
+
+  .ws-hit-context-after {
+    padding-bottom: 2px;
+  }
+
+  .hit-context-line {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    line-height: 1.4;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ws-hit-snippet {

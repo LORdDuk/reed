@@ -11,6 +11,7 @@ pub mod html;
 pub mod markdown;
 pub mod mobi;
 pub mod pdf;
+pub mod pdf_text;
 pub mod plaintext;
 pub mod pptx;
 pub mod search;
@@ -75,6 +76,10 @@ pub use pdf::{
     PdfExportStage, PdfRangeRequest, PdfRasterPage, ScopedPdfSlice, MAX_PDF_BYTES,
     MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
     MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES, PDF_PROTOCOL_SCHEME,
+};
+pub use pdf_text::{
+    extract_pdf_pages_text, extract_pdf_pages_text_from_bytes, MAX_PDF_SEARCH_BYTES,
+    MAX_PDF_SEARCH_PAGES,
 };
 pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,

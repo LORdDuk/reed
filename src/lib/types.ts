@@ -400,6 +400,9 @@ export interface SearchHit {
   snippetBefore: string;
   snippetMatch: string;
   snippetAfter: string;
+  page?: number;
+  contextBefore?: string[];
+  contextAfter?: string[];
 }
 
 export interface SearchFileGroup {

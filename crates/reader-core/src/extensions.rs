@@ -127,6 +127,12 @@ pub struct SearchHit {
     pub section_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
     pub snippet: String,
     pub snippet_before: String,
     pub snippet_match: String,

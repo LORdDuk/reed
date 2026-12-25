@@ -760,6 +760,7 @@ describe('WorkspaceSearchModal #34 format chips wrap safely', () => {
       'PPTX',
       'EPUB',
       'MOBI',
+      'PDF',
     ]);
     expect(container.querySelectorAll('.format-chips')).toHaveLength(1);
   });

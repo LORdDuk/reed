@@ -13,6 +13,7 @@ use crate::extensions::{SearchEngine, SearchHit};
 use crate::format::DocumentFormat;
 use crate::html::{extract_html_searchable_text, MAX_HTML_BYTES};
 use crate::mobi::{extract_mobi_searchable_sections_from_file, MAX_MOBI_SEARCH_BYTES};
+use crate::pdf_text::{extract_pdf_pages_text_from_bytes, MAX_PDF_SEARCH_BYTES};
 use crate::plaintext::extract_txt_searchable_sections;
 use crate::pptx::{extract_pptx_searchable_sections_from_file, MAX_PPTX_SEARCH_BYTES};
 use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
@@ -39,6 +40,8 @@ const DEFAULT_MAX_HITS_PER_FILE: usize = 5;
 const MAX_HITS_PER_FILE_CAP: usize = 50;
 const SNIPPET_BEFORE_CHARS: usize = 48;
 const SNIPPET_AFTER_CHARS: usize = 64;
+const CONTEXT_LINES_COUNT: usize = 2;
+const CONTEXT_LINE_MAX_CHARS: usize = 140;
 const CANCEL_CHECK_LINE_INTERVAL: usize = 256;
 
 /// Query configuration for workspace-wide full-text search.
@@ -171,6 +174,7 @@ fn search_file_identity(file: &File) -> Option<SearchFileIdentity> {
 struct IndexedSection {
     section_index: Option<usize>,
     section_title: Option<String>,
+    page: Option<usize>,
     start_line: usize,
     text: String,
 }
@@ -391,11 +395,6 @@ impl WorkspaceSearchEngine {
                     continue;
                 }
 
-                if format == DocumentFormat::Pdf {
-                    skipped_pdf_files += 1;
-                    continue;
-                }
-
                 if searched_files >= MAX_SEARCH_FILES {
                     truncated = true;
                     break 'outer;
@@ -418,7 +417,7 @@ impl WorkspaceSearchEngine {
                     DocumentFormat::Pptx => MAX_PPTX_SEARCH_BYTES,
                     DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
                     DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
-                    DocumentFormat::Pdf => continue,
+                    DocumentFormat::Pdf => MAX_PDF_SEARCH_BYTES,
                 };
                 if file_size > max_bytes {
                     skipped_large_files += 1;
@@ -460,10 +459,18 @@ impl WorkspaceSearchEngine {
                             Ok((doc, raw_bytes)) => (Arc::new(doc), raw_bytes),
                             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
                             Err(_) => {
+                                if format == DocumentFormat::Pdf {
+                                    skipped_pdf_files += 1;
+                                }
                                 unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
                                 continue;
                             }
                         };
+                        if format == DocumentFormat::Pdf && extracted.sections.is_empty() {
+                            skipped_pdf_files += 1;
+                            unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
+                            continue;
+                        }
                         unread_scan_bytes =
                             unread_scan_bytes.saturating_add(file_size.max(decompressed_bytes));
                         if let Ok(mut guard) = self.cache.lock() {
@@ -608,9 +615,6 @@ impl SearchEngine for WorkspaceSearchEngine {
             let Some(format) = DocumentFormat::from_path(&doc_canon) else {
                 continue;
             };
-            if format == DocumentFormat::Pdf {
-                continue;
-            }
             let Ok(file) = open_verified_canonical_file(&doc_canon) else {
                 continue;
             };
@@ -627,7 +631,7 @@ impl SearchEngine for WorkspaceSearchEngine {
                 DocumentFormat::Pptx => MAX_PPTX_SEARCH_BYTES,
                 DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
                 DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
-                DocumentFormat::Pdf => continue,
+                DocumentFormat::Pdf => MAX_PDF_SEARCH_BYTES,
             };
             if meta.len() > max_bytes
                 || indexed_bytes.saturating_add(meta.len()) > MAX_UNREAD_SCAN_BYTES
@@ -749,6 +753,7 @@ where
                     sections: vec![IndexedSection {
                         section_index: None,
                         section_title: None,
+                        page: None,
                         start_line: 1,
                         text: normalized,
                     }],
@@ -769,6 +774,7 @@ where
                     IndexedSection {
                         section_index: s.section_index,
                         section_title: s.title,
+                        page: None,
                         start_line: s.start_line,
                         text: s.text,
                     }
@@ -796,6 +802,7 @@ where
                     IndexedSection {
                         section_index: s.section_index,
                         section_title: s.title,
+                        page: None,
                         start_line: s.start_line,
                         text: s.text,
                     }
@@ -821,6 +828,7 @@ where
                     sections: vec![IndexedSection {
                         section_index: None,
                         section_title: None,
+                        page: None,
                         start_line: 1,
                         text: plain_text,
                     }],
@@ -840,6 +848,7 @@ where
                     IndexedSection {
                         section_index: s.section_index,
                         section_title: s.title,
+                        page: None,
                         start_line: s.start_line,
                         text: s.text,
                     }
@@ -865,6 +874,7 @@ where
                     IndexedSection {
                         section_index: s.section_index,
                         section_title: s.title,
+                        page: None,
                         start_line: s.start_line,
                         text: s.text,
                     }
@@ -890,6 +900,7 @@ where
                     IndexedSection {
                         section_index: s.section_index,
                         section_title: s.title,
+                        page: None,
                         start_line: s.start_line,
                         text: s.text,
                     }
@@ -915,6 +926,7 @@ where
                     IndexedSection {
                         section_index: Some(c.section_index),
                         section_title: Some(c.title),
+                        page: None,
                         start_line: 1,
                         text: c.text,
                     }
@@ -940,6 +952,7 @@ where
                     IndexedSection {
                         section_index: Some(s.section_index),
                         section_title: Some(s.title),
+                        page: None,
                         start_line: 1,
                         text: s.text,
                     }
@@ -954,7 +967,38 @@ where
                 raw_bytes,
             ))
         }
-        DocumentFormat::Pdf => Err(CoreError::InvalidPath(normalize_display_path(canonical))),
+        DocumentFormat::Pdf => {
+            let bytes = read_file_bounded_from_file(file, canonical, max_bytes)?;
+            let raw_bytes = bytes.len() as u64;
+            let pages = extract_pdf_pages_text_from_bytes(&bytes)?;
+            let title = canonical
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Untitled".to_string());
+            let mut byte_size = 0usize;
+            let sections = pages
+                .into_iter()
+                .map(|(page_num, text)| {
+                    byte_size = byte_size.saturating_add(text.len());
+                    IndexedSection {
+                        section_index: Some(page_num.saturating_sub(1)),
+                        section_title: Some(format!("第 {page_num} 页")),
+                        page: Some(page_num),
+                        start_line: 1,
+                        text,
+                    }
+                })
+                .collect();
+            Ok((
+                CachedDocumentText {
+                    title,
+                    sections,
+                    byte_size,
+                },
+                raw_bytes,
+            ))
+        }
     }
 }
 
@@ -1012,7 +1056,8 @@ where
     let mut lines_scanned = 0usize;
 
     for section in &doc.sections {
-        for (rel_idx, line) in section.text.split('\n').enumerate() {
+        let lines: Vec<&str> = section.text.split('\n').collect();
+        for (rel_idx, line) in lines.iter().enumerate() {
             lines_scanned += 1;
             if lines_scanned.is_multiple_of(CANCEL_CHECK_LINE_INTERVAL) && is_cancelled() {
                 return Err(CoreError::Cancelled);
@@ -1036,6 +1081,8 @@ where
                 let (snippet_before, snippet_match, snippet_after) =
                     build_snippet_parts(line, m_start, m_end);
                 let snippet = format!("{snippet_before}{snippet_match}{snippet_after}");
+                let context_before = collect_context_lines(&lines, rel_idx, false);
+                let context_after = collect_context_lines(&lines, rel_idx, true);
                 hits.push(SearchHit {
                     path: path.to_string(),
                     file_name: file_name.to_string(),
@@ -1044,6 +1091,9 @@ where
                     line: line_no,
                     section_index: section.section_index,
                     section_title: section.section_title.clone(),
+                    page: section.page,
+                    context_before,
+                    context_after,
                     snippet,
                     snippet_before,
                     snippet_match,
@@ -1054,6 +1104,44 @@ where
     }
 
     Ok((hits, total_matches, matched_lines))
+}
+
+fn truncate_context_line(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= CONTEXT_LINE_MAX_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars().take(CONTEXT_LINE_MAX_CHARS) {
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn collect_context_lines(lines: &[&str], current_idx: usize, forward: bool) -> Vec<String> {
+    let mut collected = Vec::with_capacity(CONTEXT_LINES_COUNT);
+    if forward {
+        for line in lines.iter().skip(current_idx + 1) {
+            if !line.trim().is_empty() {
+                collected.push(truncate_context_line(line));
+                if collected.len() >= CONTEXT_LINES_COUNT {
+                    break;
+                }
+            }
+        }
+    } else {
+        for line in lines[..current_idx].iter().rev() {
+            if !line.trim().is_empty() {
+                collected.push(truncate_context_line(line));
+                if collected.len() >= CONTEXT_LINES_COUNT {
+                    break;
+                }
+            }
+        }
+        collected.reverse();
+    }
+    collected
 }
 
 fn fold_char_for_search(ch: char) -> impl Iterator<Item = char> {
@@ -1852,5 +1940,65 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
             .unwrap();
         assert_eq!(rp.matched_files, 1);
         assert_eq!(rp.total_hits, 1);
+    }
+
+    #[test]
+    fn searches_pdf_pages_with_context_and_counts_unsearchable_pdfs() {
+        let temp = TempDir::new().unwrap();
+        let md_path = temp.path().join("notes.md");
+        fs::write(
+            &md_path,
+            "# Context Demo\n\nline one\nline two\nneedle_context_target\nline four\nline five\n",
+        )
+        .unwrap();
+
+        let searchable_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>\nendobj\n\
+4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n\
+5 0 obj\n<< /Length 42 >>\nstream\nBT /F1 12 Tf (First page intro) Tj ET\nendstream\nendobj\n\
+6 0 obj\n<< /Length 79 >>\nstream\nBT /F1 12 Tf (Before pdf hit) Tj T* (pdf_cross_doc_needle) Tj T* (After pdf hit) Tj ET\nendstream\nendobj\n\
+trailer\n<< /Size 7 /Root 1 0 R >>\n%%EOF\n";
+        fs::write(temp.path().join("searchable.pdf"), searchable_pdf).unwrap();
+        fs::write(temp.path().join("broken.pdf"), b"not a valid pdf").unwrap();
+
+        let engine = WorkspaceSearchEngine::new();
+        let workspaces = vec![ws_pair(temp.path())];
+
+        let md_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "needle_context_target".into(),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(md_res.matched_files, 1);
+        let md_hit = &md_res.groups[0].hits[0];
+        assert_eq!(md_hit.context_before, vec!["line one", "line two"]);
+        assert_eq!(md_hit.context_after, vec!["line four", "line five"]);
+        assert_eq!(md_res.skipped_pdf_files, 1);
+
+        let pdf_res = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "pdf_cross_doc_needle".into(),
+                    format_filter: Some(DocumentFormat::Pdf),
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(pdf_res.matched_files, 1);
+        assert_eq!(pdf_res.skipped_pdf_files, 1);
+        let pdf_hit = &pdf_res.groups[0].hits[0];
+        assert_eq!(pdf_hit.page, Some(2));
+        assert_eq!(pdf_hit.section_title.as_deref(), Some("第 2 页"));
+        assert_eq!(pdf_hit.context_before, vec!["Before pdf hit"]);
+        assert_eq!(pdf_hit.context_after, vec!["After pdf hit"]);
     }
 }

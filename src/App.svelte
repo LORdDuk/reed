@@ -341,6 +341,7 @@
     path: string;
     line: number;
     sectionIndex: number | null;
+    page: number | null;
     query: string;
     caseSensitive: boolean;
   } | null>(null);
@@ -2356,9 +2357,27 @@
       path: hit.path,
       line: hit.line,
       sectionIndex: hit.sectionIndex ?? null,
+      page: hit.page ?? (hit.format === 'pdf' && hit.sectionIndex != null ? hit.sectionIndex + 1 : null),
       query,
       caseSensitive,
     };
+
+    if (hit.format === 'pdf') {
+      const targetPage = targetJump.page ?? 1;
+      if (activeDocument?.path && samePathCI(activeDocument.path, hit.path) && pdfView) {
+        requestSeq += 1;
+        busyLabel = null;
+        pdfView.jumpToPage(targetPage);
+        findOpen = true;
+        findQuery = query;
+        findCaseSensitive = caseSensitive;
+        pendingFindScroll = true;
+        void executeFind(query, caseSensitive, true);
+        if (filesOverlayMode) showFiles = false;
+        enterReaderStage(viewStage === 'library');
+        return;
+      }
+    }
 
     if (activeDocument?.path && samePathCI(activeDocument.path, hit.path)) {
       const sameSection =
@@ -6166,6 +6185,26 @@
                     pdfExtractOpen = true;
                   }}
                   onDocumentReady={() => {
+                    const pendingPdfJump = pendingSearchJump;
+                    if (
+                      pendingPdfJump &&
+                      pendingPdfJump.page != null &&
+                      activeDocument?.path &&
+                      samePathCI(pendingPdfJump.path, activeDocument.path)
+                    ) {
+                      pendingSearchJump = null;
+                      pdfView?.jumpToPage(pendingPdfJump.page);
+                      findOpen = true;
+                      findQuery = pendingPdfJump.query;
+                      findCaseSensitive = pendingPdfJump.caseSensitive;
+                      pendingFindScroll = true;
+                      void executeFind(
+                        pendingPdfJump.query,
+                        pendingPdfJump.caseSensitive,
+                        true,
+                      );
+                      return;
+                    }
                     if (findOpen && findQuery) {
                       void executeFind(findQuery, findCaseSensitive, pendingFindScroll);
                     }

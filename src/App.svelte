@@ -8,11 +8,13 @@
 
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import type { OpenTargetMode } from './lib/types';
+  import type { BookCustomMeta, OpenTargetMode } from './lib/types';
   import {
     ackCloseEvent,
     addBookmark,
     addToShelf,
+    batchRemoveLibraryItems,
+    batchUpdateBookTags,
     bootstrapSession,
     cancelGracefulExit,
     checkForUpdates,
@@ -73,6 +75,7 @@
     setAnnotationStorage,
     setAutoCheckUpdates,
     setBookTags,
+    setBookMetadata,
     setCloseBehavior,
     setRawHtmlPolicy,
     setReaderPreferences,
@@ -106,6 +109,7 @@
   import RenameDialog from './lib/components/RenameDialog.svelte';
   import ShortcutsDialog from './lib/components/ShortcutsDialog.svelte';
   import TagEditorModal from './lib/components/TagEditorModal.svelte';
+  import BookMetaModal from './lib/components/BookMetaModal.svelte';
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
   import TtsFloatingBar from './lib/components/TtsFloatingBar.svelte';
@@ -280,6 +284,7 @@
   let bookmarkDocSeq = 0;
   let loadedBookmarkKey: string | null = null;
   let bookTags = $state<Record<string, string[]>>({});
+  let bookMetadata = $state<Record<string, BookCustomMeta>>({});
   let readingStats = $state<ReadingStats>({
     totalSeconds: 0,
     dailySeconds: {},
@@ -289,6 +294,8 @@
   let systemFontsLoaded = false;
   let tagEditorTarget = $state<{ path: string; title: string; tags: string[] } | null>(null);
   let tagEditorBusy = $state(false);
+  let metaEditorTarget = $state<{ path: string; title: string; meta: BookCustomMeta } | null>(null);
+  let metaEditorBusy = $state(false);
   let autoScrollActive = $state(false);
   let autoScrollSpeed = $state(loadInitialAutoScrollSpeed());
   let autoScrollRaf: number | null = null;
@@ -1377,6 +1384,7 @@
         favoriteFiles = payload.favoriteFiles ?? [];
         recentFiles = payload.recentFiles;
         bookTags = payload.bookTags ?? {};
+        bookMetadata = payload.bookMetadata ?? {};
         readingStatsSeq += 1;
         readingStats = payload.readingStats ?? {
           totalSeconds: 0,
@@ -2057,6 +2065,74 @@
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       tagEditorBusy = false;
+    }
+  }
+
+  function handleOpenMetaEditor(item: LibraryBookItem) {
+    const key = normalizeProgressKey(item.path);
+    const current = bookMetadata[key] ?? bookMetadata[item.path] ?? {};
+    metaEditorTarget = { path: item.path, title: item.title, meta: { ...current } };
+  }
+
+  async function handleSaveBookMetadata(meta: BookCustomMeta) {
+    if (!metaEditorTarget || metaEditorBusy) return;
+    metaEditorBusy = true;
+    const target = metaEditorTarget;
+    try {
+      bookMetadata = await setBookMetadata(target.path, meta);
+      metaEditorTarget = null;
+      showToast('元信息已更新');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      metaEditorBusy = false;
+    }
+  }
+
+  async function handleBatchUpdateTags(paths: string[], addTags: string[], removeTags: string[]) {
+    if (loading || printingPdf || paths.length === 0) return;
+    errorMessage = null;
+    try {
+      bookTags = await batchUpdateBookTags(paths, addTags, removeTags);
+      showToast('批量标签已更新');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleBatchRemoveLibraryItems(paths: string[]) {
+    if (loading || printingPdf || paths.length === 0) return;
+    errorMessage = null;
+    const seq = ++requestSeq;
+    try {
+      const active = activeDocument?.path ?? null;
+      if (active && paths.some((p) => samePathCI(p, active))) {
+        await flushCurrentPosition();
+      }
+      const res = await batchRemoveLibraryItems(paths, active, sessionEpoch, seq);
+      for (const p of paths) navHistory.removePath(p);
+      syncHistoryFlags();
+      const tagTarget = tagEditorTarget;
+      if (tagTarget && paths.some((p) => samePathCI(tagTarget.path, p))) {
+        tagEditorTarget = null;
+      }
+      const metaTarget = metaEditorTarget;
+      if (metaTarget && paths.some((p) => samePathCI(metaTarget.path, p))) {
+        metaEditorTarget = null;
+      }
+      const secPath = secondaryDocument?.path ?? null;
+      if (
+        splitOpen &&
+        (paths.some((p) => samePathCI(p, secPath)) ||
+          (secondaryPendingPath !== null && paths.some((p) => samePathCI(p, secondaryPendingPath))))
+      ) {
+        handleCloseSplit();
+      }
+      applyFileMutation(res, seq === requestSeq);
+      showToast(`已移出 ${paths.length} 项（原文件未删除）`);
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -3505,6 +3581,21 @@
     }
   }
 
+  async function handleBatchRemoveRecent(paths: string[]) {
+    if (paths.length === 0) return;
+    errorMessage = null;
+    try {
+      let latest = recentFiles;
+      for (const path of paths) {
+        latest = await removeRecentFile(path);
+      }
+      recentFiles = latest;
+      showToast(`已移出 ${paths.length} 条浏览记录`);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function handleAddToShelf(path: string) {
     if (loading || printingPdf) return;
     errorMessage = null;
@@ -3538,6 +3629,9 @@
       syncHistoryFlags();
       if (tagEditorTarget && samePathCI(tagEditorTarget.path, path)) {
         tagEditorTarget = null;
+      }
+      if (metaEditorTarget && samePathCI(metaEditorTarget.path, path)) {
+        metaEditorTarget = null;
       }
       if (
         splitOpen &&
@@ -3663,6 +3757,15 @@
           delete nextTags[oldKey];
           bookTags = nextTags;
         }
+        if (oldKey !== newKey && oldKey in bookMetadata) {
+          const nextMeta = { ...bookMetadata };
+          nextMeta[newKey] = nextMeta[oldKey];
+          delete nextMeta[oldKey];
+          bookMetadata = nextMeta;
+        }
+        if (metaEditorTarget && samePathCI(metaEditorTarget.path, target.path)) {
+          metaEditorTarget = { ...metaEditorTarget, path: nextPath };
+        }
         navHistory.renamePath(target.path, nextPath);
         syncHistoryFlags();
         if (
@@ -3725,8 +3828,16 @@
         delete nextTags[trashedKey];
         bookTags = nextTags;
       }
+      if (trashedKey in bookMetadata) {
+        const nextMeta = { ...bookMetadata };
+        delete nextMeta[trashedKey];
+        bookMetadata = nextMeta;
+      }
       if (tagEditorTarget && samePathCI(tagEditorTarget.path, path)) {
         tagEditorTarget = null;
+      }
+      if (metaEditorTarget && samePathCI(metaEditorTarget.path, path)) {
+        metaEditorTarget = null;
       }
       navHistory.removePath(path);
       syncHistoryFlags();
@@ -3876,6 +3987,12 @@
         id: 'lib-manage-tags',
         label: '管理标签…',
         onSelect: () => handleOpenTagEditor(item),
+      },
+      {
+        type: 'action',
+        id: 'lib-edit-meta',
+        label: '编辑元信息…',
+        onSelect: () => handleOpenMetaEditor(item),
       },
     ];
     if (!inShelf && !isGuide) {
@@ -5728,6 +5845,7 @@
       {favoriteFiles}
       {readingProgress}
       {bookTags}
+      {bookMetadata}
       {readingStats}
       {samplesAvailable}
       updateAvailableVersion={availableUpdate?.latestVersion ?? null}
@@ -5746,6 +5864,9 @@
       onOpenBook={(item) => void handleOpenBookFromLibrary(item)}
       onToggleFavorite={(item) => void handleToggleFavorite(item.path, item.title)}
       onBookContextMenu={handleLibraryBookContextMenu}
+      onBatchUpdateTags={handleBatchUpdateTags}
+      onBatchRemoveShelfItems={handleBatchRemoveLibraryItems}
+      onBatchRemoveRecent={handleBatchRemoveRecent}
       onFolderContextMenu={handleLibraryFolderContextMenu}
       onBackgroundContextMenu={handleLibraryBackgroundContextMenu}
       onRemoveRecent={(path) => void handleRemoveRecent(path)}
@@ -6666,6 +6787,17 @@
   onSave={(tags) => void handleSaveBookTags(tags)}
   onClose={() => {
     if (!tagEditorBusy) tagEditorTarget = null;
+  }}
+/>
+
+<BookMetaModal
+  open={metaEditorTarget !== null}
+  bookTitle={metaEditorTarget?.title ?? ''}
+  initialMeta={metaEditorTarget?.meta ?? null}
+  busy={metaEditorBusy}
+  onSave={(meta) => void handleSaveBookMetadata(meta)}
+  onClose={() => {
+    if (!metaEditorBusy) metaEditorTarget = null;
   }}
 />
 

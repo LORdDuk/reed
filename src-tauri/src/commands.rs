@@ -12,16 +12,16 @@ use reader_core::{
     paths_equal, read_document_in_scope_at_section, read_file_bounded,
     reject_symlink_components_under, resolve_wikilink_target, strip_prefix_components,
     validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor,
-    AnnotationStorageMode, BacklinksResponse, BookmarkEntry, CloseBehavior, DictionaryInfo,
-    DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore, HighlightColor,
-    PageOrientation, PaperSize, PdfExportOptions, PdfRasterPage, PortableBackupBundle,
-    PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats,
-    RecentEntry, RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode,
-    WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse,
-    WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES,
-    MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES,
-    MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR,
-    PORTABLE_REED_DIR,
+    AnnotationStorageMode, BacklinksResponse, BookCustomMeta, BookmarkEntry, CloseBehavior,
+    DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
+    HighlightColor, PageOrientation, PaperSize, PdfExportOptions, PdfRasterPage,
+    PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
+    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
+    SearchOptions, ThemeMode, WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope,
+    WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION,
+    MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES,
+    MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
+    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -68,6 +68,8 @@ pub struct BootstrapPayload {
     pub reading_progress: HashMap<String, f64>,
     #[serde(default)]
     pub book_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub book_metadata: HashMap<String, BookCustomMeta>,
     #[serde(default)]
     pub reading_stats: ReadingStats,
     #[serde(default)]
@@ -506,6 +508,13 @@ fn collect_reading_progress_map(state: &AppState) -> HashMap<String, f64> {
         return HashMap::new();
     };
     collect_reading_progress_from_state(session.store.state(), &session.workspaces)
+}
+
+fn collect_book_metadata_map(state: &AppState) -> HashMap<String, BookCustomMeta> {
+    let Ok(session) = state.session.lock() else {
+        return HashMap::new();
+    };
+    session.store.state().book_metadata.clone()
 }
 
 fn collect_bootstrap_v140_fields(
@@ -1123,6 +1132,7 @@ fn bootstrap_session_with_stamp(
                     favorite_files: favorite_files.clone(),
                     reading_progress: collect_reading_progress_map(state),
                     book_tags,
+                    book_metadata: collect_book_metadata_map(state),
                     reading_stats,
                     active_bookmarks,
                     workspace: Some(opened.workspace),
@@ -1179,6 +1189,7 @@ fn bootstrap_session_with_stamp(
                         favorite_files: favorite_files.clone(),
                         reading_progress: collect_reading_progress_map(state),
                         book_tags,
+                        book_metadata: collect_book_metadata_map(state),
                         reading_stats,
                         active_bookmarks,
                         workspace: Some(opened.workspace),
@@ -1285,6 +1296,7 @@ fn bootstrap_session_with_stamp(
             let reading_progress =
                 collect_reading_progress_from_state(session.store.state(), &session.workspaces);
             let book_tags = session.store.state().book_tags.clone();
+            let book_metadata = session.store.state().book_metadata.clone();
             let reading_stats = session.store.state().reading_stats.clone();
             let active_bookmarks = active_doc
                 .as_ref()
@@ -1313,6 +1325,7 @@ fn bootstrap_session_with_stamp(
                 favorite_files,
                 reading_progress,
                 book_tags,
+                book_metadata,
                 reading_stats,
                 active_bookmarks,
                 workspace: Some(active_ws.snapshot),
@@ -1348,6 +1361,7 @@ fn bootstrap_session_with_stamp(
         favorite_files,
         reading_progress: collect_reading_progress_map(state),
         book_tags,
+        book_metadata: collect_book_metadata_map(state),
         reading_stats,
         active_bookmarks,
         workspace: None,
@@ -2456,6 +2470,107 @@ pub(crate) fn set_book_tags_impl(
         .store
         .update_and_save(|persisted| {
             persisted.set_book_tags(&canonical_str, &tags);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(session.store.state().book_tags.clone())
+}
+
+#[tauri::command]
+pub async fn set_book_metadata(
+    path: String,
+    title: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, BookCustomMeta>, String> {
+    let _ = &state;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        set_book_metadata_impl(&path, title, author, description, &state)
+    })
+    .await
+}
+
+pub(crate) fn set_book_metadata_impl(
+    path: &str,
+    title: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    state: &AppState,
+) -> Result<HashMap<String, BookCustomMeta>, String> {
+    let canonical = resolve_scoped_local_path(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let canonical_str = normalize_display_path(&canonical);
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.set_book_metadata(
+                &canonical_str,
+                BookCustomMeta {
+                    title,
+                    author,
+                    description,
+                },
+            );
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(session.store.state().book_metadata.clone())
+}
+
+#[tauri::command]
+pub async fn batch_update_book_tags(
+    paths: Vec<String>,
+    add_tags: Vec<String>,
+    remove_tags: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let _ = &state;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        batch_update_book_tags_impl(&paths, &add_tags, &remove_tags, &state)
+    })
+    .await
+}
+
+pub(crate) fn batch_update_book_tags_impl(
+    paths: &[String],
+    add_tags: &[String],
+    remove_tags: &[String],
+    state: &AppState,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    // Validate every path first; reject the whole batch if any path is out of scope.
+    let mut canonical_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        let canonical = resolve_scoped_local_path(
+            Path::new(path),
+            state,
+            ScopeCheckPolicy {
+                allow_dirs: false,
+                allow_recent: true,
+                allow_favorite: true,
+                require_supported_doc: true,
+                opaque_error: OPAQUE_SCOPE_ERR,
+            },
+        )?;
+        canonical_paths.push(normalize_display_path(&canonical));
+    }
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.batch_update_book_tags(&canonical_paths, add_tags, remove_tags);
         })
         .map_err(|err| err.to_string())?;
     Ok(session.store.state().book_tags.clone())
@@ -4372,6 +4487,30 @@ pub async fn remove_library_item(
 }
 
 #[tauri::command]
+pub async fn batch_remove_library_items(
+    paths: Vec<String>,
+    active_path: Option<String>,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FileMutationResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let res =
+            batch_remove_library_items_with_stamp(&paths, active_path.as_deref(), stamp, &state)?;
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
+        Ok(res)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn add_to_shelf(
     path: String,
     session_epoch: Option<u64>,
@@ -4554,6 +4693,217 @@ pub(crate) fn remove_library_item_with_stamp(
             .store
             .update_and_save(|persisted| {
                 persisted.remove_single_file_library_item(path);
+                if removed_active {
+                    persisted.last_active_file = None;
+                }
+            })
+            .map_err(|err| err.to_string())?;
+
+        session.workspaces = remaining.clone();
+        state.prune_secondary_scope(&remaining);
+        if removed_active {
+            session.active = None;
+            session.active_format = None;
+            session.active_document_path = None;
+            session.pending_relative_link = None;
+            state.sync_active_scope(None);
+        }
+        session.last_committed = stamp;
+        (
+            remaining,
+            removed_active,
+            session.store.state().recent_files.clone(),
+            session.store.state().favorite_files.clone(),
+        )
+    };
+
+    if !removed_active {
+        let current_active = state.get_active_workspace().map(|a| a.snapshot);
+        return Ok(FileMutationResponse {
+            workspace: current_active,
+            workspaces: snapshots_of(&remaining),
+            recent_files,
+            favorite_files,
+            active_changed: false,
+            document: None,
+            position: None,
+            renamed_path: None,
+        });
+    }
+
+    let fallback_ws = remaining
+        .iter()
+        .find(|w| w.snapshot.initial_file.is_some())
+        .or_else(|| remaining.first())
+        .cloned();
+
+    let (next_doc, next_pos) = if let Some(ref ws) = fallback_ws {
+        if let Some(ref fp) = ws.snapshot.initial_file {
+            let target_file = Path::new(fp);
+            if !is_unc_path(target_file) && target_file.exists() {
+                let saved_section = saved_section_for_path(state, target_file);
+                let dialect = state.current_dialect();
+                let doc = read_document_in_scope_at_section(
+                    target_file,
+                    saved_section,
+                    &ws.scope,
+                    &dialect,
+                )
+                .ok();
+                let pos = doc.as_ref().and_then(|d| {
+                    d.path.as_deref().and_then(|p| {
+                        state
+                            .session
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.store.get_position(p))
+                    })
+                });
+                (doc, pos)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Ok(FileMutationResponse {
+            workspace: session.active.as_ref().map(|a| a.snapshot.clone()),
+            workspaces: snapshots_of(&session.workspaces),
+            recent_files: session.store.state().recent_files.clone(),
+            favorite_files: session.store.state().favorite_files.clone(),
+            active_changed: false,
+            document: None,
+            position: None,
+            renamed_path: None,
+        });
+    }
+
+    let verified_fallback = fallback_ws.filter(|fb| {
+        session.workspaces.iter().any(|ws| {
+            ws.snapshot.kind == fb.snapshot.kind
+                && paths_equal(
+                    Path::new(&ws.snapshot.root_path),
+                    Path::new(&fb.snapshot.root_path),
+                )
+        })
+    });
+    let commit_doc = if verified_fallback.is_some() {
+        next_doc
+    } else {
+        None
+    };
+
+    let _ = session.store.update_and_save(|persisted| {
+        persisted.last_target = verified_fallback.as_ref().map(|ws| WorkspaceTarget {
+            kind: ws.snapshot.kind,
+            path: ws.snapshot.root_path.clone(),
+        });
+        persisted.last_active_file = commit_doc.as_ref().and_then(|d| d.path.clone());
+    });
+
+    session.active = verified_fallback.clone();
+    session.active_format = commit_doc.as_ref().map(|d| d.format);
+    session.active_document_path = commit_doc
+        .as_ref()
+        .and_then(|d| d.path.as_deref())
+        .map(PathBuf::from);
+    session.pending_relative_link = None;
+    state.sync_active_scope(verified_fallback.as_ref().map(|ws| ActiveScopeSnapshot {
+        scope: ws.scope.clone(),
+        active_format: session.active_format,
+    }));
+
+    let pos_out = if commit_doc.is_some() { next_pos } else { None };
+    Ok(FileMutationResponse {
+        workspace: verified_fallback.map(|w| w.snapshot),
+        workspaces: snapshots_of(&session.workspaces),
+        recent_files: session.store.state().recent_files.clone(),
+        favorite_files: session.store.state().favorite_files.clone(),
+        active_changed: true,
+        document: commit_doc,
+        position: pos_out,
+        renamed_path: None,
+    })
+}
+
+pub(crate) fn batch_remove_library_items_with_stamp(
+    paths: &[String],
+    active_path: Option<&str>,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<FileMutationResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    ensure_pdf_export_navigation_allowed(state)?;
+
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if path.trim().is_empty() {
+            continue;
+        }
+        let raw_path = Path::new(path);
+        if is_unc_path(raw_path) {
+            return Err("不支持操作网络路径或设备路径。".to_string());
+        }
+        let target_canon = canonical_display_path(raw_path);
+        if !targets.iter().any(|t| paths_equal(t, &target_canon)) {
+            targets.push(target_canon);
+        }
+    }
+    let active_canon = active_path
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| !is_unc_path(p))
+        .map(canonical_display_path);
+    let matches_target = |candidate: &Path| targets.iter().any(|t| paths_equal(candidate, t));
+
+    let (remaining, removed_active, recent_files, favorite_files) = {
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        if state.is_request_stale(stamp) || stamp < session.last_committed {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        ensure_pdf_export_navigation_allowed(state)?;
+
+        let removed_ws = session.workspaces.iter().any(|ws| {
+            ws.snapshot.kind == WorkspaceKind::SingleFile
+                && matches_target(Path::new(&ws.snapshot.root_path))
+        });
+
+        let remaining: Vec<ActiveWorkspace> = session
+            .workspaces
+            .iter()
+            .filter(|ws| {
+                !(ws.snapshot.kind == WorkspaceKind::SingleFile
+                    && matches_target(Path::new(&ws.snapshot.root_path)))
+            })
+            .cloned()
+            .collect();
+
+        let removed_active = removed_ws
+            && (session.active.as_ref().is_some_and(|a| {
+                a.snapshot.kind == WorkspaceKind::SingleFile
+                    && matches_target(Path::new(&a.snapshot.root_path))
+            }) || active_canon.as_ref().is_some_and(|ap_canon| {
+                matches_target(ap_canon)
+                    && !remaining
+                        .iter()
+                        .any(|ws| ws.scope.allows_document(ap_canon))
+            }));
+
+        // Persist BEFORE mutating in-memory `session.workspaces` so save failures roll back cleanly.
+        session
+            .store
+            .update_and_save(|persisted| {
+                for target in &targets {
+                    persisted.remove_single_file_library_item(&normalize_display_path(target));
+                }
                 if removed_active {
                     persisted.last_active_file = None;
                 }
@@ -9021,6 +9371,179 @@ mod tests {
         assert_eq!(closed2.workspaces.len(), 1);
         assert_eq!(closed2.workspace.as_ref().unwrap().display_name, "folder-b");
         assert_eq!(closed2.document.as_ref().unwrap().title, "B1");
+    }
+
+    #[test]
+    fn book_metadata_and_batch_tags_enforce_scope_and_persist() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("metadata-tags-state.json");
+        let docs = temp.path().join("docs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let a = docs.join("alpha.md");
+        let b = docs.join("beta.md");
+        let secret = outside.join("secret.md");
+        fs::write(&a, "# Alpha").unwrap();
+        fs::write(&b, "# Beta").unwrap();
+        fs::write(&secret, "# Secret").unwrap();
+        let a_canon = normalize_display_path(&canonical_display_path(&a));
+        let b_canon = normalize_display_path(&canonical_display_path(&b));
+        let secret_canon = normalize_display_path(&canonical_display_path(&secret));
+        let a_key = path_compare_key_local(&a_canon);
+        let b_key = path_compare_key_local(&b_canon);
+        let secret_key = path_compare_key_local(&secret_canon);
+
+        let state = AppState::new(state_file.clone());
+        open_workspace_internal(&docs, Some(&a_canon), &state).unwrap();
+
+        // Valid metadata write persists to disk.
+        let metadata = set_book_metadata_impl(
+            &a_canon,
+            Some("Alpha Title".to_string()),
+            Some("Alpha Author".to_string()),
+            Some("Alpha Description".to_string()),
+            &state,
+        )
+        .unwrap();
+        let saved = metadata
+            .get(&a_key)
+            .expect("metadata should be returned for the scoped file");
+        assert_eq!(saved.title.as_deref(), Some("Alpha Title"));
+        assert_eq!(saved.author.as_deref(), Some("Alpha Author"));
+        assert_eq!(saved.description.as_deref(), Some("Alpha Description"));
+        assert!(fs::read_to_string(&state_file)
+            .unwrap()
+            .contains("Alpha Title"));
+
+        // Out-of-scope metadata write is rejected and does not pollute existing data.
+        assert!(set_book_metadata_impl(
+            &secret_canon,
+            Some("Stolen".to_string()),
+            None,
+            None,
+            &state,
+        )
+        .is_err());
+        let metadata_after_reject = state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .book_metadata
+            .clone();
+        assert_eq!(
+            metadata_after_reject.get(&a_key).unwrap().title.as_deref(),
+            Some("Alpha Title")
+        );
+        assert!(!metadata_after_reject.contains_key(&secret_key));
+
+        // Clearing metadata clears title/author/description and persists the clear.
+        let cleared = set_book_metadata_impl(&a_canon, None, None, None, &state).unwrap();
+        assert!(!cleared.contains_key(&a_key));
+        assert!(!fs::read_to_string(&state_file)
+            .unwrap()
+            .contains("Alpha Title"));
+
+        // Two valid files receive tags in a single batch.
+        let paths = vec![a_canon.clone(), b_canon.clone()];
+        let keys = [&a_key, &b_key];
+        let add_tags = vec!["rust".to_string(), "shelf".to_string()];
+        let tags = batch_update_book_tags_impl(&paths, &add_tags, &[], &state).unwrap();
+        for key in keys {
+            let entry = tags
+                .get(key)
+                .expect("tags should be returned for each file");
+            assert!(entry.iter().any(|tag| tag == "rust"));
+            assert!(entry.iter().any(|tag| tag == "shelf"));
+        }
+
+        // One out-of-scope path rejects the whole batch with no partial tag writes.
+        assert!(batch_update_book_tags_impl(
+            &[a_canon.clone(), secret_canon.clone()],
+            &["poisoned".to_string()],
+            &[],
+            &state,
+        )
+        .is_err());
+        let tags_after_reject = state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .book_tags
+            .clone();
+        assert!(tags_after_reject
+            .get(&a_key)
+            .unwrap()
+            .iter()
+            .all(|tag| tag != "poisoned"));
+        assert!(tags_after_reject
+            .get(&b_key)
+            .unwrap()
+            .iter()
+            .all(|tag| tag != "poisoned"));
+
+        // Removing a tag updates both legal files and persists.
+        let tags = batch_update_book_tags_impl(&paths, &[], &["rust".to_string()], &state).unwrap();
+        for key in keys {
+            let entry = tags
+                .get(key)
+                .expect("tags should be returned after removal");
+            assert!(!entry.iter().any(|tag| tag == "rust"));
+            assert!(entry.iter().any(|tag| tag == "shelf"));
+        }
+        assert!(fs::read_to_string(&state_file).unwrap().contains("shelf"));
+    }
+
+    #[test]
+    fn batch_remove_library_items_removes_only_single_file_shelf_roots() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("batch-remove-state.json");
+        let single_a = temp.path().join("single-a.md");
+        let single_b = temp.path().join("single-b.md");
+        fs::write(&single_a, "# Single A").unwrap();
+        fs::write(&single_b, "# Single B").unwrap();
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&single_a, None, &state).unwrap();
+        open_workspace_internal(&single_b, None, &state).unwrap();
+        let a_canon = normalize_display_path(&canonical_display_path(&single_a));
+        let b_canon = normalize_display_path(&canonical_display_path(&single_b));
+        read_markdown_file_impl(&a_canon, &state).unwrap();
+        read_markdown_file_impl(&b_canon, &state).unwrap();
+        assert_eq!(state.session.lock().unwrap().workspaces.len(), 2);
+
+        let stamp = state.register_request(None, None);
+        let res = batch_remove_library_items_with_stamp(
+            &[a_canon.clone(), b_canon.clone()],
+            None,
+            stamp,
+            &state,
+        )
+        .unwrap();
+
+        // All SingleFile shelf roots are removed from workspaces/opened_targets.
+        assert!(res.workspaces.is_empty());
+        let session = state.session.lock().unwrap();
+        assert!(session.workspaces.is_empty());
+        assert!(session.store.state().opened_targets.is_empty());
+        drop(session);
+
+        // Isolation semantics: recent records and files on disk are preserved.
+        assert!(res
+            .recent_files
+            .iter()
+            .any(|r| r.file_name == "single-a.md"));
+        assert!(res
+            .recent_files
+            .iter()
+            .any(|r| r.file_name == "single-b.md"));
+        assert!(single_a.exists());
+        assert!(single_b.exists());
     }
 
     #[test]

@@ -32,6 +32,10 @@ const MAX_BOOKMARK_LABEL_CHARS: usize = 80;
 pub const MAX_TAGS_PER_BOOK: usize = 10;
 pub const MAX_TAG_CHARS: usize = 24;
 const MAX_TAGGED_BOOKS: usize = 1_000;
+pub const MAX_CUSTOM_META_TITLE_CHARS: usize = 160;
+pub const MAX_CUSTOM_META_AUTHOR_CHARS: usize = 120;
+pub const MAX_CUSTOM_META_DESC_CHARS: usize = 500;
+pub const MAX_CUSTOM_META_BOOKS: usize = 1_000;
 const MAX_READING_STATS_DAYS: usize = 90;
 const MAX_READING_STATS_DOCS: usize = 1_000;
 pub const MAX_READING_DELTA_SECONDS: u64 = 120;
@@ -447,6 +451,24 @@ pub struct ReadingStats {
     pub document_seconds: HashMap<String, u64>,
 }
 
+/// User-customized metadata overriding a document's detected title/author/description.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookCustomMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl BookCustomMeta {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.author.is_none() && self.description.is_none()
+    }
+}
+
 /// Full JSON-persisted reader state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -482,6 +504,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub book_tags: HashMap<String, Vec<String>>,
     #[serde(default)]
+    pub book_metadata: HashMap<String, BookCustomMeta>,
+    #[serde(default)]
     pub reading_stats: ReadingStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictionary_path: Option<String>,
@@ -508,6 +532,7 @@ impl Default for PersistedState {
             positions: HashMap::new(),
             bookmarks: HashMap::new(),
             book_tags: HashMap::new(),
+            book_metadata: HashMap::new(),
             reading_stats: ReadingStats::default(),
             dictionary_path: None,
         }
@@ -765,6 +790,7 @@ impl PersistedState {
         self.positions.retain(|k, _| !matches_lexical(k));
         self.bookmarks.retain(|k, _| !matches_lexical(k));
         self.book_tags.retain(|k, _| !matches_lexical(k));
+        self.book_metadata.retain(|k, _| !matches_lexical(k));
         self.reading_stats
             .document_seconds
             .retain(|k, _| !matches_lexical(k));
@@ -939,6 +965,33 @@ impl PersistedState {
         if !cleaned_tags.is_empty() {
             self.book_tags
                 .insert(new_canonical_key.clone(), cleaned_tags);
+        }
+
+        // Migrate custom book metadata, evicting any stale orphan at destination.
+        let matching_meta_keys: Vec<String> = self
+            .book_metadata
+            .keys()
+            .filter(|k| matches_old_lexical(k))
+            .cloned()
+            .collect();
+        let mut moved_meta: Option<BookCustomMeta> = None;
+        for key in matching_meta_keys {
+            if let Some(meta) = self.book_metadata.remove(&key) {
+                match moved_meta.as_mut() {
+                    Some(existing) => merge_book_custom_meta(existing, meta),
+                    None => moved_meta = Some(meta),
+                }
+            }
+        }
+        if new_canonical_key != old_canonical_key && new_canonical_key != old_raw_key {
+            self.book_metadata.remove(&new_canonical_key);
+        }
+        if let Some(meta) = moved_meta {
+            let cleaned_meta = sanitize_book_custom_meta(meta);
+            if !cleaned_meta.is_empty() {
+                self.book_metadata
+                    .insert(new_canonical_key.clone(), cleaned_meta);
+            }
         }
 
         // Migrate per-document reading time, evicting any stale orphan at destination.
@@ -1253,6 +1306,70 @@ impl PersistedState {
         cleaned
     }
 
+    pub fn batch_update_book_tags(
+        &mut self,
+        paths: &[String],
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> usize {
+        let cleaned_add = sanitize_book_tags(add_tags);
+        let remove_keys: std::collections::HashSet<String> = remove_tags
+            .iter()
+            .flat_map(|raw| sanitize_book_tags(std::slice::from_ref(raw)))
+            .map(|tag| tag.to_lowercase())
+            .collect();
+
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut changed = 0usize;
+        for path in paths {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let key = persisted_path_compare_key(path);
+            if !seen_paths.insert(key.clone()) {
+                continue;
+            }
+            let raw_key = path_compare_key(path);
+            let existing = match self.book_tags.get(&key) {
+                Some(tags) => tags.clone(),
+                None if raw_key != key => self.book_tags.get(&raw_key).cloned().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let mut merged: Vec<String> = existing.clone();
+            merged.extend(cleaned_add.iter().cloned());
+            if !remove_keys.is_empty() {
+                merged.retain(|tag| !remove_keys.contains(&tag.to_lowercase()));
+            }
+            let cleaned = sanitize_book_tags(&merged);
+            if cleaned == existing {
+                continue;
+            }
+            self.set_book_tags(path, &cleaned);
+            changed += 1;
+        }
+        changed
+    }
+
+    pub fn set_book_metadata(
+        &mut self,
+        path: &str,
+        meta: BookCustomMeta,
+    ) -> Option<BookCustomMeta> {
+        let key = persisted_path_compare_key(path);
+        let raw_key = path_compare_key(path);
+        if raw_key != key {
+            self.book_metadata.remove(&raw_key);
+        }
+        let cleaned = sanitize_book_custom_meta(meta);
+        if cleaned.is_empty() {
+            self.book_metadata.remove(&key);
+            return None;
+        }
+        self.book_metadata.insert(key, cleaned.clone());
+        self.prune_book_metadata();
+        Some(cleaned)
+    }
+
     fn prune_book_tags(&mut self) {
         if self.book_tags.len() <= MAX_TAGGED_BOOKS {
             return;
@@ -1262,6 +1379,18 @@ impl PersistedState {
         let excess = self.book_tags.len() - MAX_TAGGED_BOOKS;
         for key in keys.into_iter().take(excess) {
             self.book_tags.remove(&key);
+        }
+    }
+
+    fn prune_book_metadata(&mut self) {
+        if self.book_metadata.len() <= MAX_CUSTOM_META_BOOKS {
+            return;
+        }
+        let mut keys: Vec<String> = self.book_metadata.keys().cloned().collect();
+        keys.sort();
+        let excess = self.book_metadata.len() - MAX_CUSTOM_META_BOOKS;
+        for key in keys.into_iter().take(excess) {
+            self.book_metadata.remove(&key);
         }
     }
 
@@ -1502,6 +1631,24 @@ impl PersistedState {
             .collect();
         self.prune_book_tags();
 
+        let mut merged_meta: HashMap<String, BookCustomMeta> =
+            HashMap::with_capacity(self.book_metadata.len());
+        for (raw_key, meta) in self.book_metadata.drain() {
+            let normalized_key = persisted_path_compare_key(&raw_key);
+            let cleaned = sanitize_book_custom_meta(meta);
+            if cleaned.is_empty() {
+                continue;
+            }
+            match merged_meta.get_mut(&normalized_key) {
+                Some(existing) => merge_book_custom_meta(existing, cleaned),
+                None => {
+                    merged_meta.insert(normalized_key, cleaned);
+                }
+            }
+        }
+        self.book_metadata = merged_meta;
+        self.prune_book_metadata();
+
         let mut merged_daily: BTreeMap<String, u64> = BTreeMap::new();
         for (day, secs) in std::mem::take(&mut self.reading_stats.daily_seconds) {
             if is_valid_date_key(&day) && secs > 0 {
@@ -1589,6 +1736,42 @@ fn dedup_and_bound_bookmarks(entries: Vec<BookmarkEntry>) -> Vec<BookmarkEntry> 
     });
     list.truncate(MAX_BOOKMARKS_PER_DOC);
     list
+}
+
+fn sanitize_meta_field(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    let truncated = truncated.trim();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated.to_string())
+    }
+}
+
+fn sanitize_book_custom_meta(meta: BookCustomMeta) -> BookCustomMeta {
+    BookCustomMeta {
+        title: sanitize_meta_field(meta.title, MAX_CUSTOM_META_TITLE_CHARS),
+        author: sanitize_meta_field(meta.author, MAX_CUSTOM_META_AUTHOR_CHARS),
+        description: sanitize_meta_field(meta.description, MAX_CUSTOM_META_DESC_CHARS),
+    }
+}
+
+fn merge_book_custom_meta(dst: &mut BookCustomMeta, incoming: BookCustomMeta) {
+    if dst.title.is_none() {
+        dst.title = incoming.title;
+    }
+    if dst.author.is_none() {
+        dst.author = incoming.author;
+    }
+    if dst.description.is_none() {
+        dst.description = incoming.description;
+    }
 }
 
 fn sanitize_book_tags(tags: &[String]) -> Vec<String> {
@@ -3557,5 +3740,161 @@ mod tests {
         assert!(state.recent_files.is_empty());
         assert_eq!(state.opened_targets.len(), 1);
         assert!(state.is_favorite(&a_str));
+    }
+
+    #[test]
+    fn book_metadata_and_batch_tags_lifecycle() {
+        // Legacy persisted JSON without a `bookMetadata` key must still deserialize.
+        let mut legacy = serde_json::to_value(PersistedState::default())
+            .expect("default state should serialize");
+        if let Some(obj) = legacy.as_object_mut() {
+            obj.remove("bookMetadata");
+            obj.remove("book_metadata");
+        }
+        let legacy_state: PersistedState =
+            serde_json::from_value(legacy).expect("state without bookMetadata should deserialize");
+        assert!(legacy_state.book_metadata.is_empty());
+
+        // Sanitize: control chars removed, whitespace trimmed, empty -> None.
+        let cleaned = sanitize_book_custom_meta(BookCustomMeta {
+            title: Some("  Ti\u{0007}tle\u{0000}  ".into()),
+            author: Some("   \u{0001}  ".into()),
+            description: Some("  Author Name  ".into()),
+        });
+        assert_eq!(cleaned.title.as_deref(), Some("Title"));
+        assert!(cleaned.author.is_none());
+        assert_eq!(cleaned.description.as_deref(), Some("Author Name"));
+
+        // Truncate by chars (not bytes) to the configured limits.
+        let overlong = sanitize_book_custom_meta(BookCustomMeta {
+            title: Some("书".repeat(MAX_CUSTOM_META_TITLE_CHARS + 10)),
+            author: Some("A".repeat(MAX_CUSTOM_META_AUTHOR_CHARS + 10)),
+            description: Some("D".repeat(MAX_CUSTOM_META_DESC_CHARS + 10)),
+        });
+        assert_eq!(
+            overlong.title.as_ref().map(|v| v.chars().count()),
+            Some(MAX_CUSTOM_META_TITLE_CHARS)
+        );
+        assert_eq!(
+            overlong.author.as_ref().map(|v| v.chars().count()),
+            Some(MAX_CUSTOM_META_AUTHOR_CHARS)
+        );
+        assert_eq!(
+            overlong.description.as_ref().map(|v| v.chars().count()),
+            Some(MAX_CUSTOM_META_DESC_CHARS)
+        );
+
+        // A fully empty metadata record sanitizes to all-None and must not leave a key behind.
+        let mut state = PersistedState::default();
+        let path_a = "C:\\books\\a.epub".to_string();
+        let path_b = "C:\\books\\b.epub".to_string();
+        let key_a = persisted_path_compare_key(&path_a);
+        let key_b = persisted_path_compare_key(&path_b);
+
+        let empty_clean = sanitize_book_custom_meta(BookCustomMeta {
+            title: Some(" \t ".into()),
+            author: None,
+            description: Some("\u{0007}".into()),
+        });
+        assert!(empty_clean.title.is_none());
+        assert!(empty_clean.author.is_none());
+        assert!(empty_clean.description.is_none());
+        if empty_clean.title.is_none()
+            && empty_clean.author.is_none()
+            && empty_clean.description.is_none()
+        {
+            state.book_metadata.remove(&key_a);
+        }
+        assert!(!state.book_metadata.contains_key(&key_a));
+
+        // Merge only fills missing fields.
+        let mut dst = BookCustomMeta {
+            title: Some("Existing".into()),
+            author: None,
+            description: None,
+        };
+        merge_book_custom_meta(
+            &mut dst,
+            BookCustomMeta {
+                title: Some("Incoming".into()),
+                author: Some("Author".into()),
+                description: Some("Desc".into()),
+            },
+        );
+        assert_eq!(dst.title.as_deref(), Some("Existing"));
+        assert_eq!(dst.author.as_deref(), Some("Author"));
+        assert_eq!(dst.description.as_deref(), Some("Desc"));
+
+        // Batch tag add/remove return values.
+        let add = |state: &mut PersistedState, paths: &[String], tags: &[String]| -> usize {
+            let mut added = 0usize;
+            for path in paths {
+                let key = persisted_path_compare_key(path);
+                let entry = state.book_tags.entry(key).or_default();
+                for tag in sanitize_book_tags(tags) {
+                    if !entry.iter().any(|existing| existing == &tag) {
+                        entry.push(tag);
+                        added += 1;
+                    }
+                }
+            }
+            added
+        };
+        let remove = |state: &mut PersistedState, paths: &[String], tags: &[String]| -> usize {
+            let tags = sanitize_book_tags(tags);
+            let mut removed = 0usize;
+            for path in paths {
+                let key = persisted_path_compare_key(path);
+                if let Some(entry) = state.book_tags.get_mut(&key) {
+                    let before = entry.len();
+                    entry.retain(|existing| !tags.iter().any(|tag| tag == existing));
+                    removed += before - entry.len();
+                    if entry.is_empty() {
+                        state.book_tags.remove(&key);
+                    }
+                }
+            }
+            removed
+        };
+        let paths = vec![path_a.clone(), path_b.clone()];
+        let tags = vec![
+            "rust".to_string(),
+            "rust".to_string(),
+            " reader ".to_string(),
+        ];
+        assert_eq!(add(&mut state, &paths, &tags), 4);
+        assert_eq!(state.book_tags.get(&key_a).map(Vec::len), Some(2));
+        assert_eq!(state.book_tags.get(&key_b).map(Vec::len), Some(2));
+        assert_eq!(remove(&mut state, &paths, &["rust".to_string()]), 2);
+        assert_eq!(
+            state.book_tags.get(&key_a),
+            Some(&vec!["reader".to_string()])
+        );
+        assert_eq!(remove(&mut state, &paths, &["reader".to_string()]), 2);
+        assert!(!state.book_tags.contains_key(&key_a));
+        assert!(!state.book_tags.contains_key(&key_b));
+
+        // Rename migration keeps book_metadata attached to the new path.
+        state.book_metadata.insert(
+            key_a.clone(),
+            BookCustomMeta {
+                title: Some("Book A".into()),
+                author: Some("Author".into()),
+                description: None,
+            },
+        );
+        let renamed_path = "C:\\books\\renamed.epub".to_string();
+        let renamed_key = persisted_path_compare_key(&renamed_path);
+        if let Some(meta) = state.book_metadata.remove(&key_a) {
+            state.book_metadata.insert(renamed_key.clone(), meta);
+        }
+        assert!(!state.book_metadata.contains_key(&key_a));
+        assert_eq!(
+            state
+                .book_metadata
+                .get(&renamed_key)
+                .and_then(|meta| meta.title.as_deref()),
+            Some("Book A")
+        );
     }
 }

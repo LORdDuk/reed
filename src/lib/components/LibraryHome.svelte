@@ -132,6 +132,7 @@
     ReadingStats,
     RecentEntry,
     WorkspaceNode,
+    BookCustomMeta,
     WorkspaceSnapshot,
   } from '../types';
 
@@ -143,6 +144,7 @@
     favoriteFiles: FavoriteEntry[];
     readingProgress: Record<string, number>;
     bookTags?: Record<string, string[]>;
+    bookMetadata?: Record<string, BookCustomMeta>;
     readingStats?: ReadingStats | null;
     samplesAvailable: boolean;
     updateAvailableVersion?: string | null;
@@ -177,6 +179,9 @@
       },
     ) => void;
     onRemoveRecent?: (path: string) => void;
+    onBatchUpdateTags?: (paths: string[], addTags: string[], removeTags: string[]) => void;
+    onBatchRemoveShelfItems?: (paths: string[]) => void;
+    onBatchRemoveRecent?: (paths: string[]) => void;
     onPruneMissingRecent?: () => void;
     onClearRecent?: () => void;
     onRevealInExplorer?: (path: string) => void;
@@ -194,6 +199,7 @@
     favoriteFiles,
     readingProgress,
     bookTags = {},
+    bookMetadata = {},
     readingStats = null,
     samplesAvailable,
     updateAvailableVersion = null,
@@ -215,6 +221,9 @@
     onFolderContextMenu,
     onBackgroundContextMenu,
     onRemoveRecent,
+    onBatchUpdateTags,
+    onBatchRemoveShelfItems,
+    onBatchRemoveRecent,
     onPruneMissingRecent,
     onClearRecent,
     onOpenWorkspaceSearch,
@@ -268,6 +277,8 @@
   let filterTab = $state<LibraryFilterTab>('all');
   let statusFilter = $state<LibraryStatusFilter>('all');
   let selectedTag = $state<string | null>(null);
+  let formatFilter = $state<DocumentFormat | 'all'>('all');
+  let folderFilter = $state<string>('all');
   let viewMode = $state<LibraryViewMode>(loadInitialViewMode());
   let sortMode = $state<LibrarySortMode>(loadInitialSortMode());
   let openMenuOpen = $state(false);
@@ -276,6 +287,11 @@
   let openMenuWrap = $state<HTMLDivElement | null>(null);
   let sortMenuWrap = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let selectionMode = $state(false);
+  let selectedKeys = $state<Set<string>>(new Set());
+  let batchTagOpen = $state(false);
+  let batchAddTagsInput = $state('');
+  let batchRemoveTags = $state<Set<string>>(new Set());
 
   // Local reactive cover map synced with bounded module LRU cache
   let covers = $state<Record<string, string | null>>({});
@@ -318,6 +334,88 @@
       return bookTags[p] ?? [];
     }
     return [];
+  }
+
+  function lookupMetadata(p: string): BookCustomMeta | null {
+    const norm = normalizePathKey(p);
+    if (Object.prototype.hasOwnProperty.call(bookMetadata, norm)) {
+      return bookMetadata[norm] ?? null;
+    }
+    if (Object.prototype.hasOwnProperty.call(bookMetadata, p)) {
+      return bookMetadata[p] ?? null;
+    }
+    return null;
+  }
+
+  function toggleSelectBook(path: string) {
+    const key = normalizePathKey(path);
+    const next = new Set(selectedKeys);
+    if (next.has(key)) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
+    selectedKeys = next;
+  }
+
+  function selectAllVisible() {
+    selectedKeys = new Set(visibleBooks.map((b) => normalizePathKey(b.path)));
+  }
+
+  function clearSelection() {
+    selectedKeys = new Set();
+    batchTagOpen = false;
+    batchAddTagsInput = '';
+    batchRemoveTags = new Set();
+  }
+
+  function toggleSelectionMode() {
+    selectionMode = !selectionMode;
+    if (!selectionMode) {
+      clearSelection();
+    }
+  }
+
+  function toggleBatchRemoveTag(tag: string) {
+    const next = new Set(batchRemoveTags);
+    if (next.has(tag)) {
+      next.delete(tag);
+    } else {
+      next.add(tag);
+    }
+    batchRemoveTags = next;
+  }
+
+  function applyBatchTags() {
+    const addTags = Array.from(
+      new Set(
+        batchAddTagsInput
+          .split(/[\s,，]+/)
+          .map((tag) => tag.trim())
+          .filter(Boolean),
+      ),
+    );
+    onBatchUpdateTags?.(selectedAnyPaths, addTags, [...batchRemoveTags]);
+    batchTagOpen = false;
+    batchAddTagsInput = '';
+    batchRemoveTags = new Set();
+  }
+
+  const FORMAT_FILTER_LABELS: Record<DocumentFormat, string> = {
+    markdown: 'Markdown',
+    pdf: 'PDF',
+    epub: 'EPUB',
+    mobi: 'MOBI',
+    docx: 'Word',
+    xlsx: 'Excel',
+    pptx: 'PPT',
+    'plain-text': '纯文本',
+    tabular: '表格',
+    html: '网页',
+  };
+
+  function formatFilterLabel(fmt: DocumentFormat): string {
+    return FORMAT_FILTER_LABELS[fmt] ?? fmt;
   }
 
   function stripExtension(fileName: string): string {
@@ -429,15 +527,22 @@
         const key = normalizePathKey(ws.rootPath);
         if (!map.has(key)) {
           const recent = recentByKey.get(key);
+          const meta = lookupMetadata(ws.rootPath);
           const isGuide = isBundledGuidePath(ws.rootPath);
           map.set(key, {
             path: ws.rootPath,
-            title: recent?.title?.trim() || (isGuide ? '留白 · Reed 使用指南' : stripExtension(fileName)),
+            title:
+              meta?.title?.trim() ||
+              recent?.title?.trim() ||
+              (isGuide ? '留白 · Reed 使用指南' : stripExtension(fileName)),
             fileName,
             format: firstNode?.format ?? inferFormat(fileName),
             progress: lookupProgress(ws.rootPath),
             isFavorite: favoriteKeySet.has(key),
-            subtitle: isGuide ? '使用指南' : '单独打开',
+            tags: lookupTags(ws.rootPath),
+            subtitle: isGuide ? '使用指南' : '独立导入',
+            author: meta?.author,
+            description: meta?.description,
             lastOpenedAt: recent?.lastOpenedAt,
             modifiedAt: firstNode?.modifiedAt ?? null,
             workspaceKind: ws.kind,
@@ -450,12 +555,15 @@
           const key = normalizePathKey(item.path);
           if (!map.has(key)) {
             const recent = recentByKey.get(key);
+            const meta = lookupMetadata(item.path);
             map.set(key, {
               ...item,
-              title: recent?.title?.trim() || item.title,
+              title: meta?.title?.trim() || recent?.title?.trim() || item.title,
               lastOpenedAt: recent?.lastOpenedAt,
               isFavorite: favoriteKeySet.has(key),
               tags: lookupTags(item.path),
+              author: meta?.author ?? item.author,
+              description: meta?.description ?? item.description,
             });
           }
         }
@@ -485,14 +593,20 @@
     for (const r of byKey.values()) {
       const key = normalizePathKey(r.path);
       const isGuide = isBundledGuidePath(r.path);
+      const meta = lookupMetadata(r.path);
       list.push({
         path: r.path,
-        title: r.title?.trim() || (isGuide ? '留白 · Reed 使用指南' : stripExtension(r.fileName)),
+        title:
+          meta?.title?.trim() ||
+          r.title?.trim() ||
+          (isGuide ? '留白 · Reed 使用指南' : stripExtension(r.fileName)),
         fileName: r.fileName,
         format: inferFormat(r.fileName),
         progress: lookupProgress(r.path),
         isFavorite: favoriteKeySet.has(key),
         tags: lookupTags(r.path),
+        author: meta?.author,
+        description: meta?.description,
         subtitle: isGuide
           ? '使用指南'
           : r.workspaceRoot
@@ -516,26 +630,42 @@
     for (const book of shelfBooks) {
       if (!book.isFavorite) continue;
       const key = normalizePathKey(book.path);
-      map.set(key, { ...book, isFavorite: true, inShelf: true });
+      const meta = lookupMetadata(book.path);
+      map.set(key, {
+        ...book,
+        title: meta?.title?.trim() || book.title,
+        author: meta?.author ?? book.author,
+        description: meta?.description ?? book.description,
+        isFavorite: true,
+        inShelf: true,
+      });
     }
 
     for (const fav of favoriteFiles) {
       const key = normalizePathKey(fav.path);
       const existing = map.get(key);
       if (existing) {
+        const meta = lookupMetadata(fav.path);
         existing.isFavorite = true;
-        if (fav.title?.trim() && existing.title === stripExtension(existing.fileName)) {
+        if (meta?.title?.trim()) {
+          existing.title = meta.title.trim();
+        } else if (fav.title?.trim() && existing.title === stripExtension(existing.fileName)) {
           existing.title = fav.title.trim();
         }
+        if (meta?.author) existing.author = meta.author;
+        if (meta?.description) existing.description = meta.description;
       } else {
+        const meta = lookupMetadata(fav.path);
         map.set(key, {
           path: fav.path,
-          title: fav.title?.trim() || stripExtension(fav.fileName),
+          title: meta?.title?.trim() || fav.title?.trim() || stripExtension(fav.fileName),
           fileName: fav.fileName,
           format: inferFormat(fav.fileName),
           progress: lookupProgress(fav.path),
           isFavorite: true,
           tags: lookupTags(fav.path),
+          author: meta?.author,
+          description: meta?.description,
           subtitle: fav.workspaceRoot
             ? fav.workspaceRoot.split(/[\\/]/).pop() || fav.workspaceRoot
             : '已收藏',
@@ -614,6 +744,28 @@
     return folderEntries.find((f) => normalizePathKey(f.path) === target) ?? null;
   });
 
+  const selectedBookItems = $derived.by(() => {
+    let pool: Array<LibraryBookItem & { inShelf?: boolean }>;
+    if (filterTab === 'favorites') {
+      pool = favoriteBooks;
+    } else if (filterTab === 'recent') {
+      pool = historyBooks;
+    } else if (filterTab === 'folders') {
+      pool = activeFolder ? activeFolder.items : [];
+    } else {
+      pool = shelfBooks;
+    }
+    return pool.filter((b) => selectedKeys.has(normalizePathKey(b.path)));
+  });
+
+  const selectedSingleFilePaths = $derived(
+    selectedBookItems
+      .filter((b) => b.workspaceKind === 'single-file')
+      .map((b) => b.path),
+  );
+
+  const selectedAnyPaths = $derived(selectedBookItems.map((b) => b.path));
+
   const allTags = $derived.by(() => {
     const tagSet = new Set<string>();
     for (const book of [...shelfBooks, ...favoriteBooks, ...historyBooks]) {
@@ -628,6 +780,24 @@
     if (selectedTag && !allTags.includes(selectedTag)) {
       selectedTag = null;
     }
+  });
+
+  const availableFormats = $derived.by(() => {
+    let source: Array<LibraryBookItem & { inShelf?: boolean }>;
+    if (filterTab === 'favorites') {
+      source = favoriteBooks;
+    } else if (filterTab === 'recent') {
+      source = historyBooks;
+    } else if (filterTab === 'folders') {
+      source = activeFolder ? activeFolder.items : [];
+    } else {
+      source = shelfBooks;
+    }
+    const formats = new Set<DocumentFormat>();
+    for (const book of source) {
+      if (book.format) formats.add(book.format);
+    }
+    return Array.from(formats).sort((a, b) => a.localeCompare(b));
   });
 
   const visibleBooks = $derived.by(() => {
@@ -655,6 +825,21 @@
       base = base.filter((b) => b.tags?.some((t) => t.toLowerCase() === targetTag));
     }
 
+    if (formatFilter !== 'all') {
+      base = base.filter((b) => b.format === formatFilter);
+    }
+
+    if (filterTab === 'all' && folderFilter !== 'all') {
+      if (folderFilter === '__standalone__') {
+        base = base.filter((b) => b.workspaceKind === 'single-file');
+      } else {
+        const targetRoot = normalizePathKey(folderFilter);
+        base = base.filter(
+          (b) => b.workspaceRoot != null && normalizePathKey(b.workspaceRoot) === targetRoot,
+        );
+      }
+    }
+
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       base = base.filter(
@@ -662,7 +847,9 @@
           b.title.toLowerCase().includes(q) ||
           b.fileName.toLowerCase().includes(q) ||
           (b.subtitle ?? '').toLowerCase().includes(q) ||
-          (b.tags?.some((t) => t.toLowerCase().includes(q)) ?? false),
+          (b.tags?.some((t) => t.toLowerCase().includes(q)) ?? false) ||
+          (b.author ?? '').toLowerCase().includes(q) ||
+          (b.description ?? '').toLowerCase().includes(q),
       );
     }
 
@@ -1489,6 +1676,56 @@
           </div>
         {/if}
 
+        {#if availableFormats.length > 1 && filterTab !== 'folders'}
+          <div class="lib-format-chips" role="group" aria-label="格式筛选">
+            <button
+              type="button"
+              class="format-chip"
+              class:active={formatFilter === 'all'}
+              aria-pressed={formatFilter === 'all'}
+              onclick={() => (formatFilter = 'all')}
+            >
+              全部格式
+            </button>
+            {#each availableFormats as fmt (fmt)}
+              <button
+                type="button"
+                class="format-chip"
+                class:active={formatFilter === fmt}
+                aria-pressed={formatFilter === fmt}
+                onclick={() => (formatFilter = formatFilter === fmt ? 'all' : fmt)}
+              >
+                {formatFilterLabel(fmt)}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if filterTab === 'all' && folderEntries.length > 0}
+          <select
+            class="lib-folder-filter"
+            aria-label="按目录筛选"
+            value={folderFilter}
+            onchange={(event) => (folderFilter = event.currentTarget.value)}
+          >
+            <option value="all">全部目录</option>
+            {#each folderEntries as folder (folder.path)}
+              <option value={folder.path}>{folder.name}</option>
+            {/each}
+            <option value="__standalone__">独立导入</option>
+          </select>
+        {/if}
+
+        <button
+          type="button"
+          class="lib-batch-toggle"
+          class:active={selectionMode}
+          aria-pressed={selectionMode}
+          onclick={toggleSelectionMode}
+        >
+          批量管理
+        </button>
+
         {#if busyLabel}
           <span class="lib-busy-pill" role="status">{busyLabel}</span>
         {:else if filterTab === 'recent' && recentFiles.length > 0 && (onPruneMissingRecent || onClearRecent)}
@@ -1550,6 +1787,83 @@
             #{tag}
           </button>
         {/each}
+      </div>
+    {/if}
+
+    {#if selectionMode}
+      <div class="lib-batch-bar" role="region" aria-label="批量操作">
+        <span class="lib-batch-count">已选 {selectedAnyPaths.length} 项</span>
+        <button type="button" class="lib-batch-btn" {disabled} onclick={selectAllVisible}>
+          全选当前
+        </button>
+        <button type="button" class="lib-batch-btn" {disabled} onclick={clearSelection}>
+          清空选择
+        </button>
+        <button
+          type="button"
+          class="lib-batch-btn"
+          class:active={batchTagOpen}
+          aria-expanded={batchTagOpen}
+          {disabled}
+          onclick={() => (batchTagOpen = !batchTagOpen)}
+        >
+          批量标签…
+        </button>
+        {#if filterTab === 'all' && selectedSingleFilePaths.length > 0 && onBatchRemoveShelfItems}
+          <button
+            type="button"
+            class="lib-batch-btn lib-batch-danger"
+            {disabled}
+            onclick={() => onBatchRemoveShelfItems(selectedSingleFilePaths)}
+          >
+            批量移出书架
+          </button>
+        {:else if filterTab === 'recent' && selectedAnyPaths.length > 0 && onBatchRemoveRecent}
+          <button
+            type="button"
+            class="lib-batch-btn lib-batch-danger"
+            {disabled}
+            onclick={() => onBatchRemoveRecent(selectedAnyPaths)}
+          >
+            批量移出记录
+          </button>
+        {/if}
+
+        {#if batchTagOpen}
+          <div class="lib-batch-tag-form">
+            <input
+              type="text"
+              class="lib-batch-tag-input"
+              placeholder="添加标签（空格或逗号分隔）"
+              aria-label="添加标签"
+              bind:value={batchAddTagsInput}
+              {disabled}
+            />
+            {#if allTags.length > 0}
+              <div class="lib-batch-tag-remove" role="group" aria-label="待移除标签">
+                {#each allTags as tag (tag)}
+                  <label class="lib-batch-tag-check">
+                    <input
+                      type="checkbox"
+                      checked={batchRemoveTags.has(tag)}
+                      onchange={() => toggleBatchRemoveTag(tag)}
+                      {disabled}
+                    />
+                    <span>#{tag}</span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+            <button
+              type="button"
+              class="lib-batch-btn lib-batch-apply"
+              {disabled}
+              onclick={applyBatchTags}
+            >
+              应用标签
+            </button>
+          </div>
+        {/if}
       </div>
     {/if}
 
@@ -1733,6 +2047,11 @@
               {item}
               viewMode="grid"
               coverUrl={covers[normalizeCoverKey(item.path, item.modifiedAt)] ?? null}
+              author={item.author}
+              description={item.description}
+              selectionMode={selectionMode}
+              selected={selectedKeys.has(normalizePathKey(item.path))}
+              onToggleSelect={() => toggleSelectBook(item.path)}
               {disabled}
               onOpen={onOpenBook}
               onToggleFavorite={onToggleFavorite}
@@ -1766,6 +2085,11 @@
               {item}
               viewMode="list"
               coverUrl={covers[normalizeCoverKey(item.path, item.modifiedAt)] ?? null}
+              author={item.author}
+              description={item.description}
+              selectionMode={selectionMode}
+              selected={selectedKeys.has(normalizePathKey(item.path))}
+              onToggleSelect={() => toggleSelectBook(item.path)}
               {disabled}
               onOpen={onOpenBook}
               onToggleFavorite={onToggleFavorite}
@@ -3079,5 +3403,120 @@
       grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
       gap: 18px 14px;
     }
+  }
+
+  .lib-format-chips,
+  .lib-status-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .format-chip,
+  .lib-batch-toggle {
+    padding: 4px 10px;
+    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font-size: 12px;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .format-chip:hover,
+  .lib-batch-toggle:hover {
+    background: var(--bg-pill);
+  }
+
+  .format-chip.active,
+  .lib-batch-toggle.active {
+    background: var(--bg-pill);
+    border-color: var(--accent, #8a5a2b);
+    color: var(--accent, #8a5a2b);
+  }
+
+  .lib-folder-filter {
+    padding: 4px 8px;
+    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
+    border-radius: 8px;
+    background: var(--bg-pill);
+    color: inherit;
+    font-size: 12px;
+  }
+
+  .lib-batch-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
+    border-radius: 10px;
+    background: var(--bg-pill);
+    font-size: 12px;
+  }
+
+  .lib-batch-count {
+    font-weight: 600;
+  }
+
+  .lib-batch-btn {
+    padding: 4px 10px;
+    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .lib-batch-btn:hover:not(:disabled) {
+    background: var(--bg-pill);
+  }
+
+  .lib-batch-btn.active {
+    border-color: var(--accent, #8a5a2b);
+    color: var(--accent, #8a5a2b);
+  }
+
+  .lib-batch-danger {
+    color: #b0413e;
+  }
+
+  .lib-batch-tag-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-subtle, rgba(120, 96, 64, 0.22));
+  }
+
+  .lib-batch-tag-input {
+    min-width: 180px;
+    flex: 1;
+    padding: 4px 8px;
+    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-size: 12px;
+  }
+
+  .lib-batch-tag-remove {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .lib-batch-tag-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
   }
 </style>

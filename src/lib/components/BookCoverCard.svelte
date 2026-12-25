@@ -10,6 +10,11 @@
     inShelf?: boolean;
     showAddToShelf?: boolean;
     onAddToShelf?: () => void;
+    author?: string;
+    description?: string;
+    selectionMode?: boolean;
+    selected?: boolean;
+    onToggleSelect?: () => void;
     onOpen: (item: LibraryBookItem) => void;
     onToggleFavorite?: (item: LibraryBookItem) => void;
     onRemoveRecent?: (item: LibraryBookItem) => void;
@@ -24,6 +29,11 @@
     inShelf = false,
     showAddToShelf = false,
     onAddToShelf,
+    author,
+    description,
+    selectionMode = false,
+    selected = false,
+    onToggleSelect,
     onOpen,
     onToggleFavorite,
     onRemoveRecent,
@@ -35,6 +45,8 @@
     Math.round(Math.min(1, Math.max(0, Number.isFinite(item.progress) ? item.progress : 0)) * 100),
   );
   const progressLabel = $derived(progressPercent > 0 ? `${progressPercent}%` : '未读');
+  const displayAuthor = $derived((author ?? item.author ?? '').trim());
+  const displayDescription = $derived((description ?? item.description ?? '').trim());
 
   const timestampLabel = $derived.by(() => {
     const raw = item.lastOpenedAt ?? item.modifiedAt ?? null;
@@ -69,9 +81,12 @@
   const isBookFormat = $derived(item.format === 'epub' || item.format === 'mobi');
 
   function handleOpen() {
-    if (!disabled) {
-      onOpen(item);
+    if (disabled) return;
+    if (selectionMode) {
+      onToggleSelect?.();
+      return;
     }
+    onOpen(item);
   }
 
   function handleFavoriteClick(event: MouseEvent) {
@@ -159,9 +174,14 @@
   <div
     class="book-card-grid"
     class:is-disabled={disabled}
+    class:is-selected={selectionMode && selected}
+    class:is-selection-mode={selectionMode}
     role="button"
     tabindex={disabled ? -1 : 0}
-    aria-label={`打开 ${item.title}`}
+    aria-label={selectionMode
+      ? `${selected ? '取消选择' : '选择'} ${item.title}`
+      : `打开 ${item.title}`}
+    aria-pressed={selectionMode ? selected : undefined}
     onclick={handleOpen}
     onkeydown={(e) => {
       if (e.target !== e.currentTarget) return;
@@ -173,6 +193,28 @@
     oncontextmenu={handleContext}
   >
     <div class="cover-frame" class:has-real-cover={coverUrl !== null}>
+      {#if selectionMode}
+        <span
+          class="selection-indicator"
+          class:is-checked={selected}
+          data-selection-indicator="true"
+          aria-hidden="true"
+        >
+          {#if selected}
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M5 12.5l4.5 4.5L19 7.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          {/if}
+        </span>
+      {/if}
+
       {#if coverUrl}
         <img class="cover-img" src={coverUrl} alt={item.title} loading="lazy" decoding="async" />
       {:else}
@@ -244,6 +286,9 @@
 
     <div class="card-meta">
       <div class="card-title" title={item.title}>{item.title}</div>
+      {#if displayAuthor}
+        <div class="card-author" title={displayAuthor}>{displayAuthor}</div>
+      {/if}
       <div class="card-sub">
         <span class="card-progress" class:is-started={progressPercent > 0}>{progressLabel}</span>
         {#if timestampLabel}
@@ -258,9 +303,14 @@
   <div
     class="book-card-list"
     class:is-disabled={disabled}
+    class:is-selected={selectionMode && selected}
+    class:is-selection-mode={selectionMode}
     role="button"
     tabindex={disabled ? -1 : 0}
-    aria-label={`打开 ${item.title}`}
+    aria-label={selectionMode
+      ? `${selected ? '取消选择' : '选择'} ${item.title}`
+      : `打开 ${item.title}`}
+    aria-pressed={selectionMode ? selected : undefined}
     onclick={handleOpen}
     onkeydown={(e) => {
       if (e.target !== e.currentTarget) return;
@@ -271,6 +321,28 @@
     }}
     oncontextmenu={handleContext}
   >
+    {#if selectionMode}
+      <span
+        class="selection-indicator list-selection-indicator"
+        class:is-checked={selected}
+        data-selection-indicator="true"
+        aria-hidden="true"
+      >
+        {#if selected}
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M5 12.5l4.5 4.5L19 7.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        {/if}
+      </span>
+    {/if}
+
     {#if coverUrl}
       <div class="list-thumb-cover">
         <img src={coverUrl} alt={item.title} loading="lazy" decoding="async" />
@@ -284,11 +356,22 @@
     <div class="list-info">
       <div class="list-title-row">
         <span class="list-title" title={item.title}>{item.title}</span>
+        {#if displayAuthor}
+          <span class="list-author" title={displayAuthor}>{displayAuthor}</span>
+        {/if}
         {#if badge}
           <span class="list-format-badge">{badge.label}</span>
         {/if}
       </div>
-      <div class="list-subtitle" title={item.path}>{detailText}</div>
+      <div
+        class="list-subtitle"
+        title={displayDescription ? `${item.path}\n${displayDescription}` : item.path}
+      >
+        {detailText}
+      </div>
+      {#if displayDescription}
+        <div class="list-description" title={displayDescription}>{displayDescription}</div>
+      {/if}
       {#if item.tags && item.tags.length > 0}
         <div class="list-tags">
           {#each item.tags.slice(0, 3) as tag (tag)}
@@ -397,6 +480,60 @@
   .book-card-grid:hover:not(.is-disabled) .cover-frame {
     transform: translateY(-2px);
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.11);
+  }
+
+  .book-card-grid.is-selected .cover-frame {
+    box-shadow: 0 0 0 2px var(--text-accent), 0 8px 20px rgba(0, 0, 0, 0.11);
+  }
+
+  .book-card-list.is-selected {
+    box-shadow: 0 0 0 2px var(--text-accent);
+  }
+
+  .book-card-grid.is-selection-mode .cover-remove-btn,
+  .book-card-grid.is-selection-mode .cover-fav-btn,
+  .book-card-grid.is-selection-mode .cover-shelf-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .book-card-list.is-selection-mode .list-remove-btn,
+  .book-card-list.is-selection-mode .list-fav-btn,
+  .book-card-list.is-selection-mode .list-shelf-btn {
+    display: none;
+  }
+
+  .selection-indicator {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 3;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    border: 1.5px solid color-mix(in srgb, var(--text-secondary) 70%, transparent);
+    background: color-mix(in srgb, var(--bg-paper) 88%, transparent);
+    color: #fff;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .selection-indicator.is-checked {
+    border-color: var(--text-accent);
+    background: var(--text-accent);
+  }
+
+  .selection-indicator svg {
+    width: 13px;
+    height: 13px;
+    display: block;
+  }
+
+  .list-selection-indicator {
+    position: static;
+    flex: 0 0 20px;
   }
 
   .book-card-grid:focus-visible .cover-frame {
@@ -632,6 +769,15 @@
     color: var(--text-secondary);
   }
 
+  .card-author {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .card-time,
   .card-badge-inline {
     font-size: calc(10.5px * var(--ui-font-scale, 1));
@@ -723,9 +869,27 @@
     letter-spacing: 0.03em;
   }
 
+  .list-author {
+    flex: 0 1 auto;
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .list-subtitle {
     font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .list-description {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    opacity: 0.85;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

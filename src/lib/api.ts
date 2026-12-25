@@ -9,6 +9,7 @@ import type {
   BackupExportSummary,
   BackupImportSummary,
   BookCoverResponse,
+  BookCustomMeta,
   BookmarkEntry,
   BootstrapPayload,
   CloseBehavior,
@@ -545,6 +546,44 @@ export function deleteBookmark(path: string, id: string): Promise<BookmarkEntry[
 
 export function setBookTags(path: string, tags: string[]): Promise<Record<string, string[]>> {
   return invoke<Record<string, string[]>>('set_book_tags', { path, tags });
+}
+
+export function setBookMetadata(
+  path: string,
+  meta: BookCustomMeta,
+): Promise<Record<string, BookCustomMeta>> {
+  return invoke<Record<string, BookCustomMeta>>('set_book_metadata', {
+    path,
+    title: meta.title ?? null,
+    author: meta.author ?? null,
+    description: meta.description ?? null,
+  });
+}
+
+export function batchUpdateBookTags(
+  paths: string[],
+  addTags: string[],
+  removeTags: string[],
+): Promise<Record<string, string[]>> {
+  return invoke<Record<string, string[]>>('batch_update_book_tags', {
+    paths,
+    addTags,
+    removeTags,
+  });
+}
+
+export function batchRemoveLibraryItems(
+  paths: string[],
+  activePath?: string | null,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse> {
+  return invoke<FileMutationResponse>('batch_remove_library_items', {
+    paths,
+    activePath: activePath ?? null,
+    sessionEpoch,
+    requestSeq,
+  });
 }
 
 export function recordReadingTime(

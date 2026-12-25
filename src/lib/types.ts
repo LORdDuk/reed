@@ -131,6 +131,12 @@ export interface BookCoverResponse {
   dataUrl: string | null;
 }
 
+export interface BookCustomMeta {
+  title?: string;
+  author?: string;
+  description?: string;
+}
+
 export interface LibraryBookItem {
   path: string;
   title: string;
@@ -139,6 +145,8 @@ export interface LibraryBookItem {
   progress: number;
   isFavorite: boolean;
   tags?: string[];
+  author?: string;
+  description?: string;
   subtitle?: string;
   lastOpenedAt?: number;
   modifiedAt?: number | null;
@@ -303,6 +311,7 @@ export interface BootstrapPayload {
   favoriteFiles: FavoriteEntry[];
   readingProgress?: Record<string, number>;
   bookTags?: Record<string, string[]>;
+  bookMetadata?: Record<string, BookCustomMeta>;
   readingStats?: ReadingStats;
   activeBookmarks?: BookmarkEntry[];
   workspace: WorkspaceSnapshot | null;

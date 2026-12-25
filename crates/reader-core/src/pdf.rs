@@ -916,9 +916,41 @@ impl PdfExportStage {
             Err(err) => return Err(CoreError::Io(err)),
         }
 
-        self.temp_path
-            .persist(&self.final_path)
-            .map_err(|err| CoreError::Io(err.error))?;
+        // First try a no-clobber persist so a brand-new export has no overwrite TOCTOU window.
+        match self.temp_path.persist_noclobber(&self.final_path) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Only fall back to replacing an existing destination after re-verifying the
+                // parent and leaf right before the persist call.
+                if let Some(parent) = self.final_path.parent() {
+                    let parent_meta = fs::symlink_metadata(parent)?;
+                    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                        return Err(CoreError::OutOfScope(normalize_display_path(parent)));
+                    }
+                }
+                match fs::symlink_metadata(&self.final_path) {
+                    Ok(dest_meta) => {
+                        if dest_meta.file_type().is_symlink() || dest_meta.is_dir() {
+                            return Err(CoreError::InvalidPath(
+                                "Refusing to overwrite a symbolic link or directory".to_string(),
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(CoreError::Io(err)),
+                }
+                e.path
+                    .persist(&self.final_path)
+                    .map_err(|err| CoreError::Io(err.error))?;
+            }
+            Err(err) => return Err(CoreError::Io(err.error)),
+        }
+        #[cfg(unix)]
+        if let Some(parent) = self.final_path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(self.final_path)
     }
 }
@@ -1291,6 +1323,52 @@ mod tests {
         assert!(matches!(empty_stage.commit(), Err(CoreError::Render(_))));
         assert!(!empty_tmp.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"%PDF-1.7\n%hello\n%%EOF\n");
+    }
+
+    #[test]
+    fn pdf_export_stage_overwrites_existing_regular_file_and_rejects_directory_or_symlink() {
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("overwrite.pdf");
+        fs::write(&dest, b"%PDF-1.4\n%old\n%%EOF\n").unwrap();
+
+        // Existing regular-file destination is still replaced by a valid export.
+        let stage = PdfExportStage::prepare(&dest).unwrap();
+        fs::write(stage.temp_path(), b"%PDF-1.7\n%new\n%%EOF\n").unwrap();
+        assert_eq!(
+            stage.commit().unwrap(),
+            validate_pdf_export_path(&dest).unwrap()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-1.7\n%new\n%%EOF\n");
+
+        // A directory that appears at the destination after prepare is rejected at commit.
+        let dir_dest = temp.path().join("folder.pdf");
+        let dir_stage = PdfExportStage::prepare(&dir_dest).unwrap();
+        fs::write(dir_stage.temp_path(), b"%PDF-1.7\n%dir\n%%EOF\n").unwrap();
+        fs::create_dir(&dir_dest).unwrap();
+        assert!(matches!(dir_stage.commit(), Err(CoreError::InvalidPath(_))));
+        assert!(dir_dest.is_dir());
+        assert!(!fs::symlink_metadata(&dir_dest).unwrap().is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target = temp.path().join("real-target.pdf");
+            fs::write(&target, b"%PDF-1.4\n%target\n%%EOF\n").unwrap();
+            let link_dest = temp.path().join("link.pdf");
+            let link_stage = PdfExportStage::prepare(&link_dest).unwrap();
+            fs::write(link_stage.temp_path(), b"%PDF-1.7\n%link\n%%EOF\n").unwrap();
+            symlink(&target, &link_dest).unwrap();
+            assert!(matches!(
+                link_stage.commit(),
+                Err(CoreError::InvalidPath(_))
+            ));
+            assert!(fs::symlink_metadata(&link_dest)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&target).unwrap(), b"%PDF-1.4\n%target\n%%EOF\n");
+        }
     }
 
     #[test]

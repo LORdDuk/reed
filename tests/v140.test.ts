@@ -228,6 +228,67 @@ describe('tts', () => {
       restoreWindow();
     }
   });
+
+  it('syncs voiceURI to the fallback voice when the configured voiceURI is unavailable', () => {
+    const utteranceDesc = Object.getOwnPropertyDescriptor(window, 'SpeechSynthesisUtterance');
+    const synthDesc = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    const fallbackVoice = {
+      voiceURI: 'voice-fallback',
+      name: 'Fallback Voice',
+      lang: 'zh-CN',
+      default: true,
+    };
+    const synth = {
+      speaking: false,
+      pending: false,
+      getVoices: () => [fallbackVoice],
+      cancel: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn(),
+    };
+    const restoreWindow = () => {
+      if (utteranceDesc) {
+        Object.defineProperty(window, 'SpeechSynthesisUtterance', utteranceDesc);
+      } else {
+        delete (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance;
+      }
+      if (synthDesc) {
+        Object.defineProperty(window, 'speechSynthesis', synthDesc);
+      } else {
+        delete (window as unknown as Record<string, unknown>).speechSynthesis;
+      }
+    };
+
+    try {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        writable: true,
+        value: synth,
+      });
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+        configurable: true,
+        writable: true,
+        value: class {
+          rate = 1;
+          voice: unknown = null;
+          onend: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          constructor(public text: string) {}
+        },
+      });
+
+      const ctrl = createTtsController(vi.fn());
+      ctrl.setVoice('missing-voice-uri');
+      const root = document.createElement('div');
+      root.innerHTML = '<p>测试回退语音</p>';
+      ctrl.start(root);
+      expect(ctrl.getState().voiceURI).toBe('voice-fallback');
+      ctrl.destroy();
+    } finally {
+      restoreWindow();
+    }
+  });
 });
 
 describe('BookmarksPanel.svelte', () => {

@@ -168,7 +168,7 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
       paused: false,
       currentIndex: index,
       totalBlocks: blocks.length,
-      voiceURI: !state.voiceURI && voice ? voice.voiceURI : state.voiceURI,
+      voiceURI: voice ? voice.voiceURI : '',
     };
     emit();
 

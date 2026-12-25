@@ -24,6 +24,7 @@
   } from '../findInDocument';
   import { runRenderPipeline } from '../renderPipeline';
   import { validateSafeExternalUrl } from '../urlSafety';
+  import { sanitizeRenderedHtml } from '../htmlSanitizer';
   import type {
     Annotation,
     AnnotationAnchor,
@@ -1989,6 +1990,8 @@
     showNotice(`已拦截受限链接，保持阅读视图: ${href}`);
   }
 
+  const safeDocHtml = $derived(doc ? sanitizeRenderedHtml(doc.html) : '');
+
   function handleArticleClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest('a') as HTMLAnchorElement | null;
@@ -2384,7 +2387,7 @@
               onclick={handleArticleClick}
               onauxclick={handleArticleAuxClick}
             >
-              {@html doc.html}
+              {@html safeDocHtml}
             </article>
             {/key}
           {/key}

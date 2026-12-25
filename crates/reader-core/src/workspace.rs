@@ -1410,9 +1410,8 @@ pub fn path_has_ignored_dir_relative_to(path: &Path, root: &Path) -> bool {
 fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
     #[cfg(windows)]
     {
-        a.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
     }
     #[cfg(not(windows))]
     {
@@ -2958,5 +2957,15 @@ mod tests {
         assert!(
             validate_exported_svg(r#"<svg><style>path{/* unclosed comment</style></svg>"#).is_err()
         );
+    }
+
+    #[test]
+    fn components_match_folds_unicode_case_on_windows() {
+        let upper = Component::Normal(std::ffi::OsStr::new("Über"));
+        let lower = Component::Normal(std::ffi::OsStr::new("über"));
+        #[cfg(windows)]
+        assert!(components_match(upper, lower));
+        #[cfg(not(windows))]
+        assert!(!components_match(upper, lower));
     }
 }

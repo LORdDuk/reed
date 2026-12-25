@@ -30,6 +30,12 @@ import * as api from '../src/lib/api';
 import MarkdownView from '../src/lib/components/MarkdownView.svelte';
 import WorkspaceSearchModal from '../src/lib/components/WorkspaceSearchModal.svelte';
 import { parseAndSanitizeMermaidSvg } from '../src/lib/enhancers/mermaid';
+import { sanitizeRenderedHtml } from '../src/lib/htmlSanitizer';
+import LibraryHome from '../src/lib/components/LibraryHome.svelte';
+import * as LibraryHomeMod from '../src/lib/components/LibraryHome.svelte';
+const clearBookCoverCache = (
+  LibraryHomeMod as unknown as { clearBookCoverCache: () => void }
+).clearBookCoverCache;
 import { validateSafeExternalUrl } from '../src/lib/urlSafety';
 import { DEFAULT_READER_PREFERENCES } from '../src/lib/typography';
 import type {
@@ -610,5 +616,140 @@ describe('P2-7 openExternalUrl client-side validation', () => {
     expect(invokeMock).toHaveBeenCalledWith('open_external_url', {
       url: 'https://github.com/LORdDuk/reed',
     });
+  });
+});
+
+describe('P2-6 sanitizeRenderedHtml defense-in-depth', () => {
+  it('strips active elements, event handlers, unsafe URIs, and dangerous styles while keeping safe reader markup', () => {
+    const dirty = [
+      '<h1>Title</h1>',
+      '<ul><li><input type="checkbox" checked formaction="https://evil.example" onclick="alert(1)"/> Done</li></ul>',
+      '<input type="text" value="secret"/>',
+      '<details><summary>More</summary><p style="color: red">Safe</p></details>',
+      '<script>alert(1)</script>',
+      '<iframe src="https://evil.example"></iframe>',
+      '<style>body{display:none}</style>',
+      '<a href="javascript:alert(1)">bad</a>',
+      '<a href="#reed-epub-sec:2:ch1">internal</a>',
+      '<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="svg"/>',
+      '<img src="data:image/png;base64,iVBORw0KGgo=" alt="png"/>',
+      '<img src="http://mdasset.localhost/pic.png" alt="local"/>',
+      '<div style="position: fixed; inset: 0">overlay</div>',
+      '<p onerror="alert(1)">ok</p>',
+    ].join('');
+
+    const clean = sanitizeRenderedHtml(dirty);
+    expect(clean).toContain('<h1>Title</h1>');
+    expect(clean).toContain('type="checkbox"');
+    expect(clean).toContain('disabled=""');
+    expect(clean).not.toContain('type="text"');
+    expect(clean).not.toContain('formaction');
+    expect(clean).not.toContain('<script');
+    expect(clean).not.toContain('<iframe');
+    expect(clean).not.toContain('<style');
+    expect(clean).not.toContain('javascript:');
+    expect(clean).not.toContain('onerror');
+    expect(clean).not.toContain('onclick');
+    expect(clean).not.toContain('data:image/svg+xml');
+    expect(clean).not.toContain('position: fixed');
+    expect(clean).toContain('#reed-epub-sec:2:ch1');
+    expect(clean).toContain('data:image/png;base64,iVBORw0KGgo=');
+    expect(clean).toContain('http://mdasset.localhost/pic.png');
+    expect(clean).toContain('color: red');
+  });
+});
+
+describe('P2-18 & P3 App.svelte lifecycle guards (source contract)', () => {
+  it('registers Tauri event subscriptions independently without blocking bootstrapSession on Promise.all', () => {
+    expect(appSrc).toContain('const registerSubscription = (');
+    expect(appSrc).toMatch(/if \(!active\) \{\s*fn\(\);\s*return;\s*\}/);
+    const mountStart = appSrc.indexOf('const registerSubscription = (');
+    const bootstrapIdx = appSrc.indexOf('const payload = await bootstrapSession();', mountStart);
+    expect(mountStart).toBeGreaterThan(-1);
+    expect(bootstrapIdx).toBeGreaterThan(mountStart);
+    const between = appSrc.slice(mountStart, bootstrapIdx);
+    expect(between).not.toContain('Promise.all(');
+  });
+
+  it('guards refreshMaximized with a sequence counter, dedupes PdfView dynamic import, and flushes reading time on cleanup', () => {
+    expect(appSrc).toMatch(/let maximizedSeq = 0;[\s\S]*const reqSeq = \+\+maximizedSeq;[\s\S]*if \(active && reqSeq === maximizedSeq\)/);
+    expect(appSrc).toMatch(/if \(PdfViewComp \|\| pdfLoadFailed \|\| pdfLoadPromise\) return;/);
+    expect(appSrc).toMatch(/clearInterval\(timer\);\s*void flushReadingTimeDelta\(currentPath\);/);
+  });
+});
+
+describe('P2-19 & P2-20 LibraryHome global cover concurrency and cache epoch', () => {
+  it('caps concurrent getBookCover calls globally at 4 across overlapping filter updates and ignores stale responses after clearBookCoverCache', async () => {
+    clearBookCoverCache();
+    let activeCalls = 0;
+    let maxActiveCalls = 0;
+    const resolvers: Array<(val: { dataUrl: string | null }) => void> = [];
+    const getBookCoverMock = vi.mocked(api.getBookCover);
+    getBookCoverMock.mockImplementation(() => {
+      activeCalls += 1;
+      maxActiveCalls = Math.max(maxActiveCalls, activeCalls);
+      return new Promise((resolve) => {
+        resolvers.push((val) => {
+          activeCalls -= 1;
+          resolve(val);
+        });
+      });
+    });
+
+    const makeWorkspace = (prefix: string): WorkspaceSnapshot => ({
+      kind: 'folder',
+      rootPath: `C:\\lib-${prefix}`,
+      displayName: `lib-${prefix}`,
+      fileCount: 6,
+      truncated: false,
+      initialFile: `C:\\lib-${prefix}\\${prefix}-0.epub`,
+      tree: Array.from({ length: 6 }, (_, i) => ({
+        name: `${prefix}-${i}.epub`,
+        path: `C:\\lib-${prefix}\\${prefix}-${i}.epub`,
+        isDir: false,
+        format: 'epub' as const,
+        children: [],
+      })),
+    });
+
+    const baseProps = {
+      workspaces: [makeWorkspace('a')],
+      recentFiles: [],
+      favoriteFiles: [],
+      readingProgress: {},
+      bookTags: {},
+      readingStats: { totalSeconds: 0, dailySeconds: {}, documentSeconds: {} },
+      samplesAvailable: false,
+      onOpenFile: vi.fn(),
+      onOpenFolder: vi.fn(),
+      onOpenSamples: vi.fn(),
+      onOpenBook: vi.fn(),
+      onToggleFavorite: vi.fn(),
+      onOpenWorkspaceSearch: vi.fn(),
+      onOpenAppSettings: vi.fn(),
+      onMinimize: vi.fn(),
+      onToggleMaximize: vi.fn(),
+      onCloseWindow: vi.fn(),
+    };
+
+    const view = render(LibraryHome, { props: baseProps });
+    await waitFor(() => {
+      expect(getBookCoverMock).toHaveBeenCalledTimes(4);
+    });
+    expect(maxActiveCalls).toBe(4);
+
+    // Rerender with a brand new set of 6 EPUBs while the first 4 IPC calls are still pending.
+    await view.rerender({ ...baseProps, workspaces: [makeWorkspace('b')] });
+    expect(maxActiveCalls).toBe(4);
+
+    // Clear cache while requests are in flight; stale completions must not exceed cap or throw.
+    clearBookCoverCache();
+    while (resolvers.length > 0) {
+      resolvers.shift()!({ dataUrl: 'data:image/png;base64,AAAA' });
+    }
+    await Promise.resolve();
+    expect(maxActiveCalls).toBeLessThanOrEqual(4);
+    view.unmount();
+    clearBookCoverCache();
   });
 });

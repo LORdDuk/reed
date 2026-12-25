@@ -4205,6 +4205,68 @@ pub async fn rename_scoped_file(
     .await
 }
 
+fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+        use windows_core::PCWSTR;
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `src_w` and `dst_w` are null-terminated UTF-16 buffers valid for the call.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        }
+        .map_err(|err| std::io::Error::from_raw_os_error(err.code().0 & 0xFFFF))
+    }
+
+    #[cfg(unix)]
+    {
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                if let Err(err) = fs::remove_file(src) {
+                    let _ = fs::remove_file(dst);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::CrossesDevices
+                        | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match fs::symlink_metadata(dst) {
+                    Ok(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "destination already exists",
+                    )),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        fs::rename(src, dst)
+                    }
+                    Err(meta_err) => Err(meta_err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 pub(crate) fn rename_scoped_file_with_stamp(
     path: &str,
     new_name: &str,
@@ -4279,7 +4341,18 @@ pub(crate) fn rename_scoped_file_with_stamp(
             .is_some_and(|p| paths_equal(&p, &canonical));
 
     if old_name != valid_name {
-        fs::rename(&canonical, &dest).map_err(|err| format!("重命名失败：{err}"))?;
+        let rename_res = if same_file_case {
+            fs::rename(&canonical, &dest)
+        } else {
+            rename_no_replace(&canonical, &dest)
+        };
+        rename_res.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                "目标文件名已存在，请换一个名称。".to_string()
+            } else {
+                format!("重命名失败：{err}")
+            }
+        })?;
     }
     let new_canonical = canonicalize_local_path(&dest).unwrap_or_else(|_| dest.clone());
     let new_display = normalize_display_path(&new_canonical);
@@ -4310,7 +4383,11 @@ pub(crate) fn rename_scoped_file_with_stamp(
                 Err(err) => {
                     // Roll back rename when changing extensions makes the active document unreadable.
                     if old_name != valid_name {
-                        let _ = fs::rename(&dest, &canonical);
+                        if let Err(rollback_err) = fs::rename(&dest, &canonical) {
+                            return Err(format!(
+                                "重命名后无法读取该文档，且自动恢复原文件名失败（原错误：{err}；回滚错误：{rollback_err}）"
+                            ));
+                        }
                     }
                     return Err(format!(
                         "重命名后无法读取该文档（已自动恢复原文件名）：{err}"
@@ -5994,21 +6071,23 @@ fn shell_execute_verb_optional(verb: Option<&str>, target: &str) -> isize {
                     (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
                 )
             };
-            let res = perform(verb_owned.as_deref(), &path_owned);
-            if thread_hr >= 0 {
-                // SAFETY: Matches successful `CoInitializeEx` on this thread.
-                unsafe { CoUninitialize() };
+            if thread_hr < 0 {
+                return 0;
             }
+            let res = perform(verb_owned.as_deref(), &path_owned);
+            // SAFETY: Matches successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
             res
         })
         .join()
         .unwrap_or(0);
     }
-    let result = perform(verb, target);
-    if hr >= 0 {
-        // SAFETY: Matches the successful `CoInitializeEx` call above.
-        unsafe { CoUninitialize() };
+    if hr < 0 {
+        return 0;
     }
+    let result = perform(verb, target);
+    // SAFETY: Matches the successful `CoInitializeEx` call above.
+    unsafe { CoUninitialize() };
     result
 }
 
@@ -8801,6 +8880,26 @@ mod tests {
         assert!(validate_external_url("https://1.1.1.1/").is_ok());
         assert!(validate_external_url("https://[2606:4700:4700::1111]/").is_ok());
         assert!(validate_external_url("https://github.com/LORdDuk/reed").is_ok());
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_to_overwrite_existing_file() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src.md");
+        let dst = temp.path().join("dst.md");
+        let fresh = temp.path().join("fresh.md");
+
+        fs::write(&src, "source content").unwrap();
+        fs::write(&dst, "existing content").unwrap();
+
+        let err = rename_no_replace(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&src).unwrap(), "source content");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "existing content");
+
+        rename_no_replace(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "source content");
     }
 
     #[test]

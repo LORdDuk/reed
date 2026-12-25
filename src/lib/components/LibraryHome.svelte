@@ -1,7 +1,23 @@
 <script module lang="ts">
   const MAX_COVER_CACHE_ENTRIES = 100;
+  const MAX_COVER_CONCURRENCY = 4;
   const coverCache = new Map<string, string | null>();
   const inFlightCovers = new Map<string, Promise<string | null>>();
+  let coverCacheEpoch = 0;
+  let activeCoverFetches = 0;
+
+  interface QueuedCoverTask {
+    key: string;
+    inFlightKey: string;
+    path: string;
+    epoch: number;
+    isCancelled: () => boolean;
+    resolve: (url: string | null) => void;
+    reject: (err: unknown) => void;
+    fetcher: (path: string) => Promise<{ dataUrl: string | null } | null | undefined>;
+  }
+
+  const pendingCoverQueue: QueuedCoverTask[] = [];
 
   function normalizeCoverKey(path: string, modifiedAt?: number | null): string {
     return `${path.replace(/\\/g, '/').toLowerCase()}|${modifiedAt ?? ''}`;
@@ -27,8 +43,74 @@
     return val;
   }
 
+  function pumpCoverQueue() {
+    while (activeCoverFetches < MAX_COVER_CONCURRENCY && pendingCoverQueue.length > 0) {
+      const task = pendingCoverQueue.shift()!;
+      if (task.epoch !== coverCacheEpoch || task.isCancelled()) {
+        inFlightCovers.delete(task.inFlightKey);
+        task.resolve(null);
+        continue;
+      }
+      activeCoverFetches += 1;
+      void task
+        .fetcher(task.path)
+        .then((resp) => {
+          const resolved = resp?.dataUrl ?? null;
+          if (task.epoch === coverCacheEpoch) {
+            setCoverCacheEntry(task.key, resolved);
+          }
+          task.resolve(resolved);
+        })
+        .catch((err) => {
+          task.reject(err);
+        })
+        .finally(() => {
+          activeCoverFetches -= 1;
+          if (task.epoch === coverCacheEpoch) {
+            inFlightCovers.delete(task.inFlightKey);
+          }
+          pumpCoverQueue();
+        });
+    }
+  }
+
+  function scheduleCoverFetch(
+    key: string,
+    path: string,
+    fetcher: QueuedCoverTask['fetcher'],
+    isCancelled: () => boolean,
+  ): Promise<string | null> {
+    const epoch = coverCacheEpoch;
+    const inFlightKey = `${epoch}|${key}`;
+    const existing = inFlightCovers.get(inFlightKey);
+    if (existing) {
+      return existing;
+    }
+    const promise = new Promise<string | null>((resolve, reject) => {
+      pendingCoverQueue.push({
+        key,
+        inFlightKey,
+        path,
+        epoch,
+        isCancelled,
+        resolve,
+        reject,
+        fetcher,
+      });
+    });
+    inFlightCovers.set(inFlightKey, promise);
+    pumpCoverQueue();
+    return promise;
+  }
+
   export function clearBookCoverCache() {
+    coverCacheEpoch += 1;
     coverCache.clear();
+    inFlightCovers.clear();
+    while (pendingCoverQueue.length > 0) {
+      const task = pendingCoverQueue.shift()!;
+      task.resolve(null);
+    }
   }
 </script>
 
@@ -545,70 +627,74 @@
         b.format === 'docx' ||
         b.format === 'pptx',
     );
-    if (targets.length === 0) return;
+    const currentCovers = untrack(() => covers);
+    if (targets.length === 0) {
+      if (Object.keys(currentCovers).length > 0) {
+        covers = {};
+      }
+      return;
+    }
 
     let cancelled = false;
-    const queue: LibraryBookItem[] = [];
-    const currentCovers = untrack(() => covers);
-
+    const runEpoch = coverCacheEpoch;
+    const targetKeys = new Set<string>();
+    const boundedTargets: Array<{ item: LibraryBookItem; key: string }> = [];
     for (const item of targets) {
       const key = normalizeCoverKey(item.path, item.modifiedAt);
+      if (targetKeys.has(key)) continue;
+      if (targetKeys.size >= MAX_COVER_CACHE_ENTRIES) break;
+      targetKeys.add(key);
+      boundedTargets.push({ item, key });
+    }
+
+    const nextCovers: Record<string, string | null> = {};
+    let coversChanged = false;
+    const queue: Array<{ item: LibraryBookItem; key: string }> = [];
+
+    for (const { item, key } of boundedTargets) {
       const cached = getCoverCacheEntry(key);
       if (cached !== undefined) {
-        if (currentCovers[key] !== cached) {
-          covers = { ...untrack(() => covers), [key]: cached };
+        nextCovers[key] = cached;
+        if (!Object.prototype.hasOwnProperty.call(currentCovers, key) || currentCovers[key] !== cached) {
+          coversChanged = true;
         }
       } else {
-        queue.push(item);
+        if (Object.prototype.hasOwnProperty.call(currentCovers, key)) {
+          nextCovers[key] = currentCovers[key];
+        }
+        queue.push({ item, key });
       }
     }
 
-    if (queue.length === 0) return;
-
-    const MAX_CONCURRENCY = 4;
-    let cursor = 0;
-
-    const worker = async () => {
-      while (!cancelled) {
-        const current = queue[cursor++];
-        if (!current) return;
-        const key = normalizeCoverKey(current.path, current.modifiedAt);
-        const cached = getCoverCacheEntry(key);
-        if (cached !== undefined) {
-          if (!cancelled) {
-            covers = { ...untrack(() => covers), [key]: cached };
-          }
-          continue;
+    if (!coversChanged) {
+      for (const existingKey of Object.keys(currentCovers)) {
+        if (!targetKeys.has(existingKey)) {
+          coversChanged = true;
+          break;
         }
-        try {
-          let req = inFlightCovers.get(key);
-          if (!req) {
-            req = getBookCover(current.path)
-              .then((resp) => {
-                const resolved = resp?.dataUrl ?? null;
-                setCoverCacheEntry(key, resolved);
-                return resolved;
-              })
-              .finally(() => {
-                inFlightCovers.delete(key);
-              });
-            inFlightCovers.set(key, req);
+      }
+    }
+    if (coversChanged) {
+      covers = nextCovers;
+    }
+
+    for (const { item, key } of queue) {
+      void scheduleCoverFetch(key, item.path, getBookCover, () => cancelled || runEpoch !== coverCacheEpoch)
+        .then((url) => {
+          if (cancelled || runEpoch !== coverCacheEpoch || !targetKeys.has(key)) return;
+          const prev = untrack(() => covers);
+          if (Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === url) return;
+          const updated: Record<string, string | null> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (targetKeys.has(k)) updated[k] = v;
           }
-          const url = await req;
-          if (!cancelled) {
-            covers = { ...untrack(() => covers), [key]: url };
-          }
-        } catch {
+          updated[key] = url;
+          covers = updated;
+        })
+        .catch(() => {
           // Do not permanently negative-cache transient IPC errors.
-        }
-      }
-    };
-
-    const workers: Promise<void>[] = [];
-    for (let i = 0; i < Math.min(MAX_CONCURRENCY, queue.length); i++) {
-      workers.push(worker());
+        });
     }
-    void Promise.all(workers);
 
     return () => {
       cancelled = true;

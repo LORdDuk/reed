@@ -63,7 +63,8 @@ export async function subscribeWindowResized(callback: () => void): Promise<() =
     return await getCurrentWindow().onResized(() => {
       callback();
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (onResized):', err);
     return () => {};
   }
 }
@@ -76,7 +77,8 @@ async function subscribeEvent(eventName: string, callback: () => void): Promise<
     return await listen(eventName, () => {
       callback();
     });
-  } catch {
+  } catch (err) {
+    console.warn(`[reed] window subscription failed (${eventName}):`, err);
     return () => {};
   }
 }
@@ -99,7 +101,8 @@ export async function subscribeExitFlush(
           : null;
       callback(generation);
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (reed://request-exit-flush):', err);
     return () => {};
   }
 }
@@ -124,7 +127,8 @@ export async function subscribeOpenAuthorizedTarget(
         callback(event.payload);
       }
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (reed://open-authorized-target):', err);
     return () => {};
   }
 }
@@ -143,7 +147,8 @@ export async function subscribeDragDrop(
         onDragActiveChange(false);
       }
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (onDragDropEvent):', err);
     return () => {};
   }
 }
@@ -180,7 +185,8 @@ export async function subscribeUpdateProgress(
         totalBytes: validTotal,
       });
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (reed://update-progress):', err);
     return () => {};
   }
 }
@@ -195,7 +201,8 @@ export async function subscribeWindowModeChanged(
     return await listen<unknown>('reed://window-mode-changed', (event) => {
       callback(sanitizeWindowModeSnapshot(event.payload));
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (reed://window-mode-changed):', err);
     return () => {};
   }
 }
@@ -216,7 +223,8 @@ export async function subscribeWorkspaceChanged(
         treeChanged: rec.treeChanged === true,
       });
     });
-  } catch {
+  } catch (err) {
+    console.warn('[reed] window subscription failed (reed://workspace-changed):', err);
     return () => {};
   }
 }

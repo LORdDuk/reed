@@ -427,6 +427,7 @@
   let PdfViewComp = $state<PdfViewComponent | null>(null);
   let pdfView = $state<PdfViewHandle | null>(null);
   let pdfLoadFailed = $state(false);
+  let pdfLoadPromise: Promise<void> | null = null;
   let pdfToc = $state<TocItem[] | null>(null);
   let sessionEpoch = 0;
   let requestSeq = 0;
@@ -741,6 +742,7 @@
     }, 5_000);
     return () => {
       clearInterval(timer);
+      void flushReadingTimeDelta(currentPath);
     };
   });
 
@@ -782,14 +784,17 @@
     if (!needsPdf) {
       return;
     }
-    if (PdfViewComp || pdfLoadFailed) return;
-    void import('./lib/components/PdfView.svelte')
+    if (PdfViewComp || pdfLoadFailed || pdfLoadPromise) return;
+    pdfLoadPromise = import('./lib/components/PdfView.svelte')
       .then((mod) => {
         PdfViewComp = mod.default;
       })
       .catch((err) => {
         pdfLoadFailed = true;
         errorMessage = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        pdfLoadPromise = null;
       });
   });
 
@@ -1192,9 +1197,11 @@
     let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     consumedLaunchToken = null;
 
+    let maximizedSeq = 0;
     const refreshMaximized = async () => {
+      const reqSeq = ++maximizedSeq;
       const next = await getWindowMaximized();
-      if (active) {
+      if (active && reqSeq === maximizedSeq) {
         isMaximized = next;
       }
     };
@@ -1217,97 +1224,124 @@
       window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
     }
 
-    (async () => {
-      try {
-        const [
-          windowResizeUnlisten,
-          closeReqUnlisten,
-          exitFlushUnlisten,
-          hideToTrayUnlisten,
-          openAuthorizedUnlisten,
-          dragDropUnlisten,
-          updateProgressUnlisten,
-          windowModeChangedUnlisten,
-          workspaceChangedUnlisten,
-        ] = await Promise.all([
-          subscribeWindowResized(() => {
-            void refreshMaximized();
-          }),
-          subscribeCloseRequested(() => {
-            void ackCloseEvent().catch(() => {});
-            if (!active || closePending || closeDialogOpen) return;
-            contextMenu = null;
-            closeSaveError = null;
-            closeDialogOpen = true;
-          }),
-          subscribeExitFlush((generation) => {
-            if (!active) return;
-            if (closePending) {
-              queuedNativeExit = { generation };
-              return;
-            }
-            void performExit(false, {
-              cancelNativeExitOnFail: true,
-              exitGeneration: generation,
-            });
-          }),
-          subscribeHideToTray(() => {
-            void ackCloseEvent().catch(() => {});
-            if (!active) return;
-            void performHideToTray(false);
-          }),
-          subscribeOpenAuthorizedTarget((token) => {
-            if (!active || token === consumedLaunchToken) return;
-            if (loading || printingPdf) {
-              queuedAuthorizedToken = token;
-              return;
-            }
-            void loadAuthorizedTarget(token);
-          }),
-          subscribeDragDrop((isActive) => {
-            if (active) {
-              dragActive = isActive;
-            }
-          }),
-          subscribeUpdateProgress((ev) => {
-            if (!active || activeUpdateInstallToken === null) return;
-            if (ev.token !== undefined && ev.token !== activeUpdateInstallToken) return;
-            updateProgress = ev;
-            updateDialogPhase = ev.phase;
-          }),
-          subscribeWindowModeChanged((nextMode) => {
-            if (!active) return;
-            applyIncomingWindowMode(nextMode);
-          }),
-          subscribeWorkspaceChanged((ev) => {
-            if (!active) return;
-            void handleWorkspaceChanged(ev);
-          }),
-        ]);
+    const registerSubscription = (
+      promise: Promise<() => void>,
+      assign: (fn: () => void) => void,
+    ) => {
+      void promise
+        .then((fn) => {
+          if (!active) {
+            fn();
+            return;
+          }
+          assign(fn);
+        })
+        .catch((err) => {
+          console.warn('[reed] event subscription failed:', err);
+        });
+    };
 
-        if (!active) {
-          windowResizeUnlisten();
-          closeReqUnlisten();
-          exitFlushUnlisten();
-          hideToTrayUnlisten();
-          openAuthorizedUnlisten();
-          dragDropUnlisten();
-          updateProgressUnlisten();
-          windowModeChangedUnlisten();
-          workspaceChangedUnlisten();
+    registerSubscription(
+      subscribeWindowResized(() => {
+        void refreshMaximized();
+      }),
+      (fn) => {
+        unlistenWindowResize = fn;
+      },
+    );
+    registerSubscription(
+      subscribeCloseRequested(() => {
+        void ackCloseEvent().catch(() => {});
+        if (!active || closePending || closeDialogOpen) return;
+        contextMenu = null;
+        closeSaveError = null;
+        closeDialogOpen = true;
+      }),
+      (fn) => {
+        unlistenCloseRequested = fn;
+      },
+    );
+    registerSubscription(
+      subscribeExitFlush((generation) => {
+        if (!active) return;
+        if (closePending) {
+          queuedNativeExit = { generation };
           return;
         }
+        void performExit(false, {
+          cancelNativeExitOnFail: true,
+          exitGeneration: generation,
+        });
+      }),
+      (fn) => {
+        unlistenExitFlush = fn;
+      },
+    );
+    registerSubscription(
+      subscribeHideToTray(() => {
+        void ackCloseEvent().catch(() => {});
+        if (!active) return;
+        void performHideToTray(false);
+      }),
+      (fn) => {
+        unlistenHideToTray = fn;
+      },
+    );
+    registerSubscription(
+      subscribeOpenAuthorizedTarget((token) => {
+        if (!active || token === consumedLaunchToken) return;
+        if (loading || printingPdf) {
+          queuedAuthorizedToken = token;
+          return;
+        }
+        void loadAuthorizedTarget(token);
+      }),
+      (fn) => {
+        unlistenOpenAuthorized = fn;
+      },
+    );
+    registerSubscription(
+      subscribeDragDrop((isActive) => {
+        if (active) {
+          dragActive = isActive;
+        }
+      }),
+      (fn) => {
+        unlistenDragDrop = fn;
+      },
+    );
+    registerSubscription(
+      subscribeUpdateProgress((ev) => {
+        if (!active || activeUpdateInstallToken === null) return;
+        if (ev.token !== undefined && ev.token !== activeUpdateInstallToken) return;
+        updateProgress = ev;
+        updateDialogPhase = ev.phase;
+      }),
+      (fn) => {
+        unlistenUpdateProgress = fn;
+      },
+    );
+    registerSubscription(
+      subscribeWindowModeChanged((nextMode) => {
+        if (!active) return;
+        applyIncomingWindowMode(nextMode);
+      }),
+      (fn) => {
+        unlistenWindowModeChanged = fn;
+      },
+    );
+    registerSubscription(
+      subscribeWorkspaceChanged((ev) => {
+        if (!active) return;
+        void handleWorkspaceChanged(ev);
+      }),
+      (fn) => {
+        unlistenWorkspaceChanged = fn;
+      },
+    );
 
-        unlistenWindowResize = windowResizeUnlisten;
-        unlistenCloseRequested = closeReqUnlisten;
-        unlistenExitFlush = exitFlushUnlisten;
-        unlistenHideToTray = hideToTrayUnlisten;
-        unlistenOpenAuthorized = openAuthorizedUnlisten;
-        unlistenDragDrop = dragDropUnlisten;
-        unlistenUpdateProgress = updateProgressUnlisten;
-        unlistenWindowModeChanged = windowModeChangedUnlisten;
-        unlistenWorkspaceChanged = workspaceChangedUnlisten;
-
+    (async () => {
+      try {
         const payload = await bootstrapSession();
         if (!active) return;
         sessionEpoch = payload.sessionEpoch;

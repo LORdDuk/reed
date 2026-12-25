@@ -1667,8 +1667,18 @@ fn persisted_path_compare_key(path: &str) -> String {
 /// Normalize a persisted dictionary path and drop empty/whitespace-only or UNC/device values,
 /// matching the invariants enforced by `set_dictionary_path`.
 fn sanitize_dictionary_path(path: Option<String>) -> Option<String> {
-    path.map(|p| normalize_persisted_path(&p))
-        .filter(|p| !p.trim().is_empty() && !is_unc_path(Path::new(p)))
+    let raw = path?;
+    let trimmed = raw.trim();
+    let raw_path = Path::new(trimmed);
+    if trimmed.is_empty() || !raw_path.is_absolute() || is_unc_path(raw_path) {
+        return None;
+    }
+    let normalized = normalize_persisted_path(trimmed);
+    let norm_path = Path::new(&normalized);
+    if normalized.trim().is_empty() || !norm_path.is_absolute() || is_unc_path(norm_path) {
+        return None;
+    }
+    Some(normalized)
 }
 
 /// File-backed store managing theme, preferences, recent files, and per-file reading positions.
@@ -2945,7 +2955,12 @@ mod tests {
         }
 
         // UNC/device paths are rejected, matching set_dictionary_path.
-        for bad in [r"\\server\share\dict\sample.ifo", r"\\.\C:\dict\sample.ifo"] {
+        for bad in [
+            r"\\server\share\dict\sample.ifo",
+            r"\\.\C:\dict\sample.ifo",
+            "dicts/relative.tsv",
+            "./dict.json",
+        ] {
             state.dictionary_path = Some(bad.to_string());
             state.migrate_and_deduplicate();
             assert_eq!(state.dictionary_path, None, "raw={bad}");

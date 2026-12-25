@@ -1883,7 +1883,34 @@ fn sanitize_epub_chapter_html(
             Some(Cow::Borrowed(value))
         });
 
-    builder.clean(&html_ready).to_string()
+    add_noopener_to_external_links(&builder.clean(&html_ready).to_string())
+}
+
+fn add_noopener_to_external_links(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(idx) = rest.find("<a ") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let Some(end) = after.find('>') else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = &after[..end];
+        let tag_lower = tag.to_ascii_lowercase();
+        let is_external =
+            tag_lower.contains(" href=\"http://") || tag_lower.contains(" href=\"https://");
+        if is_external && !tag_lower.contains(" rel=") {
+            out.push_str(tag);
+            out.push_str(" rel=\"noopener noreferrer\">");
+        } else {
+            out.push_str(tag);
+            out.push('>');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn rewrite_epub_image_src(
@@ -3232,5 +3259,14 @@ mod tests {
         let idx_b = get_or_build_entry_index(&key_b, &archive_b);
         assert!(idx_b.resolve("OEBPS/ch_b.xhtml").is_some());
         assert!(idx_b.resolve("OEBPS/ch_a.xhtml").is_none());
+    }
+
+    #[test]
+    fn epub_adds_noopener_only_to_external_http_links() {
+        let html = r##"<p><a id="a1"></a><a href="#reed-epub-sec:1:x">ch2</a><a href="https://example.com">ext</a></p>"##;
+        let out = add_noopener_to_external_links(html);
+        assert!(out.contains(r#"<a id="a1"></a>"#));
+        assert!(out.contains(r##"<a href="#reed-epub-sec:1:x">ch2</a>"##));
+        assert!(out.contains(r#"<a href="https://example.com" rel="noopener noreferrer">ext</a>"#));
     }
 }

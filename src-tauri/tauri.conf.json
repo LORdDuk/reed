@@ -12,7 +12,7 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' pdfdoc: http://pdfdoc.localhost https://pdfdoc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' mdasset: http://mdasset.localhost https://mdasset.localhost bookasset: http://bookasset.localhost https://bookasset.localhost data: blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' pdfdoc: http://pdfdoc.localhost https://pdfdoc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' mdasset: http://mdasset.localhost https://mdasset.localhost bookasset: http://bookasset.localhost https://bookasset.localhost data: blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {

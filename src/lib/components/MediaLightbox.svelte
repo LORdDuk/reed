@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { parseAndSanitizeMermaidSvg } from '../enhancers/mermaid';
   import type { LightboxMedia } from '../types';
 
   interface Props {
@@ -31,6 +32,15 @@
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
   const hasGallery = $derived(gallery.length > 1 && typeof onNavigate === 'function');
+  const safeSvgHtml = $derived.by(() => {
+    if (!media || media.kind !== 'svg') return '';
+    try {
+      const sanitized = parseAndSanitizeMermaidSvg(media.svgHtml);
+      return new XMLSerializer().serializeToString(sanitized);
+    } catch {
+      return '';
+    }
+  });
 
   function clampZoom(next: number): number {
     return Math.min(3, Math.max(0.5, Math.round(next * 100) / 100));
@@ -276,7 +286,7 @@
               onclick={handleSvgInteraction}
               onauxclick={handleSvgInteraction}
             >
-              {@html media.svgHtml}
+              {@html safeSvgHtml}
             </div>
           {/if}
         </div>

@@ -2120,7 +2120,13 @@ fn read_footnotes<R: Read + std::io::Seek>(
         return map;
     };
 
+    const MAX_DOCX_FOOTNOTES_BYTES: usize = 2 * 1024 * 1024;
+    let mut total_footnote_bytes: usize = 0;
+
     for fn_node in doc.descendants().filter(|n| tag_is(*n, "footnote")) {
+        if total_footnote_bytes >= MAX_DOCX_FOOTNOTES_BYTES {
+            break;
+        }
         let fn_type = attr_local(fn_node, "type").unwrap_or("");
         if matches!(fn_type, "separator" | "continuationSeparator") {
             continue;
@@ -2158,9 +2164,15 @@ fn read_footnotes<R: Read + std::io::Seek>(
                 parts.push(t.to_string());
             }
         }
-        allowed_asset_urls.extend(fn_ctx.allowed_asset_urls);
         if !parts.is_empty() {
-            map.insert(id.to_string(), parts.join("<br>"));
+            let joined = parts.join("<br>");
+            let next_total = total_footnote_bytes.saturating_add(joined.len());
+            if next_total > MAX_DOCX_FOOTNOTES_BYTES {
+                break;
+            }
+            total_footnote_bytes = next_total;
+            allowed_asset_urls.extend(fn_ctx.allowed_asset_urls);
+            map.insert(id.to_string(), joined);
         }
     }
     map

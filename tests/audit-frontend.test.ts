@@ -515,3 +515,44 @@ describe('F-02 / S-04 source structure', () => {
     }
   });
 });
+
+describe('P2-16 window mode & reading stats race guards (source contract)', () => {
+  it('bumps windowModeSeq before assigning windowMode in applyIncomingWindowMode', () => {
+    const fnStart = appSrc.indexOf('function applyIncomingWindowMode');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = appSrc.slice(
+      fnStart,
+      appSrc.indexOf('function handlePreviewWindowMode', fnStart),
+    );
+    const seqIndex = fnBody.indexOf('windowModeSeq += 1;');
+    const assignIndex = fnBody.indexOf('windowMode = nextMode;');
+    expect(seqIndex).toBeGreaterThan(-1);
+    expect(assignIndex).toBeGreaterThan(-1);
+    expect(seqIndex).toBeLessThan(assignIndex);
+    expect(fnBody).toMatch(/windowModeSeq \+= 1;\s*windowMode = nextMode;/);
+  });
+
+  it('bumps readingStatsSeq before recording and guards the readingStats assignment', () => {
+    const fnStart = appSrc.indexOf('function flushReadingTimeDelta');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = appSrc.slice(
+      fnStart,
+      appSrc.indexOf('async function ensureSystemFontsLoaded', fnStart),
+    );
+    const reqSeqIndex = fnBody.indexOf('const reqSeq = ++readingStatsSeq;');
+    const recordIndex = fnBody.indexOf('recordReadingTime(');
+    expect(reqSeqIndex).toBeGreaterThan(-1);
+    expect(recordIndex).toBeGreaterThan(-1);
+    expect(reqSeqIndex).toBeLessThan(recordIndex);
+    expect(fnBody).toMatch(
+      /if \(reqSeq === readingStatsSeq\) \{\s*readingStats = updated;\s*\}/,
+    );
+  });
+
+  it('bumps readingStatsSeq when bootstrap assigns readingStats', () => {
+    const bootstrapMatch = appSrc.match(
+      /readingStatsSeq \+= 1;\s*readingStats = payload\.readingStats\b/,
+    );
+    expect(bootstrapMatch).not.toBeNull();
+  });
+});

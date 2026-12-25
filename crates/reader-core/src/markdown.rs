@@ -349,7 +349,7 @@ fn sanitize_markdown_html(
     let mut builder = Builder::default();
     builder
         .add_clean_content_tags([
-            "script", "style", "iframe", "object", "embed", "applet", "form", "textarea", "select",
+            "script", "style", "iframe", "object", "embed", "applet", "textarea", "select",
             "button", "noscript", "template", "svg",
         ])
         .add_tags([
@@ -431,7 +431,9 @@ fn sanitize_markdown_html(
         .add_tag_attributes("input", ["checked"])
         .set_tag_attribute_value("input", "type", "checkbox")
         .set_tag_attribute_value("input", "disabled", "")
-        .url_schemes(HashSet::from(["http", "https", "mailto", "mdasset"]))
+        .url_schemes(HashSet::from([
+            "http", "https", "mailto", "mdasset", "data",
+        ]))
         .url_relative(UrlRelative::PassThrough)
         .link_rel(None)
         .attribute_filter(move |element, attribute, value| -> Option<Cow<'_, str>> {
@@ -502,6 +504,14 @@ fn sanitize_markdown_html(
                 let trimmed = value.trim();
                 if trimmed.is_empty() || is_protocol_relative_or_backslash_url(trimmed) {
                     return None;
+                }
+                if trimmed
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"data:"))
+                {
+                    return crate::html::is_safe_raster_data_image(trimmed)
+                        .then_some(Cow::Borrowed(trimmed));
                 }
                 if rewritten_asset_urls.contains(trimmed) {
                     return Some(Cow::Borrowed(trimmed));
@@ -1476,5 +1486,39 @@ custom_key: hello world\n\
         assert!(doc.html.contains("[[fenced-not-a-link]]"));
         assert!(!doc.html.contains("href=\"javascript:"));
         assert!(!doc.html.contains("href=\"//evil.com"));
+    }
+
+    #[test]
+    fn sanitized_raw_html_keeps_form_content_while_stripping_form_and_buttons() {
+        let md = "<form><p>Kept</p><button>Drop</button></form>\n";
+        let dialect = MarkdownDialect {
+            raw_html: RawHtmlPolicy::Sanitized,
+            ..MarkdownDialect::default()
+        };
+        let doc =
+            parse_markdown_with_scope(md, None, None, &dialect).expect("parse sanitized form html");
+
+        assert!(doc.html.contains("Kept"));
+        assert!(!doc.html.contains("<form"));
+        assert!(!doc.html.contains("<button"));
+        assert!(!doc.html.contains("Drop"));
+    }
+
+    #[test]
+    fn sanitized_raw_html_allows_safe_raster_data_images_only() {
+        let md = "<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"ok\" />\n\
+                  <img src=\"data:image/svg+xml;base64,PHN2Zy8+\" alt=\"bad\" />\n\
+                  <a href=\"data:text/html,<script>alert(1)</script>\">click</a>\n";
+        let dialect = MarkdownDialect {
+            raw_html: RawHtmlPolicy::Sanitized,
+            ..MarkdownDialect::default()
+        };
+        let doc =
+            parse_markdown_with_scope(md, None, None, &dialect).expect("parse sanitized data urls");
+
+        assert!(doc.html.contains("data:image/png;base64,iVBORw0KGgo="));
+        assert!(!doc.html.contains("image/svg+xml"));
+        assert!(!doc.html.contains("data:text/html"));
+        assert!(!doc.html.contains("alert(1)"));
     }
 }

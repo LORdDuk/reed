@@ -81,6 +81,153 @@ describe('tts', () => {
     expect(typeof ctrl.getState().supported).toBe('boolean');
     ctrl.destroy();
   });
+
+  it('resets speaking state and clears the speaking highlight when speech synthesis throws', () => {
+    const utteranceDesc = Object.getOwnPropertyDescriptor(window, 'SpeechSynthesisUtterance');
+    const synthDesc = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    const synth = {
+      speaking: false,
+      pending: false,
+      getVoices: () => [],
+      cancel: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn(),
+    };
+    const restoreWindow = () => {
+      if (utteranceDesc) {
+        Object.defineProperty(window, 'SpeechSynthesisUtterance', utteranceDesc);
+      } else {
+        delete (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance;
+      }
+      if (synthDesc) {
+        Object.defineProperty(window, 'speechSynthesis', synthDesc);
+      } else {
+        delete (window as unknown as Record<string, unknown>).speechSynthesis;
+      }
+    };
+
+    try {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        writable: true,
+        value: synth,
+      });
+
+      // Case 1: the SpeechSynthesisUtterance constructor throws.
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+        configurable: true,
+        writable: true,
+        value: class {
+          constructor() {
+            throw new Error('constructor boom');
+          }
+        },
+      });
+      const root1 = document.createElement('div');
+      root1.innerHTML = '<p>第一段</p>';
+      const ctrl1 = createTtsController(() => {});
+      try {
+        ctrl1.start(root1);
+        expect(ctrl1.getState().speaking).toBe(false);
+        expect(root1.querySelector('p')?.classList.contains('reed-tts-speaking')).toBe(false);
+      } finally {
+        ctrl1.destroy();
+      }
+
+      // Case 2: speechSynthesis.speak throws.
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+        configurable: true,
+        writable: true,
+        value: class {
+          rate = 1;
+          voice: unknown = null;
+          onend: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          constructor(public text: string) {}
+        },
+      });
+      synth.speak.mockImplementation(() => {
+        throw new Error('speak boom');
+      });
+      const root2 = document.createElement('div');
+      root2.innerHTML = '<p>第二段</p>';
+      const ctrl2 = createTtsController(() => {});
+      try {
+        ctrl2.start(root2);
+        expect(ctrl2.getState().speaking).toBe(false);
+        expect(root2.querySelector('p')?.classList.contains('reed-tts-speaking')).toBe(false);
+      } finally {
+        ctrl2.destroy();
+      }
+    } finally {
+      restoreWindow();
+    }
+  });
+
+  it('suppresses onStateChange callbacks after destroy() for an active session and a later stop()', () => {
+    const utteranceDesc = Object.getOwnPropertyDescriptor(window, 'SpeechSynthesisUtterance');
+    const synthDesc = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    const synth = {
+      speaking: false,
+      pending: false,
+      getVoices: () => [],
+      cancel: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn(),
+    };
+    const restoreWindow = () => {
+      if (utteranceDesc) {
+        Object.defineProperty(window, 'SpeechSynthesisUtterance', utteranceDesc);
+      } else {
+        delete (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance;
+      }
+      if (synthDesc) {
+        Object.defineProperty(window, 'speechSynthesis', synthDesc);
+      } else {
+        delete (window as unknown as Record<string, unknown>).speechSynthesis;
+      }
+    };
+
+    try {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        writable: true,
+        value: synth,
+      });
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+        configurable: true,
+        writable: true,
+        value: class {
+          rate = 1;
+          voice: unknown = null;
+          onend: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          constructor(public text: string) {}
+        },
+      });
+
+      const onStateChange = vi.fn();
+      const ctrl = createTtsController(onStateChange);
+      const root = document.createElement('div');
+      root.innerHTML = '<p>正在朗读的段落</p>';
+      ctrl.start(root);
+      expect(ctrl.getState().speaking).toBe(true);
+      expect(onStateChange).toHaveBeenCalled();
+      expect(root.querySelector('p')?.classList.contains('reed-tts-speaking')).toBe(true);
+
+      onStateChange.mockClear();
+      ctrl.destroy();
+      expect(onStateChange).not.toHaveBeenCalled();
+      expect(root.querySelector('p')?.classList.contains('reed-tts-speaking')).toBe(false);
+
+      ctrl.stop();
+      expect(onStateChange).not.toHaveBeenCalled();
+    } finally {
+      restoreWindow();
+    }
+  });
 });
 
 describe('BookmarksPanel.svelte', () => {

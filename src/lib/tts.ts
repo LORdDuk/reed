@@ -79,6 +79,8 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
   let blocks: HTMLElement[] = [];
   let activeEl: HTMLElement | null = null;
   let utteranceEpoch = 0;
+  let destroyed = false;
+  let pendingSpeakTimer: ReturnType<typeof setTimeout> | null = null;
 
   let state: TtsState = {
     supported,
@@ -170,26 +172,54 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
     };
     emit();
 
-    const utt = new window.SpeechSynthesisUtterance(text);
-    utt.rate = state.rate;
-    if (voice) {
-      utt.voice = voice;
-    }
-    utt.onend = () => {
-      if (myEpoch !== utteranceEpoch) return;
-      if (index + 1 < blocks.length) {
-        speakBlock(index + 1);
-      } else {
-        stop();
+    let utt: SpeechSynthesisUtterance;
+    try {
+      utt = new window.SpeechSynthesisUtterance(text);
+      utt.rate = state.rate;
+      if (voice) {
+        utt.voice = voice;
       }
-    };
-    utt.onerror = () => {
-      if (myEpoch !== utteranceEpoch) return;
+      utt.onend = () => {
+        if (myEpoch !== utteranceEpoch) return;
+        if (index + 1 < blocks.length) {
+          speakBlock(index + 1);
+        } else {
+          stop();
+        }
+      };
+      utt.onerror = () => {
+        if (myEpoch !== utteranceEpoch) return;
+        stop();
+      };
+    } catch {
       stop();
-    };
+      return;
+    }
 
-    cancelSpeech();
-    window.speechSynthesis.speak(utt);
+    if (pendingSpeakTimer !== null) {
+      clearTimeout(pendingSpeakTimer);
+      pendingSpeakTimer = null;
+    }
+    try {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) {
+        cancelSpeech();
+        pendingSpeakTimer = setTimeout(() => {
+          pendingSpeakTimer = null;
+          if (destroyed || myEpoch !== utteranceEpoch) return;
+          try {
+            window.speechSynthesis.speak(utt);
+          } catch {
+            stop();
+          }
+        }, 0);
+      } else {
+        cancelSpeech();
+        synth.speak(utt);
+      }
+    } catch {
+      stop();
+    }
   }
 
   function start(container: HTMLElement, startIndex = 0): boolean {
@@ -232,7 +262,13 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
   }
 
   function stop() {
+    const wasActive =
+      state.speaking || state.paused || state.currentIndex !== 0 || state.totalBlocks !== 0;
     utteranceEpoch += 1;
+    if (pendingSpeakTimer !== null) {
+      clearTimeout(pendingSpeakTimer);
+      pendingSpeakTimer = null;
+    }
     cancelSpeech();
     clearHighlight();
     blocks = [];
@@ -243,7 +279,9 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
       currentIndex: 0,
       totalBlocks: 0,
     };
-    emit();
+    if (!destroyed && wasActive) {
+      emit();
+    }
   }
 
   function step(delta: 1 | -1) {
@@ -282,6 +320,7 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
     setVoice,
     getState: () => ({ ...state }),
     destroy() {
+      destroyed = true;
       stop();
     },
   };

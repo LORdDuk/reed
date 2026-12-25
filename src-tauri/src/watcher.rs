@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -118,6 +119,8 @@ impl WorkspaceWatcherState {
         let (event_tx, event_rx) = mpsc::sync_channel::<WatchEvent>(512);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let active_file_shared = Arc::new(Mutex::new(active_file));
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let overflow_tx = Arc::clone(&overflowed);
 
         let watcher_result = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
@@ -131,11 +134,16 @@ impl WorkspaceWatcherState {
                             _ => false,
                         })
                     });
-                    if has_non_ignored {
-                        let _ = event_tx.try_send(WatchEvent {
-                            kind: ev.kind,
-                            paths: ev.paths,
-                        });
+                    if has_non_ignored
+                        && matches!(
+                            event_tx.try_send(WatchEvent {
+                                kind: ev.kind,
+                                paths: ev.paths,
+                            }),
+                            Err(mpsc::TrySendError::Full(_))
+                        )
+                    {
+                        overflow_tx.store(true, Ordering::Release);
                     }
                 }
             }
@@ -215,6 +223,13 @@ impl WorkspaceWatcherState {
             let mut first_event_at: Option<Instant> = None;
             let mut deadline: Option<Instant> = None;
 
+            let arm_deadline = |first_at: &mut Option<Instant>, dl: &mut Option<Instant>| {
+                let now = Instant::now();
+                let burst_start = *first_at.get_or_insert(now);
+                let cap_deadline = burst_start + MAX_DEBOUNCE_WAIT;
+                *dl = Some((now + DEBOUNCE_WINDOW).min(cap_deadline));
+            };
+
             let flush_if_due = |active: &mut bool,
                                 tree: &mut bool,
                                 first_at: &mut Option<Instant>,
@@ -242,6 +257,16 @@ impl WorkspaceWatcherState {
                 }
                 // Always flush overdue changes BEFORE recv_timeout so continuous filesystem noise
                 // cannot starve the debounce timer indefinitely.
+                let current_active = active_file_thread.lock().ok().and_then(|slot| slot.clone());
+                if apply_overflow_if_needed(
+                    &overflowed,
+                    &watched_roots,
+                    current_active.as_deref(),
+                    &mut pending_active,
+                    &mut pending_tree,
+                ) {
+                    arm_deadline(&mut first_event_at, &mut deadline);
+                }
                 flush_if_due(
                     &mut pending_active,
                     &mut pending_tree,
@@ -259,6 +284,15 @@ impl WorkspaceWatcherState {
                         }
                         let current_active =
                             active_file_thread.lock().ok().and_then(|slot| slot.clone());
+                        if apply_overflow_if_needed(
+                            &overflowed,
+                            &watched_roots,
+                            current_active.as_deref(),
+                            &mut pending_active,
+                            &mut pending_tree,
+                        ) {
+                            arm_deadline(&mut first_event_at, &mut deadline);
+                        }
                         if let Some(classified) = classify_watch_events(
                             &watched_roots,
                             current_active.as_deref(),
@@ -266,10 +300,7 @@ impl WorkspaceWatcherState {
                         ) {
                             pending_active |= classified.active_document_changed;
                             pending_tree |= classified.tree_changed;
-                            let now = Instant::now();
-                            let burst_start = *first_event_at.get_or_insert(now);
-                            let cap_deadline = burst_start + MAX_DEBOUNCE_WAIT;
-                            deadline = Some((now + DEBOUNCE_WINDOW).min(cap_deadline));
+                            arm_deadline(&mut first_event_at, &mut deadline);
                         }
                         flush_if_due(
                             &mut pending_active,
@@ -281,6 +312,17 @@ impl WorkspaceWatcherState {
                     Err(RecvTimeoutError::Timeout) => {
                         if is_stopped(&stop_rx) {
                             break;
+                        }
+                        let current_active =
+                            active_file_thread.lock().ok().and_then(|slot| slot.clone());
+                        if apply_overflow_if_needed(
+                            &overflowed,
+                            &watched_roots,
+                            current_active.as_deref(),
+                            &mut pending_active,
+                            &mut pending_tree,
+                        ) {
+                            arm_deadline(&mut first_event_at, &mut deadline);
                         }
                         flush_if_due(
                             &mut pending_active,
@@ -301,6 +343,28 @@ impl WorkspaceWatcherState {
             stop_tx,
         });
     }
+}
+
+fn apply_overflow_if_needed(
+    overflowed: &AtomicBool,
+    watched_roots: &[WatchRoot],
+    active_file: Option<&Path>,
+    pending_active: &mut bool,
+    pending_tree: &mut bool,
+) -> bool {
+    if !overflowed.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    if watched_roots
+        .iter()
+        .any(|r| r.kind == WorkspaceKind::Folder)
+    {
+        *pending_tree = true;
+    }
+    if active_file.is_some() {
+        *pending_active = true;
+    }
+    true
 }
 
 fn should_ignore_path(root: &Path, path: &Path) -> bool {
@@ -666,5 +730,94 @@ mod tests {
                 tree_changed: true,
             })
         );
+    }
+
+    #[test]
+    fn apply_overflow_does_nothing_when_not_overflowed() {
+        let overflowed = AtomicBool::new(false);
+        let roots = vec![WatchRoot {
+            kind: WorkspaceKind::Folder,
+            root_path: PathBuf::from(r"C:\Docs"),
+        }];
+        let active = PathBuf::from(r"C:\Docs\a.md");
+        let mut pending_active = false;
+        let mut pending_tree = false;
+
+        assert!(!apply_overflow_if_needed(
+            &overflowed,
+            &roots,
+            Some(&active),
+            &mut pending_active,
+            &mut pending_tree,
+        ));
+        assert!(!overflowed.load(Ordering::Acquire));
+        assert!(!pending_active);
+        assert!(!pending_tree);
+    }
+
+    #[test]
+    fn apply_overflow_marks_tree_and_active_for_folder_root() {
+        let overflowed = AtomicBool::new(true);
+        let roots = vec![WatchRoot {
+            kind: WorkspaceKind::Folder,
+            root_path: PathBuf::from(r"C:\Docs"),
+        }];
+        let active = PathBuf::from(r"C:\Docs\a.md");
+        let mut pending_active = false;
+        let mut pending_tree = false;
+
+        assert!(apply_overflow_if_needed(
+            &overflowed,
+            &roots,
+            Some(&active),
+            &mut pending_active,
+            &mut pending_tree,
+        ));
+        assert!(!overflowed.load(Ordering::Acquire));
+        assert!(pending_active);
+        assert!(pending_tree);
+    }
+
+    #[test]
+    fn apply_overflow_leaves_active_unset_without_active_file() {
+        let overflowed = AtomicBool::new(true);
+        let roots = vec![WatchRoot {
+            kind: WorkspaceKind::Folder,
+            root_path: PathBuf::from(r"C:\Docs"),
+        }];
+        let mut pending_active = false;
+        let mut pending_tree = false;
+
+        assert!(apply_overflow_if_needed(
+            &overflowed,
+            &roots,
+            None,
+            &mut pending_active,
+            &mut pending_tree,
+        ));
+        assert!(pending_tree);
+        assert!(!pending_active);
+    }
+
+    #[test]
+    fn apply_overflow_marks_active_only_for_single_file_root() {
+        let overflowed = AtomicBool::new(true);
+        let roots = vec![WatchRoot {
+            kind: WorkspaceKind::SingleFile,
+            root_path: PathBuf::from(r"D:\Notes\memo.md"),
+        }];
+        let active = PathBuf::from(r"D:\Notes\memo.md");
+        let mut pending_active = false;
+        let mut pending_tree = false;
+
+        assert!(apply_overflow_if_needed(
+            &overflowed,
+            &roots,
+            Some(&active),
+            &mut pending_active,
+            &mut pending_tree,
+        ));
+        assert!(pending_active);
+        assert!(!pending_tree);
     }
 }

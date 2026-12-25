@@ -290,6 +290,7 @@
   let autoScrollAccum = 0;
   let readingTickAccum = 0;
   let readingTickPath: string | null = null;
+  let readingStatsSeq = 0;
   let ttsController: TtsController | null = null;
   let ttsVoices = $state<TtsVoiceOption[]>([]);
   let ttsState = $state<TtsState>({
@@ -625,9 +626,12 @@
     }
     readingTickAccum = 0;
     const dateKey = getLocalDateKey();
+    const reqSeq = ++readingStatsSeq;
     return recordReadingTime(pathToFlush, dateKey, secs)
       .then((updated) => {
-        readingStats = updated;
+        if (reqSeq === readingStatsSeq) {
+          readingStats = updated;
+        }
       })
       .catch(() => {
         // Ignore transient reading stats errors
@@ -1333,6 +1337,7 @@
         favoriteFiles = payload.favoriteFiles ?? [];
         recentFiles = payload.recentFiles;
         bookTags = payload.bookTags ?? {};
+        readingStatsSeq += 1;
         readingStats = payload.readingStats ?? {
           totalSeconds: 0,
           dailySeconds: {},
@@ -5216,6 +5221,7 @@
 
   function applyIncomingWindowMode(nextMode: WindowModeSnapshot) {
     const wasLocked = windowMode.windowLocked;
+    windowModeSeq += 1;
     windowMode = nextMode;
     if (!wasLocked && nextMode.windowLocked) {
       showWindowLockBanner(

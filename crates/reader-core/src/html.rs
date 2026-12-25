@@ -183,7 +183,7 @@ pub(crate) fn extract_html_searchable_text(bytes: &[u8], path: Option<&Path>) ->
     (title, plain)
 }
 
-fn is_safe_raster_data_image(value: &str) -> bool {
+pub(crate) fn is_safe_raster_data_image(value: &str) -> bool {
     if value.len() > MAX_HTML_DATA_IMAGE_LEN || contains_control_or_url_ws(value) {
         return false;
     }

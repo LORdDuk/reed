@@ -82,6 +82,10 @@ fn normalized_signature(roots: &[WatchRoot]) -> Vec<(u8, String)> {
     sig
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn is_stopped(stop_rx: &mpsc::Receiver<()>) -> bool {
     matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected))
 }
@@ -93,9 +97,7 @@ impl WorkspaceWatcherState {
         mut roots: Vec<WatchRoot>,
         active_file: Option<PathBuf>,
     ) {
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
+        let mut guard = lock_unpoisoned(&self.inner);
 
         roots.truncate(MAX_OPENED_WORKSPACES);
         if roots.is_empty() {
@@ -106,9 +108,8 @@ impl WorkspaceWatcherState {
         let signature = normalized_signature(&roots);
         if let Some(existing) = guard.as_ref() {
             if existing.signature == signature {
-                if let Ok(mut active_slot) = existing.active_file.lock() {
-                    *active_slot = active_file;
-                }
+                let mut active_slot = lock_unpoisoned(&existing.active_file);
+                *active_slot = active_file;
                 return;
             }
         }
@@ -257,7 +258,7 @@ impl WorkspaceWatcherState {
                 }
                 // Always flush overdue changes BEFORE recv_timeout so continuous filesystem noise
                 // cannot starve the debounce timer indefinitely.
-                let current_active = active_file_thread.lock().ok().and_then(|slot| slot.clone());
+                let current_active = lock_unpoisoned(&active_file_thread).clone();
                 if apply_overflow_if_needed(
                     &overflowed,
                     &watched_roots,
@@ -282,8 +283,7 @@ impl WorkspaceWatcherState {
                         if is_stopped(&stop_rx) {
                             break;
                         }
-                        let current_active =
-                            active_file_thread.lock().ok().and_then(|slot| slot.clone());
+                        let current_active = lock_unpoisoned(&active_file_thread).clone();
                         if apply_overflow_if_needed(
                             &overflowed,
                             &watched_roots,
@@ -313,8 +313,7 @@ impl WorkspaceWatcherState {
                         if is_stopped(&stop_rx) {
                             break;
                         }
-                        let current_active =
-                            active_file_thread.lock().ok().and_then(|slot| slot.clone());
+                        let current_active = lock_unpoisoned(&active_file_thread).clone();
                         if apply_overflow_if_needed(
                             &overflowed,
                             &watched_roots,

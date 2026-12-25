@@ -6,6 +6,7 @@ type ResolvedPaletteTheme = 'light' | 'sepia' | 'dark';
 let mermaidLoader: Promise<typeof import('mermaid')> | null = null;
 let mermaidRenderQueue: Promise<void> = Promise.resolve();
 let mermaidCounter = 0;
+let scopedSvgCounter = 0;
 
 function loadMermaid(): Promise<typeof import('mermaid')> {
   if (!mermaidLoader) {
@@ -199,6 +200,9 @@ const UNSAFE_CSS_NEEDLES = [
   'image-set(',
   '-webkit-image-set(',
 ];
+const UNSAFE_CSS_POSITION_RE = /\bposition\s*:\s*(?:fixed|sticky)\b/i;
+const VALID_SVG_SCOPE_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const GLOBAL_CSS_ROOT_SELECTOR_RE = /^(?::root|html|body)(?:$|[\s>+~.:[#])/i;
 
 function checkCssUrlsUnsafe(haystack: string): boolean {
   let pos = 0;
@@ -223,7 +227,7 @@ function checkCssUrlsUnsafe(haystack: string): boolean {
   return false;
 }
 
-function hasUnsafeCssReference(css: string): boolean {
+function stripCssComments(css: string): string | null {
   let stripped = '';
   let pos = 0;
   while (pos < css.length) {
@@ -234,18 +238,197 @@ function hasUnsafeCssReference(css: string): boolean {
     }
     stripped += css.slice(pos, start);
     const end = css.indexOf('*/', start + 2);
-    if (end === -1) return true;
+    if (end === -1) return null;
     pos = end + 2;
   }
+  return stripped;
+}
+
+function hasUnsafeCssReference(css: string): boolean {
+  const stripped = stripCssComments(css);
+  if (stripped === null) return true;
 
   // CSS escapes (e.g. `\69 mport` or `\75 rl(`) decode to the same keywords as
   // their literal forms. Reject any backslash instead of trying to decode them.
   if (stripped.includes('\\')) return true;
+  if (UNSAFE_CSS_POSITION_RE.test(stripped)) return true;
   const lowered = stripped.toLowerCase();
   if (UNSAFE_CSS_NEEDLES.some((needle) => lowered.includes(needle))) {
     return true;
   }
   return checkCssUrlsUnsafe(lowered);
+}
+
+function splitTopLevelSelectors(prelude: string): string[] | null {
+  const selectors: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+
+  for (let i = 0; i < prelude.length; i += 1) {
+    const ch = prelude[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+    } else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') {
+      if (bracketDepth === 0) return null;
+      bracketDepth -= 1;
+    } else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+      selectors.push(prelude.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (quote || parenDepth !== 0 || bracketDepth !== 0) return null;
+  selectors.push(prelude.slice(start).trim());
+  return selectors;
+}
+
+function sanitizeAndScopeMermaidCss(rawCss: string, scopeId: string): string | null {
+  const stripped = stripCssComments(rawCss);
+  if (stripped === null) return null;
+  if (hasUnsafeCssReference(stripped)) return null;
+
+  const escapedScope = scopeId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const alreadyScopedRe = new RegExp(`^#${escapedScope}(?:$|[\\s>+~.:\\[#])`);
+
+  const out: string[] = [];
+  let pos = 0;
+  const len = stripped.length;
+
+  while (pos < len) {
+    while (pos < len && /\s/.test(stripped[pos])) pos += 1;
+    if (pos >= len) break;
+
+    let preludeEnd = pos;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let quote: string | null = null;
+    let foundBrace = false;
+    let foundSemicolon = false;
+
+    while (preludeEnd < len) {
+      const ch = stripped[preludeEnd];
+      if (quote) {
+        if (ch === quote) quote = null;
+        preludeEnd += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        preludeEnd += 1;
+        continue;
+      }
+      if (ch === '(') parenDepth += 1;
+      else if (ch === ')') {
+        if (parenDepth === 0) return null;
+        parenDepth -= 1;
+      } else if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') {
+        if (bracketDepth === 0) return null;
+        bracketDepth -= 1;
+      } else if (ch === '{' && parenDepth === 0 && bracketDepth === 0) {
+        foundBrace = true;
+        break;
+      } else if (ch === ';' && parenDepth === 0 && bracketDepth === 0) {
+        foundSemicolon = true;
+        break;
+      } else if (ch === '}' && parenDepth === 0 && bracketDepth === 0) {
+        return null;
+      }
+      preludeEnd += 1;
+    }
+
+    if (quote || parenDepth !== 0 || bracketDepth !== 0) return null;
+    if (foundSemicolon) {
+      // Drop standalone at-rules such as @charset, @import, @namespace.
+      pos = preludeEnd + 1;
+      continue;
+    }
+    if (!foundBrace) return null;
+
+    const prelude = stripped.slice(pos, preludeEnd).trim();
+    let bodyEnd = preludeEnd + 1;
+    let braceDepth = 1;
+    parenDepth = 0;
+    bracketDepth = 0;
+    quote = null;
+
+    while (bodyEnd < len && braceDepth > 0) {
+      const ch = stripped[bodyEnd];
+      if (quote) {
+        if (ch === quote) quote = null;
+        bodyEnd += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        bodyEnd += 1;
+        continue;
+      }
+      if (ch === '(') parenDepth += 1;
+      else if (ch === ')') {
+        if (parenDepth === 0) return null;
+        parenDepth -= 1;
+      } else if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') {
+        if (bracketDepth === 0) return null;
+        bracketDepth -= 1;
+      } else if (ch === '{' && parenDepth === 0 && bracketDepth === 0) {
+        braceDepth += 1;
+      } else if (ch === '}' && parenDepth === 0 && bracketDepth === 0) {
+        braceDepth -= 1;
+        if (braceDepth === 0) break;
+      }
+      bodyEnd += 1;
+    }
+
+    if (braceDepth !== 0 || quote || parenDepth !== 0 || bracketDepth !== 0) return null;
+    const body = stripped.slice(preludeEnd + 1, bodyEnd).trim();
+    pos = bodyEnd + 1;
+
+    if (!prelude || !body) continue;
+
+    if (prelude.startsWith('@')) {
+      if (/^@(?:-webkit-)?keyframes\b/i.test(prelude)) {
+        out.push(`${prelude}{${body}}`);
+      } else if (/^@(?:media|supports|layer)\b/i.test(prelude)) {
+        const inner = sanitizeAndScopeMermaidCss(body, scopeId);
+        if (inner) {
+          out.push(`${prelude}{${inner}}`);
+        }
+      }
+      // Drop other at-rules (@font-face, @page, @property, etc.).
+      continue;
+    }
+
+    const selectors = splitTopLevelSelectors(prelude);
+    if (!selectors) return null;
+    const scopedSelectors: string[] = [];
+    for (const sel of selectors) {
+      if (!sel || GLOBAL_CSS_ROOT_SELECTOR_RE.test(sel)) continue;
+      if (alreadyScopedRe.test(sel)) {
+        scopedSelectors.push(sel);
+      } else {
+        scopedSelectors.push(`#${scopeId} ${sel}`);
+      }
+    }
+    if (scopedSelectors.length > 0) {
+      out.push(`${scopedSelectors.join(', ')}{${body}}`);
+    }
+  }
+
+  return out.length > 0 ? out.join('\n') : null;
 }
 
 function stripProcessingInstructions(node: Node): void {
@@ -263,8 +446,17 @@ function isAllowedSvgNamespace(ns: string | null): boolean {
   return ns === null || ns === 'http://www.w3.org/2000/svg';
 }
 
-function sanitizeMermaidSvgElement(svgEl: Element): void {
+function sanitizeMermaidSvgElement(svgEl: Element, scopeIdHint?: string): void {
   stripProcessingInstructions(svgEl);
+
+  const rawExistingId = svgEl.getAttribute('id')?.trim() ?? '';
+  const hasValidExistingId = VALID_SVG_SCOPE_ID_RE.test(rawExistingId);
+  const scopeId = hasValidExistingId
+    ? rawExistingId
+    : scopeIdHint && VALID_SVG_SCOPE_ID_RE.test(scopeIdHint)
+      ? scopeIdHint
+      : `reed-mmd-scope-${++scopedSvgCounter}`;
+  let hasSurvivingStyle = false;
 
   const descendants = Array.from(svgEl.querySelectorAll('*'));
   for (const el of descendants) {
@@ -274,9 +466,19 @@ function sanitizeMermaidSvgElement(svgEl: Element): void {
       el.remove();
       continue;
     }
-    if (tag === 'style' && hasUnsafeCssReference(el.textContent ?? '')) {
-      el.remove();
+    if (tag === 'style') {
+      const scoped = sanitizeAndScopeMermaidCss(el.textContent ?? '', scopeId);
+      if (!scoped) {
+        el.remove();
+      } else {
+        el.textContent = scoped;
+        hasSurvivingStyle = true;
+      }
     }
+  }
+
+  if (hasSurvivingStyle && !hasValidExistingId) {
+    svgEl.setAttribute('id', scopeId);
   }
 
   for (const el of [svgEl, ...Array.from(svgEl.querySelectorAll('*'))]) {
@@ -314,7 +516,7 @@ function sanitizeMermaidSvgElement(svgEl: Element): void {
   }
 }
 
-export function parseAndSanitizeMermaidSvg(svgHtml: string): Element {
+export function parseAndSanitizeMermaidSvg(svgHtml: string, scopeIdHint?: string): Element {
   const parser = new DOMParser();
   const parsed = parser.parseFromString(svgHtml, 'image/svg+xml');
   let svgEl: Element | null =
@@ -326,7 +528,7 @@ export function parseAndSanitizeMermaidSvg(svgHtml: string): Element {
   if (!svgEl || svgEl.localName.toLowerCase() !== 'svg') {
     throw new Error('无效的 Mermaid SVG 内容');
   }
-  sanitizeMermaidSvgElement(svgEl);
+  sanitizeMermaidSvgElement(svgEl, scopeIdHint);
   return svgEl;
 }
 
@@ -466,7 +668,7 @@ function createRenderedDiagramBlock(
 
   const canvas = document.createElement('div');
   canvas.className = 'reed-mermaid-canvas';
-  const parsedSvg = parseAndSanitizeMermaidSvg(svg);
+  const parsedSvg = parseAndSanitizeMermaidSvg(svg, renderId);
   const importedSvg = document.importNode(parsedSvg, true) as Element;
   canvas.appendChild(importedSvg);
   const sanitizedSvg = new XMLSerializer().serializeToString(importedSvg);

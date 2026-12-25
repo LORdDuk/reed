@@ -311,10 +311,8 @@ impl WindowModeState {
 
     #[cfg(any(desktop, test))]
     pub fn is_borderless_or_locked(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.snapshot.borderless || g.snapshot.window_locked)
-            .unwrap_or(false)
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.snapshot.borderless || guard.snapshot.window_locked
     }
 
     pub fn preview_persisted_preferences(
@@ -1207,5 +1205,26 @@ mod tests {
         assert!(flag.load(Ordering::Acquire));
         assert!(state.monitor_generation.load(Ordering::Acquire) > gen_before);
         assert!(state.inner.lock().unwrap().click_through_monitor.is_none());
+    }
+
+    #[test]
+    fn is_borderless_or_locked_recovers_from_poisoned_mutex() {
+        use std::sync::Arc;
+
+        let state = Arc::new(WindowModeState::from_persisted(WindowPreferences::default()));
+        let _ = state.apply_patch(WindowModePatch {
+            borderless: Some(true),
+            ..WindowModePatch::default()
+        });
+
+        let poisoned_state = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoned_state.inner.lock().unwrap();
+            panic!("intentional poison for test");
+        });
+        assert!(handle.join().is_err());
+
+        assert!(state.snapshot().borderless);
+        assert!(state.is_borderless_or_locked());
     }
 }

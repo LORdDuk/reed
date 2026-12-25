@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { validateSafeExternalUrl } from './urlSafety';
 
 import type {
   Annotation,
@@ -399,7 +400,11 @@ export function resetUpdateExitGuard(): Promise<void> {
 }
 
 export function openExternalUrl(url: string): Promise<void> {
-  return invoke<void>('open_external_url', { url });
+  const safe = validateSafeExternalUrl(url);
+  if (!safe) {
+    return Promise.reject(new Error('已拦截不安全的外部链接'));
+  }
+  return invoke<void>('open_external_url', { url: safe });
 }
 
 export function searchWorkspace(params: {

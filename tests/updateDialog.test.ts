@@ -159,4 +159,26 @@ describe('UpdateDialog.svelte', () => {
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(props.onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('refuses to open release URLs outside HTTPS github.com/LORdDuk/reed/releases/', async () => {
+    const props = makeProps({
+      phase: 'available',
+      availableUpdate: makeUpdate({
+        releaseUrl: 'https://evil.example/download',
+        canAutoInstall: false,
+      }),
+    });
+    const { rerender } = render(UpdateDialog, { props });
+
+    await fireEvent.click(screen.getByRole('button', { name: '前往 Releases' }));
+    await fireEvent.click(screen.getByRole('button', { name: '前往下载便携版' }));
+    expect(props.onOpenRelease).not.toHaveBeenCalled();
+
+    await rerender({
+      ...props,
+      availableUpdate: makeUpdate({ releaseUrl: 'javascript:alert(1)' }),
+    });
+    await fireEvent.click(screen.getByRole('button', { name: '前往 Releases' }));
+    expect(props.onOpenRelease).not.toHaveBeenCalled();
+  });
 });

@@ -2757,6 +2757,42 @@ fn has_ascii_prefix_ignore_case(raw: &str, prefix: &str) -> bool {
         && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || octets[0] == 0
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let segs = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || segs[..6] == [0; 6]
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+}
+
+fn is_local_or_private_domain(clean_host: &str) -> bool {
+    let lower = clean_host.to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower == "localhost.localdomain"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+}
+
 pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
     // Bound the original IPC value before trimming it; otherwise arbitrarily large leading or
     // trailing whitespace would bypass the URL length cap and still reach parsing.
@@ -2806,6 +2842,33 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
                 || clean_host.eq_ignore_ascii_case("tauri.localhost")
             {
                 return Err("Internal protocol hosts cannot be opened externally.".to_string());
+            }
+            if let Ok(ip) = clean_host.parse::<std::net::Ipv4Addr>() {
+                if is_non_public_ipv4(ip) {
+                    return Err(
+                        "Loopback, link-local, and private network addresses cannot be opened externally."
+                            .to_string(),
+                    );
+                }
+            } else if let Some(inner) = clean_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                let ip = inner.parse::<std::net::Ipv6Addr>().map_err(|_| {
+                    "Loopback, link-local, and private network addresses cannot be opened externally."
+                        .to_string()
+                })?;
+                if is_non_public_ipv6(ip) {
+                    return Err(
+                        "Loopback, link-local, and private network addresses cannot be opened externally."
+                            .to_string(),
+                    );
+                }
+            } else if is_local_or_private_domain(clean_host) {
+                return Err(
+                    "Loopback, link-local, and private network addresses cannot be opened externally."
+                        .to_string(),
+                );
             }
             Ok(parsed.as_str().to_string())
         }
@@ -8699,15 +8762,51 @@ mod tests {
 
     #[test]
     fn v0101_security_and_state_consistency_regressions() {
-        let temp = TempDir::new().unwrap();
-        let state = AppState::new(temp.path().join("state.json"));
-
         // Trailing-dot internal hosts rejected by external URL validator.
         assert!(validate_external_url("http://mdasset.localhost./pic.png").is_err());
         assert!(validate_external_url("https://bookasset.localhost./a/b.png").is_err());
+    }
 
-        // Renaming active SingleFile .md -> .pdf with stale active_path: None MUST check authoritative
-        // backend active_document_path: invalid PDF bytes roll back cleanly, valid rename to .txt revokes mdasset scope.
+    #[test]
+    fn validate_external_url_blocks_loopback_private_and_link_local_hosts() {
+        let blocked = [
+            "http://localhost/",
+            "https://sub.localhost/a",
+            "http://localhost.localdomain/",
+            "http://printer.local/",
+            "http://127.0.0.1:8080/",
+            "http://0.0.0.0/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "http://[ff02::1]/",
+        ];
+        for url in blocked {
+            assert!(
+                validate_external_url(url).is_err(),
+                "expected URL to be blocked: {url}"
+            );
+        }
+
+        assert!(validate_external_url("https://1.1.1.1/").is_ok());
+        assert!(validate_external_url("https://[2606:4700:4700::1111]/").is_ok());
+        assert!(validate_external_url("https://github.com/LORdDuk/reed").is_ok());
+    }
+
+    #[test]
+    fn v0101_rename_active_single_file_checks_backend_active_path() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("state.json"));
         let dir = temp.path().join("single");
         fs::create_dir_all(&dir).unwrap();
         let md_file = dir.join("note.md");

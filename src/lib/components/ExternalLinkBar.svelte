@@ -1,6 +1,6 @@
 <script lang="ts">
   import { copyTextToClipboard } from '../clipboard';
-  import { extractExternalUrlLabel } from '../urlSafety';
+  import { extractExternalUrlLabel, validateSafeExternalUrl } from '../urlSafety';
 
   interface Props {
     url: string | null;
@@ -92,7 +92,12 @@
 
   function handleConfirm(currentUrl: string) {
     if (dialogPending) return;
-    onConfirm(currentUrl);
+    const safe = validateSafeExternalUrl(currentUrl);
+    if (!safe) {
+      onDismiss();
+      return;
+    }
+    onConfirm(safe);
   }
 
   function handleDismiss() {

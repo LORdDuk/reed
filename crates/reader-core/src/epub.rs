@@ -1,8 +1,10 @@
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -97,6 +99,44 @@ struct EpubIndexCacheKey {
     path: PathBuf,
     file_size: u64,
     modified: Option<SystemTime>,
+    entry_count: usize,
+    content_fingerprint: u64,
+}
+
+fn compute_epub_fingerprint(file: &mut fs::File, size_bytes: u64) -> Result<u64, CoreError> {
+    const SAMPLE_BYTES: usize = 4096;
+    let mut head = [0u8; SAMPLE_BYTES];
+    file.seek(SeekFrom::Start(0))?;
+    let head_len = read_up_to(file, &mut head)?;
+
+    let mut tail = [0u8; SAMPLE_BYTES];
+    let tail_len = if size_bytes > SAMPLE_BYTES as u64 {
+        file.seek(SeekFrom::Start(
+            size_bytes.saturating_sub(SAMPLE_BYTES as u64),
+        ))?;
+        read_up_to(file, &mut tail)?
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(0))?;
+
+    let mut hasher = DefaultHasher::new();
+    size_bytes.hash(&mut hasher);
+    head[..head_len].hash(&mut hasher);
+    tail[..tail_len].hash(&mut hasher);
+    Ok(hasher.finish())
+}
+
+fn read_up_to(file: &mut fs::File, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
 }
 
 type EpubIndexCache = Mutex<VecDeque<(EpubIndexCacheKey, Arc<ArchiveEntryIndex>)>>;
@@ -164,7 +204,7 @@ struct LoadedEpubStructure {
 }
 
 fn load_epub_structure_from_file(
-    file: fs::File,
+    mut file: fs::File,
     epub_path: &Path,
     max_bytes: u64,
 ) -> Result<LoadedEpubStructure, CoreError> {
@@ -178,6 +218,7 @@ fn load_epub_structure_from_file(
         });
     }
 
+    let content_fingerprint = compute_epub_fingerprint(&mut file, size_bytes)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| CoreError::Render(format!("Invalid EPUB archive: {err}")))?;
     if archive.len() > MAX_EPUB_ENTRIES {
@@ -190,6 +231,8 @@ fn load_epub_structure_from_file(
         path: PathBuf::from(normalize_display_path(epub_path)),
         file_size: size_bytes,
         modified: meta.modified().ok(),
+        entry_count: archive.len(),
+        content_fingerprint,
     };
     let entry_index = get_or_build_entry_index(&cache_key, &archive);
 
@@ -810,7 +853,7 @@ pub fn extract_epub_cover_image(
     if !is_epub_file(epub_path) {
         return Ok(None);
     }
-    let file = crate::workspace::open_verified_canonical_file(epub_path)?;
+    let mut file = crate::workspace::open_verified_canonical_file(epub_path)?;
     let meta = file.metadata()?;
     let size_bytes = meta.len();
     if size_bytes > MAX_EPUB_BYTES {
@@ -821,6 +864,7 @@ pub fn extract_epub_cover_image(
         });
     }
 
+    let content_fingerprint = compute_epub_fingerprint(&mut file, size_bytes)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| CoreError::Render(format!("Invalid EPUB archive: {err}")))?;
     if archive.len() > MAX_EPUB_ENTRIES {
@@ -833,6 +877,8 @@ pub fn extract_epub_cover_image(
         path: PathBuf::from(normalize_display_path(epub_path)),
         file_size: size_bytes,
         modified: meta.modified().ok(),
+        entry_count: archive.len(),
+        content_fingerprint,
     };
     let entry_index = get_or_build_entry_index(&cache_key, &archive);
 
@@ -1096,7 +1142,7 @@ pub(crate) fn read_epub_archive_asset_with_limit(
     normalized_entry: &str,
     max_bytes: u64,
 ) -> Result<ScopedAsset, CoreError> {
-    let file = crate::workspace::open_verified_canonical_file(canonical_book)?;
+    let mut file = crate::workspace::open_verified_canonical_file(canonical_book)?;
     let meta = file.metadata()?;
     let epub_size = meta.len();
     if epub_size > MAX_EPUB_BYTES {
@@ -1113,6 +1159,7 @@ pub(crate) fn read_epub_archive_asset_with_limit(
         )));
     };
 
+    let content_fingerprint = compute_epub_fingerprint(&mut file, epub_size)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| CoreError::Render(format!("Invalid EPUB archive: {err}")))?;
     if archive.len() > MAX_EPUB_ENTRIES {
@@ -1138,6 +1185,8 @@ pub(crate) fn read_epub_archive_asset_with_limit(
                 path: canonical_book.to_path_buf(),
                 file_size: epub_size,
                 modified: meta.modified().ok(),
+                entry_count: archive.len(),
+                content_fingerprint,
             };
             let entry_index = get_or_build_entry_index(&cache_key, &archive);
             read_zip_entry_bounded(&mut archive, &entry_index, normalized_entry, max_bytes)?
@@ -3133,5 +3182,55 @@ mod tests {
         assert_eq!(doc.title, "Encoded OPF");
         assert!(doc.html.contains("Real body text"));
         assert!(!doc.html.contains("fake.png"));
+    }
+
+    #[test]
+    fn epub_index_cache_distinguishes_same_size_and_mtime_archives() {
+        let temp = TempDir::new().unwrap();
+        let epub_path = temp.path().join("swap.epub");
+
+        let write_epub = |entry_name: &str, body: &[u8]| {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file(entry_name, opts).unwrap();
+            zip.write_all(body).unwrap();
+            zip.finish().unwrap();
+        };
+
+        write_epub("OEBPS/ch_a.xhtml", b"<p>alpha</p>");
+        let mut file_a = fs::File::open(&epub_path).unwrap();
+        let size_a = file_a.metadata().unwrap().len();
+        let mtime = file_a.metadata().unwrap().modified().ok();
+        let fp_a = compute_epub_fingerprint(&mut file_a, size_a).unwrap();
+        let archive_a = ZipArchive::new(file_a).unwrap();
+        let key_a = EpubIndexCacheKey {
+            path: epub_path.clone(),
+            file_size: size_a,
+            modified: mtime,
+            entry_count: archive_a.len(),
+            content_fingerprint: fp_a,
+        };
+        let idx_a = get_or_build_entry_index(&key_a, &archive_a);
+        assert!(idx_a.resolve("OEBPS/ch_a.xhtml").is_some());
+        drop(archive_a);
+
+        write_epub("OEBPS/ch_b.xhtml", b"<p>bravo</p>");
+        let mut file_b = fs::File::open(&epub_path).unwrap();
+        let size_b = file_b.metadata().unwrap().len();
+        assert_eq!(size_a, size_b);
+        let fp_b = compute_epub_fingerprint(&mut file_b, size_b).unwrap();
+        assert_ne!(fp_a, fp_b);
+        let archive_b = ZipArchive::new(file_b).unwrap();
+        let key_b = EpubIndexCacheKey {
+            path: epub_path.clone(),
+            file_size: size_b,
+            modified: mtime,
+            entry_count: archive_b.len(),
+            content_fingerprint: fp_b,
+        };
+        let idx_b = get_or_build_entry_index(&key_b, &archive_b);
+        assert!(idx_b.resolve("OEBPS/ch_b.xhtml").is_some());
+        assert!(idx_b.resolve("OEBPS/ch_a.xhtml").is_none());
     }
 }

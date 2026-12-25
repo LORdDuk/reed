@@ -5,7 +5,12 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const searchWorkspaceMock = vi.hoisted(() => vi.fn());
+const invokeMock = vi.hoisted(() => vi.fn());
 const hitTestMock = vi.hoisted(() => vi.fn(() => null as { id: string; rect: DOMRect } | null));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
+}));
 
 vi.mock('../src/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/api')>();
@@ -554,5 +559,56 @@ describe('P2-16 window mode & reading stats race guards (source contract)', () =
       /readingStatsSeq \+= 1;\s*readingStats = payload\.readingStats\b/,
     );
     expect(bootstrapMatch).not.toBeNull();
+  });
+});
+
+describe('P2-8 Mermaid style scoping & positioning guards', () => {
+  it('scopes unscoped selectors under the SVG id, drops global root selectors, and preserves #id and url(#arr)', () => {
+    const raw =
+      '<svg xmlns="http://www.w3.org/2000/svg" id="mmd-demo"><defs><marker id="arr"><path d="M0 0 L5 5"/></marker></defs><style>.toolbar { fill: red; } * { stroke: blue; } body { display: none; } html, :root { opacity: 0; } #mmd-demo .node { marker-end: url(#arr); }</style><rect class="node" width="10" height="10"/></svg>';
+    const sanitized = parseAndSanitizeMermaidSvg(raw);
+    const styleText = sanitized.querySelector('style')?.textContent ?? '';
+    expect(styleText).toContain('#mmd-demo .toolbar{fill: red;}');
+    expect(styleText).toContain('#mmd-demo *{stroke: blue;}');
+    expect(styleText).not.toContain('body');
+    expect(styleText).not.toContain('html');
+    expect(styleText).not.toContain(':root');
+    expect(styleText).toContain('#mmd-demo .node{marker-end: url(#arr);}');
+    expect(styleText).not.toContain('#mmd-demo #mmd-demo');
+  });
+
+  it('assigns a scope id when <svg> lacks one and keeps surviving styles scoped', () => {
+    const raw =
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>.edge { stroke: green; }</style><path class="edge" d="M0 0 L10 10"/></svg>';
+    const sanitized = parseAndSanitizeMermaidSvg(raw, 'custom-mmd-1');
+    expect(sanitized.getAttribute('id')).toBe('custom-mmd-1');
+    expect(sanitized.querySelector('style')?.textContent).toBe(
+      '#custom-mmd-1 .edge{stroke: green;}',
+    );
+  });
+
+  it('blocks position: fixed and position: sticky in both <style> and inline style attributes', () => {
+    const fixedStyle =
+      '<svg xmlns="http://www.w3.org/2000/svg" id="mmd-pos"><style>.node { position: fixed; inset: 0; }</style><rect width="10" height="10" style="position: sticky; top: 0"/></svg>';
+    const sanitized = parseAndSanitizeMermaidSvg(fixedStyle);
+    expect(sanitized.querySelector('style')).toBeNull();
+    expect(sanitized.querySelector('rect')?.hasAttribute('style')).toBe(false);
+  });
+});
+
+describe('P2-7 openExternalUrl client-side validation', () => {
+  it('rejects unsafe and loopback URLs without calling Tauri invoke', async () => {
+    invokeMock.mockClear();
+    const actualApi = await vi.importActual<typeof import('../src/lib/api')>('../src/lib/api');
+
+    await expect(actualApi.openExternalUrl('javascript:alert(1)')).rejects.toThrow();
+    await expect(actualApi.openExternalUrl('http://127.0.0.1:8080/')).rejects.toThrow();
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    invokeMock.mockResolvedValueOnce(undefined);
+    await actualApi.openExternalUrl('https://github.com/LORdDuk/reed');
+    expect(invokeMock).toHaveBeenCalledWith('open_external_url', {
+      url: 'https://github.com/LORdDuk/reed',
+    });
   });
 });

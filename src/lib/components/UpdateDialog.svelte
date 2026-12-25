@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { UpdateAvailableInfo, UpdateProgressEvent } from '../types';
+  import { validateReleaseExternalUrl } from '../urlSafety';
 
   export type UpdateDialogPhase =
     | 'idle'
@@ -59,6 +60,12 @@
       return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
     }
     return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+  }
+
+  function handleOpenRelease(url: string) {
+    const safe = validateReleaseExternalUrl(url);
+    if (!safe) return;
+    onOpenRelease(safe);
   }
 
   $effect(() => {
@@ -257,7 +264,7 @@
             <button
               type="button"
               class="btn-secondary"
-              onclick={() => onOpenRelease(availableUpdate.releaseUrl)}
+              onclick={() => handleOpenRelease(availableUpdate.releaseUrl)}
             >
               前往 Releases
             </button>
@@ -269,7 +276,7 @@
               <button
                 type="button"
                 class="btn-primary"
-                onclick={() => onOpenRelease(availableUpdate.releaseUrl)}
+                onclick={() => handleOpenRelease(availableUpdate.releaseUrl)}
               >
                 前往下载便携版
               </button>
@@ -278,7 +285,7 @@
             <button
               type="button"
               class="btn-secondary"
-              onclick={() => onOpenRelease(availableUpdate?.releaseUrl ?? RELEASES_LATEST_URL)}
+              onclick={() => handleOpenRelease(availableUpdate?.releaseUrl ?? RELEASES_LATEST_URL)}
             >
               前往 Releases
             </button>
@@ -289,7 +296,7 @@
             <button
               type="button"
               class="btn-secondary"
-              onclick={() => onOpenRelease(RELEASES_LATEST_URL)}
+              onclick={() => handleOpenRelease(RELEASES_LATEST_URL)}
             >
               查看历史版本
             </button>

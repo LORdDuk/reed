@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { extractExternalUrlLabel, validateSafeExternalUrl } from '../src/lib/urlSafety';
+import {
+  extractExternalUrlLabel,
+  validateReleaseExternalUrl,
+  validateSafeExternalUrl,
+} from '../src/lib/urlSafety';
 
 describe('urlSafety', () => {
   it('allows standard https, http, and mailto URLs', () => {
@@ -97,5 +101,61 @@ describe('urlSafety', () => {
     const emojiUrl = prefix + '\u{1f600}'.repeat(1100);
     expect(emojiUrl.length).toBeLessThan(4096);
     expect(validateSafeExternalUrl(emojiUrl)).toBeNull();
+  });
+
+  it('blocks loopback, link-local, private, CGNAT, and multicast hosts in parity with Rust', () => {
+    const blocked = [
+      'http://localhost/',
+      'https://sub.localhost/a',
+      'http://localhost.localdomain/',
+      'http://printer.local/',
+      'http://127.0.0.1:8080/',
+      'http://0.0.0.0/',
+      'http://10.0.0.1/',
+      'http://172.16.0.1/',
+      'http://192.168.1.1/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://100.64.0.1/',
+      'http://2130706433/',
+      'http://0x7f000001/',
+      'http://[::1]/',
+      'http://[::]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://[::ffff:10.0.0.1]/',
+      'http://[::ffff:169.254.169.254]/',
+      'http://[fe80::1]/',
+      'http://[fc00::1]/',
+      'http://[ff02::1]/',
+    ];
+    for (const url of blocked) {
+      expect(validateSafeExternalUrl(url), `expected blocked: ${url}`).toBeNull();
+    }
+
+    expect(validateSafeExternalUrl('https://1.1.1.1/')).toBe('https://1.1.1.1/');
+    expect(validateSafeExternalUrl('https://[2606:4700:4700::1111]/')).toBe(
+      'https://[2606:4700:4700::1111]/',
+    );
+  });
+
+  it('restricts release URLs to HTTPS GitHub releases under LORdDuk/reed', () => {
+    expect(
+      validateReleaseExternalUrl('https://github.com/LORdDuk/reed/releases/tag/v1.6.0'),
+    ).toBe('https://github.com/LORdDuk/reed/releases/tag/v1.6.0');
+    expect(
+      validateReleaseExternalUrl('https://github.com/LORdDuk/reed/releases/latest'),
+    ).toBe('https://github.com/LORdDuk/reed/releases/latest');
+    expect(
+      validateReleaseExternalUrl('http://github.com/LORdDuk/reed/releases/latest'),
+    ).toBeNull();
+    expect(
+      validateReleaseExternalUrl('https://github.com/other/repo/releases/latest'),
+    ).toBeNull();
+    expect(
+      validateReleaseExternalUrl('https://evil.example/LORdDuk/reed/releases/latest'),
+    ).toBeNull();
+    expect(
+      validateReleaseExternalUrl('https://github.com/LORdDuk/reed/releases/../../other/repo'),
+    ).toBeNull();
+    expect(validateReleaseExternalUrl('javascript:alert(1)')).toBeNull();
   });
 });

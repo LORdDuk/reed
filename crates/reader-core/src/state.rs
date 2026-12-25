@@ -1903,6 +1903,12 @@ impl StateStore {
         }
         tmp.persist(state_file)
             .map_err(|err| CoreError::Io(err.error))?;
+        #[cfg(unix)]
+        if sync_disk {
+            if let Ok(dir) = fs::File::open(&parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 }

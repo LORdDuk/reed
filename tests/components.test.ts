@@ -377,13 +377,13 @@ describe('LibraryHome.svelte', () => {
     // Default view mode is detailed list (toggle button offers switching to grid).
     expect(screen.getByRole('button', { name: '切换为封面网格' })).toBeTruthy();
 
-    // Deduped total count across workspace (4) + recent (guide.md) + favorite (novel.epub) = 4
-    expect(screen.getByRole('tab', { name: /全部\s*4/ })).toBeTruthy();
-    expect(screen.getByText('23%')).toBeTruthy();
+    // Deduped shelf count across workspace (4) = 4 (history & favorites do not inflate shelf count)
+    expect(screen.getByRole('tab', { name: /书架\s*4/ })).toBeTruthy();
+    expect(screen.getAllByText('23%').length).toBeGreaterThanOrEqual(1);
 
-    // Recent tab only includes actual recentFiles (guide.md), NOT favorite-only items (novel.epub)
-    expect(screen.getByRole('tab', { name: /最近\s*1/ })).toBeTruthy();
-    await fireEvent.click(screen.getByRole('tab', { name: /最近/ }));
+    // Browsing history tab only includes actual recentFiles (guide.md), NOT favorite-only items (novel.epub)
+    expect(screen.getByRole('tab', { name: /浏览记录\s*1/ })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('tab', { name: /浏览记录/ }));
     expect(screen.getByRole('button', { name: '打开 Guide Book' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '打开 novel' })).toBeNull();
 
@@ -392,8 +392,8 @@ describe('LibraryHome.svelte', () => {
     expect(screen.getByRole('button', { name: '打开 Favorite Novel' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '打开 Guide Book' })).toBeNull();
 
-    // Back to all & search
-    await fireEvent.click(screen.getByRole('tab', { name: /全部/ }));
+    // Back to shelf & search
+    await fireEvent.click(screen.getByRole('tab', { name: /书架/ }));
     const searchInput = screen.getByLabelText('搜索书架');
     await fireEvent.input(searchInput, { target: { value: 'paper' } });
     expect(screen.getByRole('button', { name: '打开 paper' })).toBeTruthy();
@@ -483,8 +483,8 @@ describe('LibraryHome.svelte', () => {
       .map((el) => el.getAttribute('aria-label'));
     expect(buttonsByFormat[0]).toBe('打开 novel');
 
-    // Switch to recent tab, click per-item remove and prune button
-    await fireEvent.click(screen.getByRole('tab', { name: /最近/ }));
+    // Switch to browsing history tab, click per-item remove and prune button
+    await fireEvent.click(screen.getByRole('tab', { name: /浏览记录/ }));
     await fireEvent.click(screen.getByRole('button', { name: '从最近阅读移出 Guide Book' }));
     expect(onRemoveRecent).toHaveBeenCalledWith('C:\\vault\\guide.md');
 
@@ -540,10 +540,55 @@ describe('LibraryHome.svelte', () => {
     await fireEvent.contextMenu(main);
     expect(onBackgroundContextMenu).toHaveBeenCalledTimes(1);
 
-    // Switch to recent tab and click the clear-recent button.
-    await fireEvent.click(screen.getByRole('tab', { name: /最近/ }));
+    // Switch to browsing history tab and click the clear-recent button.
+    await fireEvent.click(screen.getByRole('tab', { name: /浏览记录/ }));
     await fireEvent.click(screen.getByRole('button', { name: '清空最近阅读记录' }));
     expect(onClearRecent).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps unimported recent files out of shelf and offers one-click add-to-shelf in history tab', async () => {
+    window.localStorage.clear();
+    const onAddToShelf = vi.fn();
+    const ws = makeWorkspace();
+    const unimportedPath = 'C:\\temp\\outside-note.md';
+
+    render(LibraryHome, {
+      props: {
+        workspaces: [ws],
+        recentFiles: [
+          {
+            path: unimportedPath,
+            title: 'Outside Note',
+            fileName: 'outside-note.md',
+            lastOpenedAt: 900,
+          },
+        ],
+        favoriteFiles: [],
+        readingProgress: { [unimportedPath]: 0.42 },
+        samplesAvailable: true,
+        onOpenFile: vi.fn(),
+        onOpenFolder: vi.fn(),
+        onOpenSamples: vi.fn(),
+        onOpenBook: vi.fn(),
+        onToggleFavorite: vi.fn(),
+        onAddToShelf,
+        onOpenWorkspaceSearch: vi.fn(),
+        onOpenAppSettings: vi.fn(),
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onCloseWindow: vi.fn(),
+      },
+    });
+
+    // Shelf contains only the 4 workspace files, NOT the unimported history item.
+    expect(screen.getByRole('tab', { name: /书架\s*4/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开 Outside Note' })).toBeNull();
+
+    // History tab shows the unimported item with a one-click add-to-shelf button.
+    await fireEvent.click(screen.getByRole('tab', { name: /浏览记录\s*1/ }));
+    expect(screen.getByRole('button', { name: '打开 Outside Note' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '加入书架' }));
+    expect(onAddToShelf).toHaveBeenCalledWith(unimportedPath);
   });
 
   it('shows minimal welcome start screen when empty or only bundled guide is present', async () => {
@@ -589,14 +634,16 @@ describe('LibraryHome.svelte', () => {
     });
 
     // Welcome screen hides filter tabs, sort menu, and view switcher
-    expect(screen.queryByRole('tab', { name: /全部/ })).toBeNull();
+    expect(screen.queryByRole('tab', { name: /书架/ })).toBeNull();
     expect(screen.queryByRole('tab', { name: /收藏/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /切换排序方式/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /切换为封面网格|切换为列表视图/ })).toBeNull();
 
-    // Primary actions and single starter guide card are visible
-    expect(screen.getByRole('button', { name: /^打开文件\s*Ctrl\+O$/ })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /^打开文件夹\s*Ctrl\+Shift\+O$/ })).toBeTruthy();
+    // Primary actions, drag-drop guide, and single starter guide card are visible
+    expect(screen.getByRole('button', { name: /^导入文件到书架$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^导入文件夹$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^打开文件阅读$/ })).toBeTruthy();
+    expect(screen.getByLabelText('拖拽导入引导区')).toBeTruthy();
     await fireEvent.click(screen.getByRole('button', { name: '打开 留白 · Reed 使用指南' }));
     expect(onOpenBook).toHaveBeenCalledTimes(1);
 

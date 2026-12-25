@@ -7,6 +7,9 @@
     viewMode: LibraryViewMode;
     coverUrl?: string | null;
     disabled?: boolean;
+    inShelf?: boolean;
+    showAddToShelf?: boolean;
+    onAddToShelf?: () => void;
     onOpen: (item: LibraryBookItem) => void;
     onToggleFavorite?: (item: LibraryBookItem) => void;
     onRemoveRecent?: (item: LibraryBookItem) => void;
@@ -18,6 +21,9 @@
     viewMode,
     coverUrl = null,
     disabled = false,
+    inShelf = false,
+    showAddToShelf = false,
+    onAddToShelf,
     onOpen,
     onToggleFavorite,
     onRemoveRecent,
@@ -79,6 +85,13 @@
     event.stopPropagation();
     if (!disabled) {
       onRemoveRecent?.(item);
+    }
+  }
+
+  function handleAddToShelfClick(event: MouseEvent) {
+    event.stopPropagation();
+    if (!disabled) {
+      onAddToShelf?.();
     }
   }
 
@@ -191,6 +204,21 @@
         </button>
       {/if}
 
+      {#if showAddToShelf && !inShelf && onAddToShelf}
+        <button
+          type="button"
+          class="cover-shelf-btn"
+          title="加入书架"
+          aria-label="加入书架"
+          disabled={disabled}
+          onclick={handleAddToShelfClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          </svg>
+        </button>
+      {/if}
+
       {#if onToggleFavorite}
         <button
           type="button"
@@ -297,6 +325,21 @@
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          </svg>
+        </button>
+      {/if}
+
+      {#if showAddToShelf && !inShelf && onAddToShelf}
+        <button
+          type="button"
+          class="list-shelf-btn"
+          title="加入书架"
+          aria-label="加入书架"
+          disabled={disabled}
+          onclick={handleAddToShelfClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
           </svg>
         </button>
       {/if}
@@ -515,6 +558,41 @@
   }
 
   .cover-fav-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .cover-shelf-btn {
+    position: absolute;
+    bottom: 8px;
+    right: 8px;
+    z-index: 2;
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--bg-paper) 88%, transparent);
+    backdrop-filter: blur(8px);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+    transition: opacity 0.14s ease, transform 0.14s ease, color 0.14s ease;
+  }
+
+  .cover-shelf-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .cover-shelf-btn:not(:disabled):hover {
+    transform: scale(1.08);
+    color: var(--text-accent);
+  }
+
+  .cover-shelf-btn svg {
     width: 14px;
     height: 14px;
   }
@@ -790,6 +868,41 @@
   }
 
   .list-fav-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .list-shelf-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+    opacity: 0.4;
+    transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .book-card-list:hover .list-shelf-btn,
+  .list-shelf-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .list-shelf-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .list-shelf-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-accent);
+  }
+
+  .list-shelf-btn svg {
     width: 14px;
     height: 14px;
   }

@@ -7,6 +7,8 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenSamples: () => void;
+    onImportFile?: () => void;
+    onImportFolder?: () => void;
     onClose: () => void;
   }
 
@@ -18,6 +20,8 @@
     onOpenFile,
     onOpenFolder,
     onOpenSamples,
+    onImportFile,
+    onImportFolder,
     onClose,
   }: Props = $props();
 
@@ -45,10 +49,34 @@
         <path d="M4 2.5h5.2L12.5 5.8V13.5H4z" />
         <path d="M9 2.5v3.5h3.5" />
       </svg>
-      <span>打开文件</span>
+      <span>打开文件（直接阅读）</span>
     </span>
     <span class="shortcut">Ctrl+O</span>
   </button>
+
+  {#if onImportFile || !mobileMode}
+    <div class="menu-divider" aria-hidden="true"></div>
+  {/if}
+
+  {#if onImportFile}
+    <button
+      type="button"
+      class="menu-item"
+      role="menuitem"
+      {disabled}
+      onclick={() => trigger(onImportFile)}
+    >
+      <span class="item-left">
+        <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 2.5v7" />
+          <path d="M5.2 6.9L8 9.7l2.8-2.8" />
+          <path d="M2.5 12.2v1.3h11v-1.3" />
+        </svg>
+        <span>导入文件到书架</span>
+      </span>
+      <span class="action-tag">导入</span>
+    </button>
+  {/if}
 
   {#if !mobileMode}
     <button
@@ -56,15 +84,15 @@
       class="menu-item"
       role="menuitem"
       {disabled}
-      onclick={() => trigger(onOpenFolder)}
+      onclick={() => trigger(onImportFolder ?? onOpenFolder)}
     >
       <span class="item-left">
         <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true">
           <path d="M2.2 4.2h4.2l1.2 1.4h6.2v7.2H2.2z" />
         </svg>
-        <span>打开文件夹</span>
+        <span>导入文件夹到书架</span>
       </span>
-      <span class="shortcut">Ctrl+Shift+O</span>
+      <span class="action-tag">导入</span>
     </button>
   {/if}
 
@@ -159,6 +187,16 @@
     font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .action-tag {
+    font-size: calc(10px * var(--ui-font-scale, 1));
+    line-height: 1;
+    padding: 3px 6px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
     white-space: nowrap;
   }
 

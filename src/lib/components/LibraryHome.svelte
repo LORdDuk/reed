@@ -117,6 +117,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { getBookCover } from '../api';
+  import { getFormatBadge } from '../formats';
   import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
   import BookCoverCard from './BookCoverCard.svelte';
   import OpenMenu from './OpenMenu.svelte';
@@ -133,6 +134,8 @@
     WorkspaceNode,
     WorkspaceSnapshot,
   } from '../types';
+
+  type LibraryBookEntry = LibraryBookItem & { inShelf?: boolean };
 
   interface Props {
     workspaces: WorkspaceSnapshot[];
@@ -151,9 +154,12 @@
     onSelectFolderPath?: (path: string | null) => void;
     onOpenFile: () => void;
     onOpenFolder: () => void;
+    onImportFiles?: () => void;
+    onImportFolder?: () => void;
     onOpenSamples: () => void;
     onOpenBook: (item: LibraryBookItem) => void;
     onToggleFavorite: (item: LibraryBookItem) => void;
+    onAddToShelf?: (path: string) => void;
     onBookContextMenu?: (
       event: MouseEvent,
       item: LibraryBookItem,
@@ -199,9 +205,12 @@
     onSelectFolderPath,
     onOpenFile,
     onOpenFolder,
+    onImportFiles,
+    onImportFolder,
     onOpenSamples,
     onOpenBook,
     onToggleFavorite,
+    onAddToShelf,
     onBookContextMenu,
     onFolderContextMenu,
     onBackgroundContextMenu,
@@ -263,6 +272,7 @@
   let sortMode = $state<LibrarySortMode>(loadInitialSortMode());
   let openMenuOpen = $state(false);
   let sortMenuOpen = $state(false);
+  let continueBarCollapsed = $state(false);
   let openMenuWrap = $state<HTMLDivElement | null>(null);
   let sortMenuWrap = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -313,6 +323,28 @@
   function stripExtension(fileName: string): string {
     const idx = fileName.lastIndexOf('.');
     return idx > 0 ? fileName.slice(0, idx) : fileName;
+  }
+
+  function progressPercent(value: number | null | undefined): number {
+    const safe = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    return Math.round(Math.min(1, Math.max(0, safe)) * 100);
+  }
+
+  function formatLastOpened(raw?: number | null): string {
+    if (!raw || raw <= 0) return '';
+    // Rust stores unix seconds; handle milliseconds gracefully if ever passed.
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startOfToday - startOfDay) / 86_400_000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    if (diffDays === 0) return `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (diffDays === 1) return '昨天';
+    if (d.getFullYear() === now.getFullYear()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
   function inferFormat(fileName: string): DocumentFormat | null {
@@ -372,10 +404,23 @@
     return map;
   });
 
-  const allBooks = $derived.by(() => {
+  const mountedFolderRoots = $derived.by(() =>
+    workspaces
+      .filter((ws) => ws.kind === 'folder')
+      .map((ws) => normalizePathKey(ws.rootPath).replace(/\/+$/, ''))
+      .filter((root) => root.length > 0),
+  );
+
+  function isCoveredByMountedFolder(path: string): boolean {
+    const key = normalizePathKey(path);
+    return mountedFolderRoots.some((root) => key === root || key.startsWith(`${root}/`));
+  }
+
+  // Shelf books come ONLY from imported workspaces (folder trees + single files).
+  // Recent/favorite records annotate status but never inject unimported items.
+  const shelfBooks = $derived.by(() => {
     const map = new Map<string, LibraryBookItem>();
 
-    // 1. Seed from opened workspaces (richest format & mtime metadata)
     for (const ws of workspaces) {
       if (ws.kind === 'single-file') {
         const firstNode = ws.tree[0];
@@ -417,37 +462,63 @@
       }
     }
 
-    // 2. Merge recentFiles (may include files outside current workspaces)
+    return Array.from(map.values());
+  });
+
+  const shelfKeySet = $derived(new Set(shelfBooks.map((b) => normalizePathKey(b.path))));
+
+  function isInShelfPath(path: string): boolean {
+    return shelfKeySet.has(normalizePathKey(path)) || isCoveredByMountedFolder(path);
+  }
+
+  // Browsing history comes ONLY from recentFiles, newest first.
+  const historyBooks = $derived.by(() => {
+    const byKey = new Map<string, RecentEntry>();
     for (const r of recentFiles) {
       const key = normalizePathKey(r.path);
-      const existing = map.get(key);
-      if (existing) {
-        if (r.title?.trim()) existing.title = r.title.trim();
-        existing.lastOpenedAt = r.lastOpenedAt;
-      } else {
-        const isGuide = isBundledGuidePath(r.path);
-        map.set(key, {
-          path: r.path,
-          title: r.title?.trim() || (isGuide ? '留白 · Reed 使用指南' : stripExtension(r.fileName)),
-          fileName: r.fileName,
-          format: inferFormat(r.fileName),
-          progress: lookupProgress(r.path),
-          isFavorite: favoriteKeySet.has(key),
-          tags: lookupTags(r.path),
-          subtitle: isGuide
-            ? '使用指南'
-            : r.workspaceRoot
-              ? r.workspaceRoot.split(/[\\/]/).pop() || r.workspaceRoot
-              : '最近阅读',
-          lastOpenedAt: r.lastOpenedAt,
-          workspaceKind: r.workspaceKind ?? null,
-          workspaceRoot: r.workspaceRoot ?? null,
-          source: 'recent',
-        });
+      const existing = byKey.get(key);
+      if (!existing || r.lastOpenedAt > existing.lastOpenedAt) {
+        byKey.set(key, r);
       }
     }
+    const list: Array<LibraryBookEntry & { inShelf: boolean }> = [];
+    for (const r of byKey.values()) {
+      const key = normalizePathKey(r.path);
+      const isGuide = isBundledGuidePath(r.path);
+      list.push({
+        path: r.path,
+        title: r.title?.trim() || (isGuide ? '留白 · Reed 使用指南' : stripExtension(r.fileName)),
+        fileName: r.fileName,
+        format: inferFormat(r.fileName),
+        progress: lookupProgress(r.path),
+        isFavorite: favoriteKeySet.has(key),
+        tags: lookupTags(r.path),
+        subtitle: isGuide
+          ? '使用指南'
+          : r.workspaceRoot
+            ? r.workspaceRoot.split(/[\\/]/).pop() || r.workspaceRoot
+            : '最近阅读',
+        lastOpenedAt: r.lastOpenedAt,
+        workspaceKind: r.workspaceKind ?? null,
+        workspaceRoot: r.workspaceRoot ?? null,
+        source: 'recent',
+        inShelf: isInShelfPath(r.path),
+      });
+    }
+    list.sort((a, b) => (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0));
+    return list;
+  });
 
-    // 3. Merge favoriteFiles (do NOT set lastOpenedAt to pinnedAt so favorites stay out of Recent)
+  // Favorites = pinned favoriteFiles + already-favorited shelf books, deduped by path.
+  const favoriteBooks = $derived.by(() => {
+    const map = new Map<string, LibraryBookEntry & { inShelf: boolean }>();
+
+    for (const book of shelfBooks) {
+      if (!book.isFavorite) continue;
+      const key = normalizePathKey(book.path);
+      map.set(key, { ...book, isFavorite: true, inShelf: true });
+    }
+
     for (const fav of favoriteFiles) {
       const key = normalizePathKey(fav.path);
       const existing = map.get(key);
@@ -468,9 +539,11 @@
           subtitle: fav.workspaceRoot
             ? fav.workspaceRoot.split(/[\\/]/).pop() || fav.workspaceRoot
             : '已收藏',
+          lastOpenedAt: recentByKey.get(key)?.lastOpenedAt,
           workspaceKind: fav.workspaceKind ?? null,
           workspaceRoot: fav.workspaceRoot ?? null,
           source: 'favorite',
+          inShelf: isInShelfPath(fav.path),
         });
       }
     }
@@ -543,7 +616,7 @@
 
   const allTags = $derived.by(() => {
     const tagSet = new Set<string>();
-    for (const book of allBooks) {
+    for (const book of [...shelfBooks, ...favoriteBooks, ...historyBooks]) {
       for (const tag of book.tags ?? []) {
         if (tag.trim()) tagSet.add(tag.trim());
       }
@@ -558,15 +631,15 @@
   });
 
   const visibleBooks = $derived.by(() => {
-    let base: LibraryBookItem[];
+    let base: Array<LibraryBookItem & { inShelf?: boolean }>;
     if (filterTab === 'favorites') {
-      base = allBooks.filter((b) => b.isFavorite);
+      base = favoriteBooks;
     } else if (filterTab === 'recent') {
-      base = allBooks.filter((b) => recentByKey.has(normalizePathKey(b.path)));
+      base = historyBooks;
     } else if (filterTab === 'folders') {
       base = activeFolder ? activeFolder.items : [];
     } else {
-      base = allBooks;
+      base = shelfBooks;
     }
 
     if (statusFilter === 'unread') {
@@ -618,26 +691,71 @@
     return sorted;
   });
 
-  const starterGuide = $derived(allBooks.find((b) => isBundledGuidePath(b.path)) ?? null);
+  const starterGuide = $derived(
+    [...historyBooks, ...favoriteBooks, ...shelfBooks].find((b) => isBundledGuidePath(b.path)) ??
+      null,
+  );
+
+  // Welcome only when shelf is empty (no imported files/folders beyond bundled guide) and no search/status/tag filter.
+  const nonGuideShelfBooks = $derived(shelfBooks.filter((b) => !isBundledGuidePath(b.path)));
+  const shelfIsEmpty = $derived(nonGuideShelfBooks.length === 0 && folderEntries.length === 0);
+
+  const hasNonGuideHistory = $derived(
+    historyBooks.some((b) => !isBundledGuidePath(b.path)),
+  );
 
   const isWelcomeScreen = $derived(
     !searchQuery.trim() &&
       filterTab === 'all' &&
       statusFilter === 'all' &&
       selectedTag === null &&
-      folderEntries.length === 0 &&
-      favoriteFiles.length === 0 &&
-      (allBooks.length === 0 || (allBooks.length === 1 && starterGuide !== null)),
+      shelfIsEmpty &&
+      !hasNonGuideHistory &&
+      favoriteBooks.length === 0,
+  );
+
+  const hasShelfFilters = $derived(
+    !!searchQuery.trim() || statusFilter !== 'all' || selectedTag !== null,
+  );
+
+  // Recent reading entry for welcome "continue last reading" card.
+  const lastReadBook = $derived.by(() => {
+    if (starterGuide && !isInShelfPath(starterGuide.path)) {
+      const guideProgress = starterGuide.progress || 0;
+      if (guideProgress > 0 && guideProgress < 0.95) return starterGuide;
+    }
+    for (const book of historyBooks) {
+      const p = book.progress || 0;
+      if (p > 0 && p < 0.95) return book;
+    }
+    return historyBooks[0] ?? null;
+  });
+
+  // Compact continue-reading strip for non-empty shelf in "书架" tab.
+  const continueBook = $derived.by(() => {
+    for (const book of shelfBooks) {
+      const p = book.progress || 0;
+      if (p > 0 && p < 0.95) return book;
+    }
+    const newest = [...shelfBooks].sort(
+      (a, b) => (b.lastOpenedAt ?? b.modifiedAt ?? 0) - (a.lastOpenedAt ?? a.modifiedAt ?? 0),
+    )[0];
+    if (newest && (newest.progress || 0) > 0) return newest;
+    return historyBooks[0] ?? null;
+  });
+
+  const showShelfContinueBar = $derived(
+    !isWelcomeScreen &&
+      filterTab === 'all' &&
+      !hasShelfFilters &&
+      !shelfIsEmpty &&
+      continueBook !== null,
   );
 
   const filterTabs = $derived<Array<{ id: LibraryFilterTab; label: string; count: number }>>([
-    { id: 'all', label: '全部', count: allBooks.length },
-    { id: 'favorites', label: '收藏', count: allBooks.filter((b) => b.isFavorite).length },
-    {
-      id: 'recent',
-      label: '最近',
-      count: allBooks.filter((b) => recentByKey.has(normalizePathKey(b.path))).length,
-    },
+    { id: 'all', label: '书架', count: shelfBooks.length },
+    { id: 'recent', label: '浏览记录', count: historyBooks.length },
+    { id: 'favorites', label: '收藏', count: favoriteBooks.length },
     { id: 'folders', label: '文件夹', count: folderEntries.length },
   ]);
 
@@ -901,6 +1019,18 @@
               {samplesAvailable}
               {disabled}
               placement="bottom-end"
+              onImportFile={onImportFiles
+                ? () => {
+                    openMenuOpen = false;
+                    onImportFiles();
+                  }
+                : undefined}
+              onImportFolder={onImportFolder
+                ? () => {
+                    openMenuOpen = false;
+                    onImportFolder();
+                  }
+                : undefined}
               onOpenFile={() => {
                 openMenuOpen = false;
                 onOpenFile();
@@ -1131,7 +1261,7 @@
               <circle cx="642" cy="408" r="64" fill="var(--brand-dot)" />
             </svg>
             <h1 class="welcome-title">留白 · Reed</h1>
-            <p class="welcome-subtitle">打开本地文档或文件夹开始阅读，或直接拖入窗口</p>
+            <p class="welcome-subtitle">把本地文档或文件夹导入书架，开始你的阅读</p>
           </div>
 
           <div class="welcome-actions">
@@ -1139,19 +1269,27 @@
               type="button"
               class="welcome-btn welcome-btn-primary"
               {disabled}
-              onclick={onOpenFile}
+              onclick={() => (onImportFiles ?? onOpenFile)()}
             >
-              <span>打开文件</span>
-              <kbd class="welcome-kbd">Ctrl+O</kbd>
+              <span>导入文件到书架</span>
             </button>
             <button
               type="button"
-              class="welcome-btn"
+              class="welcome-btn welcome-btn-primary"
               {disabled}
-              onclick={onOpenFolder}
+              onclick={() => (onImportFolder ?? onOpenFolder)()}
             >
-              <span>打开文件夹</span>
-              <kbd class="welcome-kbd">Ctrl+Shift+O</kbd>
+              <span>导入文件夹</span>
+              <kbd class="welcome-kbd" aria-hidden="true">Ctrl+Shift+O</kbd>
+            </button>
+            <button
+              type="button"
+              class="welcome-btn welcome-btn-secondary"
+              {disabled}
+              onclick={onOpenFile}
+            >
+              <span>打开文件阅读</span>
+              <kbd class="welcome-kbd" aria-hidden="true">Ctrl+O</kbd>
             </button>
           </div>
 
@@ -1159,58 +1297,138 @@
             <p class="welcome-busy" role="status">{busyLabel}</p>
           {/if}
 
-          {#if starterGuide || samplesAvailable}
-            <div class="welcome-guide-wrap">
-              <span class="welcome-guide-label">快速上手</span>
-              <button
-                type="button"
-                class="welcome-guide-card"
-                {disabled}
-                aria-label="打开 留白 · Reed 使用指南"
-                onclick={() => (starterGuide ? onOpenBook(starterGuide) : onOpenSamples())}
-                oncontextmenu={(e) => {
-                  if (starterGuide && onBookContextMenu) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    handleBookContext(e, starterGuide);
-                  }
-                }}
-              >
-                <span class="guide-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24">
-                    <path
-                      d="M6.5 3.5h7.8L18.5 7.7V19a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.5"
-                      stroke-linejoin="round"
-                    />
-                    <path
-                      d="M14 3.5V8h4.5"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.4"
-                      stroke-linejoin="round"
-                    />
-                    <line x1="8.5" y1="12" x2="15.5" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                    <line x1="8.5" y1="15.5" x2="13.5" y2="15.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                  </svg>
+          <div class="welcome-dropzone" aria-label="拖拽导入引导区">
+            <span class="dropzone-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M12 15V4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M8 8l4-4 4 4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M4 15.5v2.7A1.8 1.8 0 0 0 5.8 20h12.4a1.8 1.8 0 0 0 1.8-1.8v-2.7"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+            <span class="dropzone-title">拖拽文件到此处，导入到书架</span>
+            <span class="dropzone-desc">
+              支持 10 大格式：MD · TXT · CSV · HTML · DOCX · XLSX · PPTX · EPUB · MOBI · PDF
+            </span>
+          </div>
+
+          <div class="welcome-guide-wrap">
+            <span class="welcome-guide-label">快速上手</span>
+            <button
+              type="button"
+              class="welcome-guide-card"
+              {disabled}
+              aria-label="打开 留白 · Reed 使用指南"
+              onclick={() => (starterGuide ? onOpenBook(starterGuide) : onOpenSamples())}
+              oncontextmenu={(e) => {
+                if (starterGuide && onBookContextMenu) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleBookContext(e, starterGuide);
+                }
+              }}
+            >
+              <span class="guide-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <path
+                    d="M6.5 3.5h7.8L18.5 7.7V19a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M14 3.5V8h4.5"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linejoin="round"
+                  />
+                  <line x1="8.5" y1="12" x2="15.5" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  <line x1="8.5" y1="15.5" x2="13.5" y2="15.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+              </span>
+              <span class="guide-meta">
+                <span class="guide-title-row">
+                  <span class="guide-title">留白 · Reed 使用指南</span>
+                  <span class="guide-badge">MD</span>
                 </span>
-                <span class="guide-meta">
-                  <span class="guide-title-row">
-                    <span class="guide-title">留白 · Reed 使用指南</span>
-                    <span class="guide-badge">MD</span>
-                  </span>
-                  <span class="guide-desc">
-                    {#if starterGuide && starterGuide.progress > 0}
-                      继续阅读 · {Math.round(starterGuide.progress * 100)}%
-                    {:else}
-                      了解支持格式、阅读模式与常用快捷键
-                    {/if}
-                  </span>
+                <span class="guide-desc">
+                  {#if starterGuide && starterGuide.progress > 0}
+                    继续阅读 · {progressPercent(starterGuide.progress)}%
+                  {:else}
+                    了解支持格式、阅读模式与常用快捷键
+                  {/if}
                 </span>
-                <span class="guide-arrow" aria-hidden="true">→</span>
-              </button>
+              </span>
+              <span class="guide-arrow" aria-hidden="true">→</span>
+            </button>
+          </div>
+
+          {#if historyBooks.length > 0 && lastReadBook}
+            {@const continueBadge = getFormatBadge(lastReadBook.format, lastReadBook.fileName)}
+            {@const continuePercent = progressPercent(lastReadBook.progress)}
+            {@const continueTime = formatLastOpened(
+              lastReadBook.lastOpenedAt ?? lastReadBook.modifiedAt,
+            )}
+            <div class="welcome-continue-wrap">
+              <span class="welcome-guide-label">继续上次阅读</span>
+              <div class="welcome-continue-card">
+                <div class="continue-card-head">
+                  <span class="continue-card-title" title={lastReadBook.title}>
+                    {lastReadBook.title}
+                  </span>
+                  {#if continueBadge}
+                    <span class="continue-format-badge">{continueBadge.label}</span>
+                  {/if}
+                </div>
+                <div class="continue-card-progress">
+                  <div
+                    class="continue-progress-track"
+                    role="progressbar"
+                    aria-label={`${lastReadBook.title} 阅读进度`}
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-valuenow={continuePercent}
+                  >
+                    <div class="continue-progress-fill" style={`width: ${continuePercent}%`}></div>
+                  </div>
+                  <span class="continue-percent">{continuePercent}%</span>
+                </div>
+                <div class="continue-card-foot">
+                  {#if continueTime}
+                    <span class="continue-time">上次阅读：{continueTime}</span>
+                  {:else}
+                    <span class="continue-time">最近打开</span>
+                  {/if}
+                  <button
+                    type="button"
+                    class="welcome-btn continue-resume-btn"
+                    {disabled}
+                    onclick={() => onOpenBook(lastReadBook)}
+                  >
+                    继续阅读
+                  </button>
+                </div>
+              </div>
             </div>
           {/if}
         </section>
@@ -1337,6 +1555,69 @@
 
     <div class="lib-scroll">
       <div class="lib-content-inner">
+      {#if showShelfContinueBar && continueBook}
+        {@const shelfContinuePercent = progressPercent(continueBook.progress)}
+        {@const shelfContinueBadge = getFormatBadge(continueBook.format, continueBook.fileName)}
+        {#if continueBarCollapsed}
+          <div class="continue-strip-collapsed">
+            <button
+              type="button"
+              class="continue-strip-toggle"
+              aria-label="展开继续阅读"
+              onclick={() => (continueBarCollapsed = false)}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>继续阅读 · {continueBook.title}</span>
+            </button>
+          </div>
+        {:else}
+          <div class="continue-strip" role="region" aria-label="继续阅读">
+            <span class="continue-strip-label">继续阅读</span>
+            <span class="continue-strip-title" title={continueBook.title}>
+              {continueBook.title}
+            </span>
+            {#if shelfContinueBadge}
+              <span class="continue-format-badge">{shelfContinueBadge.label}</span>
+            {/if}
+            <div
+              class="continue-strip-progress"
+              role="progressbar"
+              aria-label={`${continueBook.title} 阅读进度`}
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow={shelfContinuePercent}
+            >
+              <div
+                class="continue-progress-fill"
+                style={`width: ${shelfContinuePercent}%`}
+              ></div>
+            </div>
+            <span class="continue-percent">{shelfContinuePercent}%</span>
+            <button
+              type="button"
+              class="continue-strip-resume"
+              {disabled}
+              onclick={() => onOpenBook(continueBook)}
+            >
+              继续阅读
+            </button>
+            <button
+              type="button"
+              class="continue-strip-collapse"
+              aria-label="收起继续阅读"
+              title="收起"
+              onclick={() => (continueBarCollapsed = true)}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        {/if}
+      {/if}
+
       {#if filterTab === 'folders' && !activeFolder}
         {#if visibleFolders.length === 0}
           <div class="lib-empty">
@@ -1348,8 +1629,13 @@
             {:else}
               <p class="lib-empty-title">还没有打开文件夹</p>
               <p class="lib-empty-desc">打开一个本地书库或笔记目录，即可在这里按文件夹浏览。</p>
-              <button type="button" class="lib-empty-btn" {disabled} onclick={onOpenFolder}>
-                打开文件夹
+              <button
+                type="button"
+                class="lib-empty-btn"
+                {disabled}
+                onclick={() => (onImportFolder ?? onOpenFolder)()}
+              >
+                导入文件夹
               </button>
             {/if}
           </div>
@@ -1391,9 +1677,9 @@
               type="button"
               class="add-book-card"
               {disabled}
-              title="打开文件夹"
-              aria-label="打开文件夹"
-              onclick={onOpenFolder}
+              title="导入文件夹"
+              aria-label="导入文件夹"
+              onclick={() => (onImportFolder ?? onOpenFolder)()}
             >
               <span class="add-plus" aria-hidden="true">+</span>
             </button>
@@ -1415,8 +1701,8 @@
           </div>
         {:else if filterTab === 'recent'}
           <div class="lib-empty">
-            <p class="lib-empty-title">暂无最近阅读记录</p>
-            <p class="lib-empty-desc">打开任意本地书籍或文档后会自动出现在这里。</p>
+            <p class="lib-empty-title">还没有浏览记录</p>
+            <p class="lib-empty-desc">打开或导入任意本地文档后，浏览记录会自动出现在这里。</p>
           </div>
         {:else}
           <div class="lib-grid">
@@ -1424,12 +1710,12 @@
               type="button"
               class="add-book-card"
               {disabled}
-              title="打开文件"
-              aria-label="打开文件"
-              onclick={onOpenFile}
+              title="导入文件到书架"
+              aria-label="导入文件到书架"
+              onclick={() => (onImportFiles ?? onOpenFile)()}
             >
               <span class="add-plus" aria-hidden="true">+</span>
-              <span class="add-label">添加书籍或文档</span>
+              <span class="add-label">导入书籍或文档</span>
             </button>
           </div>
           {#if samplesAvailable}
@@ -1453,6 +1739,11 @@
               onRemoveRecent={filterTab === 'recent' && onRemoveRecent
                 ? (book) => onRemoveRecent(book.path)
                 : undefined}
+              showAddToShelf={filterTab === 'recent'}
+              inShelf={item.inShelf ?? false}
+              onAddToShelf={filterTab === 'recent' && onAddToShelf
+                ? () => onAddToShelf(item.path)
+                : undefined}
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
           {/each}
@@ -1461,9 +1752,9 @@
             type="button"
             class="add-book-card"
             {disabled}
-            title="添加文件或文档"
-            aria-label="添加文件或文档"
-            onclick={onOpenFile}
+            title="导入文件到书架"
+            aria-label="导入文件到书架"
+            onclick={() => (onImportFiles ?? onOpenFile)()}
           >
             <span class="add-plus" aria-hidden="true">+</span>
           </button>
@@ -1481,13 +1772,23 @@
               onRemoveRecent={filterTab === 'recent' && onRemoveRecent
                 ? (book) => onRemoveRecent(book.path)
                 : undefined}
+              showAddToShelf={filterTab === 'recent'}
+              inShelf={item.inShelf ?? false}
+              onAddToShelf={filterTab === 'recent' && onAddToShelf
+                ? () => onAddToShelf(item.path)
+                : undefined}
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
           {/each}
 
-          <button type="button" class="list-add-row" {disabled} onclick={onOpenFile}>
+          <button
+            type="button"
+            class="list-add-row"
+            {disabled}
+            onclick={() => (onImportFiles ?? onOpenFile)()}
+          >
             <span class="list-add-icon" aria-hidden="true">+</span>
-            <span>添加书籍或文档</span>
+            <span>导入书籍或文档</span>
           </button>
         </div>
       {/if}
@@ -2057,6 +2358,17 @@
     background: var(--bg-elevated, var(--bg-paper));
   }
 
+  .welcome-btn-secondary {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border-subtle, rgba(0, 0, 0, 0.12));
+    color: var(--text-secondary);
+  }
+
+  .welcome-btn-secondary:hover:not(:disabled) {
+    background: var(--bg-pill);
+    color: var(--text-primary);
+  }
+
   .welcome-kbd {
     font-family: inherit;
     font-size: calc(10.5px * var(--ui-font-scale, 1));
@@ -2183,6 +2495,275 @@
   .welcome-guide-card:hover:not(:disabled) .guide-arrow {
     transform: translateX(2px);
     color: var(--text-primary);
+  }
+
+  .welcome-dropzone {
+    width: 100%;
+    max-width: 460px;
+    margin-top: 26px;
+    padding: 20px 18px;
+    border: 1.5px dashed color-mix(in srgb, var(--text-muted) 45%, transparent);
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--bg-paper) 55%, transparent);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    text-align: center;
+  }
+
+  .dropzone-icon {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    margin-bottom: 2px;
+  }
+
+  .dropzone-icon svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .dropzone-title {
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    font-weight: 550;
+    color: var(--text-primary);
+  }
+
+  .dropzone-desc {
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    line-height: 1.6;
+  }
+
+  .welcome-continue-wrap {
+    width: 100%;
+    max-width: 420px;
+    margin-top: 26px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    text-align: left;
+  }
+
+  .welcome-continue-card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: 14px;
+    background: var(--bg-paper);
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.05);
+  }
+
+  .continue-card-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .continue-card-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .continue-format-badge {
+    flex: 0 0 auto;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    letter-spacing: 0.03em;
+  }
+
+  .continue-card-progress {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .continue-progress-track {
+    flex: 1 1 auto;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--bg-pill-hover);
+    overflow: hidden;
+  }
+
+  .continue-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-accent);
+    transition: width 0.2s ease;
+  }
+
+  .continue-percent {
+    flex: 0 0 auto;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    min-width: 34px;
+    text-align: right;
+  }
+
+  .continue-card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .continue-time {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .continue-resume-btn {
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 14px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    background: var(--bg-pill);
+  }
+
+  .continue-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: var(--bg-paper);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+    min-height: 40px;
+  }
+
+  .continue-strip-label {
+    flex: 0 0 auto;
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    color: var(--text-accent);
+    letter-spacing: 0.03em;
+  }
+
+  .continue-strip-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 260px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
+    font-weight: 550;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .continue-strip-progress {
+    flex: 1 1 auto;
+    min-width: 60px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--bg-pill-hover);
+    overflow: hidden;
+  }
+
+  .continue-strip-resume {
+    flex: 0 0 auto;
+    height: 26px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    font-weight: 550;
+    cursor: pointer;
+  }
+
+  .continue-strip-resume:hover:not(:disabled) {
+    background: var(--bg-pill-hover);
+  }
+
+  .continue-strip-resume:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .continue-strip-collapse {
+    flex: 0 0 auto;
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .continue-strip-collapse:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .continue-strip-collapse svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .continue-strip-collapsed {
+    display: flex;
+    margin-bottom: 10px;
+  }
+
+  .continue-strip-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    cursor: pointer;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .continue-strip-toggle:hover {
+    background: var(--bg-pill-hover);
+    color: var(--text-primary);
+  }
+
+  .continue-strip-toggle svg {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
   }
 
   .lib-toolbar-row {

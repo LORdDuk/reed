@@ -20,6 +20,7 @@ import type {
   FileMutationResponse,
   HighlightColor,
   NewBookmarkInput,
+  OpenTargetMode,
   OpenTargetResponse,
   PageOrientation,
   PaperSize,
@@ -58,11 +59,13 @@ export function openAuthorizedTarget(
   token: number,
   sessionEpoch?: number,
   requestSeq?: number,
+  mode?: OpenTargetMode,
 ): Promise<OpenTargetResponse> {
   return invoke<OpenTargetResponse>('open_authorized_target', {
     token,
     sessionEpoch,
     requestSeq,
+    mode,
   });
 }
 
@@ -191,6 +194,18 @@ export function removeLibraryItem(
   return invoke<FileMutationResponse>('remove_library_item', {
     path,
     activePath,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function addToShelf(
+  path: string,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse> {
+  return invoke<FileMutationResponse>('add_to_shelf', {
+    path,
     sessionEpoch,
     requestSeq,
   });

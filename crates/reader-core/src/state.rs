@@ -712,6 +712,12 @@ impl PersistedState {
         removed_canonical || removed_raw
     }
 
+    /// Removes an imported single-file bookshelf item.
+    ///
+    /// Only the matching `SingleFile` entry in `opened_targets` is removed (plus a
+    /// `last_target` fallback). Browsing/reading records (`recent_files`,
+    /// `favorite_files`, `positions`, `bookmarks`, `book_tags`) are intentionally
+    /// preserved so removing a shelf import never erases reading history.
     pub fn remove_single_file_library_item(&mut self, path: &str) {
         let canonical_key = persisted_path_compare_key(path);
         let raw_key = path_compare_key(path);
@@ -721,13 +727,8 @@ impl PersistedState {
             ck == canonical_key || rk == raw_key || ck == raw_key || rk == canonical_key
         };
 
-        self.recent_files.retain(|entry| !matches(&entry.path));
-        self.favorite_files.retain(|entry| !matches(&entry.path));
         self.opened_targets
             .retain(|t| !(t.kind == WorkspaceKind::SingleFile && matches(&t.path)));
-        if self.last_active_file.as_deref().is_some_and(matches) {
-            self.last_active_file = None;
-        }
         if self
             .last_target
             .as_ref()
@@ -737,12 +738,13 @@ impl PersistedState {
         }
     }
 
+    /// Clears imported bookshelf roots only (`opened_targets` / `last_target`).
+    ///
+    /// Browsing history (`recent_files`) is cleared separately by
+    /// [`Self::clear_recent_files`]; `favorite_files` are also preserved here.
     pub fn clear_library_records(&mut self) {
         self.opened_targets.clear();
-        self.recent_files.clear();
-        self.favorite_files.clear();
         self.last_target = None;
-        self.last_active_file = None;
     }
 
     pub fn remove_file_history(&mut self, path: &str) {
@@ -3450,13 +3452,13 @@ mod tests {
         state.set_book_tags(&a_str, &tech_tags);
         let a_tag_key = persisted_path_compare_key(&a_str);
 
-        // Removing single-file item `a` strips its SingleFile root, recent, and favorite entries
-        // while keeping Folder roots, `b`, progress, and tags intact.
+        // Removing single-file item `a` strips only its SingleFile root while keeping
+        // Folder roots, recent/favorite entries, progress, and tags intact.
         state.remove_single_file_library_item(&a_str);
         assert_eq!(state.opened_targets.len(), 1);
         assert_eq!(state.opened_targets[0].kind, WorkspaceKind::Folder);
-        assert!(state.recent_files.iter().all(|r| r.path != a_str));
-        assert!(!state.is_favorite(&a_str));
+        assert!(state.recent_files.iter().any(|r| r.path == a_str));
+        assert!(state.is_favorite(&a_str));
         assert!(state.is_favorite(&b_str));
         assert!(state.get_position(&a_str).is_some());
         assert_eq!(state.book_tags.get(&a_tag_key), Some(&tech_tags));
@@ -3466,21 +3468,94 @@ mod tests {
         assert!(!state.clear_position(&a_str));
         assert!(state.get_position(&a_str).is_none());
 
-        // Clearing recent removes only recent entries.
+        // Clearing recent removes only recent entries, leaving roots and favorites intact.
+        assert_eq!(state.clear_recent_files(), 2);
+        assert!(state.recent_files.is_empty());
+        assert_eq!(state.opened_targets.len(), 1);
+        assert!(state.is_favorite(&a_str));
+        assert!(state.is_favorite(&b_str));
+
+        // Clearing library records clears only bookshelf roots and last_target, while
+        // preserving favorites, theme, and tags.
+        state.clear_library_records();
+        assert!(state.opened_targets.is_empty());
+        assert_eq!(state.favorite_files.len(), 2);
+        assert!(state.last_target.is_none());
+        assert_eq!(state.theme, ThemeMode::Sepia);
+        assert_eq!(state.book_tags.get(&a_tag_key), Some(&tech_tags));
+    }
+
+    #[test]
+    fn library_and_browsing_records_are_isolated() {
+        let temp = TempDir::new().expect("tempdir");
+        let file_a = temp.path().join("a.md");
+        fs::write(&file_a, "# A").unwrap();
+        let a_str = normalize_persisted_path(&file_a.to_string_lossy());
+        let target_a = WorkspaceTarget {
+            kind: WorkspaceKind::SingleFile,
+            path: a_str.clone(),
+        };
+
+        let mut state = PersistedState::default();
+        state.add_opened_target(target_a.clone());
+        state.record_open_file(a_str.clone(), "A".into(), "a.md".into(), Some(&target_a));
+        state.toggle_favorite(a_str.clone(), "A".into(), "a.md".into(), Some(&target_a));
+        state.save_position(
+            &a_str,
+            ReadingPosition {
+                scroll_top: 10.0,
+                scroll_ratio: 0.2,
+                active_heading_id: None,
+                section_index: None,
+                page_offset_ratio: None,
+                updated_at: 1,
+            },
+        );
+        state.add_bookmark(
+            &a_str,
+            BookmarkEntry {
+                id: "bm-1".into(),
+                label: "mark".into(),
+                scroll_top: 5.0,
+                scroll_ratio: 0.1,
+                section_index: None,
+                heading_id: None,
+                page_number: None,
+                page_offset_ratio: None,
+                created_at: 1,
+            },
+        );
+        let tags = vec!["tag".to_string()];
+        state.set_book_tags(&a_str, &tags);
+        state.last_active_file = Some(a_str.clone());
+
+        // remove_single_file_library_item must not erase reading history.
+        state.remove_single_file_library_item(&a_str);
+        assert!(state.opened_targets.is_empty());
+        assert_eq!(state.recent_files.len(), 1);
+        assert!(state.is_favorite(&a_str));
+        assert!(state.get_position(&a_str).is_some());
+        let key = persisted_path_compare_key(&a_str);
+        assert_eq!(state.bookmarks.get(&key).map(Vec::len), Some(1));
+        assert_eq!(state.book_tags.get(&key), Some(&tags));
+        assert_eq!(state.last_active_file.as_deref(), Some(a_str.as_str()));
+
+        // clear_library_records clears only shelf roots / last_target.
+        state.add_opened_target(target_a.clone());
+        state.clear_library_records();
+        assert!(state.opened_targets.is_empty());
+        assert!(state.last_target.is_none());
+        assert_eq!(state.recent_files.len(), 1);
+        assert!(state.is_favorite(&a_str));
+        assert!(state.get_position(&a_str).is_some());
+        assert_eq!(state.bookmarks.get(&key).map(Vec::len), Some(1));
+        assert_eq!(state.book_tags.get(&key), Some(&tags));
+
+        // clear_recent_files clears only recent_files and leaves opened_targets alone.
+        state.add_opened_target(target_a.clone());
         assert_eq!(state.clear_recent_files(), 1);
         assert!(state.recent_files.is_empty());
         assert_eq!(state.opened_targets.len(), 1);
-        assert!(state.is_favorite(&b_str));
-
-        // Clearing library records clears roots, favorites, recents, and last targets,
-        // while preserving theme and tags.
-        state.clear_library_records();
-        assert!(state.opened_targets.is_empty());
-        assert!(state.recent_files.is_empty());
-        assert!(state.favorite_files.is_empty());
-        assert!(state.last_target.is_none());
-        assert!(state.last_active_file.is_none());
-        assert_eq!(state.theme, ThemeMode::Sepia);
-        assert_eq!(state.book_tags.get(&a_tag_key), Some(&tech_tags));
+        assert!(state.is_favorite(&a_str));
     }
 }

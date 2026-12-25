@@ -110,6 +110,12 @@ pub struct SessionState {
     pub store: StateStore,
     pub active: Option<ActiveWorkspace>,
     pub workspaces: Vec<ActiveWorkspace>,
+    /// Ephemeral browsing workspace (e.g. a single file opened outside the bookshelf).
+    ///
+    /// Never persisted and never included in `session.workspaces`, `get_workspaces()`,
+    /// `BootstrapPayload.workspaces`, `OpenTargetResponse.workspaces`, or
+    /// `persisted.opened_targets`. It only participates in document lookup fallbacks.
+    pub ephemeral_workspace: Option<ActiveWorkspace>,
     pub active_format: Option<DocumentFormat>,
     pub active_document_path: Option<PathBuf>,
     pub last_committed: RequestStamp,
@@ -198,6 +204,7 @@ impl AppState {
                 store,
                 active: None,
                 workspaces: Vec::new(),
+                ephemeral_workspace: None,
                 active_format: None,
                 active_document_path: None,
                 last_committed: RequestStamp::default(),
@@ -1036,15 +1043,30 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    pub fn find_workspace_for_document(&self, canonical_path: &Path) -> Option<ActiveWorkspace> {
-        let guard = self.session.lock().ok()?;
-        let active_root = guard
-            .active
-            .as_ref()
-            .map(|ws| ws.snapshot.root_path.as_str());
+    /// Returns the ephemeral browsing workspace, if any (never part of `workspaces`).
+    #[cfg(test)]
+    pub fn get_ephemeral_workspace(&self) -> Option<ActiveWorkspace> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.ephemeral_workspace.clone())
+    }
 
+    /// Clears the ephemeral browsing workspace (e.g. when leaving an out-of-shelf document).
+    #[cfg(test)]
+    pub fn clear_ephemeral_workspace(&self) {
+        if let Ok(mut guard) = self.session.lock() {
+            guard.ephemeral_workspace = None;
+        }
+    }
+
+    fn find_workspace_in_slice(
+        workspaces: &[ActiveWorkspace],
+        canonical_path: &Path,
+        active_root: Option<&str>,
+    ) -> Option<ActiveWorkspace> {
         let mut best_folder: Option<(usize, bool, &ActiveWorkspace)> = None;
-        for ws in &guard.workspaces {
+        for ws in workspaces {
             if ws.snapshot.kind != WorkspaceKind::Folder
                 || !ws.scope.allows_document(canonical_path)
             {
@@ -1065,15 +1087,34 @@ impl AppState {
         if let Some((_, _, ws)) = best_folder {
             return Some(ws.clone());
         }
+        workspaces
+            .iter()
+            .find(|ws| ws.scope.allows_document(canonical_path))
+            .cloned()
+    }
+
+    pub fn find_workspace_for_document(&self, canonical_path: &Path) -> Option<ActiveWorkspace> {
+        let guard = self.session.lock().ok()?;
+        let active_root = guard
+            .active
+            .as_ref()
+            .map(|ws| ws.snapshot.root_path.as_str());
+
+        if let Some(ws) =
+            Self::find_workspace_in_slice(&guard.workspaces, canonical_path, active_root)
+        {
+            return Some(ws);
+        }
         if let Some(active) = guard.active.as_ref() {
             if active.scope.allows_document(canonical_path) {
                 return Some(active.clone());
             }
         }
+        // Fallback: ephemeral browsing workspace (never persisted or listed in `workspaces`).
         guard
-            .workspaces
-            .iter()
-            .find(|ws| ws.scope.allows_document(canonical_path))
+            .ephemeral_workspace
+            .as_ref()
+            .filter(|ws| ws.scope.allows_document(canonical_path))
             .cloned()
     }
 
@@ -1089,6 +1130,7 @@ impl AppState {
             if !self.is_request_stale(stamp) && stamp >= guard.last_committed {
                 guard.active = None;
                 guard.workspaces.clear();
+                guard.ephemeral_workspace = None;
                 guard.active_format = None;
                 guard.active_document_path = None;
                 guard.pending_relative_link = None;
@@ -1423,5 +1465,42 @@ mod tests {
         assert!(state.is_backlinks_job_current(third));
         state.begin_new_session();
         assert!(!state.is_backlinks_job_current(third));
+    }
+
+    #[test]
+    fn ephemeral_workspace_is_lookup_fallback_and_not_listed_or_persisted() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::new(temp.path().join("ephemeral.json"));
+        let outside = temp.path().join("outside.md");
+        fs::write(&outside, "# Outside").unwrap();
+        let canonical = canonical_display_path(&outside);
+        let make_ws = || ActiveWorkspace {
+            scope: WorkspaceScope::from_single_file(&outside).unwrap(),
+            snapshot: reader_core::open_target(&outside).unwrap(),
+        };
+
+        state.session.lock().unwrap().ephemeral_workspace = Some(make_ws());
+        assert!(state.get_workspaces().is_empty());
+        assert!(state.get_ephemeral_workspace().is_some());
+        assert!(state.find_workspace_for_document(&canonical).is_some());
+        assert!(state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .opened_targets
+            .is_empty());
+
+        state.clear_ephemeral_workspace();
+        assert!(state.get_ephemeral_workspace().is_none());
+        assert!(state.find_workspace_for_document(&canonical).is_none());
+
+        // Clearing the active workspace also drops any ephemeral browsing workspace.
+        let stamp = state.begin_new_session();
+        state.session.lock().unwrap().ephemeral_workspace = Some(make_ws());
+        state.clear_active_workspace_if_current(stamp);
+        assert!(state.get_ephemeral_workspace().is_none());
+        assert!(state.get_workspaces().is_empty());
     }
 }

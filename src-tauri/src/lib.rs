@@ -429,6 +429,7 @@ pub fn run() {
             commands::lookup_dictionary,
             commands::close_workspace_root,
             commands::remove_library_item,
+            commands::add_to_shelf,
             commands::remove_recent_file,
             commands::prune_missing_recent_files,
             commands::clear_recent_files,

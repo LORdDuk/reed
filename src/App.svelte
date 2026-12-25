@@ -8,9 +8,11 @@
 
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import type { OpenTargetMode } from './lib/types';
   import {
     ackCloseEvent,
     addBookmark,
+    addToShelf,
     bootstrapSession,
     cancelGracefulExit,
     checkForUpdates,
@@ -1298,7 +1300,7 @@
           queuedAuthorizedToken = token;
           return;
         }
-        void loadAuthorizedTarget(token);
+        void loadAuthorizedTarget(token, viewStage === 'library' ? 'import' : 'browse');
       }),
       (fn) => {
         unlistenOpenAuthorized = fn;
@@ -3015,7 +3017,22 @@
     try {
       const token = await pickWorkspaceFile();
       if (token === null) return;
-      await loadAuthorizedTarget(token);
+      await loadAuthorizedTarget(token, 'browse');
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      dialogPending = false;
+    }
+  }
+
+  async function handleImportFiles() {
+    if (loading || printingPdf || dialogPending) return;
+    errorMessage = null;
+    dialogPending = true;
+    try {
+      const token = await pickWorkspaceFile();
+      if (token === null) return;
+      await loadAuthorizedTarget(token, 'import');
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
@@ -3024,13 +3041,17 @@
   }
 
   async function handleOpenFolder() {
+    await handleImportFolder();
+  }
+
+  async function handleImportFolder() {
     if (loading || printingPdf || dialogPending) return;
     errorMessage = null;
     dialogPending = true;
     try {
       const token = await pickWorkspaceFolder();
       if (token === null) return;
-      await loadAuthorizedTarget(token);
+      await loadAuthorizedTarget(token, 'import');
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
@@ -3047,7 +3068,7 @@
     }
   }
 
-  async function loadAuthorizedTarget(token: number) {
+  async function loadAuthorizedTarget(token: number, mode: OpenTargetMode = 'browse') {
     if (loading || printingPdf) {
       queuedAuthorizedToken = token;
       return;
@@ -3064,8 +3085,14 @@
     try {
       await flushCurrentPosition();
       if (seq !== requestSeq) return;
-      const res = await openAuthorizedTarget(token, sessionEpoch, seq);
+      const res = await openAuthorizedTarget(token, sessionEpoch, seq, mode);
       if (seq !== requestSeq) return;
+      if (mode === 'import') {
+        workspaces = res.workspaces;
+        recentFiles = res.recentFiles;
+        showToast('已导入书架');
+        return;
+      }
       workspace = res.workspace;
       workspaces = res.workspaces;
       activeDocument = res.document;
@@ -3478,6 +3505,21 @@
     }
   }
 
+  async function handleAddToShelf(path: string) {
+    if (loading || printingPdf) return;
+    errorMessage = null;
+    const seq = ++requestSeq;
+    try {
+      const res = await addToShelf(path, sessionEpoch, seq);
+      if (!res) return;
+      applyFileMutation(res, seq === requestSeq);
+      showToast('已加入书架');
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function handleRemoveLibraryItem(path: string) {
     if (loading || printingPdf) return;
     errorMessage = null;
@@ -3764,9 +3806,41 @@
     return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
   }
 
-  function isBundledGuidePath(p: string): boolean {
+  function isGuidePath(p: string): boolean {
     return p.replace(/\\/g, '/').toLowerCase().endsWith('/samples/welcome.md');
   }
+
+  function isBundledGuidePath(p: string): boolean {
+    return isGuidePath(p);
+  }
+
+  function isBookPathInShelf(p: string): boolean {
+    const target = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return workspaces.some((raw) => {
+      const ws = raw as unknown as {
+        kind?: string;
+        workspaceKind?: string;
+        path?: string;
+        rootPath?: string;
+      };
+      const kind = ws.kind ?? ws.workspaceKind;
+      const rootRaw = ws.path ?? ws.rootPath ?? '';
+      if (!rootRaw) return false;
+      if (kind === 'single-file' || kind === 'singleFile') {
+        return samePathCI(rootRaw, p);
+      }
+      if (kind !== 'folder') return false;
+      const root = rootRaw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (!root) return false;
+      return target === root || target.startsWith(`${root}/`);
+    });
+  }
+
+  const activeDocumentPath = $derived(activeDocument?.path ?? null);
+
+  const isActiveDocInShelf = $derived(
+    activeDocumentPath ? isBookPathInShelf(activeDocumentPath) : false,
+  );
 
   function handleLibraryBookContextMenu(
     event: MouseEvent,
@@ -3776,7 +3850,8 @@
   ) {
     const inMountedFolder = item.source === 'workspace' && item.workspaceKind === 'folder';
     const inWorkspace = item.source === 'workspace';
-    const isGuide = isBundledGuidePath(item.path);
+    const isGuide = isGuidePath(item.path);
+    const inShelf = isBookPathInShelf(item.path);
     const items: ContextMenuItem[] = [
       {
         type: 'action',
@@ -3803,6 +3878,14 @@
         onSelect: () => handleOpenTagEditor(item),
       },
     ];
+    if (!inShelf && !isGuide) {
+      items.push({
+        type: 'action',
+        id: 'lib-add-shelf',
+        label: '加入书架',
+        onSelect: () => void handleAddToShelf(item.path),
+      });
+    }
     if (item.progress > 0) {
       items.push({
         type: 'action',
@@ -3840,7 +3923,7 @@
         items.push({
           type: 'action',
           id: 'lib-remove-recent',
-          label: '从最近阅读移出',
+          label: '从浏览记录移出',
           onSelect: () => void handleRemoveRecent(item.path, activeTab !== 'recent'),
         });
       }
@@ -3853,18 +3936,28 @@
         });
       }
     } else {
-      items.push({
-        type: 'action',
-        id: 'lib-remove-item',
-        label: '从书架移出',
-        onSelect: () => void handleRemoveLibraryItem(item.path),
-      });
+      if (inShelf && item.workspaceKind === 'single-file') {
+        items.push({
+          type: 'action',
+          id: 'lib-remove-item',
+          label: '从书架移出',
+          onSelect: () => void handleRemoveLibraryItem(item.path),
+        });
+      }
+      if (inRecent) {
+        items.push({
+          type: 'action',
+          id: 'lib-remove-recent',
+          label: '从浏览记录移出',
+          onSelect: () => void handleRemoveRecent(item.path, activeTab !== 'recent'),
+        });
+      }
     }
     if (activeTab === 'recent' && recentFiles.length > 0) {
       items.push({
         type: 'action',
         id: 'lib-clear-recent',
-        label: '清空最近阅读记录',
+        label: '清空浏览记录',
         danger: true,
         onSelect: () => void handleClearRecentFiles(),
       });
@@ -3991,7 +4084,7 @@
           {
             type: 'action',
             id: 'lib-bg-clear-recent',
-            label: '清空最近阅读记录',
+            label: '清空浏览记录',
             danger: true,
             onSelect: () => void handleClearRecentFiles(),
           },
@@ -5622,7 +5715,7 @@
   {#if dragActive}
     <div class="drop-overlay" aria-live="polite">
       <div class="drop-card">
-        <span class="drop-title">松开以打开文档或文件夹</span>
+        <span class="drop-title">{viewStage === 'library' ? '松开以导入到书架' : '松开以直接阅读'}</span>
         <span class="drop-sub">支持 MD · MDX · TXT · LOG · CSV · TSV · HTML · DOCX · XLSX · PPTX · EPUB · MOBI · AZW3 · PDF</span>
       </div>
     </div>
@@ -5646,6 +5739,9 @@
       onSelectFolderPath={(p) => (librarySelectedFolder = p)}
       onOpenFile={handleOpenFile}
       onOpenFolder={handleOpenFolder}
+      onImportFiles={handleImportFiles}
+      onImportFolder={handleImportFolder}
+      onAddToShelf={handleAddToShelf}
       onOpenSamples={handleOpenSamples}
       onOpenBook={(item) => void handleOpenBookFromLibrary(item)}
       onToggleFavorite={(item) => void handleToggleFavorite(item.path, item.title)}
@@ -5668,6 +5764,9 @@
   <Toolbar
     title={activeDocument?.title ?? workspace?.displayName ?? '留白 · Reed'}
     hasDocument={activeDocument !== null}
+    isInShelf={isActiveDocInShelf}
+    showAddToShelf={Boolean(activeDocumentPath && !isGuidePath(activeDocumentPath))}
+    onAddToShelf={activeDocumentPath ? () => void handleAddToShelf(activeDocumentPath) : undefined}
     isFavorite={activeIsFavorite}
     activeDocumentIsPdf={activeDocument?.format === 'pdf'}
     hasWorkspaces={workspaces.length > 0}

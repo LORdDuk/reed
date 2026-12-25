@@ -278,7 +278,10 @@ fn resolve_scoped_local_path_status(
             .session
             .lock()
             .map_err(|_| policy.opaque_error.to_string())?;
-        let ws = session.workspaces.clone();
+        let mut ws = session.workspaces.clone();
+        if let Some(eph) = &session.ephemeral_workspace {
+            ws.push(eph.clone());
+        }
         let rec: Vec<PathBuf> = if policy.allow_recent {
             session
                 .store
@@ -576,6 +579,14 @@ pub(crate) fn get_book_cover_impl(
         format!("data:{};base64,{encoded}", asset.mime_type)
     });
     Ok(BookCoverResponse { data_url })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenTargetMode {
+    #[default]
+    Browse,
+    Import,
 }
 
 #[derive(Debug, Serialize)]
@@ -1072,9 +1083,10 @@ fn bootstrap_session_with_stamp(
     }
 
     if let Some(launch_path) = launch_target {
-        match open_workspace_internal_with_stamp(
+        match open_workspace_internal_with_options(
             &launch_path,
             last_active_file.as_deref(),
+            false,
             stamp,
             state,
         ) {
@@ -1140,7 +1152,7 @@ fn bootstrap_session_with_stamp(
 
     if restored_workspaces.is_empty() {
         if let Some(target_path) = sample_guide_target {
-            match open_workspace_internal_with_stamp(&target_path, None, stamp, state) {
+            match open_workspace_internal_with_options(&target_path, None, false, stamp, state) {
                 Ok(opened) => {
                     let (book_tags, reading_stats, active_bookmarks) =
                         collect_bootstrap_v140_fields(
@@ -1440,13 +1452,14 @@ pub async fn open_authorized_target(
     token: u64,
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    mode: Option<OpenTargetMode>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OpenTargetResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let res = open_authorized_target_with_stamp(token, stamp, &state)?;
+        let res = open_authorized_target_with_stamp(token, stamp, mode, &state)?;
         sync_watcher_from_state(
             &app,
             &state,
@@ -1460,8 +1473,10 @@ pub async fn open_authorized_target(
 pub(crate) fn open_authorized_target_with_stamp(
     token: u64,
     stamp: RequestStamp,
+    mode: Option<OpenTargetMode>,
     state: &AppState,
 ) -> Result<OpenTargetResponse, String> {
+    let mode = mode.unwrap_or(OpenTargetMode::Browse);
     // A second-instance / drag-drop open token must not swap the document while PrintToPdf
     // is capturing the current DOM. Checked before the token is consumed so it stays usable.
     ensure_pdf_export_navigation_allowed(state)?;
@@ -1479,10 +1494,117 @@ pub(crate) fn open_authorized_target_with_stamp(
         session.store.state().last_active_file.clone()
     };
 
+    if matches!(mode, OpenTargetMode::Import) {
+        let mut imported: Vec<ActiveWorkspace> = Vec::new();
+        let mut first_err: Option<String> = None;
+        for target_path in &paths {
+            if state.is_request_stale(stamp) {
+                return Err(STALE_REQUEST_ERR.to_string());
+            }
+            match open_target(target_path) {
+                Ok(snapshot) => match WorkspaceScope::from_snapshot(&snapshot) {
+                    Ok(scope) => {
+                        imported =
+                            merge_workspace_list(&imported, ActiveWorkspace { scope, snapshot });
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                },
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if imported.is_empty() {
+            return Err(first_err.unwrap_or_else(|| "No valid targets to import.".to_string()));
+        }
+
+        let focused_ws = imported[0].clone();
+        let focused_target = WorkspaceTarget {
+            kind: focused_ws.snapshot.kind,
+            path: focused_ws.snapshot.root_path.clone(),
+        };
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        if state.is_request_stale(stamp) || stamp < session.last_committed {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        ensure_pdf_export_navigation_allowed(state)?;
+
+        let mut merged = session.workspaces.clone();
+        for ws in imported.iter().rev() {
+            merged = merge_workspace_list(&merged, ws.clone());
+        }
+        let clears_ephemeral = session
+            .ephemeral_workspace
+            .as_ref()
+            .map(|ephemeral| {
+                let ephemeral_root = Path::new(&ephemeral.snapshot.root_path);
+                imported.iter().any(|ws| {
+                    let imported_root = Path::new(&ws.snapshot.root_path);
+                    ephemeral_root == imported_root
+                        || path_is_within(ephemeral_root, imported_root)
+                        || path_is_within(imported_root, ephemeral_root)
+                })
+            })
+            .unwrap_or(false);
+
+        session
+            .store
+            .update_and_save(|persisted| {
+                for ws in imported.iter().rev() {
+                    persisted.add_opened_target(WorkspaceTarget {
+                        kind: ws.snapshot.kind,
+                        path: ws.snapshot.root_path.clone(),
+                    });
+                }
+                persisted.last_target = Some(focused_target.clone());
+            })
+            .map_err(|err| err.to_string())?;
+
+        session.workspaces = merged;
+        if clears_ephemeral {
+            session.ephemeral_workspace = None;
+        }
+        session.active = Some(focused_ws.clone());
+        session.active_format = None;
+        session.active_document_path = None;
+        session.pending_relative_link = None;
+        session.last_committed = stamp;
+        state.sync_active_scope(Some(ActiveScopeSnapshot {
+            scope: focused_ws.scope.clone(),
+            active_format: None,
+        }));
+        state.prune_secondary_scope(&session.workspaces);
+
+        let recent_files = session.store.state().recent_files.clone();
+        let workspaces = snapshots_of(&session.workspaces);
+        drop(session);
+
+        for ws in &imported {
+            state.clear_pending_launch_target_if_matches(Path::new(&ws.snapshot.root_path));
+        }
+
+        return Ok(OpenTargetResponse {
+            workspace: focused_ws.snapshot,
+            workspaces,
+            document: None,
+            position: None,
+            recent_files,
+            opened_file_explicitly: false,
+        });
+    }
+
     if paths.len() == 1 {
-        return open_workspace_internal_with_stamp(
+        return open_workspace_internal_with_options(
             &paths[0],
             preferred_file.as_deref(),
+            false,
             stamp,
             state,
         );
@@ -1576,6 +1698,12 @@ pub(crate) fn open_authorized_target_with_stamp(
     }
 
     let focused_ws = valid_workspaces[0].clone();
+    let single_file_focus = focused_ws.snapshot.kind == WorkspaceKind::SingleFile;
+    let formal_workspaces: Vec<ActiveWorkspace> = valid_workspaces
+        .iter()
+        .filter(|ws| ws.snapshot.kind != WorkspaceKind::SingleFile)
+        .cloned()
+        .collect();
     let selected_file = preferred_from_batch
         .as_deref()
         .or(preferred_file.as_deref())
@@ -1615,7 +1743,7 @@ pub(crate) fn open_authorized_target_with_stamp(
     ensure_pdf_export_navigation_allowed(state)?;
 
     let mut merged = session.workspaces.clone();
-    for ws in valid_workspaces.iter().rev() {
+    for ws in formal_workspaces.iter().rev() {
         merged = merge_workspace_list(&merged, ws.clone());
     }
     let focused_target = WorkspaceTarget {
@@ -1626,7 +1754,7 @@ pub(crate) fn open_authorized_target_with_stamp(
     session
         .store
         .update_and_save(|persisted| {
-            for ws in valid_workspaces.iter().rev() {
+            for ws in formal_workspaces.iter().rev() {
                 persisted.add_opened_target(WorkspaceTarget {
                     kind: ws.snapshot.kind,
                     path: ws.snapshot.root_path.clone(),
@@ -1648,6 +1776,9 @@ pub(crate) fn open_authorized_target_with_stamp(
         .map_err(|err| err.to_string())?;
 
     session.workspaces = merged;
+    if single_file_focus {
+        session.ephemeral_workspace = Some(focused_ws.clone());
+    }
     session.active = Some(focused_ws.clone());
     session.active_format = document.as_ref().map(|d| d.format);
     session.active_document_path = document
@@ -1697,7 +1828,7 @@ pub async fn open_sample_workspace(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let sample_target = resolve_sample_guide_target(&samples_dir);
-        let res = open_workspace_internal_with_stamp(&sample_target, None, stamp, &state)?;
+        let res = open_workspace_internal_with_options(&sample_target, None, false, stamp, &state)?;
         sync_watcher_from_state(
             &app,
             &state,
@@ -3151,13 +3282,18 @@ pub(crate) fn read_document_section_with_stamp(
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
-    let still_present = session.workspaces.iter().any(|cur| {
+    let matches_owning = |cur: &ActiveWorkspace| {
         cur.snapshot.kind == owning.snapshot.kind
             && paths_equal(
                 Path::new(&cur.snapshot.root_path),
                 Path::new(&owning.snapshot.root_path),
             )
-    });
+    };
+    let still_present = session.workspaces.iter().any(matches_owning)
+        || session
+            .ephemeral_workspace
+            .as_ref()
+            .is_some_and(matches_owning);
     if !still_present {
         return Err(STALE_REQUEST_ERR.to_string());
     }
@@ -3360,7 +3496,8 @@ pub(crate) fn confirm_relative_markdown_with_stamp(
         pending.target_path.as_path()
     };
 
-    let opened = open_workspace_internal_with_stamp(open_root, Some(&target_str), stamp, state)?;
+    let opened =
+        open_workspace_internal_with_options(open_root, Some(&target_str), false, stamp, state)?;
 
     Ok(ConfirmRelativeResponse {
         workspace: opened.workspace,
@@ -3450,9 +3587,10 @@ pub(crate) fn open_recent_file_with_stamp(
             {
                 if let Ok(candidate_ws) = open_target(root_path) {
                     if contains_file(&candidate_ws, &canonical_target_str) {
-                        match open_workspace_internal_with_stamp(
+                        match open_workspace_internal_with_options(
                             root_path,
                             Some(&canonical_target_str),
+                            false,
                             stamp,
                             state,
                         ) {
@@ -3475,7 +3613,13 @@ pub(crate) fn open_recent_file_with_stamp(
         }
     }
 
-    open_workspace_internal_with_stamp(target_file, Some(&canonical_target_str), stamp, state)
+    open_workspace_internal_with_options(
+        target_file,
+        Some(&canonical_target_str),
+        false,
+        stamp,
+        state,
+    )
 }
 
 fn record_document_open(
@@ -3496,13 +3640,18 @@ fn record_document_open(
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
-    let still_present = session.workspaces.iter().any(|ws| {
+    let matches_expected = |ws: &ActiveWorkspace| {
         ws.snapshot.kind == expected_workspace.snapshot.kind
             && paths_equal(
                 Path::new(&ws.snapshot.root_path),
                 Path::new(&expected_workspace.snapshot.root_path),
             )
-    });
+    };
+    let still_present = session.workspaces.iter().any(matches_expected)
+        || session
+            .ephemeral_workspace
+            .as_ref()
+            .is_some_and(matches_expected);
     if !still_present {
         return Err(STALE_REQUEST_ERR.to_string());
     }
@@ -3544,9 +3693,20 @@ fn record_document_open(
     Ok((pos, recent))
 }
 
+#[cfg(test)]
 pub(crate) fn open_workspace_internal_with_stamp(
     path: &Path,
     preferred_file: Option<&str>,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<OpenTargetResponse, String> {
+    open_workspace_internal_with_options(path, preferred_file, true, stamp, state)
+}
+
+pub(crate) fn open_workspace_internal_with_options(
+    target_path: &Path,
+    preferred_file: Option<&str>,
+    persist_to_shelf: bool,
     stamp: RequestStamp,
     state: &AppState,
 ) -> Result<OpenTargetResponse, String> {
@@ -3556,8 +3716,8 @@ pub(crate) fn open_workspace_internal_with_stamp(
     ensure_pdf_export_navigation_allowed(state)?;
 
     // If opening a single file that already lives inside an opened Folder workspace, reuse the deepest covering folder.
-    if !is_unc_path(path) && path.exists() && path.is_file() {
-        let canonical_file = canonical_display_path(path);
+    if !is_unc_path(target_path) && target_path.exists() && target_path.is_file() {
+        let canonical_file = canonical_display_path(target_path);
         let covering_folder = state
             .get_workspaces()
             .into_iter()
@@ -3616,6 +3776,17 @@ pub(crate) fn open_workspace_internal_with_stamp(
                 .map_err(|err| err.to_string())?;
 
             session.workspaces = merge_workspace_list(&session.workspaces, active_ws.clone());
+            let clear_ephemeral = match session.ephemeral_workspace.as_ref() {
+                Some(ws) => {
+                    ws.snapshot.root_path == refreshed.root_path
+                        || (refreshed.kind == WorkspaceKind::Folder
+                            && scope.allows_document(Path::new(&ws.snapshot.root_path)))
+                }
+                None => false,
+            };
+            if clear_ephemeral {
+                session.ephemeral_workspace = None;
+            }
             state.prune_secondary_scope(&session.workspaces);
             session.active = Some(active_ws);
             session.active_format = Some(document.format);
@@ -3647,16 +3818,18 @@ pub(crate) fn open_workspace_internal_with_stamp(
         }
     }
 
-    let workspace = open_target(path).map_err(|err| err.to_string())?;
+    let workspace = open_target(target_path).map_err(|err| err.to_string())?;
     let scope = WorkspaceScope::from_snapshot(&workspace).map_err(|err| err.to_string())?;
 
-    let selected_file = preferred_file
+    let preferred_selected = preferred_file
         .filter(|candidate| {
-            let p = Path::new(candidate);
-            !is_unc_path(p) && p.exists() && contains_file(&workspace, candidate)
+            let candidate_path = Path::new(candidate);
+            !is_unc_path(candidate_path)
+                && candidate_path.exists()
+                && contains_file(&workspace, candidate)
         })
-        .map(str::to_string)
-        .or_else(|| workspace.initial_file.clone());
+        .map(|candidate| candidate.to_string());
+    let selected_file = preferred_selected.or_else(|| workspace.initial_file.clone());
 
     let dialect = state.current_dialect();
     let document = match selected_file.as_deref() {
@@ -3686,10 +3859,20 @@ pub(crate) fn open_workspace_internal_with_stamp(
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
+    let has_existing_single_file_override = session.workspaces.iter().any(|ws| {
+        ws.snapshot.kind == WorkspaceKind::SingleFile
+            && ws.snapshot.root_path == workspace.root_path
+    });
+    let use_ephemeral_workspace = !persist_to_shelf
+        && workspace.kind == WorkspaceKind::SingleFile
+        && !has_existing_single_file_override;
+
     session
         .store
         .update_and_save(|persisted| {
-            persisted.add_opened_target(target.clone());
+            if !use_ephemeral_workspace {
+                persisted.add_opened_target(target.clone());
+            }
             if let Some(doc) = document.as_ref() {
                 if let Some(doc_path) = doc.path.as_ref() {
                     let file_name = doc.file_name.clone().unwrap_or_else(|| doc.title.clone());
@@ -3704,8 +3887,24 @@ pub(crate) fn open_workspace_internal_with_stamp(
         })
         .map_err(|err| err.to_string())?;
 
-    session.workspaces = merge_workspace_list(&session.workspaces, active_ws.clone());
-    session.active = Some(active_ws);
+    if use_ephemeral_workspace {
+        session.ephemeral_workspace = Some(active_ws.clone());
+        session.active = Some(active_ws);
+    } else {
+        session.workspaces = merge_workspace_list(&session.workspaces, active_ws.clone());
+        let clear_ephemeral = match session.ephemeral_workspace.as_ref() {
+            Some(ws) => {
+                ws.snapshot.root_path == workspace.root_path
+                    || (workspace.kind == WorkspaceKind::Folder
+                        && scope.allows_document(Path::new(&ws.snapshot.root_path)))
+            }
+            None => false,
+        };
+        if clear_ephemeral {
+            session.ephemeral_workspace = None;
+        }
+        session.active = Some(active_ws);
+    }
     session.active_format = document.as_ref().map(|d| d.format);
     session.active_document_path = document
         .as_ref()
@@ -4172,6 +4371,126 @@ pub async fn remove_library_item(
     .await
 }
 
+#[tauri::command]
+pub async fn add_to_shelf(
+    path: String,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FileMutationResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = add_to_shelf_with_stamp(&path, stamp, &state)?;
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
+        Ok(res)
+    })
+    .await
+}
+
+pub(crate) fn add_to_shelf_with_stamp(
+    path: &str,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<FileMutationResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    ensure_pdf_export_navigation_allowed(state)?;
+    let canonical = resolve_scoped_local_path(
+        Path::new(path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: true,
+            allow_favorite: true,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let canonical_path = Path::new(&canonical);
+    let display_path = canonical_display_path(canonical_path)
+        .to_string_lossy()
+        .into_owned();
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    ensure_pdf_export_navigation_allowed(state)?;
+
+    let already_present = session.workspaces.iter().any(|ws| {
+        (ws.snapshot.kind == WorkspaceKind::SingleFile
+            && paths_equal(Path::new(&ws.snapshot.root_path), canonical_path))
+            || (ws.snapshot.kind == WorkspaceKind::Folder
+                && ws.scope.allows_document(canonical_path))
+    });
+    if already_present {
+        session.last_committed = stamp;
+        return Ok(FileMutationResponse {
+            document: None,
+            active_changed: false,
+            workspace: session.active.as_ref().map(|w| w.snapshot.clone()),
+            position: None,
+            renamed_path: None,
+            workspaces: session
+                .workspaces
+                .iter()
+                .map(|ws| ws.snapshot.clone())
+                .collect(),
+            recent_files: session.store.state().recent_files.clone(),
+            favorite_files: session.store.state().favorite_files.clone(),
+        });
+    }
+
+    let snapshot = open_target(&canonical).map_err(|e| e.to_string())?;
+    let active_ws = ActiveWorkspace {
+        scope: WorkspaceScope::from_snapshot(&snapshot).map_err(|e| e.to_string())?,
+        snapshot,
+    };
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.add_opened_target(WorkspaceTarget {
+                kind: WorkspaceKind::SingleFile,
+                path: display_path,
+            });
+        })
+        .map_err(|err| err.to_string())?;
+
+    let ephemeral_matches = session.ephemeral_workspace.as_ref().is_some_and(|ws| {
+        (ws.snapshot.kind == WorkspaceKind::SingleFile
+            && paths_equal(Path::new(&ws.snapshot.root_path), canonical_path))
+            || (ws.snapshot.kind == WorkspaceKind::Folder
+                && ws.scope.allows_document(canonical_path))
+    });
+    session.workspaces = merge_workspace_list(&session.workspaces, active_ws);
+    if ephemeral_matches {
+        session.ephemeral_workspace = None;
+    }
+    session.last_committed = stamp;
+
+    Ok(FileMutationResponse {
+        document: None,
+        active_changed: false,
+        workspace: session.active.as_ref().map(|w| w.snapshot.clone()),
+        position: None,
+        renamed_path: None,
+        workspaces: session
+            .workspaces
+            .iter()
+            .map(|ws| ws.snapshot.clone())
+            .collect(),
+        recent_files: session.store.state().recent_files.clone(),
+        favorite_files: session.store.state().favorite_files.clone(),
+    })
+}
+
 pub(crate) fn remove_library_item_with_stamp(
     path: &str,
     active_path: Option<&str>,
@@ -4463,6 +4782,7 @@ pub(crate) fn clear_library_records_with_stamp(
         .map_err(|err| err.to_string())?;
 
     session.workspaces.clear();
+    session.ephemeral_workspace = None;
     session.active = None;
     session.active_format = None;
     session.active_document_path = None;
@@ -4474,8 +4794,8 @@ pub(crate) fn clear_library_records_with_stamp(
     Ok(FileMutationResponse {
         workspace: None,
         workspaces: Vec::new(),
-        recent_files: Vec::new(),
-        favorite_files: Vec::new(),
+        recent_files: session.store.state().recent_files.clone(),
+        favorite_files: session.store.state().favorite_files.clone(),
         active_changed: true,
         document: None,
         position: None,
@@ -6264,9 +6584,10 @@ pub(crate) fn open_favorite_file_with_stamp(
             {
                 if let Ok(candidate_ws) = open_target(root_path) {
                     if contains_file(&candidate_ws, &canonical_target_str) {
-                        match open_workspace_internal_with_stamp(
+                        match open_workspace_internal_with_options(
                             root_path,
                             Some(&canonical_target_str),
+                            false,
                             stamp,
                             state,
                         ) {
@@ -6289,7 +6610,13 @@ pub(crate) fn open_favorite_file_with_stamp(
         }
     }
 
-    open_workspace_internal_with_stamp(target_file, Some(&canonical_target_str), stamp, state)
+    open_workspace_internal_with_options(
+        target_file,
+        Some(&canonical_target_str),
+        false,
+        stamp,
+        state,
+    )
 }
 
 pub(crate) fn validate_external_editor_target(
@@ -6934,13 +7261,18 @@ pub(crate) fn read_secondary_document_impl(
     {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         ensure_pdf_export_navigation_allowed(state)?;
-        let still_open = session.workspaces.iter().any(|ws| {
+        let matches_open = |ws: &ActiveWorkspace| {
             ws.scope.allows_document(&canonical)
                 && paths_equal(
                     Path::new(&ws.snapshot.root_path),
                     Path::new(&owning.snapshot.root_path),
                 )
-        });
+        };
+        let still_open = session.workspaces.iter().any(matches_open)
+            || session
+                .ephemeral_workspace
+                .as_ref()
+                .is_some_and(matches_open);
         if !still_open {
             return Err("目标文档所在工作区已关闭。".to_string());
         }
@@ -8215,15 +8547,15 @@ mod tests {
         let token = state.authorize_target(doc_path);
 
         let stamp1 = state.register_request(None, None);
-        let opened = open_authorized_target_with_stamp(token, stamp1, &state)
+        let opened = open_authorized_target_with_stamp(token, stamp1, None, &state)
             .expect("single-use authorized token opens target");
         assert_eq!(opened.document.unwrap().title, "Authorized Doc");
 
         // Replaying the same token or passing an unknown token must be rejected.
         let stamp2 = state.register_request(None, None);
-        assert!(open_authorized_target_with_stamp(token, stamp2, &state).is_err());
+        assert!(open_authorized_target_with_stamp(token, stamp2, None, &state).is_err());
         let stamp3 = state.register_request(None, None);
-        assert!(open_authorized_target_with_stamp(token + 42, stamp3, &state).is_err());
+        assert!(open_authorized_target_with_stamp(token + 42, stamp3, None, &state).is_err());
     }
 
     #[test]
@@ -8457,7 +8789,7 @@ mod tests {
         let state = AppState::new(state_file);
         let token = state.set_pending_launch_target_and_authorize(missing);
         let stamp = state.register_request(None, None);
-        assert!(open_authorized_target_with_stamp(token, stamp, &state).is_err());
+        assert!(open_authorized_target_with_stamp(token, stamp, None, &state).is_err());
         assert!(
             state.take_pending_launch_target().is_none(),
             "failed authorized open must clear matching pending launch target"
@@ -8805,7 +9137,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_library_item_removes_single_file_workspace_recent_and_favorite_while_preserving_disk_file(
+    fn remove_library_item_removes_single_file_workspace_root_while_preserving_recent_favorite_and_disk_file(
     ) {
         let temp = TempDir::new().unwrap();
         let state_file = temp.path().join("remove-item-state.json");
@@ -8829,14 +9161,16 @@ mod tests {
             Path::new(&res.workspaces[0].root_path),
             Path::new(&b_canon)
         ));
+        // Isolation semantics: only the SingleFile shelf root is removed;
+        // recent/favorite records are preserved.
         assert!(res
             .recent_files
             .iter()
-            .all(|r| r.file_name != "single-a.md"));
+            .any(|r| r.file_name == "single-a.md"));
         assert!(res
             .favorite_files
             .iter()
-            .all(|f| f.file_name != "single-a.md"));
+            .any(|f| f.file_name == "single-a.md"));
         assert!(single_a.exists());
     }
 
@@ -8876,14 +9210,152 @@ mod tests {
         assert_eq!(cleared_recent.removed_count, 1);
         assert!(cleared_recent.recent_files.is_empty());
 
+        // clear_recent_files must not remove the shelf workspace root; reading the
+        // file again re-populates recent_files without touching the shelf.
+        read_markdown_file_impl(&note_canon, &state).unwrap();
+
         let clear_stamp = state.register_request(None, None);
         let cleared_lib = clear_library_records_with_stamp(clear_stamp, &state).unwrap();
         assert!(cleared_lib.active_changed);
         assert!(cleared_lib.workspaces.is_empty());
-        assert!(cleared_lib.recent_files.is_empty());
-        assert!(cleared_lib.favorite_files.is_empty());
+        // Isolation semantics: clear_library_records only clears shelf roots and
+        // preserves recent_files/favorite_files.
+        assert!(cleared_lib
+            .recent_files
+            .iter()
+            .any(|r| r.file_name == "note.md"));
+        assert!(cleared_lib
+            .favorite_files
+            .iter()
+            .any(|f| f.file_name == "note.md"));
         assert!(cleared_lib.document.is_none());
         assert!(note.exists());
+    }
+
+    #[test]
+    fn browse_mode_single_file_uses_ephemeral_workspace_without_polluting_shelf() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("browse-ephemeral-state.json");
+        let file = temp.path().join("browse.md");
+        fs::write(&file, "# Browse").unwrap();
+        let file_str = normalize_display_path(&canonical_display_path(&file));
+
+        let state = AppState::new(state_file);
+        let stamp = state.register_request(None, None);
+        let tok = state.authorize_targets(vec![PathBuf::from(file_str.clone())]);
+        let opened =
+            open_authorized_target_with_stamp(tok, stamp, Some(OpenTargetMode::Browse), &state)
+                .unwrap();
+
+        assert!(opened.workspaces.is_empty());
+        assert!(state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .opened_targets
+            .is_empty());
+        assert!(opened
+            .recent_files
+            .iter()
+            .any(|r| r.file_name == "browse.md"));
+        assert!(state.get_ephemeral_workspace().is_some());
+        assert!(validate_scoped_annotation_doc(&file_str, &state).is_ok());
+        save_reading_position_with_seq(
+            &file_str,
+            ReadingPosition {
+                scroll_top: 120.0,
+                scroll_ratio: 0.25,
+                active_heading_id: None,
+                section_index: None,
+                page_offset_ratio: None,
+                updated_at: 7,
+            },
+            true,
+            0,
+            &state,
+        )
+        .unwrap();
+        assert!(reset_reading_position_impl(&file_str, &state).unwrap());
+    }
+
+    #[test]
+    fn import_mode_adds_to_shelf_without_polluting_recent_files() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("import-shelf-state.json");
+        let file = temp.path().join("import.md");
+        fs::write(&file, "# Import").unwrap();
+        let file_str = normalize_display_path(&canonical_display_path(&file));
+
+        let state = AppState::new(state_file);
+        let stamp = state.register_request(None, None);
+        let tok = state.authorize_targets(vec![PathBuf::from(file_str.clone())]);
+        let opened =
+            open_authorized_target_with_stamp(tok, stamp, Some(OpenTargetMode::Import), &state)
+                .unwrap();
+
+        assert!(opened.document.is_none());
+        assert!(!opened.opened_file_explicitly);
+        assert_eq!(opened.workspaces.len(), 1);
+        assert!(opened.recent_files.is_empty());
+        let workspace_root = normalize_display_path(&canonical_display_path(Path::new(
+            &opened.workspaces[0].root_path,
+        )));
+        assert!(paths_equal(
+            Path::new(&workspace_root),
+            Path::new(&file_str)
+        ));
+    }
+
+    #[test]
+    fn add_to_shelf_promotes_ephemeral_and_recent_file_without_touching_history() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("promote-state.json");
+        let file = temp.path().join("promote.md");
+        fs::write(&file, "# Promote").unwrap();
+        let file_str = normalize_display_path(&canonical_display_path(&file));
+
+        let state = AppState::new(state_file);
+        let stamp = state.register_request(None, None);
+        let tok = state.authorize_targets(vec![PathBuf::from(file_str.clone())]);
+        let opened =
+            open_authorized_target_with_stamp(tok, stamp, Some(OpenTargetMode::Browse), &state)
+                .unwrap();
+        assert!(opened.workspaces.is_empty());
+        assert!(opened
+            .recent_files
+            .iter()
+            .any(|r| r.file_name == "promote.md"));
+        assert!(state.get_ephemeral_workspace().is_some());
+
+        let stamp2 = state.register_request(None, None);
+        let added = add_to_shelf_with_stamp(&file_str, stamp2, &state).unwrap();
+        assert_eq!(added.workspaces.len(), 1);
+        assert!(state.get_ephemeral_workspace().is_none());
+        assert_eq!(added.recent_files.len(), 1);
+        let promoted_root = normalize_display_path(&canonical_display_path(Path::new(
+            &added.workspaces[0].root_path,
+        )));
+        assert!(paths_equal(Path::new(&promoted_root), Path::new(&file_str)));
+
+        let stamp3 = state.register_request(None, None);
+        let removed = remove_library_item_with_stamp(&file_str, None, stamp3, &state).unwrap();
+        assert!(removed.workspaces.is_empty());
+        assert_eq!(removed.recent_files.len(), 1);
+
+        let stamp4 = state.register_request(None, None);
+        let reopened = open_recent_file_with_stamp(&file_str, stamp4, &state).unwrap();
+        assert!(reopened.workspaces.is_empty());
+        assert!(state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .opened_targets
+            .is_empty());
+        assert_eq!(reopened.recent_files.len(), 1);
     }
 
     #[test]
@@ -8945,7 +9417,7 @@ mod tests {
         fs::write(&bad_exe, b"MZ").unwrap();
         let tok = state.authorize_targets(vec![bad_exe, ok_note.clone()]);
         let s4 = state.register_request(None, None);
-        let batch_res = open_authorized_target_with_stamp(tok, s4, &state).unwrap();
+        let batch_res = open_authorized_target_with_stamp(tok, s4, None, &state).unwrap();
         assert_eq!(batch_res.document.as_ref().unwrap().title, "OK");
 
         // Close rollback: read-only state file must leave in-memory `session.workspaces` intact.
@@ -9995,7 +10467,7 @@ mod tests {
         // Explicit file inside an already-opened folder must set opened_file_explicitly = true.
         let tok = state.authorize_targets(vec![in_epub.clone()]);
         let stamp = state.register_request(None, None);
-        let opened = open_authorized_target_with_stamp(tok, stamp, &state).unwrap();
+        let opened = open_authorized_target_with_stamp(tok, stamp, None, &state).unwrap();
         assert_eq!(opened.workspace.kind, WorkspaceKind::Folder);
         assert!(opened.opened_file_explicitly);
     }
@@ -10933,7 +11405,7 @@ mod tests {
         let stamp = state.register_request(None, None);
         let guard = state.try_begin_pdf_export().expect("export guard");
 
-        assert!(open_authorized_target_with_stamp(token, stamp, &state).is_err());
+        assert!(open_authorized_target_with_stamp(token, stamp, None, &state).is_err());
         assert_eq!(state.get_active_document_path(), original_active);
         assert_eq!(
             state.get_active_document_path(),
@@ -10941,7 +11413,7 @@ mod tests {
         );
 
         drop(guard);
-        let opened = open_authorized_target_with_stamp(token, stamp, &state).unwrap();
+        let opened = open_authorized_target_with_stamp(token, stamp, None, &state).unwrap();
         assert_eq!(
             opened.document.and_then(|doc| doc.path),
             Some(normalize_display_path(&canonical_display_path(&second)))
@@ -11080,11 +11552,15 @@ pub(crate) fn open_wikilink_with_stamp(
     )?;
     let ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
-        session
+        let mut ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = session
             .workspaces
             .iter()
             .map(|w| (w.scope.clone(), w.snapshot.clone()))
-            .collect()
+            .collect();
+        if let Some(eph) = &session.ephemeral_workspace {
+            ws_pairs.push((eph.scope.clone(), eph.snapshot.clone()));
+        }
+        ws_pairs
     };
     if ws_pairs.is_empty() {
         return Err("No active workspace is open.".to_string());
@@ -11175,11 +11651,15 @@ fn prepare_backlinks_inputs(
     )?;
     let ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
-        session
+        let mut ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = session
             .workspaces
             .iter()
             .map(|w| (w.scope.clone(), w.snapshot.clone()))
-            .collect()
+            .collect();
+        if let Some(eph) = &session.ephemeral_workspace {
+            ws_pairs.push((eph.scope.clone(), eph.snapshot.clone()));
+        }
+        ws_pairs
     };
     Ok((canonical, ws_pairs))
 }

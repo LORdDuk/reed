@@ -314,6 +314,8 @@ export interface BootstrapPayload {
   consumedLaunchToken?: number | null;
 }
 
+export type OpenTargetMode = 'browse' | 'import';
+
 export interface OpenTargetResponse {
   workspace: WorkspaceSnapshot;
   workspaces: WorkspaceSnapshot[];

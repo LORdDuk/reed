@@ -16,6 +16,9 @@
     title: string;
     hasDocument: boolean;
     isFavorite?: boolean;
+    isInShelf?: boolean;
+    showAddToShelf?: boolean;
+    onAddToShelf?: () => void;
     activeDocumentIsPdf?: boolean;
     hasWorkspaces?: boolean;
     annotationCount?: number;
@@ -88,6 +91,9 @@
     title,
     hasDocument,
     isFavorite = false,
+    isInShelf = false,
+    showAddToShelf = false,
+    onAddToShelf,
     activeDocumentIsPdf = false,
     hasWorkspaces = false,
     annotationCount = 0,
@@ -164,6 +170,7 @@
   const progressPercent = $derived(Math.round(Math.min(1, Math.max(0, progress)) * 100));
   const windowModeActive = $derived(hasActiveWindowMode(windowMode));
   const hasHistory = $derived(canGoBack || canGoForward);
+  const canAddToShelf = $derived(hasDocument && showAddToShelf && !isInShelf && !!onAddToShelf);
 
   $effect(() => {
     if (disabled || dialogPending) {
@@ -405,6 +412,25 @@
       </button>
 
       <!-- 4. 更多操作 -->
+      {#if canAddToShelf}
+        <button
+          type="button"
+          class="shelf-add-btn"
+          {disabled}
+          onclick={() => onAddToShelf?.()}
+          data-tip="加入书架"
+          data-tip-align="end"
+          aria-label="加入书架"
+        >
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3 3.5h4.2c.8 0 1.4.6 1.4 1.4v8c0-.6-.6-1.1-1.4-1.1H3z" />
+            <path d="M13 3.5H8.8c-.8 0-1.4.6-1.4 1.4v8c0-.6.6-1.1 1.4-1.1H13z" />
+            <path d="M8 5.2v4.2M6.2 7.4L8 9.2l1.8-1.8" />
+          </svg>
+          <span>加入书架</span>
+        </button>
+      {/if}
+
       <div class="popover-wrap" bind:this={moreMenuWrap}>
         <button
           type="button"
@@ -429,6 +455,20 @@
 
         {#if moreMenuOpen}
           <div class="more-menu" role="menu" aria-label="更多操作">
+            {#if canAddToShelf}
+              <button
+                type="button"
+                role="menuitem"
+                class="more-menu-item"
+                onclick={() => {
+                  moreMenuOpen = false;
+                  onAddToShelf?.();
+                }}
+              >
+                <span>加入书架</span>
+              </button>
+              <div class="menu-divider" role="separator"></div>
+            {/if}
             <button
               type="button"
               role="menuitem"
@@ -742,6 +782,50 @@
   .icon-btn:disabled {
     opacity: 0.35;
     cursor: default;
+  }
+
+  .shelf-add-btn {
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid color-mix(in srgb, var(--text-muted) 18%, transparent);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--bg-paper) 72%, transparent);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .shelf-add-btn:not(:disabled):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--text-muted) 26%, transparent);
+  }
+
+  .shelf-add-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .shelf-add-btn .icon {
+    width: 13px;
+    height: 13px;
+  }
+
+  @media (max-width: 900px) {
+    .shelf-add-btn span {
+      display: none;
+    }
+
+    .shelf-add-btn {
+      width: 28px;
+      padding: 0;
+      justify-content: center;
+    }
   }
 
   .icon {

@@ -8,7 +8,7 @@
 
 *A quiet, paper-like offline reader for Markdown, text and spreadsheets, Office files, ebooks, and PDFs, powered by Rust + Tauri 2 + Svelte 5.*
 
-[![Version](https://img.shields.io/badge/version-v1.5.1-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.5.2-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/core-Rust%20%2B%20comrak-b7410e?style=flat-square)](#项目架构与扩展槽位)
 [![Tauri](https://img.shields.io/badge/shell-Tauri%202%20%2B%20Svelte%205-24c8db?style=flat-square)](#本地开发与打包windows)
@@ -80,14 +80,14 @@
 
 ## 下载与使用
 
-> 当前桌面端发布版本为 **v1.5.1 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
+> 当前桌面端发布版本为 **v1.5.2 正式版（Windows x64）**，需要 Microsoft Edge WebView2 Runtime（现代系统通常已内置）；Android 端 `aarch64` APK 随大版本（如 `v1.0.0`）发布或通过 GitHub Actions 手动触发构建。
 
 前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载对应构建产物：
 
 | 发布包 | 说明 | 适用场景 |
 |---|---|---|
-| `Reed_1.5.1_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
-| `reed-v1.5.1-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
+| `Reed_1.5.2_x64-setup.exe` | Windows x64 安装程序（NSIS，支持应用内一键自动更新） | 希望直接安装、创建快捷方式与文件关联 |
+| `reed-v1.5.2-win-x64-portable.zip` | Windows x64 绿色便携版（解压即用） | 免安装运行，内含主程序、`WebView2Loader.dll` 与 `samples/` |
 | `reed-android-aarch64-apk`（大版本 / Actions Artifact） | Android `arm64-v8a` 测试签名 APK | 移动端体验沉浸纸感触控阅读与 SAF 文档导入 |
 
 ### 常用快捷键
@@ -251,7 +251,7 @@ try {
 }
 ```
 
-打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.5.1_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
+打包产物位于 `target/release/reed.exe` 与 `target/release/bundle/nsis/Reed_1.5.2_x64-setup.exe`；Android APK 亦可通过 [`.github/workflows/android.yml`](./.github/workflows/android.yml) 手动触发或打 `v*.0.0` 大版本标签由 GitHub Actions 自动构建。
 
 > `scripts/prepare-android-cargo.mjs` 会临时改写被 Git 跟踪的 `src-tauri/Cargo.toml` 的 `crate-type`；本地构建结束后请运行 `node scripts/prepare-android-cargo.mjs --restore` 还原（GitHub Actions 的 Android 工作流已用 `trap ... EXIT` 与 `always()` 步骤自动还原）。
 
@@ -283,6 +283,7 @@ try {
 - [x] **v1.4.1**：设置体验与窗口细节打磨——设置页「检查更新」改为弹窗内联交互（展示检查中、最新状态、错误提示及新版本说明/下载进度，下载期防误关；侧栏/阅读设置改为轻提示）；新增**界面字体与字号设置（12–18px）**（系统/无衬线/衬线/楷体 + 本机字体搜索 + 全局 `--ui-font-scale` 独立缩放）、**记住窗口大小与位置**（含多显示器安全恢复与一键重置默认尺寸）、重设计右上角**圆角柔光窗口控制按钮**（柔和关闭悬停态与统一 16px 描边图标），并包含 Windows 8.3 短路径删除态展开修复
 - [x] **v1.5.0**：知识联动与专业格式精修——接入 **`[[双链]]` 解析跳转与工作区反向链接**（`目录` 栏底部折叠反链抽屉 + `目录` 关键词筛选）、**LOG 日志级别着色/筛选（含堆栈跟踪继承）与 Tail 实时跟踪**、**CSV/TSV 表头点击排序（数字+中文）/列筛选/单元格快捷复制**、**PDF 页面缩略图抽屉（按需懒渲染）与页面范围提取导出（纯 Rust JPEG-to-PDF 原子写入）**，以及**纯本地离线查词**（支持 StarDict `.ifo/.idx/.dict/.dict.dz` dictzip 随机解压及 TSV/JSON 词库、`Ctrl+Shift+D` 与「存为批注」）
 - [x] **v1.5.1**：安全与稳定性维护更新——文档、搜索、容器解析及内嵌资源统一复用范围校验后的文件句柄，降低路径替换竞态风险；补强 DOCX/XLSX/PPTX/EPUB/MOBI/PDF 的边界校验、搜索缓存与异常输入回归测试；完善 PDF 提取/旋转、词典与反链交互；XLSX/CSV/TSV 滚动阅读改用宽版版心，超宽表格仍可横向滚动，并新增可再生成产物清理命令 `npm run clean`。
+- [x] **v1.5.2**：全栈审计安全加固与竞态修复——状态文件在非 `NotFound` 读错误及损坏备份失败时进入只读降级拒覆保护并采用唯一 `.corrupt` 备份；更新器增加重定向主机/跳数校验与 `128 MiB` 流式下载即时中止；移除 `app_data_dir()` 失败时共享临时目录回退；前后端同步拦截回环/链路本地/私网外链并统一校验更新与确认栏入口；Mermaid `<style>` 严格按 SVG ID 限定作用域并拦截 `fixed`/`sticky` 定位，Markdown 正文与灯箱 SVG 增加客户端 `sanitizeRenderedHtml` / SVG 二次净化防御深度；EPUB 索引缓存加入首尾内容指纹且仅对外链追加 `noopener noreferrer`，DOCX 脚注增加独立 `2 MiB` 输出上限，PDF 导出改用 `persist_noclobber`，重命名改用原子 `rename_no_replace` 并显式上报回滚错误，Windows 路径组件匹配统一 Unicode 小写折叠与词典绝对路径校验，补充 `CoInitializeEx` 失败早退与 CSP `frame-ancestors 'none'`；修复 `watcher` 溢出置脏与统一锁中毒恢复策略，前端改用非阻塞事件订阅、补齐窗口模式/阅读时长/最大化/`PdfView` 动态导入竞态守卫、完善 TTS 异常保护与回退 `voiceURI` 同步，并将 `LibraryHome` 封面抓取并发限流与缓存失效上移至模块级共享队列。
 
 ---
 

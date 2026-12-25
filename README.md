@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./src-tauri/icons/128x128@2x.png" width="72" alt="留白 · Reed" />
+<img src="https://cdn.jsdelivr.net/gh/LORdDuk/reed@main/assets/logo.svg" width="72" alt="留白 · Reed" />
 
 # 留白 · Reed
 

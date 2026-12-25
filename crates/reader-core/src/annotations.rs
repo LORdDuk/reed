@@ -1470,6 +1470,130 @@ pub fn export_annotations_markdown(
     out
 }
 
+/// Aggregated annotations for a single document across AppData and portable `.reed/` stores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalAnnotationDocumentGroup {
+    pub doc_path: String,
+    pub doc_title: String,
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    pub storage_source: String,
+    pub annotations: Vec<Annotation>,
+}
+
+/// Response returned by the global annotations hub command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalAnnotationsResponse {
+    pub groups: Vec<GlobalAnnotationDocumentGroup>,
+    pub total_annotations: usize,
+    pub total_documents: usize,
+}
+
+/// Render aggregated annotations across multiple documents as a single Markdown export.
+pub fn export_all_annotations_markdown(groups: &[GlobalAnnotationDocumentGroup]) -> String {
+    let total_docs = groups.len();
+    let total_notes: usize = groups.iter().map(|g| g.annotations.len()).sum();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# 全局批注汇总");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- 文档数：{total_docs}");
+    let _ = writeln!(out, "- 批注总数：{total_notes}");
+    let _ = writeln!(out);
+
+    for group in groups {
+        if group.annotations.is_empty() {
+            continue;
+        }
+        let safe_title = {
+            let flat = flatten_single_line(&group.doc_title);
+            if flat.is_empty() {
+                group.file_name.clone()
+            } else {
+                flat
+            }
+        };
+        let _ = writeln!(out, "## 《{safe_title}》");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "- 来源：{}",
+            markdown_inline_code_span(&group.doc_path)
+        );
+        if let Some(ws_name) = group.workspace_name.as_deref().filter(|s| !s.is_empty()) {
+            let _ = writeln!(out, "- 书架目录：{}", flatten_single_line(ws_name));
+        }
+        let _ = writeln!(out, "- 批注数：{}", group.annotations.len());
+        let _ = writeln!(out);
+
+        let mut sorted: Vec<&Annotation> = group.annotations.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.anchor
+                .section_index
+                .unwrap_or(0)
+                .cmp(&b.anchor.section_index.unwrap_or(0))
+                .then_with(|| a.anchor.source_line.cmp(&b.anchor.source_line))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let is_pdf_doc = is_pdf_file(Path::new(&group.doc_path));
+        for ann in sorted {
+            let mut meta_parts = vec![ann.color.label_zh().to_string()];
+            if let Some(heading) = ann
+                .anchor
+                .heading_title
+                .as_deref()
+                .map(flatten_single_line)
+                .filter(|s| !s.is_empty())
+            {
+                meta_parts.push(heading);
+            }
+            if is_pdf_doc {
+                let page = if ann.anchor.source_line > 0 {
+                    ann.anchor.source_line
+                } else {
+                    ann.anchor.section_index.unwrap_or(0).saturating_add(1)
+                };
+                meta_parts.push(format!("第 {} 页", page.max(1)));
+            } else {
+                if let Some(sec_idx) = ann.anchor.section_index {
+                    meta_parts.push(format!("第 {} 节/章", sec_idx.saturating_add(1)));
+                }
+                if ann.anchor.source_line > 0 {
+                    meta_parts.push(format!("第 {} 行", ann.anchor.source_line));
+                }
+            }
+            if !ann.anchor.exact.is_empty() {
+                let normalized_exact = ann.anchor.exact.replace("\r\n", "\n").replace('\r', "\n");
+                for line in normalized_exact.split('\n') {
+                    if line.is_empty() {
+                        let _ = writeln!(out, ">");
+                    } else {
+                        let _ = writeln!(out, "> {line}");
+                    }
+                }
+                let _ = writeln!(out);
+            }
+            let _ = writeln!(out, "*{}*", meta_parts.join(" · "));
+            if !ann.note.trim().is_empty() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "{}", ann.note.trim());
+            }
+            let _ = writeln!(out);
+            let _ = writeln!(out, "---");
+            let _ = writeln!(out);
+        }
+    }
+
+    out
+}
+
 fn truncate_chars(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         return input.to_string();
@@ -2119,5 +2243,53 @@ mod tests {
         let after = store.list_with_root(&moved, None).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].note, "FRESH_PORTABLE");
+    }
+
+    #[test]
+    fn export_all_annotations_markdown_groups_documents_and_counts() {
+        let groups = vec![
+            GlobalAnnotationDocumentGroup {
+                doc_path: "C:\\vault\\a.md".to_string(),
+                doc_title: "Book A".to_string(),
+                file_name: "a.md".to_string(),
+                workspace_root: Some("C:\\vault".to_string()),
+                workspace_name: Some("vault".to_string()),
+                storage_source: "portable".to_string(),
+                annotations: vec![Annotation {
+                    id: "ann-1".to_string(),
+                    anchor: sample_anchor("quiet reading", 12, Some("Intro")),
+                    color: HighlightColor::Yellow,
+                    note: "Nice idea".to_string(),
+                    created_at: 10,
+                    updated_at: 20,
+                }],
+            },
+            GlobalAnnotationDocumentGroup {
+                doc_path: "C:\\vault\\b.pdf".to_string(),
+                doc_title: "Paper B".to_string(),
+                file_name: "b.pdf".to_string(),
+                workspace_root: None,
+                workspace_name: None,
+                storage_source: "app-data".to_string(),
+                annotations: vec![Annotation {
+                    id: "ann-2".to_string(),
+                    anchor: sample_anchor("pdf quote", 4, None),
+                    color: HighlightColor::Blue,
+                    note: String::new(),
+                    created_at: 15,
+                    updated_at: 30,
+                }],
+            },
+        ];
+
+        let md = export_all_annotations_markdown(&groups);
+        assert!(md.contains("# 全局批注汇总"));
+        assert!(md.contains("文档数：2"));
+        assert!(md.contains("批注总数：2"));
+        assert!(md.contains("## 《Book A》"));
+        assert!(md.contains("> quiet reading"));
+        assert!(md.contains("Nice idea"));
+        assert!(md.contains("## 《Paper B》"));
+        assert!(md.contains("第 4 页"));
     }
 }

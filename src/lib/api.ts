@@ -19,6 +19,7 @@ import type {
   DocumentFormat,
   FavoriteEntry,
   FileMutationResponse,
+  GlobalAnnotationsResponse,
   HighlightColor,
   NewBookmarkInput,
   OpenTargetMode,
@@ -519,6 +520,36 @@ export function saveAnnotationsMarkdown(
   return invoke<string | null>('save_annotations_markdown', {
     path,
     docTitle: docTitle ?? null,
+  });
+}
+
+export function listAllAnnotations(
+  colorFilter?: HighlightColor | null,
+  query?: string | null,
+): Promise<GlobalAnnotationsResponse> {
+  return invoke<GlobalAnnotationsResponse>('list_all_annotations', {
+    colorFilter: colorFilter ?? null,
+    query: query ?? null,
+  });
+}
+
+export function exportAllAnnotationsMarkdown(
+  colorFilter?: HighlightColor | null,
+  query?: string | null,
+): Promise<string> {
+  return invoke<string>('export_all_annotations_markdown', {
+    colorFilter: colorFilter ?? null,
+    query: query ?? null,
+  });
+}
+
+export function saveAllAnnotationsMarkdown(
+  colorFilter?: HighlightColor | null,
+  query?: string | null,
+): Promise<string | null> {
+  return invoke<string | null>('save_all_annotations_markdown', {
+    colorFilter: colorFilter ?? null,
+    query: query ?? null,
   });
 }
 

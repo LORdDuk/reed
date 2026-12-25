@@ -61,6 +61,7 @@
     onOpenFind: () => void;
     onOpenWorkspaceSearch?: () => void;
     onToggleAnnotations?: () => void;
+    onOpenGlobalAnnotations?: () => void;
     onOpenExportPdf?: () => void;
     onToggleFavorite?: () => void;
     onOpenExternalEditor?: () => void;
@@ -136,6 +137,7 @@
     onOpenFind,
     onOpenWorkspaceSearch,
     onToggleAnnotations,
+    onOpenGlobalAnnotations,
     onOpenExportPdf,
     onToggleFavorite,
     onOpenExternalEditor,
@@ -495,6 +497,19 @@
               <span>{showToc && rightTab === 'annotations' ? '查看目录大纲' : `批注笔记（${annotationCount}）`}</span>
               <span class="menu-kbd">Ctrl+Shift+A</span>
             </button>
+            {#if onOpenGlobalAnnotations}
+              <button
+                type="button"
+                role="menuitem"
+                class="more-menu-item"
+                onclick={() => {
+                  moreMenuOpen = false;
+                  onOpenGlobalAnnotations();
+                }}
+              >
+                <span>全部批注</span>
+              </button>
+            {/if}
             <button
               type="button"
               role="menuitem"

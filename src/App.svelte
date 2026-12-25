@@ -100,6 +100,7 @@
   import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
   import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
   import FindBar from './lib/components/FindBar.svelte';
+  import GlobalAnnotationsModal from './lib/components/GlobalAnnotationsModal.svelte';
   import LibraryHome from './lib/components/LibraryHome.svelte';
   import LockedDragHandle from './lib/components/LockedDragHandle.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
@@ -276,6 +277,7 @@
   let quickSwitcherOpen = $state(false);
   let shortcutsOpen = $state(false);
   let workspaceSearchOpen = $state(false);
+  let globalAnnotationsOpen = $state(false);
   let workspaceSearchInitialQuery = $state('');
   let workspaceSearchRootFilter = $state<string | null>(null);
   let rightTab = $state<RightSidebarTab>('toc');
@@ -349,6 +351,7 @@
     path: string;
     id: string;
     sectionIndex: number | null;
+    page?: number | null;
   } | null>(null);
   let pdfExternallyChanged = $state(false);
   let findBarRef = $state<FindBar | null>(null);
@@ -460,7 +463,12 @@
   let autoCheckSaveChain: Promise<void> = Promise.resolve();
   let lastCommittedRawHtmlPolicy: RawHtmlPolicy = 'omit';
   let queuedNativeExit: { generation: number | null } | null = null;
-  let pendingJumpTarget = $state<{ id?: string | null; line?: number | null; token: number } | null>(null);
+  let pendingJumpTarget = $state<{
+    id?: string | null;
+    line?: number | null;
+    blockId?: string | null;
+    token: number;
+  } | null>(null);
   let pendingJumpSeq = 0;
   let consumedLaunchToken: number | null = null;
   let queuedAuthorizedToken: number | null = null;
@@ -1620,9 +1628,10 @@
         pendingRelativePrompt = res;
         return;
       }
-      pendingJumpTarget = res.fragment
-        ? { id: res.fragment, token: ++pendingJumpSeq }
-        : null;
+      pendingJumpTarget =
+        res.fragment || res.blockId
+          ? { id: res.fragment, blockId: res.blockId ?? null, token: ++pendingJumpSeq }
+          : null;
       workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
@@ -2640,6 +2649,84 @@
     }
     if (tocOverlayMode) {
       showToc = false;
+    }
+  }
+
+  async function handleJumpToGlobalAnnotation(docPath: string, ann: Annotation) {
+    globalAnnotationsOpen = false;
+    if (loading || !docPath) return;
+
+    if (activeDocument?.path && samePathCI(activeDocument.path, docPath)) {
+      if (filesOverlayMode) showFiles = false;
+      enterReaderStage(viewStage === 'library');
+      await handleJumpToAnnotation(ann);
+      return;
+    }
+
+    recordCurrentCheckpoint();
+    errorMessage = null;
+    pendingRelativePrompt = null;
+    pendingJumpTarget = null;
+    clearPendingJumps();
+    pdfExternallyChanged = false;
+    clearFindStateOnly();
+
+    const isPdf = docPath.toLowerCase().endsWith('.pdf');
+    activeAnnotationId = ann.id;
+    pendingAnnotationJump = {
+      path: docPath,
+      id: ann.id,
+      sectionIndex: ann.anchor.sectionIndex ?? null,
+      page: isPdf ? Math.max(1, ann.anchor.sourceLine || (ann.anchor.sectionIndex ?? 0) + 1) : null,
+    };
+
+    const seq = ++requestSeq;
+    busyLabel = '正在跳转到批注...';
+    try {
+      await flushCurrentPosition();
+      if (seq !== requestSeq) {
+        clearPendingJumps();
+        return;
+      }
+      const res = await readMarkdownFile(docPath, sessionEpoch, seq);
+      if (seq !== requestSeq) {
+        clearPendingJumps();
+        return;
+      }
+      workspace = res.workspace;
+      if (
+        !isPdf &&
+        res.document.section &&
+        ann.anchor.sectionIndex != null &&
+        res.document.section.index !== ann.anchor.sectionIndex
+      ) {
+        const secRes = await readDocumentSection(
+          res.document.path ?? docPath,
+          ann.anchor.sectionIndex,
+          sessionEpoch,
+          seq,
+        );
+        if (seq !== requestSeq) {
+          clearPendingJumps();
+          return;
+        }
+        workspace = secRes.workspace;
+        activeDocument = secRes.document;
+        initialPosition = secRes.position;
+        recentFiles = secRes.recentFiles;
+      } else {
+        activeDocument = res.document;
+        initialPosition = res.position;
+        recentFiles = res.recentFiles;
+      }
+      if (filesOverlayMode) showFiles = false;
+      enterReaderStage(viewStage === 'library');
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      pendingAnnotationJump = null;
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === requestSeq) busyLabel = null;
     }
   }
 
@@ -5619,9 +5706,10 @@
         pendingRelativePrompt = res;
         return;
       }
-      pendingJumpTarget = res.fragment
-        ? { id: res.fragment, token: ++pendingJumpSeq }
-        : null;
+      pendingJumpTarget =
+        res.fragment || res.blockId
+          ? { id: res.fragment, blockId: res.blockId ?? null, token: ++pendingJumpSeq }
+          : null;
       workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
@@ -5893,6 +5981,7 @@
       onClearRecent={() => void handleClearRecentFiles()}
       onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
       onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
+      onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
       onOpenAppSettings={() => (appSettingsOpen = true)}
       onResetWindowMode={handleResetWindowMode}
       onMinimize={() => void minimizeWindow()}
@@ -5950,6 +6039,7 @@
     onOpenFind={handleOpenFindBar}
     onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
     onToggleAnnotations={handleToggleAnnotationsTab}
+    onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
     onOpenExportPdf={handleOpenExportPdf}
     onToggleFavorite={() => {
       if (activeDocument?.path) {
@@ -6203,6 +6293,18 @@
                         pendingPdfJump.caseSensitive,
                         true,
                       );
+                      return;
+                    }
+                    if (
+                      pendingAnnotationJump &&
+                      pendingAnnotationJump.page != null &&
+                      activeDocument?.path &&
+                      samePathCI(pendingAnnotationJump.path, activeDocument.path)
+                    ) {
+                      const targetPage = pendingAnnotationJump.page;
+                      activeAnnotationId = pendingAnnotationJump.id;
+                      pendingAnnotationJump = null;
+                      pdfView?.jumpToPage(targetPage);
                       return;
                     }
                     if (findOpen && findQuery) {
@@ -7039,6 +7141,14 @@
   onSelectHit={(hit, query, caseSensitive) =>
     void handleSelectSearchHit(hit, query, caseSensitive)}
   onClose={() => (workspaceSearchOpen = false)}
+/>
+
+<GlobalAnnotationsModal
+  open={globalAnnotationsOpen}
+  onClose={() => (globalAnnotationsOpen = false)}
+  onJumpToAnnotation={(docPath, ann) => void handleJumpToGlobalAnnotation(docPath, ann)}
+  onCopied={(msg) => showToast(msg)}
+  onExported={(msg) => showToast(msg)}
 />
 
 <ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::format::{is_markdown_file, is_supported_document_file};
+use crate::markdown::extract_frontmatter_aliases;
 use crate::workspace::{
     canonicalize_local_path, has_url_scheme, is_unc_path, normalize_display_path, path_compare_key,
     path_lookup_key, paths_equal, percent_decode_str, reject_symlink_components_under,
@@ -139,12 +140,14 @@ pub struct BacklinksResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WikilinkResolution {
     SameDocument {
-        fragment: String,
+        fragment: Option<String>,
+        block_id: Option<String>,
     },
     InWorkspace {
         path: PathBuf,
         workspace_root: PathBuf,
         fragment: Option<String>,
+        block_id: Option<String>,
     },
 }
 
@@ -155,12 +158,44 @@ struct IndexedDoc {
     lookup_key: String,
     file_name_lower: String,
     stem_lower: String,
+    aliases_lower: Vec<String>,
     relative_posix: String,
     relative_lower: String,
     is_markdown: bool,
     ws_index: usize,
     workspace_root: PathBuf,
     workspace_name: String,
+}
+
+const MAX_ALIAS_HEAD_BYTES: u64 = 4096;
+
+fn read_doc_aliases_lower(path: &Path) -> Vec<String> {
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(1024);
+    if file
+        .take(MAX_ALIAS_HEAD_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    extract_frontmatter_aliases(&text)
+        .into_iter()
+        .map(|a| a.to_lowercase())
+        .collect()
+}
+
+fn is_valid_block_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    id.len() <= 64
+        && first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn collect_workspace_docs(workspaces: &[(WorkspaceScope, WorkspaceSnapshot)]) -> Vec<IndexedDoc> {
@@ -205,15 +240,22 @@ fn collect_workspace_docs(workspaces: &[(WorkspaceScope, WorkspaceSnapshot)]) ->
             // `\` separators. Lowercase a POSIX-normalized copy for the root-relative wikilink
             // lookup: `[[sub/guide]]` must match `sub\Guide.md` there too.
             let relative_lower = relative_posix.replace('\\', "/").to_lowercase();
+            let is_md = is_markdown_file(&p);
+            let aliases_lower = if is_md {
+                read_doc_aliases_lower(&p)
+            } else {
+                Vec::new()
+            };
             out.push(IndexedDoc {
                 path: p.clone(),
                 path_key: key,
                 lookup_key,
                 file_name_lower,
                 stem_lower,
+                aliases_lower,
                 relative_posix,
                 relative_lower,
-                is_markdown: is_markdown_file(&p),
+                is_markdown: is_md,
                 ws_index,
                 workspace_root: ws_root.clone(),
                 workspace_name: snap.display_name.clone(),
@@ -228,7 +270,7 @@ fn is_windows_drive_like(s: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-fn split_wikilink_raw(raw: &str) -> Result<(String, Option<String>), CoreError> {
+fn split_wikilink_raw(raw: &str) -> Result<(String, Option<String>, Option<String>), CoreError> {
     let before_pipe = raw
         .trim()
         .split_once('|')
@@ -247,17 +289,23 @@ fn split_wikilink_raw(raw: &str) -> Result<(String, Option<String>), CoreError> 
         return Err(CoreError::OutOfScope(trimmed.to_string()));
     }
 
-    let (raw_path, fragment) = match trimmed.split_once('#') {
+    let (raw_path, fragment, block_id) = match trimmed.split_once('#') {
         Some((p, frag)) => {
             let decoded_frag = percent_decode_str(frag)?;
-            let frag_opt = if decoded_frag.trim().is_empty() {
-                None
+            let frag_trimmed = decoded_frag.trim();
+            if frag_trimmed.is_empty() {
+                (p, None, None)
+            } else if let Some(raw_block) = frag_trimmed.strip_prefix('^') {
+                if is_valid_block_id(raw_block) {
+                    (p, None, Some(raw_block.to_string()))
+                } else {
+                    (p, Some(frag_trimmed.to_string()), None)
+                }
             } else {
-                Some(decoded_frag.trim().to_string())
-            };
-            (p, frag_opt)
+                (p, Some(frag_trimmed.to_string()), None)
+            }
         }
-        None => (trimmed, None),
+        None => (trimmed, None, None),
     };
 
     let decoded_path = if raw_path.is_empty() {
@@ -277,7 +325,7 @@ fn split_wikilink_raw(raw: &str) -> Result<(String, Option<String>), CoreError> 
     }) {
         return Err(CoreError::OutOfScope(clean_path));
     }
-    Ok((clean_path, fragment))
+    Ok((clean_path, fragment, block_id))
 }
 
 fn lexical_join_relative(base_dir: &Path, rel_posix: &str) -> Option<PathBuf> {
@@ -393,6 +441,25 @@ fn pick_best_doc_match<'a>(
             });
             return stem_matches.into_iter().next();
         }
+
+        // 5. Exact frontmatter alias match (case-insensitive, prefer same workspace)
+        let mut alias_matches: Vec<&IndexedDoc> = docs
+            .iter()
+            .filter(|d| d.aliases_lower.iter().any(|a| a == &needle_lower))
+            .collect();
+        if !alias_matches.is_empty() {
+            alias_matches.sort_by_key(|d| {
+                let not_md = u8::from(!d.is_markdown);
+                let same_ws = u8::from(base_ws_index != Some(d.ws_index));
+                (
+                    not_md,
+                    same_ws,
+                    d.relative_lower.len(),
+                    d.relative_lower.as_str(),
+                )
+            });
+            return alias_matches.into_iter().next();
+        }
     }
 
     None
@@ -407,11 +474,12 @@ pub fn resolve_wikilink_target(
     if is_unc_path(base_file) {
         return Err(CoreError::OutOfScope(normalize_display_path(base_file)));
     }
-    let (clean_path, fragment) = split_wikilink_raw(raw_target)?;
+    let (clean_path, fragment, block_id) = split_wikilink_raw(raw_target)?;
     if clean_path.is_empty() {
-        return match fragment {
-            Some(frag) => Ok(WikilinkResolution::SameDocument { fragment: frag }),
-            None => Err(CoreError::InvalidPath("Empty wikilink target".to_string())),
+        return if fragment.is_some() || block_id.is_some() {
+            Ok(WikilinkResolution::SameDocument { fragment, block_id })
+        } else {
+            Err(CoreError::InvalidPath("Empty wikilink target".to_string()))
         };
     }
 
@@ -449,6 +517,7 @@ pub fn resolve_wikilink_target(
         path: canonical,
         workspace_root: matched.workspace_root.clone(),
         fragment,
+        block_id,
     })
 }
 
@@ -969,7 +1038,7 @@ pub fn find_backlinks_cancellable(
             let mut matched_kind: Option<BacklinkKind> = None;
 
             for raw_wiki in extract_wikilinks_from_line(cleaned_line) {
-                if let Ok((clean_path, _frag)) = split_wikilink_raw(raw_wiki) {
+                if let Ok((clean_path, _frag, _block_id)) = split_wikilink_raw(raw_wiki) {
                     if !clean_path.is_empty() {
                         if let Some(resolved_doc) =
                             pick_best_doc_match(&doc.path, Some(doc.ws_index), &clean_path, &docs)
@@ -1089,8 +1158,8 @@ mod tests {
         }
 
         match resolve_wikilink_target(&note_a, "#Local", &ws).unwrap() {
-            WikilinkResolution::SameDocument { fragment } => {
-                assert_eq!(fragment, "Local");
+            WikilinkResolution::SameDocument { fragment, .. } => {
+                assert_eq!(fragment.as_deref(), Some("Local"));
             }
             _ => panic!("expected same-document resolution"),
         }
@@ -1513,5 +1582,53 @@ mod tests {
         assert_eq!(full, direct);
         assert_eq!(full.items.len(), 4 * MAX_BACKLINKS_PER_FILE);
         assert!(!full.truncated);
+    }
+
+    #[test]
+    fn resolves_frontmatter_aliases_block_refs_and_alias_backlinks() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("architecture.md");
+        let source = temp.path().join("notes.md");
+        fs::write(
+            &target,
+            "---\ntitle: Architecture\naliases:\n  - Arch Guide\n  - 系统架构\n---\n\n# Architecture\n\nKey point ^kp-1\n",
+        )
+        .unwrap();
+        fs::write(
+            &source,
+            "# Notes\n\nSee [[Arch Guide|Architecture]] and [[系统架构#^kp-1]].\n",
+        )
+        .unwrap();
+        let ws = make_workspace(temp.path());
+
+        match resolve_wikilink_target(&source, "#^kp-1", &ws).unwrap() {
+            WikilinkResolution::SameDocument { fragment, block_id } => {
+                assert_eq!(fragment, None);
+                assert_eq!(block_id.as_deref(), Some("kp-1"));
+            }
+            other => panic!("expected SameDocument, got {other:?}"),
+        }
+
+        match resolve_wikilink_target(&source, "系统架构#^kp-1", &ws).unwrap() {
+            WikilinkResolution::InWorkspace {
+                path,
+                fragment,
+                block_id,
+                ..
+            } => {
+                assert!(paths_equal(&path, &target));
+                assert_eq!(fragment, None);
+                assert_eq!(block_id.as_deref(), Some("kp-1"));
+            }
+            other => panic!("expected InWorkspace, got {other:?}"),
+        }
+
+        let backlinks = find_backlinks(&target, &ws).unwrap();
+        assert_eq!(backlinks.items.len(), 1);
+        assert_eq!(backlinks.items[0].link_kind, BacklinkKind::Wikilink);
+        assert!(paths_equal(
+            Path::new(&backlinks.items[0].source_path),
+            &source
+        ));
     }
 }

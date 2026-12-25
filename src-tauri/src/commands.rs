@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use reader_core::{
     build_pdf_from_jpeg_pages, canonical_display_path, canonicalize_local_path, contains_file,
     decode_base64_standard, encode_base64_standard,
+    export_all_annotations_markdown as render_all_annotations_markdown,
     export_annotations_markdown as render_annotations_markdown, extract_docx_cover_image,
     extract_epub_cover_image, extract_mobi_cover_image, extract_pptx_cover_image,
     inspect_relative_markdown, is_supported_document_file, is_unc_path, load_local_dictionary,
@@ -14,14 +15,15 @@ use reader_core::{
     validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor,
     AnnotationStorageMode, BacklinksResponse, BookCustomMeta, BookmarkEntry, CloseBehavior,
     DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
-    HighlightColor, PageOrientation, PaperSize, PdfExportOptions, PdfRasterPage,
-    PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
-    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
-    SearchOptions, ThemeMode, WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope,
-    WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION,
-    MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES,
-    MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
-    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
+    GlobalAnnotationDocumentGroup, GlobalAnnotationsResponse, HighlightColor, PageOrientation,
+    PaperSize, PdfExportOptions, PdfRasterPage, PortableBackupBundle, PortableDocumentBackup,
+    RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats, RecentEntry,
+    RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode, WikilinkResolution,
+    WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot,
+    WorkspaceTarget, BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS,
+    MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES,
+    MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR,
+    PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -629,6 +631,8 @@ pub enum RelativeOpenResponse {
         position: Option<ReadingPosition>,
         recent_files: Vec<RecentEntry>,
         fragment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     RequiresConfirmation {
@@ -3505,6 +3509,7 @@ pub(crate) fn open_relative_markdown_with_stamp(
                 position,
                 recent_files,
                 fragment,
+                block_id: None,
             })
         }
         RelativeMarkdownResolution::RequiresScopeSwitch {
@@ -3536,6 +3541,7 @@ pub(crate) fn open_relative_markdown_with_stamp(
                     position,
                     recent_files,
                     fragment,
+                    block_id: None,
                 });
             }
 
@@ -6436,6 +6442,276 @@ fn sanitize_export_file_stem(raw: &str) -> String {
 }
 
 #[tauri::command]
+pub async fn list_all_annotations(
+    color_filter: Option<HighlightColor>,
+    query: Option<String>,
+    app: AppHandle,
+) -> Result<GlobalAnnotationsResponse, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        list_all_annotations_impl(color_filter, query.as_deref(), &state)
+    })
+    .await
+}
+
+pub(crate) fn list_all_annotations_impl(
+    color_filter: Option<HighlightColor>,
+    query: Option<&str>,
+    state: &AppState,
+) -> Result<GlobalAnnotationsResponse, String> {
+    let (workspaces, recent_titles, meta_titles) = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let mut rec_titles: HashMap<String, String> = HashMap::new();
+        for r in &session.store.state().recent_files {
+            if !r.title.trim().is_empty() {
+                rec_titles.insert(path_compare_key_local(&r.path), r.title.clone());
+            }
+        }
+        let mut m_titles: HashMap<String, String> = HashMap::new();
+        for (k, m) in &session.store.state().book_metadata {
+            if let Some(t) = m.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                m_titles.insert(path_compare_key_local(k), t.to_string());
+            }
+        }
+        let mut ws_list = session.workspaces.clone();
+        if let Some(eph) = &session.ephemeral_workspace {
+            ws_list.push(eph.clone());
+        }
+        (ws_list, rec_titles, m_titles)
+    };
+
+    let q_lower = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let mut group_map: HashMap<String, (GlobalAnnotationDocumentGroup, HashSet<String>)> =
+        HashMap::new();
+
+    let mut push_doc = |doc_path_raw: &str,
+                        workspace_root: Option<String>,
+                        workspace_name: Option<String>,
+                        storage_source: &str,
+                        annotations: Vec<Annotation>| {
+        if annotations.is_empty() {
+            return;
+        }
+        let norm_path = normalize_display_path(Path::new(doc_path_raw));
+        let key = path_compare_key_local(&norm_path);
+        let file_name = Path::new(&norm_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| norm_path.clone());
+        let fallback_stem = Path::new(&norm_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_name.clone());
+        let doc_title = meta_titles
+            .get(&key)
+            .or_else(|| recent_titles.get(&key))
+            .cloned()
+            .unwrap_or(fallback_stem);
+
+        let entry = group_map.entry(key).or_insert_with(|| {
+            (
+                GlobalAnnotationDocumentGroup {
+                    doc_path: norm_path.clone(),
+                    doc_title: doc_title.clone(),
+                    file_name,
+                    workspace_root: workspace_root.clone(),
+                    workspace_name: workspace_name.clone(),
+                    storage_source: storage_source.to_string(),
+                    annotations: Vec::new(),
+                },
+                HashSet::new(),
+            )
+        });
+        if storage_source == "portable" {
+            entry.0.storage_source = "portable".to_string();
+        }
+        if entry.0.workspace_root.is_none() && workspace_root.is_some() {
+            entry.0.workspace_root = workspace_root;
+            entry.0.workspace_name = workspace_name;
+        }
+
+        for ann in annotations {
+            if !entry.1.insert(ann.id.clone()) {
+                continue;
+            }
+            if let Some(color) = color_filter {
+                if ann.color != color {
+                    continue;
+                }
+            }
+            if let Some(ref needle) = q_lower {
+                let matched = entry.0.doc_title.to_lowercase().contains(needle)
+                    || entry.0.file_name.to_lowercase().contains(needle)
+                    || ann.anchor.exact.to_lowercase().contains(needle)
+                    || ann.note.to_lowercase().contains(needle)
+                    || ann
+                        .anchor
+                        .heading_title
+                        .as_deref()
+                        .is_some_and(|h| h.to_lowercase().contains(needle));
+                if !matched {
+                    continue;
+                }
+            }
+            entry.0.annotations.push(ann);
+        }
+    };
+
+    // Scan portable `.reed/annotations` first so dedup prefers authoritative workspace notes.
+    for ws in &workspaces {
+        if ws.snapshot.kind != WorkspaceKind::Folder {
+            continue;
+        }
+        let root_path = Path::new(&ws.snapshot.root_path);
+        if let Ok(portable_docs) = FileAnnotationStore::list_all_portable_sidecars(root_path) {
+            for (rel_posix, doc_anns) in portable_docs {
+                let full_path =
+                    root_path.join(rel_posix.replace('/', std::path::MAIN_SEPARATOR_STR));
+                push_doc(
+                    &full_path.to_string_lossy(),
+                    Some(ws.snapshot.root_path.clone()),
+                    Some(ws.snapshot.display_name.clone()),
+                    "portable",
+                    doc_anns.annotations,
+                );
+            }
+        }
+    }
+
+    if let Ok(app_docs) = state.annotations.list_all_app_data_sidecars() {
+        for doc_anns in app_docs {
+            let p = PathBuf::from(&doc_anns.doc_path);
+            let matched_ws = workspaces.iter().find(|ws| {
+                ws.snapshot.kind == WorkspaceKind::Folder && ws.scope.allows_document(&p)
+            });
+            push_doc(
+                &doc_anns.doc_path,
+                matched_ws.map(|ws| ws.snapshot.root_path.clone()),
+                matched_ws.map(|ws| ws.snapshot.display_name.clone()),
+                "app-data",
+                doc_anns.annotations,
+            );
+        }
+    }
+
+    let mut groups: Vec<GlobalAnnotationDocumentGroup> = group_map
+        .into_values()
+        .map(|(mut g, _)| {
+            g.annotations.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.anchor.source_line.cmp(&b.anchor.source_line))
+            });
+            g
+        })
+        .filter(|g| !g.annotations.is_empty())
+        .collect();
+
+    groups.sort_by(|a, b| {
+        let a_latest = a.annotations.first().map(|n| n.updated_at).unwrap_or(0);
+        let b_latest = b.annotations.first().map(|n| n.updated_at).unwrap_or(0);
+        b_latest
+            .cmp(&a_latest)
+            .then_with(|| a.doc_title.cmp(&b.doc_title))
+    });
+
+    let total_annotations: usize = groups.iter().map(|g| g.annotations.len()).sum();
+    let total_documents = groups.len();
+    Ok(GlobalAnnotationsResponse {
+        groups,
+        total_annotations,
+        total_documents,
+    })
+}
+
+#[tauri::command]
+pub async fn export_all_annotations_markdown(
+    color_filter: Option<HighlightColor>,
+    query: Option<String>,
+    app: AppHandle,
+) -> Result<String, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        export_all_annotations_markdown_impl(color_filter, query.as_deref(), &state)
+    })
+    .await
+}
+
+pub(crate) fn export_all_annotations_markdown_impl(
+    color_filter: Option<HighlightColor>,
+    query: Option<&str>,
+    state: &AppState,
+) -> Result<String, String> {
+    let response = list_all_annotations_impl(color_filter, query, state)?;
+    if response.total_annotations == 0 {
+        return Err("当前筛选条件下没有可导出的批注。".to_string());
+    }
+    Ok(render_all_annotations_markdown(&response.groups))
+}
+
+#[tauri::command]
+pub async fn save_all_annotations_markdown(
+    color_filter: Option<HighlightColor>,
+    query: Option<String>,
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+
+    let markdown = {
+        let app_clone = app.clone();
+        run_blocking(move || {
+            let state = app_clone.state::<AppState>();
+            export_all_annotations_markdown_impl(color_filter, query.as_deref(), &state)
+        })
+        .await?
+    };
+
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("导出全部批注为 Markdown")
+        .set_file_name("reed-all-annotations.md")
+        .add_filter("Markdown", &["md"]);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        dialog = dialog.set_parent(&window);
+    }
+
+    let picked = run_blocking(move || Ok(dialog.blocking_save_file())).await?;
+    let Some(picked_path) = picked else {
+        return Ok(None);
+    };
+
+    let dest = match picked_path {
+        FilePath::Path(p) => p,
+        #[cfg(mobile)]
+        other @ FilePath::Url(_) => {
+            let app_clone = app.clone();
+            return run_blocking(move || {
+                crate::mobile_io::write_mobile_picked_file(&app_clone, other, markdown.as_bytes())
+                    .map(Some)
+            })
+            .await;
+        }
+        #[cfg(desktop)]
+        FilePath::Url(_) => return Err("不支持导出到该目标位置。".to_string()),
+    };
+
+    let saved = dest.clone();
+    run_blocking(move || {
+        FileAnnotationStore::write_markdown_export(&dest, &markdown).map_err(|e| e.to_string())
+    })
+    .await?;
+    Ok(Some(normalize_display_path(&saved)))
+}
+
+#[tauri::command]
 pub async fn save_annotations_markdown(
     path: String,
     doc_title: Option<String>,
@@ -9305,6 +9581,85 @@ mod tests {
     }
 
     #[test]
+    fn list_and_export_all_annotations_aggregates_portable_and_app_data() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note_a = docs.join("alpha.md");
+        let note_b = docs.join("beta.md");
+        fs::write(&note_a, "# Alpha\n\nPortable highlight quote.\n").unwrap();
+        fs::write(&note_b, "# Beta\n\nAppData highlight quote.\n").unwrap();
+
+        let state = AppState::new(temp.path().join("state.json"));
+        open_workspace_internal(&docs, Some(&note_a.to_string_lossy()), &state).unwrap();
+
+        // Create a portable annotation in note_a and an app-data annotation in note_b.
+        {
+            let a_canon = canonical_display_path(&note_a);
+            let b_canon = canonical_display_path(&note_b);
+            let docs_canon = canonical_display_path(&docs);
+            let anchor_a = AnnotationAnchor {
+                exact: "Portable highlight quote.".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                source_line: 3,
+                section_index: None,
+                heading_id: None,
+                heading_title: Some("Alpha".to_string()),
+            };
+            let anchor_b = AnnotationAnchor {
+                exact: "AppData highlight quote.".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                source_line: 3,
+                section_index: None,
+                heading_id: None,
+                heading_title: Some("Beta".to_string()),
+            };
+            state
+                .annotations
+                .create_with_root(
+                    &a_canon,
+                    Some(&docs_canon),
+                    anchor_a,
+                    HighlightColor::Yellow,
+                    "portable note".to_string(),
+                )
+                .unwrap();
+            state
+                .annotations
+                .create_with_root(
+                    &b_canon,
+                    None,
+                    anchor_b,
+                    HighlightColor::Blue,
+                    "appdata note".to_string(),
+                )
+                .unwrap();
+        }
+
+        let all = list_all_annotations_impl(None, None, &state).unwrap();
+        assert_eq!(all.total_documents, 2);
+        assert_eq!(all.total_annotations, 2);
+
+        let yellow_only =
+            list_all_annotations_impl(Some(HighlightColor::Yellow), None, &state).unwrap();
+        assert_eq!(yellow_only.total_documents, 1);
+        assert_eq!(yellow_only.total_annotations, 1);
+        assert_eq!(yellow_only.groups[0].storage_source, "portable");
+
+        let by_query = list_all_annotations_impl(None, Some("appdata note"), &state).unwrap();
+        assert_eq!(by_query.total_documents, 1);
+        assert_eq!(by_query.groups[0].file_name, "beta.md");
+
+        let md = export_all_annotations_markdown_impl(None, None, &state).unwrap();
+        assert!(md.contains("# 全局批注汇总"));
+        assert!(md.contains("Portable highlight quote."));
+        assert!(md.contains("AppData highlight quote."));
+        assert!(export_all_annotations_markdown_impl(None, Some("no-such-match"), &state).is_err());
+    }
+
+    #[test]
     fn multi_root_shelf_persists_coexists_reuses_folder_and_closes_roots() {
         let temp = TempDir::new().unwrap();
         let state_file = temp.path().join("shelf-state.json");
@@ -12091,7 +12446,7 @@ pub(crate) fn open_wikilink_with_stamp(
     match resolve_wikilink_target(&canonical_base, wikilink_target, &ws_pairs)
         .map_err(|err| err.to_string())?
     {
-        WikilinkResolution::SameDocument { fragment } => {
+        WikilinkResolution::SameDocument { fragment, block_id } => {
             let active = state
                 .find_workspace_for_document(&canonical_base)
                 .or_else(|| state.get_active_workspace())
@@ -12106,15 +12461,21 @@ pub(crate) fn open_wikilink_with_stamp(
                 document: Box::new(document),
                 position,
                 recent_files,
-                fragment: Some(fragment),
+                fragment,
+                block_id,
             })
         }
-        WikilinkResolution::InWorkspace { path, fragment, .. } => {
+        WikilinkResolution::InWorkspace {
+            path,
+            fragment,
+            block_id,
+            ..
+        } => {
             let target_ws = state
                 .find_workspace_for_document(&path)
                 .or_else(|| state.get_active_workspace())
                 .ok_or_else(|| "No active workspace contains the target document.".to_string())?;
-            let saved_section = if fragment.is_some() {
+            let saved_section = if fragment.is_some() || block_id.is_some() {
                 None
             } else {
                 saved_section_for_path(state, &path)
@@ -12131,6 +12492,7 @@ pub(crate) fn open_wikilink_with_stamp(
                 position,
                 recent_files,
                 fragment,
+                block_id,
             })
         }
     }

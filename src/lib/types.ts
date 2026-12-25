@@ -376,6 +376,7 @@ export type RelativeOpenResponse =
       position: ReadingPosition | null;
       recentFiles: RecentEntry[];
       fragment: string | null;
+      blockId?: string | null;
     }
   | PendingRelativePrompt;
 
@@ -448,6 +449,22 @@ export interface Annotation {
   note: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface GlobalAnnotationDocumentGroup {
+  docPath: string;
+  docTitle: string;
+  fileName: string;
+  workspaceRoot?: string | null;
+  workspaceName?: string | null;
+  storageSource: string;
+  annotations: Annotation[];
+}
+
+export interface GlobalAnnotationsResponse {
+  groups: GlobalAnnotationDocumentGroup[];
+  totalAnnotations: number;
+  totalDocuments: number;
 }
 
 export type BacklinkKind = 'relative-link' | 'wikilink';

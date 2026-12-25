@@ -40,7 +40,12 @@
   interface Props {
     document: RenderedDocument | null;
     initialPosition: ReadingPosition | null;
-    pendingJumpTarget?: { id?: string | null; line?: number | null; token: number } | null;
+    pendingJumpTarget?: {
+      id?: string | null;
+      line?: number | null;
+      blockId?: string | null;
+      token: number;
+    } | null;
     annotations?: Annotation[];
     activeAnnotationId?: string | null;
     theme: ThemeMode;
@@ -878,6 +883,10 @@
       clearTimeout(jumpSaveTimer);
       jumpSaveTimer = null;
     }
+    if (blockFlashTimer !== null) {
+      clearTimeout(blockFlashTimer);
+      blockFlashTimer = null;
+    }
   }
 
   function resolveHeadingElement(id: string): HTMLElement | null {
@@ -1040,6 +1049,54 @@
     }
     viewportEl.scrollTop = next;
     return next < maxScroll - 1;
+  }
+
+  let blockFlashTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resolveBlockElement(blockId: string): HTMLElement | null {
+    if (!articleEl || !blockId) return null;
+    const candidates = articleEl.querySelectorAll<HTMLElement>('[data-block-id]');
+    for (const el of candidates) {
+      if (el.getAttribute('data-block-id') === blockId) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  export function jumpToBlock(blockId: string, instant = false): boolean {
+    const el = resolveBlockElement(blockId);
+    if (!el || !viewportEl) return false;
+
+    restoreScrollToken += 1;
+    clearPendingTimers();
+    openAncestorDetails(el);
+
+    if (isPaginated && trackEl) {
+      void (async () => {
+        const ok = await syncPagedLayoutAndMeasure(false);
+        if (!ok || !trackEl || !isPaginated) return;
+        const trackRect = trackEl.getBoundingClientRect();
+        const relLeft = el.getBoundingClientRect().left - trackRect.left;
+        const spreadIdx = Math.floor(Math.max(0, relLeft + 2) / Math.max(1, pageStride));
+        goToSpread(spreadIdx, true);
+      })();
+    } else if (instant) {
+      suppressScrollUntil = Date.now() + 260;
+      el.scrollIntoView({ behavior: 'auto', block: 'center' });
+    } else {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    el.classList.remove('reed-block-flash');
+    void el.offsetWidth;
+    el.classList.add('reed-block-flash');
+    if (blockFlashTimer !== null) clearTimeout(blockFlashTimer);
+    blockFlashTimer = setTimeout(() => {
+      el.classList.remove('reed-block-flash');
+      blockFlashTimer = null;
+    }, 2000);
+    return true;
   }
 
   export function jumpToHeading(id: string, instant = false): void {
@@ -1264,6 +1321,10 @@
           const jump = isSecondary ? null : untrack(() => pendingJumpTarget);
           if (jump) {
             onPendingJumpHandled?.(jump.token);
+            if (jump.blockId && jumpToBlock(jump.blockId, true)) {
+              if (!isSecondary) onRenderReady?.();
+              return;
+            }
             if (jump.id && resolveHeadingElement(jump.id)) {
               if (viewportEl) {
                 viewportEl.scrollTop = 0;
@@ -3222,6 +3283,29 @@
 
   .flip-sec {
     color: var(--text-muted);
+  }
+
+  :global(.reed-block-id) {
+    margin-left: 0.45em;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.72em;
+    color: var(--text-muted);
+    opacity: 0.65;
+    user-select: none;
+  }
+
+  :global(.reed-block-flash) {
+    border-radius: 6px;
+    animation: reed-block-flash-anim 2s ease-out;
+  }
+
+  @keyframes reed-block-flash-anim {
+    0% {
+      background-color: color-mix(in srgb, var(--text-accent) 26%, transparent);
+    }
+    100% {
+      background-color: transparent;
+    }
   }
 
   @media (max-width: 900px) {

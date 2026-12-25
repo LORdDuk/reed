@@ -186,6 +186,7 @@
     onClearRecent?: () => void;
     onRevealInExplorer?: (path: string) => void;
     onOpenWorkspaceSearch: () => void;
+    onOpenGlobalAnnotations?: () => void;
     onOpenAppSettings: () => void;
     onResetWindowMode?: () => void;
     onMinimize: () => void;
@@ -227,6 +228,7 @@
     onPruneMissingRecent,
     onClearRecent,
     onOpenWorkspaceSearch,
+    onOpenGlobalAnnotations,
     onOpenAppSettings,
     onResetWindowMode,
     onMinimize,
@@ -1352,6 +1354,34 @@
             </div>
           {/if}
         </div>
+      {/if}
+
+      {#if onOpenGlobalAnnotations}
+        <button
+          type="button"
+          class="lib-icon-btn"
+          {disabled}
+          data-tip="全局批注"
+          aria-label="全局批注"
+          onclick={onOpenGlobalAnnotations}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v7A2.5 2.5 0 0 1 16.5 16H11l-4.5 3.5V16H7.5A2.5 2.5 0 0 1 5 13.5v-7Z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M8.5 8.5h7M8.5 11.8h4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
+          </svg>
+        </button>
       {/if}
 
       <button

@@ -63,6 +63,8 @@ pub struct DocumentFrontMatter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<FrontMatterField>,
     pub raw: String,
 }
@@ -109,6 +111,7 @@ pub struct RenderedDocument {
 
 const MAX_FRONT_MATTER_RAW_BYTES: usize = 16 * 1024;
 const MAX_FRONT_MATTER_TAGS: usize = 32;
+const MAX_FRONT_MATTER_ALIASES: usize = 32;
 const MAX_FRONT_MATTER_EXTRA_FIELDS: usize = 32;
 
 /// Parse Markdown into sanitized HTML, TOC items, title, and document stats using `comrak`
@@ -166,6 +169,7 @@ pub fn parse_markdown_with_hooks(
     let mut html = String::with_capacity(clean_source.len().saturating_mul(2));
     format_html(root, &options, &mut html).map_err(|err| CoreError::Render(err.to_string()))?;
 
+    html = apply_block_ids(&html);
     html = sanitize_markdown_html(&html, path, asset_root, rewritten_asset_urls);
 
     let normalized_path = path.map(normalize_display_path);
@@ -419,6 +423,8 @@ fn sanitize_markdown_html(
             ],
         )
         .add_allowed_classes("p", ["markdown-alert-title"])
+        .add_allowed_classes("span", ["reed-block-id"])
+        .add_tag_attributes("span", ["aria-hidden"])
         .add_tag_attributes("section", ["data-footnotes"])
         .add_allowed_classes("section", ["footnotes"])
         .add_allowed_classes("sup", ["footnote-ref"])
@@ -455,6 +461,10 @@ fn sanitize_markdown_html(
                 } else {
                     None
                 };
+            }
+
+            if attribute == "data-block-id" {
+                return is_valid_block_id(value).then_some(Cow::Borrowed(value));
             }
 
             if element == "a" && attribute == "href" {
@@ -539,7 +549,151 @@ fn sanitize_markdown_html(
             Some(Cow::Borrowed(value))
         });
 
+    for tag in ["p", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"] {
+        builder.add_tag_attributes(tag, ["data-block-id"]);
+    }
+
     builder.clean(raw_html).to_string()
+}
+
+fn is_valid_block_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    id.len() <= 64
+        && first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn block_tag_name(name: &str) -> Option<&'static str> {
+    match name {
+        "p" => Some("p"),
+        "li" => Some("li"),
+        "blockquote" => Some("blockquote"),
+        "h1" => Some("h1"),
+        "h2" => Some("h2"),
+        "h3" => Some("h3"),
+        "h4" => Some("h4"),
+        "h5" => Some("h5"),
+        "h6" => Some("h6"),
+        _ => None,
+    }
+}
+
+fn trailing_block_id(out: &str) -> Option<(usize, &str)> {
+    let trimmed = out.trim_end();
+    // Headings end with `<a href="#..." ...></a>` anchor tags in Reed's HTML; skip nothing if trailing text directly matches.
+    let space = trimmed.rfind(' ')?;
+    let id = trimmed[space + 1..].strip_prefix('^')?;
+    if !is_valid_block_id(id) {
+        return None;
+    }
+    Some((space, id))
+}
+
+fn apply_block_ids(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut stack: Vec<(&'static str, usize)> = Vec::new();
+    let mut skip_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < html.len() {
+        if bytes[i] != b'<' {
+            let next = html[i..].find('<').map(|p| i + p).unwrap_or(html.len());
+            out.push_str(&html[i..next]);
+            i = next;
+            continue;
+        }
+        let Some(rel_end) = html[i..].find('>') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        let tag_end = i + rel_end + 1;
+        let tag = &html[i..tag_end];
+        let lower = tag.to_ascii_lowercase();
+
+        if let Some(rest) = lower.strip_prefix("</") {
+            let name = rest.trim_end_matches('>').trim();
+            if name == "pre" || name == "code" {
+                skip_depth = skip_depth.saturating_sub(1);
+                out.push_str(tag);
+                i = tag_end;
+                continue;
+            }
+            if let Some(block) = block_tag_name(name) {
+                if let Some(pos) = stack.iter().rposition(|(n, _)| *n == block) {
+                    let (_, open_pos) = stack.remove(pos);
+                    if skip_depth == 0 {
+                        // In comrak, `header_ids` injects `<a href="#..." ...></a>` at the end
+                        // of headings right before `</hN>`, so inspect before any trailing empty anchor.
+                        let mut saved_suffix = String::new();
+                        if block.starts_with('h') && block.len() == 2 {
+                            let trim_end_ws = out.trim_end().len();
+                            let before_ws = &out[..trim_end_ws];
+                            if let Some(a_start) = before_ws.rfind("<a ") {
+                                if before_ws[a_start..].ends_with("</a>")
+                                    && (before_ws[a_start..].contains("aria-hidden=\"true\"")
+                                        || before_ws[a_start..].contains("class=\"anchor\""))
+                                {
+                                    saved_suffix = out[a_start..].to_string();
+                                    out.truncate(a_start);
+                                }
+                            }
+                        }
+                        if let Some((space, id)) = trailing_block_id(out.as_str()) {
+                            let id = id.to_string();
+                            let trailing_ws = out[space..].len() - out[space..].trim_end().len();
+                            let saved_ws = if trailing_ws > 0 {
+                                out[out.len() - trailing_ws..].to_string()
+                            } else {
+                                String::new()
+                            };
+                            out.truncate(space);
+                            let insert_at = open_pos + 1 + block.len();
+                            out.insert_str(insert_at, &format!(" data-block-id=\"{id}\""));
+                            out.push_str(" <span class=\"reed-block-id\" aria-hidden=\"true\">^");
+                            out.push_str(&id);
+                            out.push_str("</span>");
+                            out.push_str(&saved_ws);
+                        }
+                        if !saved_suffix.is_empty() {
+                            out.push_str(&saved_suffix);
+                        }
+                    }
+                }
+            }
+            out.push_str(tag);
+            i = tag_end;
+            continue;
+        }
+
+        if lower.starts_with("<!--") || lower.starts_with("<!") || lower.starts_with("<?") {
+            out.push_str(tag);
+            i = tag_end;
+            continue;
+        }
+
+        let name_end = lower[1..]
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .map(|p| p + 1)
+            .unwrap_or(lower.len());
+        let name = lower[1..name_end].trim();
+        if name == "pre" || name == "code" {
+            if !lower.ends_with("/>") {
+                skip_depth += 1;
+            }
+        } else if let Some(block) = block_tag_name(name) {
+            if !lower.ends_with("/>") {
+                stack.push((block, out.len()));
+            }
+        }
+        out.push_str(tag);
+        i = tag_end;
+    }
+
+    out
 }
 
 fn extract_toc<'a>(root: &'a AstNode<'a>, header_id_prefix: &str) -> Vec<TocItem> {
@@ -688,6 +842,19 @@ fn push_unique_tag(tags: &mut Vec<String>, raw_tag: &str) {
     }
 }
 
+fn push_unique_alias(aliases: &mut Vec<String>, raw_alias: &str) {
+    if aliases.len() >= MAX_FRONT_MATTER_ALIASES {
+        return;
+    }
+    let cleaned = raw_alias.trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    if !aliases.iter().any(|existing| existing == cleaned) {
+        aliases.push(cleaned.to_string());
+    }
+}
+
 fn apply_front_matter_entry(
     fm: &mut DocumentFrontMatter,
     key: &str,
@@ -744,6 +911,17 @@ fn apply_front_matter_entry(
             } else if let Some(v) = scalar.filter(|s| !s.is_empty()) {
                 for part in v.split(',') {
                     push_unique_tag(&mut fm.tags, part);
+                }
+            }
+        }
+        "aliases" | "alias" => {
+            if !list.is_empty() {
+                for item in list {
+                    push_unique_alias(&mut fm.aliases, &item);
+                }
+            } else if let Some(v) = scalar.filter(|s| !s.is_empty()) {
+                for part in v.split(',') {
+                    push_unique_alias(&mut fm.aliases, part);
                 }
             }
         }
@@ -1022,6 +1200,39 @@ fn extract_front_matter<'a>(
     } else {
         (None, clean_source)
     }
+}
+
+/// Lightweight extraction of YAML frontmatter `aliases`/`alias` values without full Markdown parsing.
+pub fn extract_frontmatter_aliases(source: &str) -> Vec<String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut lines = source.lines();
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    if first.trim() != "---" {
+        return Vec::new();
+    }
+
+    let mut raw_fm = String::new();
+    let mut closed = false;
+    for line in lines {
+        if matches!(line.trim(), "---" | "...") {
+            closed = true;
+            break;
+        }
+        raw_fm.push_str(line);
+        raw_fm.push('\n');
+        if raw_fm.len() > MAX_FRONT_MATTER_RAW_BYTES * 2 {
+            break;
+        }
+    }
+    if !closed {
+        return Vec::new();
+    }
+
+    parse_front_matter_yaml(&raw_fm)
+        .map(|fm| fm.aliases)
+        .unwrap_or_default()
 }
 
 pub(crate) fn compute_stats(source: &str) -> DocumentStats {
@@ -1520,5 +1731,113 @@ custom_key: hello world\n\
         assert!(!doc.html.contains("image/svg+xml"));
         assert!(!doc.html.contains("data:text/html"));
         assert!(!doc.html.contains("alert(1)"));
+    }
+
+    #[test]
+    fn front_matter_parses_aliases_list_inline_and_singular() {
+        let md = concat!(
+            "---\n",
+            "aliases:\n",
+            "  - First Alias\n",
+            "  - Second\n",
+            "  - First Alias\n",
+            "  - \"\"\n",
+            "---\n\nBody.\n",
+        );
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse");
+        let fm = doc.front_matter.expect("fm");
+        assert_eq!(fm.aliases, vec!["First Alias", "Second"]);
+
+        let inline = concat!("---\n", "aliases: [Alpha, Beta, Alpha]\n", "---\n\nBody.\n",);
+        let doc = parse_markdown(inline, None, &MarkdownDialect::default()).expect("parse");
+        let fm = doc.front_matter.expect("fm");
+        assert_eq!(fm.aliases, vec!["Alpha", "Beta"]);
+
+        let singular = concat!("---\n", "alias: Solo\n", "---\n\nBody.\n");
+        let doc = parse_markdown(singular, None, &MarkdownDialect::default()).expect("parse");
+        let fm = doc.front_matter.expect("fm");
+        assert_eq!(fm.aliases, vec!["Solo"]);
+
+        let csv = concat!("---\n", "aliases: one, two, one\n", "---\n\nBody.\n");
+        let doc = parse_markdown(csv, None, &MarkdownDialect::default()).expect("parse");
+        let fm = doc.front_matter.expect("fm");
+        assert_eq!(fm.aliases, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn extract_frontmatter_aliases_reads_head_without_body() {
+        let md = concat!(
+            "---\n",
+            "title: Demo\n",
+            "aliases:\n",
+            "  - Demo One\n",
+            "  - Demo Two\n",
+            "---\n\n",
+            "# Heading\n\n",
+            "aliases: not-frontmatter\n",
+        );
+        assert_eq!(
+            extract_frontmatter_aliases(md),
+            vec!["Demo One", "Demo Two"]
+        );
+        assert!(extract_frontmatter_aliases("# No frontmatter\n").is_empty());
+    }
+
+    #[test]
+    fn block_ids_inject_data_attribute_and_wrap_span() {
+        let md = concat!(
+            "Paragraph text ^para-1\n\n",
+            "- list item ^item_1\n\n",
+            "> quote ^quote-1\n\n",
+            "## Heading ^head-1\n",
+        );
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse block ids");
+        assert!(doc.html.contains("data-block-id=\"para-1\""));
+        assert!(doc.html.contains(
+            "Paragraph text <span class=\"reed-block-id\" aria-hidden=\"true\">^para-1</span></p>"
+        ));
+        assert!(doc.html.contains("data-block-id=\"item_1\""));
+        assert!(doc.html.contains("data-block-id=\"quote-1\""));
+        assert!(
+            doc.html.contains("data-block-id=\"head-1\""),
+            "actual html: {}",
+            doc.html
+        );
+        assert_eq!(
+            doc.html
+                .matches("<span class=\"reed-block-id\" aria-hidden=\"true\">")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn block_ids_inside_code_are_not_rewritten() {
+        let md = concat!(
+            "```\n",
+            "code line ^not-a-block\n",
+            "```\n\n",
+            "Inline `code ^inline` stays.\n",
+        );
+        let doc = parse_markdown(md, None, &MarkdownDialect::default()).expect("parse code");
+        assert!(!doc.html.contains("data-block-id"));
+        assert!(!doc.html.contains("reed-block-id"));
+        assert!(doc.html.contains("^not-a-block"));
+        assert!(doc.html.contains("^inline"));
+    }
+
+    #[test]
+    fn ammonia_sanitizer_keeps_block_id_attributes_and_span_class() {
+        let html = sanitize_markdown_html(
+            "<p data-block-id=\"ok-id\">Text <span class=\"reed-block-id\" aria-hidden=\"true\">^ok-id</span></p>\
+             <p data-block-id=\"bad id\">Bad</p>",
+            None,
+            None,
+            HashSet::new(),
+        );
+        assert!(html.contains("data-block-id=\"ok-id\""));
+        assert!(html.contains("class=\"reed-block-id\""));
+        assert!(html.contains("aria-hidden=\"true\""));
+        assert!(!html.contains("bad id"));
     }
 }

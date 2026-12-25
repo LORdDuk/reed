@@ -21,10 +21,11 @@ pub mod workspace;
 pub mod xlsx;
 
 pub use annotations::{
-    export_annotations_markdown, Annotation, DocumentAnnotations, FileAnnotationStore,
-    HighlightColor, PortableBackupBundle, PortableDocumentBackup, ANNOTATION_SCHEMA_VERSION,
-    BACKUP_SCHEMA_VERSION, MAX_ANNOTATIONS_PER_DOC, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS,
-    MAX_SIDECAR_BYTES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
+    export_all_annotations_markdown, export_annotations_markdown, Annotation, DocumentAnnotations,
+    FileAnnotationStore, GlobalAnnotationDocumentGroup, GlobalAnnotationsResponse, HighlightColor,
+    PortableBackupBundle, PortableDocumentBackup, ANNOTATION_SCHEMA_VERSION, BACKUP_SCHEMA_VERSION,
+    MAX_ANNOTATIONS_PER_DOC, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_SIDECAR_BYTES,
+    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 pub use backlinks::{
     find_backlinks, resolve_wikilink_target, BacklinkEntry, BacklinkKind, BacklinksResponse,
@@ -63,8 +64,9 @@ pub use html::{
     decode_html_bytes, parse_html_bytes_with_scope, MAX_HTML_BYTES, MAX_HTML_DATA_IMAGE_LEN,
 };
 pub use markdown::{
-    parse_markdown, parse_markdown_with_hooks, parse_markdown_with_scope, DocumentFrontMatter,
-    DocumentSectionInfo, DocumentStats, FrontMatterField, RenderedDocument, TocItem,
+    extract_frontmatter_aliases, parse_markdown, parse_markdown_with_hooks,
+    parse_markdown_with_scope, DocumentFrontMatter, DocumentSectionInfo, DocumentStats,
+    FrontMatterField, RenderedDocument, TocItem,
 };
 pub use mobi::{
     extract_mobi_cover_image, parse_mobi_file, MAX_MOBI_BYTES, MAX_MOBI_RECORDS,

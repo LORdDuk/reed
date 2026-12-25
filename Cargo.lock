@@ -2849,6 +2849,7 @@ dependencies = [
  "notify",
  "png",
  "reader-core",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",

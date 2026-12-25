@@ -1,4 +1,6 @@
 #[cfg(desktop)]
+use std::future::Future;
+#[cfg(desktop)]
 use std::path::Path;
 
 use serde::Serialize;
@@ -33,6 +35,8 @@ const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(desktop)]
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg(desktop)]
+const MAX_UPDATE_REDIRECTS: usize = 5;
+#[cfg(desktop)]
 const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
 
 #[cfg(desktop)]
@@ -57,6 +61,57 @@ fn validate_update_download_url(raw: &str) -> Result<(), String> {
         return Err(format!("拒绝从非 GitHub 官方域名下载更新包：{host}"));
     }
     Ok(())
+}
+
+#[cfg(desktop)]
+fn validate_update_redirect_target(url: &str, previous_hops: usize) -> Result<(), String> {
+    if previous_hops >= MAX_UPDATE_REDIRECTS {
+        return Err(format!(
+            "更新包下载重定向次数超过安全上限（最多 {MAX_UPDATE_REDIRECTS} 次）。"
+        ));
+    }
+    validate_update_download_url(url)
+}
+
+#[cfg(desktop)]
+fn build_update_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match validate_update_redirect_target(attempt.url().as_str(), attempt.previous().len()) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                msg,
+            )),
+        }
+    })
+}
+
+#[cfg(desktop)]
+async fn race_download_with_size_guard<F, T, E>(
+    download_fut: F,
+    oversized: &AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> Result<Result<T, E>, ()>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut download_fut = std::pin::pin!(download_fut);
+    let notified = notify.notified();
+    let mut notified = std::pin::pin!(notified);
+    std::future::poll_fn(|cx| {
+        if oversized.load(Ordering::Acquire) || notified.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(()));
+        }
+        let polled = download_fut.as_mut().poll(cx);
+        if oversized.load(Ordering::Acquire) || notified.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(()));
+        }
+        match polled {
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(Ok(result)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Distribution type of the currently running executable.
@@ -219,6 +274,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
     let updater = app
         .updater_builder()
         .timeout(DOWNLOAD_TIMEOUT)
+        .configure_client(|builder| builder.redirect(build_update_redirect_policy()))
         .build()
         .map_err(|err| format!("Failed to initialize updater: {err}"))?;
 
@@ -324,20 +380,21 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
     let progress_app = app.clone();
     let downloaded = Arc::new(AtomicU64::new(0));
     let oversized = Arc::new(AtomicBool::new(false));
+    let oversized_notify = Arc::new(tokio::sync::Notify::new());
     let last_emitted_bytes = Mutex::new(0u64);
     let last_emitted_at = Mutex::new(None::<Instant>);
     let total_seen = Arc::new(Mutex::new(None::<u64>));
 
     let dl_bytes = Arc::clone(&downloaded);
     let dl_oversized = Arc::clone(&oversized);
+    let dl_oversized_notify = Arc::clone(&oversized_notify);
     let dl_total = Arc::clone(&total_seen);
     let finish_app = app.clone();
     let finish_bytes = Arc::clone(&downloaded);
     let finish_total = Arc::clone(&total_seen);
 
-    let dl_res = pending
-        .update
-        .download(
+    let dl_res = match race_download_with_size_guard(
+        pending.update.download(
             move |chunk_len, content_length| {
                 let current = dl_bytes
                     .fetch_add(chunk_len as u64, Ordering::Relaxed)
@@ -346,6 +403,7 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
                     || content_length.is_some_and(|tot| tot > MAX_UPDATE_DOWNLOAD_BYTES)
                 {
                     dl_oversized.store(true, Ordering::Release);
+                    dl_oversized_notify.notify_one();
                 }
                 if let Ok(mut slot) = dl_total.lock() {
                     if content_length.is_some() {
@@ -379,8 +437,17 @@ pub async fn install_available_update(token: u64, app: AppHandle) -> Result<(), 
                 let final_total = finish_total.lock().ok().and_then(|g| *g);
                 emit_progress(&finish_app, token, "downloading", final_bytes, final_total);
             },
-        )
-        .await;
+        ),
+        &oversized,
+        &oversized_notify,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(()) => {
+            return Err("更新包体积超过安全上限（128 MiB），已取消安装。".to_string());
+        }
+    };
 
     let bytes = match dl_res {
         Ok(bytes) => {
@@ -512,5 +579,70 @@ mod tests {
             validate_update_download_url("http://github.com/LORdDuk/reed/releases/a.exe").is_err()
         );
         assert!(validate_update_download_url("https://evil.example/Reed.exe").is_err());
+    }
+
+    #[test]
+    fn validate_update_redirect_target_enforces_hosts_and_hop_limit() {
+        let ok_url = "https://objects.githubusercontent.com/github-production-release-asset/123";
+        assert!(validate_update_redirect_target(ok_url, 0).is_ok());
+        assert!(validate_update_redirect_target(ok_url, 4).is_ok());
+        assert!(validate_update_redirect_target(ok_url, 5).is_err());
+        assert!(validate_update_redirect_target(
+            "http://github.com/LORdDuk/reed/releases/a.exe",
+            0
+        )
+        .is_err());
+        assert!(validate_update_redirect_target("https://evil.example/Reed.exe", 0).is_err());
+    }
+
+    #[test]
+    fn race_download_with_size_guard_aborts_pending_download_immediately() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |_| RawWaker::new(std::ptr::null(), &VTABLE),
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+
+        struct PendingDownload {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for PendingDownload {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl Future for PendingDownload {
+            type Output = Result<Vec<u8>, String>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let oversized = AtomicBool::new(false);
+        let notify = tokio::sync::Notify::new();
+        let mut guard = Box::pin(race_download_with_size_guard(
+            PendingDownload {
+                dropped: Arc::clone(&dropped),
+            },
+            &oversized,
+            &notify,
+        ));
+
+        assert!(matches!(guard.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!dropped.load(Ordering::Acquire));
+
+        oversized.store(true, Ordering::Release);
+        notify.notify_one();
+        assert!(matches!(guard.as_mut().poll(&mut cx), Poll::Ready(Err(()))));
+
+        drop(guard);
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

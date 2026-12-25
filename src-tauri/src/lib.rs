@@ -18,6 +18,34 @@ use crate::state::AppState;
 #[cfg(desktop)]
 use crate::state::CloseIntent;
 
+fn resolve_app_data_dir<E: std::fmt::Display>(
+    resolved: Result<std::path::PathBuf, E>,
+) -> Result<std::path::PathBuf, String> {
+    let dir = resolved
+        .map_err(|err| format!("无法确定应用私有数据目录，已拒绝回退到公共临时目录：{err}"))?;
+    if dir.as_os_str().is_empty() {
+        return Err("应用私有数据目录为空，已拒绝回退到公共临时目录。".to_string());
+    }
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "应用私有数据目录不是有效目录（拒绝符号链接或文件）：{}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "检查应用私有数据目录失败（{}）：{err}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(dir)
+}
+
 fn resolve_pane_route(query: Option<&str>) -> Result<bool, ()> {
     let Some(q) = query else {
         return Ok(false);
@@ -184,10 +212,8 @@ pub fn run() {
             },
         )
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("reed"));
+            let data_dir = resolve_app_data_dir(app.path().app_data_dir())
+                .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
             let state_file = data_dir.join("reader-state.json");
             let app_state = AppState::new(state_file);
             let initial_window_prefs = app_state
@@ -616,5 +642,22 @@ mod tests {
         assert!(!is_window_rect_visible_on_monitors(
             3780, 100, 1280, 820, &monitors
         ));
+    }
+
+    #[test]
+    fn resolve_app_data_dir_rejects_error_and_non_directory() {
+        let err: Result<std::path::PathBuf, &str> = Err("missing");
+        assert!(resolve_app_data_dir(err).is_err());
+
+        assert!(resolve_app_data_dir::<&str>(Ok(std::path::PathBuf::new())).is_err());
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(resolve_app_data_dir::<&str>(Ok(file.path().to_path_buf())).is_err());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            resolve_app_data_dir::<&str>(Ok(dir.path().to_path_buf())).unwrap(),
+            dir.path().to_path_buf()
+        );
     }
 }

@@ -1676,11 +1676,20 @@ fn sanitize_dictionary_path(path: Option<String>) -> Option<String> {
 pub struct StateStore {
     state_file: PathBuf,
     state: PersistedState,
+    read_only_reason: Option<String>,
 }
 
 impl StateStore {
     /// Load persisted state from `state_file`, falling back to defaults if missing or invalid.
     pub fn load(state_file: PathBuf) -> Self {
+        Self::load_with_backup(state_file, backup_corrupt_state_file)
+    }
+
+    fn load_with_backup<F>(state_file: PathBuf, backup_fn: F) -> Self
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<PathBuf, std::io::Error>,
+    {
+        let mut read_only_reason = None;
         let mut state = match fs::read_to_string(&state_file) {
             Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
                 Ok(parsed) => parsed,
@@ -1689,24 +1698,66 @@ impl StateStore {
                         "Failed to parse state file {}: {err}; backing up corrupt copy.",
                         state_file.display()
                     );
-                    let mut backup = state_file.as_os_str().to_os_string();
-                    backup.push(".corrupt");
-                    let _ = fs::copy(&state_file, PathBuf::from(backup));
+                    match backup_fn(&state_file, raw.as_bytes()) {
+                        Ok(backup_path) => {
+                            eprintln!(
+                                "Backed up corrupt state file {} to {}.",
+                                state_file.display(),
+                                backup_path.display()
+                            );
+                        }
+                        Err(backup_err) => {
+                            eprintln!(
+                                "Failed to back up corrupt state file {}: {backup_err}",
+                                state_file.display()
+                            );
+                            read_only_reason = Some(format!(
+                                "Failed to back up corrupt state file {} ({backup_err}); refusing to overwrite.",
+                                state_file.display()
+                            ));
+                        }
+                    }
                     PersistedState::default()
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
             Err(err) => {
                 eprintln!(
-                    "Failed to read state file {}: {err}; using defaults.",
+                    "Failed to read state file {}: {err}; refusing to overwrite existing state.",
                     state_file.display()
                 );
+                read_only_reason = Some(format!(
+                    "Failed to read state file {} ({err}); refusing to overwrite existing state.",
+                    state_file.display()
+                ));
                 PersistedState::default()
             }
         };
         state.migrate_and_deduplicate();
 
-        Self { state_file, state }
+        Self {
+            state_file,
+            state,
+            read_only_reason,
+        }
+    }
+
+    pub fn read_only_reason(&self) -> Option<&str> {
+        self.read_only_reason.as_deref()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_reason.is_some()
+    }
+
+    fn ensure_writable(&self) -> Result<(), CoreError> {
+        if let Some(reason) = &self.read_only_reason {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason.clone(),
+            )));
+        }
+        Ok(())
     }
 
     pub fn state(&self) -> &PersistedState {
@@ -1805,6 +1856,7 @@ impl StateStore {
     where
         F: FnOnce(&mut PersistedState),
     {
+        self.ensure_writable()?;
         let mut candidate = self.state.clone();
         mutate(&mut candidate);
         Self::write_state_file(&self.state_file, &candidate, true)?;
@@ -1817,6 +1869,7 @@ impl StateStore {
     where
         F: FnOnce(&mut PersistedState),
     {
+        self.ensure_writable()?;
         let mut candidate = self.state.clone();
         mutate(&mut candidate);
         Self::write_state_file(&self.state_file, &candidate, false)?;
@@ -1826,6 +1879,7 @@ impl StateStore {
 
     /// Persist current in-memory state to disk using `NamedTempFile::persist`.
     pub fn save(&self) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         Self::write_state_file(&self.state_file, &self.state, true)
     }
 
@@ -1851,6 +1905,43 @@ impl StateStore {
             .map_err(|err| CoreError::Io(err.error))?;
         Ok(())
     }
+}
+
+fn backup_corrupt_state_file(state_file: &Path, raw: &[u8]) -> Result<PathBuf, std::io::Error> {
+    let mut base = state_file.as_os_str().to_os_string();
+    base.push(".corrupt");
+    let base = PathBuf::from(base);
+    let base_display = base.display().to_string();
+
+    let mut candidates = vec![base];
+    let timestamp = unix_timestamp_secs();
+    candidates.push(PathBuf::from(format!("{base_display}.{timestamp}")));
+    for n in 1..=100 {
+        candidates.push(PathBuf::from(format!("{base_display}.{timestamp}.{n}")));
+    }
+
+    for candidate in candidates {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(raw).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Unable to allocate unique corrupt state backup path",
+    ))
 }
 
 fn unix_timestamp_secs() -> u64 {
@@ -3143,5 +3234,74 @@ mod tests {
         st.set_remember_window_bounds(false);
         assert!(!st.remember_window_bounds);
         assert!(st.saved_window_bounds.is_none());
+    }
+
+    #[test]
+    fn non_not_found_read_error_marks_store_read_only_and_refuses_overwrite() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("reader-state.json");
+        fs::create_dir(&state_path).unwrap();
+
+        let mut store = StateStore::load(state_path.clone());
+        assert!(store.is_read_only());
+        assert!(store.read_only_reason().is_some());
+        assert!(store.save().is_err());
+        assert!(store
+            .update_and_save(|s| s.theme = ThemeMode::Dark)
+            .is_err());
+        assert!(store
+            .update_and_save_relaxed(|s| s.theme = ThemeMode::Dark)
+            .is_err());
+        assert_eq!(store.state().theme, ThemeMode::System);
+        assert!(state_path.is_dir());
+    }
+
+    #[test]
+    fn repeated_corrupt_loads_preserve_existing_corrupt_backups() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("reader-state.json");
+        let corrupt_path = temp.path().join("reader-state.json.corrupt");
+
+        fs::write(&state_path, "{ corrupt 1").unwrap();
+        let store1 = StateStore::load(state_path.clone());
+        assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "{ corrupt 1");
+        assert!(!store1.is_read_only());
+
+        fs::write(&state_path, "{ corrupt 2").unwrap();
+        let store2 = StateStore::load(state_path.clone());
+        assert!(!store2.is_read_only());
+        assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "{ corrupt 1");
+
+        let second_backup = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("reader-state.json.corrupt."))
+            })
+            .expect("second corrupt backup exists");
+        assert_eq!(fs::read_to_string(second_backup).unwrap(), "{ corrupt 2");
+    }
+
+    #[test]
+    fn corrupt_backup_failure_marks_store_read_only_and_preserves_original() {
+        let temp = TempDir::new().expect("tempdir");
+        let state_path = temp.path().join("reader-state.json");
+        fs::write(&state_path, "{ solo corrupt").unwrap();
+
+        let mut store = StateStore::load_with_backup(state_path.clone(), |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disk read-only",
+            ))
+        });
+        assert!(store.is_read_only());
+        assert!(store.save().is_err());
+        assert!(store
+            .update_and_save(|s| s.theme = ThemeMode::Dark)
+            .is_err());
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), "{ solo corrupt");
     }
 }

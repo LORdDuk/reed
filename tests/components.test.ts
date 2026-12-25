@@ -491,6 +491,136 @@ describe('LibraryHome.svelte', () => {
     await fireEvent.click(screen.getByRole('button', { name: '清理失效的最近阅读记录' }));
     expect(onPruneMissingRecent).toHaveBeenCalledTimes(1);
   });
+
+  it('supports clear-recent action and background context menu without book bubbling', async () => {
+    window.localStorage.clear();
+    const ws = makeWorkspace();
+    const onClearRecent = vi.fn();
+    const onBookContextMenu = vi.fn();
+    const onBackgroundContextMenu = vi.fn();
+
+    render(LibraryHome, {
+      props: {
+        workspaces: [ws],
+        recentFiles: [
+          {
+            path: 'C:\\vault\\guide.md',
+            title: 'Guide Book',
+            fileName: 'guide.md',
+            lastOpenedAt: 500,
+          },
+        ],
+        favoriteFiles: [],
+        readingProgress: {},
+        samplesAvailable: true,
+        onOpenFile: vi.fn(),
+        onOpenFolder: vi.fn(),
+        onOpenSamples: vi.fn(),
+        onOpenBook: vi.fn(),
+        onToggleFavorite: vi.fn(),
+        onBookContextMenu,
+        onBackgroundContextMenu,
+        onClearRecent,
+        onOpenWorkspaceSearch: vi.fn(),
+        onOpenAppSettings: vi.fn(),
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onCloseWindow: vi.fn(),
+      },
+    });
+
+    // Right-clicking a book card must NOT bubble to the bookshelf background handler.
+    const bookBtn = screen.getByRole('button', { name: '打开 Guide Book' });
+    await fireEvent.contextMenu(bookBtn);
+    expect(onBookContextMenu).toHaveBeenCalledTimes(1);
+    expect(onBackgroundContextMenu).toHaveBeenCalledTimes(0);
+
+    // Right-clicking the main bookshelf area triggers the background context menu.
+    const main = document.querySelector('main.lib-main')!;
+    await fireEvent.contextMenu(main);
+    expect(onBackgroundContextMenu).toHaveBeenCalledTimes(1);
+
+    // Switch to recent tab and click the clear-recent button.
+    await fireEvent.click(screen.getByRole('tab', { name: /最近/ }));
+    await fireEvent.click(screen.getByRole('button', { name: '清空最近阅读记录' }));
+    expect(onClearRecent).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows minimal welcome start screen when empty or only bundled guide is present', async () => {
+    window.localStorage.clear();
+    const onOpenBook = vi.fn();
+    const onOpenSamples = vi.fn();
+    const guideWs: WorkspaceSnapshot = {
+      kind: 'single-file',
+      rootPath: 'C:\\Program Files\\Reed\\samples\\welcome.md',
+      displayName: 'welcome.md',
+      fileCount: 1,
+      truncated: false,
+      initialFile: 'C:\\Program Files\\Reed\\samples\\welcome.md',
+      tree: [
+        {
+          name: 'welcome.md',
+          path: 'C:\\Program Files\\Reed\\samples\\welcome.md',
+          isDir: false,
+          format: 'markdown',
+          children: [],
+        },
+      ],
+    };
+
+    const view = render(LibraryHome, {
+      props: {
+        workspaces: [guideWs],
+        recentFiles: [],
+        favoriteFiles: [],
+        readingProgress: {},
+        samplesAvailable: true,
+        onOpenFile: vi.fn(),
+        onOpenFolder: vi.fn(),
+        onOpenSamples,
+        onOpenBook,
+        onToggleFavorite: vi.fn(),
+        onOpenWorkspaceSearch: vi.fn(),
+        onOpenAppSettings: vi.fn(),
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onCloseWindow: vi.fn(),
+      },
+    });
+
+    // Welcome screen hides filter tabs, sort menu, and view switcher
+    expect(screen.queryByRole('tab', { name: /全部/ })).toBeNull();
+    expect(screen.queryByRole('tab', { name: /收藏/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /切换排序方式/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /切换为封面网格|切换为列表视图/ })).toBeNull();
+
+    // Primary actions and single starter guide card are visible
+    expect(screen.getByRole('button', { name: /^打开文件\s*Ctrl\+O$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^打开文件夹\s*Ctrl\+Shift\+O$/ })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '打开 留白 · Reed 使用指南' }));
+    expect(onOpenBook).toHaveBeenCalledTimes(1);
+
+    // When no workspaces are mounted at all, clicking the guide card triggers onOpenSamples
+    await view.rerender({
+      workspaces: [],
+      recentFiles: [],
+      favoriteFiles: [],
+      readingProgress: {},
+      samplesAvailable: true,
+      onOpenFile: vi.fn(),
+      onOpenFolder: vi.fn(),
+      onOpenSamples,
+      onOpenBook,
+      onToggleFavorite: vi.fn(),
+      onOpenWorkspaceSearch: vi.fn(),
+      onOpenAppSettings: vi.fn(),
+      onMinimize: vi.fn(),
+      onToggleMaximize: vi.fn(),
+      onCloseWindow: vi.fn(),
+    });
+    await fireEvent.click(screen.getByRole('button', { name: '打开 留白 · Reed 使用指南' }));
+    expect(onOpenSamples).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('Toolbar.svelte', () => {

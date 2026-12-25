@@ -1081,4 +1081,102 @@ describe('App source guards (#18 #32 #38)', () => {
     expect(appSrc).toContain('repositionDictionaryPopover();\n      prevWidth = nextWidth;');
     expect(appSrc).toMatch(/\{dialogPending\}\n\s+onMeasure=\{repositionDictionaryPopover\}/);
   });
+
+  it('removes standalone single-file books completely via bookshelf context menu', async () => {
+    const singleA: WorkspaceSnapshot = {
+      kind: 'single-file',
+      rootPath: 'C:\\docs\\alpha.md',
+      displayName: 'alpha.md',
+      fileCount: 1,
+      truncated: false,
+      initialFile: 'C:\\docs\\alpha.md',
+      tree: [
+        {
+          name: 'alpha.md',
+          path: 'C:\\docs\\alpha.md',
+          isDir: false,
+          format: 'markdown',
+          children: [],
+        },
+      ],
+    };
+    const singleB: WorkspaceSnapshot = {
+      kind: 'single-file',
+      rootPath: 'C:\\docs\\beta.md',
+      displayName: 'beta.md',
+      fileCount: 1,
+      truncated: false,
+      initialFile: 'C:\\docs\\beta.md',
+      tree: [
+        {
+          name: 'beta.md',
+          path: 'C:\\docs\\beta.md',
+          isDir: false,
+          format: 'markdown',
+          children: [],
+        },
+      ],
+    };
+
+    vi.mocked(api.bootstrapSession).mockResolvedValue(
+      makeBootstrap({
+        consumedLaunchToken: null,
+        workspace: singleA,
+        workspaces: [singleA, singleB],
+        recentFiles: [
+          {
+            path: 'C:\\docs\\alpha.md',
+            title: 'Alpha Book',
+            fileName: 'alpha.md',
+            lastOpenedAt: 200,
+          },
+          {
+            path: 'C:\\docs\\beta.md',
+            title: 'Beta Book',
+            fileName: 'beta.md',
+            lastOpenedAt: 100,
+          },
+        ],
+        readingProgress: { 'C:\\docs\\alpha.md': 0.35 },
+      }),
+    );
+
+    vi.mocked(api.removeLibraryItem).mockResolvedValue({
+      workspace: singleB,
+      workspaces: [singleB],
+      recentFiles: [
+        {
+          path: 'C:\\docs\\beta.md',
+          title: 'Beta Book',
+          fileName: 'beta.md',
+          lastOpenedAt: 100,
+        },
+      ],
+      favoriteFiles: [],
+      activeChanged: false,
+      document: null,
+      position: null,
+      renamedPath: null,
+    });
+
+    render(App);
+
+    const alphaCard = await screen.findByRole('button', { name: '打开 Alpha Book' });
+    await fireEvent.contextMenu(alphaCard);
+
+    expect(await screen.findByRole('menuitem', { name: '复制文件路径' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '重置阅读进度' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('menuitem', { name: '从书架移出' }));
+
+    await waitFor(() => {
+      expect(api.removeLibraryItem).toHaveBeenCalledWith(
+        'C:\\docs\\alpha.md',
+        null,
+        expect.any(Number),
+        expect.any(Number),
+      );
+      expect(screen.queryByRole('button', { name: '打开 Alpha Book' })).toBeNull();
+    });
+    expect(screen.getByRole('button', { name: '打开 Beta Book' })).toBeTruthy();
+  });
 });

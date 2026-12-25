@@ -14,8 +14,10 @@
     bootstrapSession,
     cancelGracefulExit,
     checkForUpdates,
-    clearSecondaryDocument,
     clearDictionary,
+    clearLibraryRecords,
+    clearRecentFiles,
+    clearSecondaryDocument,
     closeWorkspaceRoot,
     confirmRelativeMarkdown,
     createAnnotation,
@@ -55,8 +57,10 @@
     recordReadingTime,
     refreshActiveDocument,
     refreshActiveWorkspace,
+    removeLibraryItem,
     removeRecentFile,
     renameScopedFile,
+    resetReadingPosition,
     resetUpdateExitGuard,
     resetWindowBounds,
     resetWindowMode,
@@ -3093,7 +3097,7 @@
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
-    busyLabel = '正在加载示例...';
+    busyLabel = '正在打开使用指南...';
     try {
       await flushCurrentPosition();
       if (seq !== requestSeq) return;
@@ -3104,8 +3108,10 @@
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (viewStage === 'library') {
-        showToast('已加载示例书库');
+      if (res.openedFileExplicitly || res.workspace.kind === 'single-file' || res.document !== null) {
+        enterReaderStage(viewStage === 'library');
+      } else if (viewStage === 'library') {
+        showToast('已加载使用指南');
       } else if (filesOverlayMode) {
         showFiles = false;
       }
@@ -3459,10 +3465,104 @@
     }
   }
 
-  async function handleRemoveRecent(path: string) {
+  async function handleRemoveRecent(path: string, noteInFolder = false) {
     try {
       recentFiles = await removeRecentFile(path);
-      showToast('已从最近阅读记录移除');
+      showToast(
+        noteInFolder
+          ? '已从「最近」移出（该文件仍属于已打开的文件夹）'
+          : '已从最近阅读记录移除',
+      );
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleRemoveLibraryItem(path: string) {
+    if (loading || printingPdf) return;
+    errorMessage = null;
+    const seq = ++requestSeq;
+    try {
+      if (samePathCI(path, activeDocument?.path)) {
+        await flushCurrentPosition();
+      }
+      const res = await removeLibraryItem(
+        path,
+        activeDocument?.path ?? null,
+        sessionEpoch,
+        seq,
+      );
+      navHistory.removePath(path);
+      syncHistoryFlags();
+      if (tagEditorTarget && samePathCI(tagEditorTarget.path, path)) {
+        tagEditorTarget = null;
+      }
+      if (
+        splitOpen &&
+        (samePathCI(path, secondaryDocument?.path) || samePathCI(path, secondaryPendingPath))
+      ) {
+        handleCloseSplit();
+      }
+      applyFileMutation(res, seq === requestSeq);
+      showToast('已从书架移出（原文件未删除）');
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleClearRecentFiles() {
+    try {
+      const res = await clearRecentFiles();
+      recentFiles = res.recentFiles;
+      showToast(
+        res.removedCount > 0
+          ? `已清空 ${res.removedCount} 条最近阅读记录`
+          : '最近阅读记录已为空',
+      );
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleClearLibrary() {
+    if (loading || printingPdf || dialogPending) return;
+    errorMessage = null;
+    dialogPending = true;
+    const seq = ++requestSeq;
+    try {
+      const res = await clearLibraryRecords(sessionEpoch, seq);
+      if (!res) return;
+      navHistory.clear();
+      syncHistoryFlags();
+      librarySelectedFolder = null;
+      tagEditorTarget = null;
+      if (splitOpen) {
+        handleCloseSplit();
+      }
+      applyFileMutation(res, seq === requestSeq);
+      showToast('已清空书架（原文件未删除）');
+    } catch (err) {
+      if (seq !== requestSeq) return;
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      dialogPending = false;
+    }
+  }
+
+  async function handleResetReadingProgress(path: string) {
+    try {
+      await resetReadingPosition(path);
+      const key = normalizeProgressKey(path);
+      if (key in readingProgress) {
+        const nextMap = { ...readingProgress };
+        delete nextMap[key];
+        readingProgress = nextMap;
+      }
+      if (samePathCI(activeDocument?.path, path)) {
+        initialPosition = null;
+      }
+      showToast('已重置阅读进度');
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
@@ -3664,17 +3764,31 @@
     return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
   }
 
+  function isBundledGuidePath(p: string): boolean {
+    return p.replace(/\\/g, '/').toLowerCase().endsWith('/samples/welcome.md');
+  }
+
   function handleLibraryBookContextMenu(
     event: MouseEvent,
     item: LibraryBookItem,
     inRecent: boolean,
+    activeTab: 'all' | 'favorites' | 'recent' | 'folders' = 'all',
   ) {
+    const inMountedFolder = item.source === 'workspace' && item.workspaceKind === 'folder';
+    const inWorkspace = item.source === 'workspace';
+    const isGuide = isBundledGuidePath(item.path);
     const items: ContextMenuItem[] = [
       {
         type: 'action',
         id: 'lib-open',
         label: '打开阅读',
         onSelect: () => void handleOpenBookFromLibrary(item),
+      },
+      {
+        type: 'action',
+        id: 'lib-open-external',
+        label: '在外部编辑器中打开',
+        onSelect: () => void handleOpenExternalEditor(item.path),
       },
       {
         type: 'action',
@@ -3685,24 +3799,85 @@
       {
         type: 'action',
         id: 'lib-manage-tags',
-        label: '管理标签...',
+        label: '管理标签…',
         onSelect: () => handleOpenTagEditor(item),
       },
+    ];
+    if (item.progress > 0) {
+      items.push({
+        type: 'action',
+        id: 'lib-reset-progress',
+        label: '重置阅读进度',
+        onSelect: () => void handleResetReadingProgress(item.path),
+      });
+    }
+    items.push(
+      { type: 'separator', id: 'lib-sep-file' },
       {
         type: 'action',
         id: 'lib-reveal',
         label: '在文件管理器中显示',
         onSelect: () => void handleRevealInExplorer(item.path, false),
       },
-    ];
-    if (inRecent) {
-      items.push(
-        { type: 'separator', id: 'lib-sep-recent' },
-        {
+      {
+        type: 'action',
+        id: 'lib-copy-path',
+        label: '复制文件路径',
+        onSelect: () => void handleCopyText(item.path, '已复制文件路径'),
+      },
+    );
+    if (inWorkspace && !isGuide) {
+      items.push({
+        type: 'action',
+        id: 'lib-rename',
+        label: '重命名…',
+        onSelect: () => handleOpenRename(item.path, item.fileName),
+      });
+    }
+    items.push({ type: 'separator', id: 'lib-sep-remove' });
+    if (inMountedFolder) {
+      if (inRecent) {
+        items.push({
           type: 'action',
           id: 'lib-remove-recent',
           label: '从最近阅读移出',
-          onSelect: () => void handleRemoveRecent(item.path),
+          onSelect: () => void handleRemoveRecent(item.path, activeTab !== 'recent'),
+        });
+      }
+      if (item.workspaceRoot) {
+        items.push({
+          type: 'action',
+          id: 'lib-remove-folder',
+          label: '移出所属文件夹',
+          onSelect: () => void handleCloseWorkspaceRoot(item.workspaceRoot!),
+        });
+      }
+    } else {
+      items.push({
+        type: 'action',
+        id: 'lib-remove-item',
+        label: '从书架移出',
+        onSelect: () => void handleRemoveLibraryItem(item.path),
+      });
+    }
+    if (activeTab === 'recent' && recentFiles.length > 0) {
+      items.push({
+        type: 'action',
+        id: 'lib-clear-recent',
+        label: '清空最近阅读记录',
+        danger: true,
+        onSelect: () => void handleClearRecentFiles(),
+      });
+    }
+    if (inWorkspace && !isGuide) {
+      items.push(
+        { type: 'separator', id: 'lib-sep-danger' },
+        {
+          type: 'action',
+          id: 'lib-trash',
+          label: '移入回收站…',
+          danger: true,
+          onSelect: () => void handleTrashFile(item.path),
         },
       );
     }
@@ -3724,18 +3899,112 @@
       },
       {
         type: 'action',
+        id: 'lib-folder-refresh',
+        label: '刷新文件夹',
+        onSelect: () => void handleRefreshAllWorkspaces(),
+      },
+      {
+        type: 'action',
         id: 'lib-folder-reveal',
         label: '在文件管理器中打开',
         onSelect: () => void handleRevealInExplorer(folder.path, true),
+      },
+      {
+        type: 'action',
+        id: 'lib-folder-copy-path',
+        label: '复制文件夹路径',
+        onSelect: () => void handleCopyText(folder.path, '已复制文件夹路径'),
       },
       { type: 'separator', id: 'lib-folder-sep' },
       {
         type: 'action',
         id: 'lib-folder-remove',
-        label: '从书架移除',
+        label: '从书架移出',
         onSelect: () => void handleCloseWorkspaceRoot(folder.path),
       },
     ];
+    contextMenu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function handleLibraryBackgroundContextMenu(
+    event: MouseEvent,
+    ctx: {
+      viewMode: 'grid' | 'list';
+      toggleViewMode: () => void;
+      isWelcomeScreen: boolean;
+      activeTab: 'all' | 'favorites' | 'recent' | 'folders';
+    },
+  ) {
+    const items: ContextMenuItem[] = [
+      {
+        type: 'action',
+        id: 'lib-bg-open-file',
+        label: '打开文件…',
+        shortcut: 'Ctrl+O',
+        onSelect: () => void handleOpenFile(),
+      },
+      {
+        type: 'action',
+        id: 'lib-bg-open-folder',
+        label: '打开文件夹…',
+        shortcut: 'Ctrl+Shift+O',
+        onSelect: () => void handleOpenFolder(),
+      },
+    ];
+    if (samplesAvailable) {
+      items.push({
+        type: 'action',
+        id: 'lib-bg-open-guide',
+        label: '打开使用指南',
+        onSelect: () => void handleOpenSamples(),
+      });
+    }
+    if (workspaces.length > 0 || !ctx.isWelcomeScreen) {
+      items.push({ type: 'separator', id: 'lib-bg-sep-view' });
+      if (workspaces.length > 0) {
+        items.push({
+          type: 'action',
+          id: 'lib-bg-refresh',
+          label: '刷新书架',
+          onSelect: () => void handleRefreshAllWorkspaces(),
+        });
+      }
+      if (!ctx.isWelcomeScreen) {
+        items.push({
+          type: 'action',
+          id: 'lib-bg-toggle-view',
+          label: ctx.viewMode === 'grid' ? '切换为列表视图' : '切换为封面网格',
+          onSelect: () => ctx.toggleViewMode(),
+        });
+      }
+    }
+    if (recentFiles.length > 0 || workspaces.length > 0 || favoriteFiles.length > 0) {
+      items.push({ type: 'separator', id: 'lib-bg-sep-clean' });
+      if (recentFiles.length > 0) {
+        items.push(
+          {
+            type: 'action',
+            id: 'lib-bg-prune-recent',
+            label: '清理失效记录',
+            onSelect: () => void handlePruneMissingRecent(),
+          },
+          {
+            type: 'action',
+            id: 'lib-bg-clear-recent',
+            label: '清空最近阅读记录',
+            danger: true,
+            onSelect: () => void handleClearRecentFiles(),
+          },
+        );
+      }
+      items.push({
+        type: 'action',
+        id: 'lib-bg-clear-library',
+        label: '清空书架…',
+        danger: true,
+        onSelect: () => void handleClearLibrary(),
+      });
+    }
     contextMenu = { x: event.clientX, y: event.clientY, items };
   }
 
@@ -5382,8 +5651,10 @@
       onToggleFavorite={(item) => void handleToggleFavorite(item.path, item.title)}
       onBookContextMenu={handleLibraryBookContextMenu}
       onFolderContextMenu={handleLibraryFolderContextMenu}
+      onBackgroundContextMenu={handleLibraryBackgroundContextMenu}
       onRemoveRecent={(path) => void handleRemoveRecent(path)}
       onPruneMissingRecent={() => void handlePruneMissingRecent()}
+      onClearRecent={() => void handleClearRecentFiles()}
       onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
       onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
       onOpenAppSettings={() => (appSettingsOpen = true)}

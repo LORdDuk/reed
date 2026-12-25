@@ -796,12 +796,21 @@ pub(crate) fn bootstrap_session_with_samples(
     bootstrap_session_with_stamp(samples_dir, stamp, state)
 }
 
-pub(crate) fn bootstrap_session_with_stamp(
+pub(crate) fn resolve_sample_guide_target(samples_dir: &Path) -> PathBuf {
+    let welcome = samples_dir.join("welcome.md");
+    if welcome.is_file() {
+        return welcome;
+    }
+    samples_dir.to_path_buf()
+}
+
+fn bootstrap_session_with_stamp(
     samples_dir: Option<PathBuf>,
     stamp: RequestStamp,
     state: &AppState,
 ) -> Result<BootstrapPayload, String> {
     let samples_available = samples_dir.is_some();
+    let sample_guide_target = samples_dir.as_deref().map(resolve_sample_guide_target);
     let app_version = env!("CARGO_PKG_VERSION").to_string();
     let install_kind = crate::updater::detect_install_kind();
     let platform = current_platform_name().to_string();
@@ -883,6 +892,25 @@ pub(crate) fn bootstrap_session_with_stamp(
         .as_deref()
         .map(|f| !is_valid_recent_local_file(f))
         .unwrap_or(false);
+    let legacy_samples_migration: Option<(PathBuf, PathBuf)> =
+        match (samples_dir.as_ref(), sample_guide_target.as_ref()) {
+            (Some(sdir), Some(guide)) if guide != sdir => Some((sdir.clone(), guide.clone())),
+            _ => None,
+        };
+    let migrate_legacy_samples_folder = legacy_samples_migration
+        .as_ref()
+        .map(|(sdir, _)| {
+            raw_opened_targets
+                .iter()
+                .any(|t| t.kind == WorkspaceKind::Folder && paths_equal(Path::new(&t.path), sdir))
+                || last_target
+                    .as_ref()
+                    .map(|t| {
+                        t.kind == WorkspaceKind::Folder && paths_equal(Path::new(&t.path), sdir)
+                    })
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
 
     let (opened_targets, recent_files, last_target, last_active_file, favorite_files) =
         if !removed_target_keys.is_empty()
@@ -890,6 +918,7 @@ pub(crate) fn bootstrap_session_with_stamp(
             || !removed_favorite_keys.is_empty()
             || prune_last_target
             || prune_last_active
+            || migrate_legacy_samples_folder
         {
             let mut session = state.session.lock().map_err(|e| e.to_string())?;
             if state.is_request_stale(stamp) {
@@ -900,6 +929,41 @@ pub(crate) fn bootstrap_session_with_stamp(
                     s.opened_targets.retain(|t| {
                         !removed_target_keys.contains(&path_compare_key_local(&t.path))
                     });
+                }
+                if migrate_legacy_samples_folder {
+                    if let Some((ref sdir, ref guide)) = legacy_samples_migration {
+                        let guide_str = normalize_display_path(guide);
+                        let guide_target = WorkspaceTarget {
+                            kind: WorkspaceKind::SingleFile,
+                            path: guide_str.clone(),
+                        };
+                        let mut seen = HashSet::new();
+                        let mut migrated = Vec::with_capacity(s.opened_targets.len());
+                        for t in s.opened_targets.drain(..) {
+                            let next = if t.kind == WorkspaceKind::Folder
+                                && paths_equal(Path::new(&t.path), sdir)
+                            {
+                                guide_target.clone()
+                            } else {
+                                t
+                            };
+                            let key = path_compare_key_local(&next.path);
+                            if seen.insert(key) {
+                                migrated.push(next);
+                            }
+                        }
+                        s.opened_targets = migrated;
+                        if s.last_target
+                            .as_ref()
+                            .map(|t| {
+                                t.kind == WorkspaceKind::Folder
+                                    && paths_equal(Path::new(&t.path), sdir)
+                            })
+                            .unwrap_or(false)
+                        {
+                            s.last_target = Some(guide_target);
+                        }
+                    }
                 }
                 if !removed_recent_keys.is_empty() {
                     s.recent_files.retain(|r| {
@@ -1073,8 +1137,8 @@ pub(crate) fn bootstrap_session_with_stamp(
     }
 
     if restored_workspaces.is_empty() {
-        if let Some(samples_path) = samples_dir {
-            match open_workspace_internal_with_stamp(&samples_path, None, stamp, state) {
+        if let Some(target_path) = sample_guide_target {
+            match open_workspace_internal_with_stamp(&target_path, None, stamp, state) {
                 Ok(opened) => {
                     let (book_tags, reading_stats, active_bookmarks) =
                         collect_bootstrap_v140_fields(
@@ -1630,7 +1694,8 @@ pub async fn open_sample_workspace(
         .ok_or_else(|| "Sample workspace directory was not found.".to_string())?;
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let res = open_workspace_internal_with_stamp(&samples_dir, None, stamp, &state)?;
+        let sample_target = resolve_sample_guide_target(&samples_dir);
+        let res = open_workspace_internal_with_stamp(&sample_target, None, stamp, &state)?;
         sync_watcher_from_state(
             &app,
             &state,
@@ -4080,6 +4145,364 @@ pub(crate) fn prune_missing_recent_files_impl(
         recent_files: session.store.state().recent_files.clone(),
         removed_count,
     })
+}
+
+#[tauri::command]
+pub async fn remove_library_item(
+    path: String,
+    active_path: Option<String>,
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FileMutationResponse, String> {
+    let stamp = state.register_request(session_epoch, request_seq);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = remove_library_item_with_stamp(&path, active_path.as_deref(), stamp, &state)?;
+        sync_watcher_from_state(
+            &app,
+            &state,
+            res.document.as_ref().and_then(|d| d.path.as_deref()),
+        );
+        Ok(res)
+    })
+    .await
+}
+
+pub(crate) fn remove_library_item_with_stamp(
+    path: &str,
+    active_path: Option<&str>,
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<FileMutationResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    ensure_pdf_export_navigation_allowed(state)?;
+    let raw_path = Path::new(path);
+    if is_unc_path(raw_path) {
+        return Err("不支持操作网络路径或设备路径。".to_string());
+    }
+    let target_canon = canonical_display_path(raw_path);
+    let active_canon = active_path
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| !is_unc_path(p))
+        .map(canonical_display_path);
+
+    let (remaining, removed_active, recent_files, favorite_files) = {
+        let mut session = state.session.lock().map_err(|e| e.to_string())?;
+        if state.is_request_stale(stamp) || stamp < session.last_committed {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        ensure_pdf_export_navigation_allowed(state)?;
+
+        let removed_ws = session
+            .workspaces
+            .iter()
+            .find(|ws| {
+                ws.snapshot.kind == WorkspaceKind::SingleFile
+                    && paths_equal(Path::new(&ws.snapshot.root_path), &target_canon)
+            })
+            .cloned();
+
+        let remaining: Vec<ActiveWorkspace> = session
+            .workspaces
+            .iter()
+            .filter(|ws| {
+                !(ws.snapshot.kind == WorkspaceKind::SingleFile
+                    && paths_equal(Path::new(&ws.snapshot.root_path), &target_canon))
+            })
+            .cloned()
+            .collect();
+
+        let removed_active = removed_ws.is_some()
+            && (session.active.as_ref().is_some_and(|a| {
+                a.snapshot.kind == WorkspaceKind::SingleFile
+                    && paths_equal(Path::new(&a.snapshot.root_path), &target_canon)
+            }) || active_canon.as_ref().is_some_and(|ap_canon| {
+                paths_equal(ap_canon, &target_canon)
+                    && !remaining
+                        .iter()
+                        .any(|ws| ws.scope.allows_document(ap_canon))
+            }));
+
+        // Persist BEFORE mutating in-memory `session.workspaces` so save failures roll back cleanly.
+        session
+            .store
+            .update_and_save(|persisted| {
+                persisted.remove_single_file_library_item(path);
+                if removed_active {
+                    persisted.last_active_file = None;
+                }
+            })
+            .map_err(|err| err.to_string())?;
+
+        session.workspaces = remaining.clone();
+        state.prune_secondary_scope(&remaining);
+        if removed_active {
+            session.active = None;
+            session.active_format = None;
+            session.active_document_path = None;
+            session.pending_relative_link = None;
+            state.sync_active_scope(None);
+        }
+        session.last_committed = stamp;
+        (
+            remaining,
+            removed_active,
+            session.store.state().recent_files.clone(),
+            session.store.state().favorite_files.clone(),
+        )
+    };
+
+    if !removed_active {
+        let current_active = state.get_active_workspace().map(|a| a.snapshot);
+        return Ok(FileMutationResponse {
+            workspace: current_active,
+            workspaces: snapshots_of(&remaining),
+            recent_files,
+            favorite_files,
+            active_changed: false,
+            document: None,
+            position: None,
+            renamed_path: None,
+        });
+    }
+
+    let fallback_ws = remaining
+        .iter()
+        .find(|w| w.snapshot.initial_file.is_some())
+        .or_else(|| remaining.first())
+        .cloned();
+
+    let (next_doc, next_pos) = if let Some(ref ws) = fallback_ws {
+        if let Some(ref fp) = ws.snapshot.initial_file {
+            let target_file = Path::new(fp);
+            if !is_unc_path(target_file) && target_file.exists() {
+                let saved_section = saved_section_for_path(state, target_file);
+                let dialect = state.current_dialect();
+                let doc = read_document_in_scope_at_section(
+                    target_file,
+                    saved_section,
+                    &ws.scope,
+                    &dialect,
+                )
+                .ok();
+                let pos = doc.as_ref().and_then(|d| {
+                    d.path.as_deref().and_then(|p| {
+                        state
+                            .session
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.store.get_position(p))
+                    })
+                });
+                (doc, pos)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Ok(FileMutationResponse {
+            workspace: session.active.as_ref().map(|a| a.snapshot.clone()),
+            workspaces: snapshots_of(&session.workspaces),
+            recent_files: session.store.state().recent_files.clone(),
+            favorite_files: session.store.state().favorite_files.clone(),
+            active_changed: false,
+            document: None,
+            position: None,
+            renamed_path: None,
+        });
+    }
+
+    let verified_fallback = fallback_ws.filter(|fb| {
+        session.workspaces.iter().any(|ws| {
+            ws.snapshot.kind == fb.snapshot.kind
+                && paths_equal(
+                    Path::new(&ws.snapshot.root_path),
+                    Path::new(&fb.snapshot.root_path),
+                )
+        })
+    });
+    let commit_doc = if verified_fallback.is_some() {
+        next_doc
+    } else {
+        None
+    };
+
+    let _ = session.store.update_and_save(|persisted| {
+        persisted.last_target = verified_fallback.as_ref().map(|ws| WorkspaceTarget {
+            kind: ws.snapshot.kind,
+            path: ws.snapshot.root_path.clone(),
+        });
+        persisted.last_active_file = commit_doc.as_ref().and_then(|d| d.path.clone());
+    });
+
+    session.active = verified_fallback.clone();
+    session.active_format = commit_doc.as_ref().map(|d| d.format);
+    session.active_document_path = commit_doc
+        .as_ref()
+        .and_then(|d| d.path.as_deref())
+        .map(PathBuf::from);
+    session.pending_relative_link = None;
+    state.sync_active_scope(verified_fallback.as_ref().map(|ws| ActiveScopeSnapshot {
+        scope: ws.scope.clone(),
+        active_format: session.active_format,
+    }));
+
+    let pos_out = if commit_doc.is_some() { next_pos } else { None };
+    Ok(FileMutationResponse {
+        workspace: verified_fallback.map(|w| w.snapshot),
+        workspaces: snapshots_of(&session.workspaces),
+        recent_files: session.store.state().recent_files.clone(),
+        favorite_files: session.store.state().favorite_files.clone(),
+        active_changed: true,
+        document: commit_doc,
+        position: pos_out,
+        renamed_path: None,
+    })
+}
+
+#[tauri::command]
+pub async fn clear_recent_files(app: AppHandle) -> Result<PruneRecentResponse, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        clear_recent_files_impl(&state)
+    })
+    .await
+}
+
+pub(crate) fn clear_recent_files_impl(state: &AppState) -> Result<PruneRecentResponse, String> {
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let mut removed_count = 0usize;
+    session
+        .store
+        .update_and_save(|persisted| {
+            removed_count = persisted.clear_recent_files();
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(PruneRecentResponse {
+        recent_files: Vec::new(),
+        removed_count,
+    })
+}
+
+#[tauri::command]
+pub async fn clear_library_records(
+    session_epoch: Option<u64>,
+    request_seq: Option<u64>,
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<FileMutationResponse>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let stamp = state.register_request(session_epoch, request_seq);
+    ensure_pdf_export_navigation_allowed(&state)?;
+
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+    let mut dialog = app
+        .dialog()
+        .message("确定要清空当前书架吗？\n\n将移出所有已打开的文件与文件夹、最近阅读及收藏记录，不会删除本地原文件。")
+        .title("确认清空书架")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "清空书架".to_string(),
+            "取消".to_string(),
+        ));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        dialog = dialog.parent(&window);
+    }
+
+    let confirmed = run_blocking(move || Ok(dialog.blocking_show())).await?;
+    if !confirmed {
+        return Ok(None);
+    }
+
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = clear_library_records_with_stamp(stamp, &state)?;
+        sync_watcher_from_state(&app, &state, None);
+        Ok(Some(res))
+    })
+    .await
+}
+
+pub(crate) fn clear_library_records_with_stamp(
+    stamp: RequestStamp,
+    state: &AppState,
+) -> Result<FileMutationResponse, String> {
+    if state.is_request_stale(stamp) {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    ensure_pdf_export_navigation_allowed(state)?;
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if state.is_request_stale(stamp) || stamp < session.last_committed {
+        return Err(STALE_REQUEST_ERR.to_string());
+    }
+    ensure_pdf_export_navigation_allowed(state)?;
+
+    session
+        .store
+        .update_and_save(|persisted| {
+            persisted.clear_library_records();
+        })
+        .map_err(|err| err.to_string())?;
+
+    session.workspaces.clear();
+    session.active = None;
+    session.active_format = None;
+    session.active_document_path = None;
+    session.pending_relative_link = None;
+    session.last_committed = stamp;
+    state.prune_secondary_scope(&[]);
+    state.sync_active_scope(None);
+
+    Ok(FileMutationResponse {
+        workspace: None,
+        workspaces: Vec::new(),
+        recent_files: Vec::new(),
+        favorite_files: Vec::new(),
+        active_changed: true,
+        document: None,
+        position: None,
+        renamed_path: None,
+    })
+}
+
+#[tauri::command]
+pub async fn reset_reading_position(path: String, app: AppHandle) -> Result<bool, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        reset_reading_position_impl(&path, &state)
+    })
+    .await
+}
+
+pub(crate) fn reset_reading_position_impl(path: &str, state: &AppState) -> Result<bool, String> {
+    if is_unc_path(Path::new(path)) {
+        return Err("不支持操作网络路径或设备路径。".to_string());
+    }
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let mut removed = false;
+    session
+        .store
+        .update_and_save(|persisted| {
+            removed = persisted.clear_position(path);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -7847,6 +8270,71 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_opens_single_sample_guide_file_instead_of_folder() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("single-guide-state.json");
+        let samples_dir = temp.path().join("samples");
+        fs::create_dir_all(&samples_dir).unwrap();
+        fs::write(samples_dir.join("welcome.md"), "# 留白 · Reed 使用指南\n").unwrap();
+
+        let state = AppState::new(state_file);
+        let boot = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
+        assert_eq!(
+            boot.workspace.as_ref().unwrap().kind,
+            WorkspaceKind::SingleFile
+        );
+        assert_eq!(
+            boot.active_document.as_ref().unwrap().title,
+            "留白 · Reed 使用指南"
+        );
+    }
+
+    #[test]
+    fn bootstrap_migrates_legacy_samples_folder_target_to_single_guide() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("migrate-guide-state.json");
+        let samples_dir = temp.path().join("samples");
+        fs::create_dir_all(&samples_dir).unwrap();
+        let welcome_path = samples_dir.join("welcome.md");
+        fs::write(&welcome_path, "# 留白 · Reed 使用指南\n").unwrap();
+        let legacy_recent_path = samples_dir.join("01-welcome.md");
+
+        let state = AppState::new(state_file);
+        {
+            let mut session = state.session.lock().unwrap();
+            let folder_target = WorkspaceTarget {
+                kind: WorkspaceKind::Folder,
+                path: normalize_display_path(&samples_dir),
+            };
+            session
+                .store
+                .update_and_save(|s| {
+                    s.opened_targets = vec![folder_target.clone()];
+                    s.last_target = Some(folder_target.clone());
+                    s.recent_files.push(reader_core::RecentEntry {
+                        path: normalize_display_path(&legacy_recent_path),
+                        title: "Legacy Welcome".to_string(),
+                        file_name: "01-welcome.md".to_string(),
+                        last_opened_at: 100,
+                        workspace_root: Some(normalize_display_path(&samples_dir)),
+                        workspace_kind: Some(WorkspaceKind::Folder),
+                    });
+                })
+                .unwrap();
+        }
+
+        let boot = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
+        let ws = boot.workspace.as_ref().unwrap();
+        assert_eq!(ws.kind, WorkspaceKind::SingleFile);
+        assert!(paths_equal(Path::new(&ws.root_path), &welcome_path));
+        assert!(boot
+            .workspaces
+            .iter()
+            .all(|item| item.kind != WorkspaceKind::Folder));
+        assert!(boot.recent_files.is_empty());
+    }
+
+    #[test]
     fn save_reading_position_ignores_out_of_order_older_sequence() {
         let temp = TempDir::new().unwrap();
         let state_file = temp.path().join("pos-seq-state.json");
@@ -8307,6 +8795,88 @@ mod tests {
         let after_remove = remove_recent_file_impl(&b_canon, &state).unwrap();
         assert!(after_remove.iter().all(|r| r.file_name != "beta.md"));
         assert!(b.exists());
+    }
+
+    #[test]
+    fn remove_library_item_removes_single_file_workspace_recent_and_favorite_while_preserving_disk_file(
+    ) {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("remove-item-state.json");
+        let single_a = temp.path().join("single-a.md");
+        let single_b = temp.path().join("single-b.md");
+        fs::write(&single_a, "# Single A").unwrap();
+        fs::write(&single_b, "# Single B").unwrap();
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&single_a, None, &state).unwrap();
+        open_workspace_internal(&single_b, None, &state).unwrap();
+        let a_canon = normalize_display_path(&canonical_display_path(&single_a));
+        let b_canon = normalize_display_path(&canonical_display_path(&single_b));
+        toggle_favorite_file_impl(&a_canon, Some("Single A"), &state).unwrap();
+
+        let stamp = state.register_request(None, None);
+        let res = remove_library_item_with_stamp(&a_canon, Some(&b_canon), stamp, &state).unwrap();
+        assert!(!res.active_changed);
+        assert_eq!(res.workspaces.len(), 1);
+        assert!(paths_equal(
+            Path::new(&res.workspaces[0].root_path),
+            Path::new(&b_canon)
+        ));
+        assert!(res
+            .recent_files
+            .iter()
+            .all(|r| r.file_name != "single-a.md"));
+        assert!(res
+            .favorite_files
+            .iter()
+            .all(|f| f.file_name != "single-a.md"));
+        assert!(single_a.exists());
+    }
+
+    #[test]
+    fn clear_recent_files_and_reset_reading_position_and_clear_library_records_work_cleanly() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("clear-ops-state.json");
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("note.md");
+        fs::write(&note, "# Note").unwrap();
+        let note_canon = normalize_display_path(&canonical_display_path(&note));
+
+        let state = AppState::new(state_file);
+        open_workspace_internal(&docs, Some(&note_canon), &state).unwrap();
+        toggle_favorite_file_impl(&note_canon, Some("Note"), &state).unwrap();
+        save_reading_position_with_seq(
+            &note_canon,
+            ReadingPosition {
+                scroll_top: 240.0,
+                scroll_ratio: 0.5,
+                active_heading_id: None,
+                section_index: None,
+                page_offset_ratio: None,
+                updated_at: 42,
+            },
+            true,
+            0,
+            &state,
+        )
+        .unwrap();
+
+        assert!(reset_reading_position_impl(&note_canon, &state).unwrap());
+        assert!(!reset_reading_position_impl(&note_canon, &state).unwrap());
+
+        let cleared_recent = clear_recent_files_impl(&state).unwrap();
+        assert_eq!(cleared_recent.removed_count, 1);
+        assert!(cleared_recent.recent_files.is_empty());
+
+        let clear_stamp = state.register_request(None, None);
+        let cleared_lib = clear_library_records_with_stamp(clear_stamp, &state).unwrap();
+        assert!(cleared_lib.active_changed);
+        assert!(cleared_lib.workspaces.is_empty());
+        assert!(cleared_lib.recent_files.is_empty());
+        assert!(cleared_lib.favorite_files.is_empty());
+        assert!(cleared_lib.document.is_none());
+        assert!(note.exists());
     }
 
     #[test]

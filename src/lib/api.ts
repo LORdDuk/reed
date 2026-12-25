@@ -182,12 +182,44 @@ export function closeWorkspaceRoot(
   });
 }
 
+export function removeLibraryItem(
+  path: string,
+  activePath: string | null,
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse> {
+  return invoke<FileMutationResponse>('remove_library_item', {
+    path,
+    activePath,
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
 export function removeRecentFile(path: string): Promise<RecentEntry[]> {
   return invoke<RecentEntry[]>('remove_recent_file', { path });
 }
 
 export function pruneMissingRecentFiles(): Promise<PruneRecentResponse> {
   return invoke<PruneRecentResponse>('prune_missing_recent_files');
+}
+
+export function clearRecentFiles(): Promise<PruneRecentResponse> {
+  return invoke<PruneRecentResponse>('clear_recent_files');
+}
+
+export function clearLibraryRecords(
+  sessionEpoch?: number,
+  requestSeq?: number,
+): Promise<FileMutationResponse | null> {
+  return invoke<FileMutationResponse | null>('clear_library_records', {
+    sessionEpoch,
+    requestSeq,
+  });
+}
+
+export function resetReadingPosition(path: string): Promise<boolean> {
+  return invoke<boolean>('reset_reading_position', { path });
 }
 
 export function revealInExplorer(path: string, openDir = false): Promise<void> {

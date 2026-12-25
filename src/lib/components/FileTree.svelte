@@ -466,7 +466,7 @@
         }}
         aria-expanded={openMenuOpen}
         aria-label={mobileMode ? '导入文档' : '打开文档或文件夹'}
-        title={mobileMode ? '导入文档或内置示例' : '打开文件、文件夹或内置示例 (Ctrl+O)'}
+        title={mobileMode ? '导入文档或使用指南' : '打开文件、文件夹或使用指南 (Ctrl+O)'}
       >
         <svg class="open-plus-icon" viewBox="0 0 16 16" aria-hidden="true">
           <path d="M8 3.2v9.6M3.2 8h9.6" />

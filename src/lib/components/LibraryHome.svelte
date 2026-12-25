@@ -154,10 +154,25 @@
     onOpenSamples: () => void;
     onOpenBook: (item: LibraryBookItem) => void;
     onToggleFavorite: (item: LibraryBookItem) => void;
-    onBookContextMenu?: (event: MouseEvent, item: LibraryBookItem, inRecent: boolean) => void;
+    onBookContextMenu?: (
+      event: MouseEvent,
+      item: LibraryBookItem,
+      inRecent: boolean,
+      activeTab?: LibraryFilterTab,
+    ) => void;
     onFolderContextMenu?: (event: MouseEvent, folder: { path: string; name: string }) => void;
+    onBackgroundContextMenu?: (
+      event: MouseEvent,
+      ctx: {
+        viewMode: LibraryViewMode;
+        toggleViewMode: () => void;
+        isWelcomeScreen: boolean;
+        activeTab: LibraryFilterTab;
+      },
+    ) => void;
     onRemoveRecent?: (path: string) => void;
     onPruneMissingRecent?: () => void;
+    onClearRecent?: () => void;
     onRevealInExplorer?: (path: string) => void;
     onOpenWorkspaceSearch: () => void;
     onOpenAppSettings: () => void;
@@ -189,8 +204,10 @@
     onToggleFavorite,
     onBookContextMenu,
     onFolderContextMenu,
+    onBackgroundContextMenu,
     onRemoveRecent,
     onPruneMissingRecent,
+    onClearRecent,
     onOpenWorkspaceSearch,
     onOpenAppSettings,
     onResetWindowMode,
@@ -265,6 +282,10 @@
 
   function normalizePathKey(p: string): string {
     return p.replace(/\\/g, '/').toLowerCase();
+  }
+
+  function isBundledGuidePath(p: string): boolean {
+    return normalizePathKey(p).endsWith('/samples/welcome.md');
   }
 
   function lookupProgress(p: string): number {
@@ -363,14 +384,15 @@
         const key = normalizePathKey(ws.rootPath);
         if (!map.has(key)) {
           const recent = recentByKey.get(key);
+          const isGuide = isBundledGuidePath(ws.rootPath);
           map.set(key, {
             path: ws.rootPath,
-            title: recent?.title?.trim() || stripExtension(fileName),
+            title: recent?.title?.trim() || (isGuide ? '留白 · Reed 使用指南' : stripExtension(fileName)),
             fileName,
             format: firstNode?.format ?? inferFormat(fileName),
             progress: lookupProgress(ws.rootPath),
             isFavorite: favoriteKeySet.has(key),
-            subtitle: '单独打开',
+            subtitle: isGuide ? '使用指南' : '单独打开',
             lastOpenedAt: recent?.lastOpenedAt,
             modifiedAt: firstNode?.modifiedAt ?? null,
             workspaceKind: ws.kind,
@@ -403,17 +425,20 @@
         if (r.title?.trim()) existing.title = r.title.trim();
         existing.lastOpenedAt = r.lastOpenedAt;
       } else {
+        const isGuide = isBundledGuidePath(r.path);
         map.set(key, {
           path: r.path,
-          title: r.title?.trim() || stripExtension(r.fileName),
+          title: r.title?.trim() || (isGuide ? '留白 · Reed 使用指南' : stripExtension(r.fileName)),
           fileName: r.fileName,
           format: inferFormat(r.fileName),
           progress: lookupProgress(r.path),
           isFavorite: favoriteKeySet.has(key),
           tags: lookupTags(r.path),
-          subtitle: r.workspaceRoot
-            ? r.workspaceRoot.split(/[\\/]/).pop() || r.workspaceRoot
-            : '最近阅读',
+          subtitle: isGuide
+            ? '使用指南'
+            : r.workspaceRoot
+              ? r.workspaceRoot.split(/[\\/]/).pop() || r.workspaceRoot
+              : '最近阅读',
           lastOpenedAt: r.lastOpenedAt,
           workspaceKind: r.workspaceKind ?? null,
           workspaceRoot: r.workspaceRoot ?? null,
@@ -593,6 +618,18 @@
     return sorted;
   });
 
+  const starterGuide = $derived(allBooks.find((b) => isBundledGuidePath(b.path)) ?? null);
+
+  const isWelcomeScreen = $derived(
+    !searchQuery.trim() &&
+      filterTab === 'all' &&
+      statusFilter === 'all' &&
+      selectedTag === null &&
+      folderEntries.length === 0 &&
+      favoriteFiles.length === 0 &&
+      (allBooks.length === 0 || (allBooks.length === 1 && starterGuide !== null)),
+  );
+
   const filterTabs = $derived<Array<{ id: LibraryFilterTab; label: string; count: number }>>([
     { id: 'all', label: '全部', count: allBooks.length },
     { id: 'favorites', label: '收藏', count: allBooks.filter((b) => b.isFavorite).length },
@@ -762,7 +799,26 @@
   function handleBookContext(event: MouseEvent, item: LibraryBookItem) {
     if (!onBookContextMenu) return;
     const inRecent = recentByKey.has(normalizePathKey(item.path));
-    onBookContextMenu(event, item, inRecent);
+    onBookContextMenu(event, item, inRecent, filterTab);
+  }
+
+  function handleBackgroundContext(event: MouseEvent) {
+    if (!onBackgroundContextMenu) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'input, textarea, select, [contenteditable="true"], [role="menu"], [role="dialog"], .book-card-list, .book-card-grid, .folder-card, .welcome-guide-card',
+      )
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onBackgroundContextMenu(event, {
+      viewMode,
+      toggleViewMode,
+      isWelcomeScreen,
+      activeTab: filterTab,
+    });
   }
 </script>
 
@@ -862,7 +918,7 @@
           {/if}
         </div>
 
-        {#if workspaces.length > 0}
+        {#if workspaces.length > 0 && !isWelcomeScreen}
           <button
             type="button"
             class="pill-icon-btn"
@@ -900,84 +956,86 @@
         </button>
       {/if}
 
-      <button
-        type="button"
-        class="lib-icon-btn"
-        {disabled}
-        data-tip={viewMode === 'grid' ? '切换为列表视图' : '切换为封面网格'}
-        aria-label={viewMode === 'grid' ? '切换为列表视图' : '切换为封面网格'}
-        onclick={toggleViewMode}
-      >
-        {#if viewMode === 'grid'}
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
-        {:else}
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <rect x="4" y="4" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
-            <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
-            <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
-            <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
-          </svg>
-        {/if}
-      </button>
-
-      <div class="lib-sort-wrap" bind:this={sortMenuWrap}>
+      {#if !isWelcomeScreen}
         <button
           type="button"
           class="lib-icon-btn"
-          class:active={sortMenuOpen}
           {disabled}
-          data-tip={`排序：${sortLabel}`}
-          aria-label={`切换排序方式，当前为${sortLabel}`}
-          aria-haspopup="menu"
-          aria-expanded={sortMenuOpen}
-          onclick={() => {
-            openMenuOpen = false;
-            sortMenuOpen = !sortMenuOpen;
-          }}
+          data-tip={viewMode === 'grid' ? '切换为列表视图' : '切换为封面网格'}
+          aria-label={viewMode === 'grid' ? '切换为列表视图' : '切换为封面网格'}
+          onclick={toggleViewMode}
         >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              d="M7 5v14M7 19l-3-3M7 19l3-3M14 8h6M14 12h4M14 16h2"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.7"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
+          {#if viewMode === 'grid'}
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="4" y="4" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
+              <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
+              <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
+              <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" />
+            </svg>
+          {/if}
         </button>
 
-        {#if sortMenuOpen}
-          <div class="lib-sort-menu" role="menu" aria-label="排序方式">
-            {#each SORT_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                role="menuitemradio"
-                class="lib-sort-option"
-                class:active={sortMode === opt.id}
-                aria-checked={sortMode === opt.id}
-                onclick={() => selectSortMode(opt.id)}
-              >
-                <span>{opt.label}</span>
-                {#if sortMode === opt.id}
-                  <svg class="sort-check" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      d="M5 12.5l4.5 4.5L19 7.5"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
+        <div class="lib-sort-wrap" bind:this={sortMenuWrap}>
+          <button
+            type="button"
+            class="lib-icon-btn"
+            class:active={sortMenuOpen}
+            {disabled}
+            data-tip={`排序：${sortLabel}`}
+            aria-label={`切换排序方式，当前为${sortLabel}`}
+            aria-haspopup="menu"
+            aria-expanded={sortMenuOpen}
+            onclick={() => {
+              openMenuOpen = false;
+              sortMenuOpen = !sortMenuOpen;
+            }}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M7 5v14M7 19l-3-3M7 19l3-3M14 8h6M14 12h4M14 16h2"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          {#if sortMenuOpen}
+            <div class="lib-sort-menu" role="menu" aria-label="排序方式">
+              {#each SORT_OPTIONS as opt (opt.id)}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  class="lib-sort-option"
+                  class:active={sortMode === opt.id}
+                  aria-checked={sortMode === opt.id}
+                  onclick={() => selectSortMode(opt.id)}
+                >
+                  <span>{opt.label}</span>
+                  {#if sortMode === opt.id}
+                    <svg class="sort-check" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        d="M5 12.5l4.5 4.5L19 7.5"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       <button
         type="button"
@@ -1054,9 +1112,111 @@
     </div>
   </header>
 
-  <!-- Main borderless bookshelf area -->
-  <main class="lib-main">
-    <div class="lib-toolbar-row">
+  <!-- Main borderless bookshelf / welcome area -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <main class="lib-main" oncontextmenu={handleBackgroundContext}>
+    {#if isWelcomeScreen}
+      <div class="lib-scroll lib-welcome-scroll">
+        <section class="lib-welcome" aria-label="欢迎使用留白">
+          <div class="welcome-hero">
+            <svg class="welcome-glyph" viewBox="0 0 1024 1024" aria-hidden="true">
+              <path
+                d="M 82 68 C 198 68, 304 94, 386 148 L 386 956 L 82 956 Z"
+                fill="var(--brand-mark)"
+              />
+              <path
+                d="M 502 148 C 600 94, 734 68, 892 68 L 892 372 C 892 518, 824 614, 728 652 L 948 956 L 774 956 L 594 696 C 564 706, 532 712, 502 718 L 502 574 C 638 552, 748 488, 748 364 L 748 224 C 660 224, 568 258, 502 318 Z"
+                fill="var(--brand-mark)"
+              />
+              <circle cx="642" cy="408" r="64" fill="var(--brand-dot)" />
+            </svg>
+            <h1 class="welcome-title">留白 · Reed</h1>
+            <p class="welcome-subtitle">打开本地文档或文件夹开始阅读，或直接拖入窗口</p>
+          </div>
+
+          <div class="welcome-actions">
+            <button
+              type="button"
+              class="welcome-btn welcome-btn-primary"
+              {disabled}
+              onclick={onOpenFile}
+            >
+              <span>打开文件</span>
+              <kbd class="welcome-kbd">Ctrl+O</kbd>
+            </button>
+            <button
+              type="button"
+              class="welcome-btn"
+              {disabled}
+              onclick={onOpenFolder}
+            >
+              <span>打开文件夹</span>
+              <kbd class="welcome-kbd">Ctrl+Shift+O</kbd>
+            </button>
+          </div>
+
+          {#if busyLabel}
+            <p class="welcome-busy" role="status">{busyLabel}</p>
+          {/if}
+
+          {#if starterGuide || samplesAvailable}
+            <div class="welcome-guide-wrap">
+              <span class="welcome-guide-label">快速上手</span>
+              <button
+                type="button"
+                class="welcome-guide-card"
+                {disabled}
+                aria-label="打开 留白 · Reed 使用指南"
+                onclick={() => (starterGuide ? onOpenBook(starterGuide) : onOpenSamples())}
+                oncontextmenu={(e) => {
+                  if (starterGuide && onBookContextMenu) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleBookContext(e, starterGuide);
+                  }
+                }}
+              >
+                <span class="guide-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24">
+                    <path
+                      d="M6.5 3.5h7.8L18.5 7.7V19a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M14 3.5V8h4.5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linejoin="round"
+                    />
+                    <line x1="8.5" y1="12" x2="15.5" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                    <line x1="8.5" y1="15.5" x2="13.5" y2="15.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                </span>
+                <span class="guide-meta">
+                  <span class="guide-title-row">
+                    <span class="guide-title">留白 · Reed 使用指南</span>
+                    <span class="guide-badge">MD</span>
+                  </span>
+                  <span class="guide-desc">
+                    {#if starterGuide && starterGuide.progress > 0}
+                      继续阅读 · {Math.round(starterGuide.progress * 100)}%
+                    {:else}
+                      了解支持格式、阅读模式与常用快捷键
+                    {/if}
+                  </span>
+                </span>
+                <span class="guide-arrow" aria-hidden="true">→</span>
+              </button>
+            </div>
+          {/if}
+        </section>
+      </div>
+    {:else}
+      <div class="lib-content-inner lib-toolbar-row">
       <div class="lib-filter-pills" role="tablist" aria-label="书架筛选">
         {#each filterTabs as tab}
           <button
@@ -1113,16 +1273,31 @@
 
         {#if busyLabel}
           <span class="lib-busy-pill" role="status">{busyLabel}</span>
-        {:else if filterTab === 'recent' && recentFiles.length > 0 && onPruneMissingRecent}
-          <button
-            type="button"
-            class="lib-prune-btn"
-            {disabled}
-            aria-label="清理失效的最近阅读记录"
-            onclick={onPruneMissingRecent}
-          >
-            清理失效记录
-          </button>
+        {:else if filterTab === 'recent' && recentFiles.length > 0 && (onPruneMissingRecent || onClearRecent)}
+          <div class="lib-recent-actions">
+            {#if onPruneMissingRecent}
+              <button
+                type="button"
+                class="lib-prune-btn"
+                {disabled}
+                aria-label="清理失效的最近阅读记录"
+                onclick={onPruneMissingRecent}
+              >
+                清理失效记录
+              </button>
+            {/if}
+            {#if onClearRecent}
+              <button
+                type="button"
+                class="lib-prune-btn lib-clear-recent-btn"
+                {disabled}
+                aria-label="清空最近阅读记录"
+                onclick={onClearRecent}
+              >
+                清空记录
+              </button>
+            {/if}
+          </div>
         {:else if filterTab === 'folders' && activeFolder}
           <nav class="folder-breadcrumb" aria-label="文件夹路径">
             <button type="button" class="crumb-btn" onclick={() => onSelectFolderPath?.(null)}>
@@ -1136,7 +1311,7 @@
     </div>
 
     {#if allTags.length > 0 && (filterTab !== 'folders' || activeFolder)}
-      <div class="lib-tag-strip" role="group" aria-label="标签筛选">
+      <div class="lib-content-inner lib-tag-strip" role="group" aria-label="标签筛选">
         <button
           type="button"
           class="tag-filter-pill"
@@ -1161,6 +1336,7 @@
     {/if}
 
     <div class="lib-scroll">
+      <div class="lib-content-inner">
       {#if filterTab === 'folders' && !activeFolder}
         {#if visibleFolders.length === 0}
           <div class="lib-empty">
@@ -1188,6 +1364,7 @@
                 oncontextmenu={(e) => {
                   if (onFolderContextMenu) {
                     e.preventDefault();
+                    e.stopPropagation();
                     onFolderContextMenu(e, { path: folder.path, name: folder.name });
                   }
                 }}
@@ -1258,7 +1435,7 @@
           {#if samplesAvailable}
             <div class="lib-sample-hint">
               <button type="button" class="sample-link-btn" {disabled} onclick={onOpenSamples}>
-                打开示例书库体验 →
+                查看使用指南 →
               </button>
             </div>
           {/if}
@@ -1314,7 +1491,9 @@
           </button>
         </div>
       {/if}
+      </div>
     </div>
+    {/if}
   </main>
 </div>
 
@@ -1571,6 +1750,16 @@
     color: var(--text-primary);
   }
 
+  .lib-recent-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .lib-clear-recent-btn:hover:not(:disabled) {
+    color: var(--danger-text, #c24136);
+  }
+
   .lib-prune-btn:disabled {
     opacity: 0.45;
     cursor: default;
@@ -1766,6 +1955,234 @@
     display: flex;
     flex-direction: column;
     padding: 6px 28px 0;
+  }
+
+  .lib-content-inner {
+    width: 100%;
+    max-width: 960px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  .lib-welcome-scroll {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding-bottom: 48px;
+  }
+
+  .lib-welcome {
+    width: 100%;
+    max-width: 480px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 24px 0;
+  }
+
+  .welcome-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .welcome-glyph {
+    width: 36px;
+    height: 36px;
+    margin-bottom: 4px;
+  }
+
+  .welcome-title {
+    margin: 0;
+    font-size: calc(22px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    color: var(--text-primary);
+  }
+
+  .welcome-subtitle {
+    margin: 0;
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    line-height: 1.6;
+  }
+
+  .welcome-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 26px;
+  }
+
+  .welcome-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, transform 0.12s ease;
+  }
+
+  .welcome-btn:hover:not(:disabled) {
+    background: var(--bg-pill-hover);
+  }
+
+  .welcome-btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .welcome-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .welcome-btn-primary {
+    background: var(--bg-paper);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.08);
+    font-weight: 550;
+  }
+
+  .welcome-btn-primary:hover:not(:disabled) {
+    background: var(--bg-elevated, var(--bg-paper));
+  }
+
+  .welcome-kbd {
+    font-family: inherit;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .welcome-busy {
+    margin: 14px 0 0;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    color: var(--text-accent);
+  }
+
+  .welcome-guide-wrap {
+    width: 100%;
+    max-width: 420px;
+    margin-top: 34px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    text-align: left;
+  }
+
+  .welcome-guide-label {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    padding-left: 4px;
+    letter-spacing: 0.04em;
+  }
+
+  .welcome-guide-card {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: none;
+    border-radius: 14px;
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.05);
+    transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+  }
+
+  .welcome-guide-card:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+  }
+
+  .welcome-guide-card:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .guide-icon {
+    flex: 0 0 36px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+  }
+
+  .guide-icon svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .guide-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .guide-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .guide-title {
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    font-weight: 550;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .guide-badge {
+    flex: 0 0 auto;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    letter-spacing: 0.03em;
+  }
+
+  .guide-desc {
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .guide-arrow {
+    flex: 0 0 auto;
+    font-size: calc(14px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    transition: transform 0.14s ease, color 0.14s ease;
+  }
+
+  .welcome-guide-card:hover:not(:disabled) .guide-arrow {
+    transform: translateX(2px);
+    color: var(--text-primary);
   }
 
   .lib-toolbar-row {

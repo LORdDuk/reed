@@ -51,6 +51,7 @@
   });
 
   const detailText = $derived.by(() => {
+    if (item.subtitle === '使用指南') return '使用指南';
     const parts: string[] = [];
     if (item.subtitle) parts.push(item.subtitle);
     if (item.fileName && item.fileName !== item.title) {
@@ -84,6 +85,7 @@
   function handleContext(event: MouseEvent) {
     if (onContextMenu) {
       event.preventDefault();
+      event.stopPropagation();
       onContextMenu(event, item);
     }
   }
@@ -277,9 +279,11 @@
       {/if}
 
       <div class="list-progress-group" title={`阅读进度 ${progressLabel}`}>
-        <div class="progress-track" aria-hidden="true">
-          <div class="progress-fill" style={`width: ${progressPercent}%`}></div>
-        </div>
+        {#if progressPercent > 0}
+          <div class="progress-track" aria-hidden="true">
+            <div class="progress-fill" style={`width: ${progressPercent}%`}></div>
+          </div>
+        {/if}
         <span class="list-progress" class:is-started={progressPercent > 0}>{progressLabel}</span>
       </div>
 

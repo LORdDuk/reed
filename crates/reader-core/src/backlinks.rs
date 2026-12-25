@@ -1616,7 +1616,7 @@ mod tests {
                 block_id,
                 ..
             } => {
-                assert!(paths_equal(&path, &target));
+                assert!(paths_equal(&path, &canonical_display_path(&target)));
                 assert_eq!(fragment, None);
                 assert_eq!(block_id.as_deref(), Some("kp-1"));
             }
@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(backlinks.items[0].link_kind, BacklinkKind::Wikilink);
         assert!(paths_equal(
             Path::new(&backlinks.items[0].source_path),
-            &source
+            &canonical_display_path(&source)
         ));
     }
 }

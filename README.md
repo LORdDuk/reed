@@ -8,7 +8,7 @@
 
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
-[![Version](https://img.shields.io/badge/version-v1.5.3-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.6.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -43,19 +43,19 @@
 ## 核心特性
 
 - **纸感排版与阅读模式**：浅色 / 暖纸 / 深色 / 系统自适应与专注模式；支持字号、行距、段距、版心、本机字体、首行缩进、盘古间距与离线繁简转换；提供滚动 / 翻页 / 双栏、双文档分屏对照、自动滚屏与离线听书。
-- **书架管理与知识联动**：多根目录书架、收藏 / 标签 / 阅读状态筛选与本地阅读统计；支持文内查找、跨工作区全文检索、`[[双链]]`与反链，以及离线查词（StarDict / TSV / JSON 本地词库）。
-- **非侵入式批注与书签**：四色划词高亮、PDF 文本层摘录与位置书签，支持应用数据目录或工作区 `.reed/` 便携同步，并可导出为 Markdown 笔记。
+- **书架管理与知识联动**：书架与浏览记录独立管理，支持收藏、格式/目录快捷筛选、批量标签与移除、自定义元信息及本地阅读统计；支持文内查找、带上下文的跨工作区全文检索（含纯 Rust PDF 搜索）、`[[双链]]` 别名与 `#^block-id` 块引用、反链，以及离线查词（StarDict / TSV / JSON 本地词库）。
+- **非侵入式批注与书签**：四色划词高亮、PDF 文本层摘录与位置书签，支持应用数据目录或工作区 `.reed/` 便携同步，并提供全局批注汇总浏览、筛选、点击跳转与一键导出 Markdown。
 - **桌面沉浸与原生导出**：无边框沉浸（`Alt+B`）、背景 / 全部透明、窗口置顶（`Alt+T`）与鼠标穿透锁定（`Ctrl+Alt+L`）；内置原生 PDF 导出 / 打印、PDF 页面提取及 Ed25519 签名自动更新。
 - **本地隐私与安全边界**：纯 Rust 核心 `reader-core` 统一解析、检索与资源配额限制，HTML 经白名单净化，本地资源仅通过受限自定义协议加载。
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.5.3**：
+前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.6.0**：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| `Reed_1.5.3_x64-setup.exe` | Windows x64 安装包 |
-| `reed-v1.5.3-win-x64-portable.zip` | Windows x64 绿色便携版 |
+| `Reed_1.6.0_x64-setup.exe` | Windows x64 安装包 |
+| `reed-v1.6.0-win-x64-portable.zip` | Windows x64 绿色便携版 |
 | `reed-android-aarch64-apk` | Android `arm64-v8a` APK |
 
 ## 常用快捷键
@@ -78,10 +78,11 @@
 ## 历史版本
 
 <details>
-<summary>展开查看历史版本记录（v0.1.0 – v1.5.3）</summary>
+<summary>展开查看历史版本记录（v0.1.0 – v1.6.0）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
 
+- **v1.6.0**：书架与浏览记录彻底分离并优化欢迎开始界面；新增格式/目录快捷筛选、多选批量打标签/移除与自定义书籍元信息；全文检索支持上下文行预览与零依赖纯 Rust 跨文档 PDF 文本搜索；支持双链 frontmatter `aliases` 别名与 `#^block-id` 块引用跳转，并新增全局批注聚合浏览与 Markdown 导出。
 - **v1.5.3**：精简 GitHub `README` 与简介，将自带示例收敛为单份《留白 · Reed 使用指南》；重构空状态/初装欢迎开始界面；补全书架卡片/文件夹/空白处右键菜单与「清空最近阅读记录 / 清空书架 / 重置阅读进度」，修复独立打开书籍移出书架不生效的问题。
 - **v1.5.0 – v1.5.2**：双链/反链、LOG 着色与 Tail 跟踪、CSV/TSV 排序筛选、PDF 缩略图与页面提取、离线查词，以及全栈安全加固与竞态修复。
 - **v1.4.0 – v1.4.1**：书签、书架标签与状态筛选、阅读统计、系统字体枚举、自动滚屏、离线听书、界面字体缩放与窗口几何记忆。

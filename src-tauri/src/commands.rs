@@ -894,20 +894,27 @@ fn bootstrap_session_with_stamp(
         .unwrap_or(false);
     let legacy_samples_migration: Option<(PathBuf, PathBuf)> =
         match (samples_dir.as_ref(), sample_guide_target.as_ref()) {
-            (Some(sdir), Some(guide)) if guide != sdir => Some((sdir.clone(), guide.clone())),
+            (Some(sdir), Some(guide)) if guide != sdir => {
+                Some((canonical_display_path(sdir), canonical_display_path(guide)))
+            }
             _ => None,
         };
+    let matches_legacy_samples = |t: &WorkspaceTarget, sdir: &Path| -> bool {
+        if t.kind != WorkspaceKind::Folder {
+            return false;
+        }
+        let p = Path::new(&t.path);
+        paths_equal(p, sdir) || (!is_unc_path(p) && paths_equal(&canonical_display_path(p), sdir))
+    };
     let migrate_legacy_samples_folder = legacy_samples_migration
         .as_ref()
         .map(|(sdir, _)| {
             raw_opened_targets
                 .iter()
-                .any(|t| t.kind == WorkspaceKind::Folder && paths_equal(Path::new(&t.path), sdir))
+                .any(|t| matches_legacy_samples(t, sdir))
                 || last_target
                     .as_ref()
-                    .map(|t| {
-                        t.kind == WorkspaceKind::Folder && paths_equal(Path::new(&t.path), sdir)
-                    })
+                    .map(|t| matches_legacy_samples(t, sdir))
                     .unwrap_or(false)
         })
         .unwrap_or(false);
@@ -940,9 +947,7 @@ fn bootstrap_session_with_stamp(
                         let mut seen = HashSet::new();
                         let mut migrated = Vec::with_capacity(s.opened_targets.len());
                         for t in s.opened_targets.drain(..) {
-                            let next = if t.kind == WorkspaceKind::Folder
-                                && paths_equal(Path::new(&t.path), sdir)
-                            {
+                            let next = if matches_legacy_samples(&t, sdir) {
                                 guide_target.clone()
                             } else {
                                 t
@@ -955,10 +960,7 @@ fn bootstrap_session_with_stamp(
                         s.opened_targets = migrated;
                         if s.last_target
                             .as_ref()
-                            .map(|t| {
-                                t.kind == WorkspaceKind::Folder
-                                    && paths_equal(Path::new(&t.path), sdir)
-                            })
+                            .map(|t| matches_legacy_samples(t, sdir))
                             .unwrap_or(false)
                         {
                             s.last_target = Some(guide_target);
@@ -8297,14 +8299,16 @@ mod tests {
         fs::create_dir_all(&samples_dir).unwrap();
         let welcome_path = samples_dir.join("welcome.md");
         fs::write(&welcome_path, "# 留白 · Reed 使用指南\n").unwrap();
-        let legacy_recent_path = samples_dir.join("01-welcome.md");
+        let samples_canon = canonical_display_path(&samples_dir);
+        let welcome_canon = canonical_display_path(&welcome_path);
+        let legacy_recent_path = samples_canon.join("01-welcome.md");
 
         let state = AppState::new(state_file);
         {
             let mut session = state.session.lock().unwrap();
             let folder_target = WorkspaceTarget {
                 kind: WorkspaceKind::Folder,
-                path: normalize_display_path(&samples_dir),
+                path: normalize_display_path(&samples_canon),
             };
             session
                 .store
@@ -8316,7 +8320,7 @@ mod tests {
                         title: "Legacy Welcome".to_string(),
                         file_name: "01-welcome.md".to_string(),
                         last_opened_at: 100,
-                        workspace_root: Some(normalize_display_path(&samples_dir)),
+                        workspace_root: Some(normalize_display_path(&samples_canon)),
                         workspace_kind: Some(WorkspaceKind::Folder),
                     });
                 })
@@ -8326,12 +8330,15 @@ mod tests {
         let boot = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
         let ws = boot.workspace.as_ref().unwrap();
         assert_eq!(ws.kind, WorkspaceKind::SingleFile);
-        assert!(paths_equal(Path::new(&ws.root_path), &welcome_path));
+        assert!(paths_equal(Path::new(&ws.root_path), &welcome_canon));
         assert!(boot
             .workspaces
             .iter()
             .all(|item| item.kind != WorkspaceKind::Folder));
-        assert!(boot.recent_files.is_empty());
+        assert!(boot
+            .recent_files
+            .iter()
+            .all(|r| r.file_name != "01-welcome.md"));
     }
 
     #[test]

@@ -2856,6 +2856,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-fs",
+ "tauri-plugin-reed-android",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tempfile",
@@ -3810,6 +3811,16 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "url",
+]
+
+[[package]]
+name = "tauri-plugin-reed-android"
+version = "1.8.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

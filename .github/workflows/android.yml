@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*.0.0'
     paths:
       - 'crates/reader-core/**'
       - 'src-tauri/**'
@@ -74,9 +72,9 @@ jobs:
           npm ci
           npm run build
 
-      - name: Check reader-core & reed host for Android
+      - name: Check reader-core, reed-android plugin & reed host for Android
         run: |
-          cargo check -p reader-core --target aarch64-linux-android --locked
+          cargo check -p reader-core -p tauri-plugin-reed-android --target aarch64-linux-android --locked
           cargo check -p reed --lib --target aarch64-linux-android --locked
 
   android-apk:
@@ -132,14 +130,8 @@ jobs:
           node scripts/prepare-android-cargo.mjs
           npx tauri android init --ci --skip-targets-install
 
-      - name: Sync Reed Android launcher icons
-        run: |
-          set -euo pipefail
-          RES_DIR="src-tauri/gen/android/app/src/main/res"
-          find "$RES_DIR" -type f \( -name 'ic_launcher*.png' -o -name 'ic_launcher*.webp' -o -name 'ic_launcher*.xml' \) -delete
-          cp -R src-tauri/icons/android/. "$RES_DIR/"
-          echo "Synced Android launcher icons:"
-          find "$RES_DIR" -type f -name 'ic_launcher*' | sort
+      - name: Sync Reed Android icons, Manifest Intent filters & versionCode
+        run: node scripts/sync-android-project.mjs
 
       - name: Build Android APK (aarch64 release split-per-abi)
         run: |

@@ -13,7 +13,15 @@
   import { copyTextToClipboard } from '../clipboard';
   import { isLogFileName, isSupportedDocumentPath } from '../formats';
   import { rerenderMermaidForTheme } from '../enhancers/mermaid';
-  import { classifyHorizontalSwipe, isCenterTapZone } from '../platform';
+  import {
+    classifyHorizontalSwipe,
+    classifyTapZone,
+    clampPinchScale,
+    computeEdgeBrightness,
+    isLeftEdgeBrightnessZone,
+    type CbzReadingMode,
+    type TapZoneMode,
+  } from '../platform';
   import {
     clearDocumentFind,
     collectTextRanges,
@@ -56,6 +64,11 @@
     printing?: boolean;
     focusMode?: boolean;
     mobileMode?: boolean;
+    tapZoneMode?: TapZoneMode;
+    cbzReadingMode?: CbzReadingMode;
+    edgeBrightnessGesture?: boolean;
+    currentBrightness?: number | null;
+    onAdjustBrightness?: (brightness: number) => void;
     isSecondary?: boolean;
     busy?: boolean;
     logTailEnabled?: boolean;
@@ -122,6 +135,11 @@
     printing = false,
     focusMode = false,
     mobileMode = false,
+    tapZoneMode = 'standard',
+    cbzReadingMode = 'vertical-strip',
+    edgeBrightnessGesture = false,
+    currentBrightness = null,
+    onAdjustBrightness,
     isSecondary = false,
     busy = false,
     logTailEnabled = false,
@@ -175,7 +193,10 @@
   let prevTypographyKey = '';
   let prevReadingLayout: ReadingLayout = 'scroll';
 
-  const isPaginated = $derived(readingLayout !== 'scroll');
+  const isCbz = $derived(doc?.format === 'cbz');
+  const isPaginated = $derived(
+    isCbz ? cbzReadingMode !== 'vertical-strip' : readingLayout !== 'scroll',
+  );
   const effectiveColumns = $derived(readingLayout === 'dual' && pagedViewportW >= 960 ? 2 : 1);
   const colGap = $derived(effectiveColumns === 2 ? 48 : 40);
   const stageWidth = $derived.by(() => {
@@ -412,10 +433,38 @@
     y: number;
     time: number;
     inScrollable: boolean;
+    inLeftEdge: boolean;
+    startBrightness: number;
+    draggingBrightness: boolean;
   } | null = null;
+  let cbzPinchState: { startDist: number; startScale: number; lastScale: number } | null = null;
+  let cbzZoomScale = $state(1);
+  let lastCbzTap: { x: number; y: number; time: number } | null = null;
+  let brightnessHud = $state<string | null>(null);
+  let brightnessHudTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showBrightnessHud(val: number) {
+    brightnessHud = `亮度 ${Math.round(val * 100)}%`;
+    if (brightnessHudTimer) clearTimeout(brightnessHudTimer);
+    brightnessHudTimer = setTimeout(() => {
+      brightnessHud = null;
+      brightnessHudTimer = null;
+    }, 900);
+  }
 
   function handleTouchStart(event: TouchEvent) {
     onUserManualScroll?.();
+    if (mobileMode && isCbz && event.touches.length === 2) {
+      touchStartInfo = null;
+      const dist = Math.hypot(
+        event.touches[0].clientX - event.touches[1].clientX,
+        event.touches[0].clientY - event.touches[1].clientY,
+      );
+      if (dist > 10) {
+        cbzPinchState = { startDist: dist, startScale: cbzZoomScale, lastScale: cbzZoomScale };
+      }
+      return;
+    }
     if (!mobileMode && !isPaginated) return;
     if (event.touches.length !== 1) {
       touchStartInfo = null;
@@ -426,18 +475,71 @@
     const inScrollable =
       target?.closest('pre, table, .reed-mermaid-canvas, .reed-math-block, input, textarea, button, a, summary') !==
       null;
+    const inLeftEdge =
+      mobileMode &&
+      edgeBrightnessGesture &&
+      Boolean(onAdjustBrightness) &&
+      !inScrollable &&
+      isLeftEdgeBrightnessZone(touch.clientX, window.innerWidth);
     touchStartInfo = {
       x: touch.clientX,
       y: touch.clientY,
       time: Date.now(),
       inScrollable,
+      inLeftEdge,
+      startBrightness: currentBrightness ?? 0.6,
+      draggingBrightness: false,
     };
   }
 
+  function handleTouchMove(event: TouchEvent) {
+    if (mobileMode && isCbz && cbzPinchState && event.touches.length === 2) {
+      const dist = Math.hypot(
+        event.touches[0].clientX - event.touches[1].clientX,
+        event.touches[0].clientY - event.touches[1].clientY,
+      );
+      const next = clampPinchScale(
+        cbzPinchState.startScale,
+        cbzPinchState.startDist,
+        dist,
+        1.0,
+        2.8,
+      );
+      cbzPinchState.lastScale = next;
+      cbzZoomScale = next;
+      event.preventDefault();
+      return;
+    }
+    if (!touchStartInfo || !touchStartInfo.inLeftEdge || event.touches.length !== 1) return;
+    const touch = event.touches[0];
+    const dx = touch.clientX - touchStartInfo.x;
+    const dy = touch.clientY - touchStartInfo.y;
+    if (!touchStartInfo.draggingBrightness) {
+      if (Math.abs(dy) > 16 && Math.abs(dy) > Math.abs(dx) * 1.5) {
+        touchStartInfo.draggingBrightness = true;
+      } else {
+        return;
+      }
+    }
+    const nextBrightness = computeEdgeBrightness(
+      touchStartInfo.startBrightness,
+      dy,
+      window.innerHeight,
+    );
+    onAdjustBrightness?.(nextBrightness);
+    showBrightnessHud(nextBrightness);
+    event.preventDefault();
+  }
+
   function handleTouchEnd(event: TouchEvent) {
+    if (cbzPinchState && event.touches.length < 2) {
+      cbzZoomScale = cbzPinchState.lastScale;
+      cbzPinchState = null;
+      return;
+    }
     const start = touchStartInfo;
     touchStartInfo = null;
-    if (!start || event.changedTouches.length !== 1) return;
+    if (!start || start.draggingBrightness || event.changedTouches.length !== 1) return;
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed) return;
 
@@ -445,29 +547,54 @@
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
     const elapsed = Date.now() - start.time;
+    const rtl = isCbz && cbzReadingMode === 'paged-rtl';
 
-    if (!start.inScrollable && isPaginated) {
+    if (!start.inScrollable && isPaginated && cbzZoomScale <= 1.05) {
       const swipe = classifyHorizontalSwipe(dx, dy, elapsed);
       if (swipe === 'next') {
-        stepPage(1);
+        stepPage(rtl ? -1 : 1);
         return;
       }
       if (swipe === 'prev') {
-        stepPage(-1);
+        stepPage(rtl ? 1 : -1);
         return;
       }
     }
 
     if (mobileMode && !start.inScrollable && Math.abs(dx) < 12 && Math.abs(dy) < 12 && elapsed < 300) {
       const target = event.target instanceof Element ? event.target : null;
+      if (isCbz) {
+        const now = Date.now();
+        if (
+          lastCbzTap &&
+          now - lastCbzTap.time < 280 &&
+          Math.hypot(touch.clientX - lastCbzTap.x, touch.clientY - lastCbzTap.y) < 28
+        ) {
+          lastCbzTap = null;
+          cbzZoomScale = cbzZoomScale > 1.1 ? 1 : 1.8;
+          return;
+        }
+        lastCbzTap = { x: touch.clientX, y: touch.clientY, time: now };
+      }
       if (target?.closest('a, button, input, textarea, select, summary, img, .reed-mermaid-canvas, .ann-float-pill, .ann-popover')) {
         return;
       }
       if (!isSecondary && hitTestAnnotationAtPoint(annotationRanges, touch.clientX, touch.clientY)) {
         return;
       }
-      if (isCenterTapZone(touch.clientX, touch.clientY, window.innerWidth, window.innerHeight)) {
+      const zone = classifyTapZone(
+        touch.clientX,
+        touch.clientY,
+        window.innerWidth,
+        window.innerHeight,
+        tapZoneMode,
+      );
+      if (zone === 'center') {
         onTapCenter?.();
+      } else if (zone === 'prev' && isPaginated) {
+        stepPage(rtl ? 1 : -1);
+      } else if (zone === 'next' && isPaginated) {
+        stepPage(rtl ? -1 : 1);
       }
     }
   }
@@ -656,6 +783,20 @@
 
   export function restoreScrollToCheckpoint(pos: ReadingPosition): void {
     restoreScrollPosition(pos);
+  }
+
+  export function seekToProgress(ratio: number): void {
+    const safe = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+    if (isPaginated && trackEl) {
+      measureSpreadCount(false);
+      const targetSpread = Math.round(safe * Math.max(0, totalSpreads - 1));
+      goToSpread(targetSpread, false);
+      return;
+    }
+    if (!viewportEl) return;
+    const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+    viewportEl.scrollTop = Math.round(safe * maxScroll);
+    onProgressChange(safe);
   }
 
   export function stepFind(delta: 1 | -1): { total: number; current: number } {
@@ -2369,8 +2510,12 @@
       onwheel={handlePagedWheel}
       onmouseup={handleArticleMouseUp}
       ontouchstart={handleTouchStart}
+      ontouchmove={handleTouchMove}
       ontouchend={handleTouchEnd}
-      ontouchcancel={() => (touchStartInfo = null)}
+      ontouchcancel={() => {
+        touchStartInfo = null;
+        cbzPinchState = null;
+      }}
       oncontextmenu={handlePaneContextMenu}
     >
       <div
@@ -2481,6 +2626,10 @@
               class:is-epub={doc.format === 'epub'}
               class:is-mobi={doc.format === 'mobi'}
               class:is-cbz={doc.format === 'cbz'}
+              class:cbz-strip={doc.format === 'cbz' && cbzReadingMode === 'vertical-strip'}
+              style={doc.format === 'cbz' && cbzZoomScale > 1.01
+                ? `transform: scale(${cbzZoomScale}); transform-origin: center top;`
+                : undefined}
               bind:this={articleEl}
               onclick={handleArticleClick}
               onauxclick={handleArticleAuxClick}
@@ -2581,11 +2730,16 @@
     </div>
   {/if}
 
+  {#if brightnessHud}
+    <div class="edge-brightness-hud" role="status" aria-live="polite">{brightnessHud}</div>
+  {/if}
+
   {#if selectionPill}
     {@const pill = selectionPill}
     <div
       class="ann-float-pill"
-      style={`left: ${pill.x}px; top: ${pill.y}px;`}
+      class:mobile-docked={mobileMode}
+      style={mobileMode ? undefined : `left: ${pill.x}px; top: ${pill.y}px;`}
       role="toolbar"
       tabindex="-1"
       aria-label="高亮与批注"
@@ -2976,6 +3130,34 @@
     background: var(--bg-paper);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
+  }
+
+  .ann-float-pill.mobile-docked {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: auto;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 14px);
+    justify-content: center;
+    padding: 8px 12px;
+    gap: 8px;
+    z-index: 95;
+  }
+
+  .edge-brightness-hud {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 150;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(15, 20, 26, 0.78);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    pointer-events: none;
+    font-variant-numeric: tabular-nums;
   }
 
   .pill-dot {

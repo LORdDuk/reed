@@ -876,4 +876,21 @@
   .ws-footer-notes {
     color: var(--text-secondary);
   }
+
+  @media (max-width: 640px) {
+    .ws-backdrop {
+      padding: 0;
+      align-items: stretch;
+    }
+
+    .ws-card {
+      width: 100%;
+      max-width: none;
+      max-height: 100vh;
+      height: 100vh;
+      border-radius: 0;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+  }
 </style>

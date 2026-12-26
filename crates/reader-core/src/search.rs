@@ -178,9 +178,12 @@ fn search_file_identity(file: &File) -> Option<SearchFileIdentity> {
             });
         }
     }
-    Some(SearchFileIdentity::Fallback {
-        created: meta.created().ok(),
-    })
+    #[cfg(not(unix))]
+    {
+        Some(SearchFileIdentity::Fallback {
+            created: meta.created().ok(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

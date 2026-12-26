@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 reader-core = { path = "../crates/reader-core" }
+tauri-plugin-reed-android = { path = "../crates/tauri-plugin-reed-android" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

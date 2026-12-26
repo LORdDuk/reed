@@ -1,3 +1,10 @@
+import {
+  androidTtsGetVoices,
+  androidTtsSpeak,
+  androidTtsStop,
+  listenAndroidTtsEvent,
+} from './androidBridge';
+
 export interface TtsVoiceOption {
   voiceURI: string;
   name: string;
@@ -13,6 +20,28 @@ export interface TtsState {
   voiceURI: string;
   currentIndex: number;
   totalBlocks: number;
+}
+
+export interface TtsBackend {
+  supported: boolean;
+  getVoices(): TtsVoiceOption[];
+  refreshVoices?(): Promise<TtsVoiceOption[]>;
+  speak(
+    text: string,
+    rate: number,
+    voiceURI: string,
+    onEnd: () => void,
+    onError: () => void,
+  ): void;
+  pause(): void;
+  resume(): void;
+  stop(): void;
+  destroy?(): void;
+}
+
+export interface TtsControllerOptions {
+  backend?: TtsBackend;
+  preferAndroidNative?: boolean;
 }
 
 const BLOCK_SELECTOR = 'h1, h2, h3, h4, h5, h6, p, li, blockquote, .txt-para, .reed-log-text';
@@ -61,8 +90,227 @@ export function extractReadableBlocks(container: HTMLElement): HTMLElement[] {
   return selected;
 }
 
+export function createWebSpeechTtsBackend(): TtsBackend {
+  const supported = hasSpeechSynthesis();
+  let utteranceEpoch = 0;
+  let pendingSpeakTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  function cancelSpeech() {
+    if (!supported) return;
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore synthesis cancel errors
+    }
+  }
+
+  function getVoices(): TtsVoiceOption[] {
+    if (!supported) return [];
+    try {
+      return window.speechSynthesis.getVoices().map((v) => ({
+        voiceURI: v.voiceURI,
+        name: v.name,
+        lang: v.lang,
+        default: v.default,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  function pickNativeVoice(voiceURI: string): SpeechSynthesisVoice | null {
+    if (!supported) return null;
+    const voices = window.speechSynthesis.getVoices();
+    if (voices.length === 0) return null;
+    if (voiceURI) {
+      const exact = voices.find((v) => v.voiceURI === voiceURI);
+      if (exact) return exact;
+    }
+    return (
+      voices.find((v) => /^zh/i.test(v.lang)) ??
+      voices.find((v) => v.default) ??
+      voices[0] ??
+      null
+    );
+  }
+
+  return {
+    supported,
+    getVoices,
+    async refreshVoices() {
+      return getVoices();
+    },
+    speak(text, rate, voiceURI, onEnd, onError) {
+      if (!supported) {
+        onError();
+        return;
+      }
+      const myEpoch = ++utteranceEpoch;
+      let utt: SpeechSynthesisUtterance;
+      try {
+        utt = new window.SpeechSynthesisUtterance(text);
+        utt.rate = rate;
+        const voice = pickNativeVoice(voiceURI);
+        if (voice) utt.voice = voice;
+        utt.onend = () => {
+          if (myEpoch === utteranceEpoch) onEnd();
+        };
+        utt.onerror = () => {
+          if (myEpoch === utteranceEpoch) onError();
+        };
+      } catch {
+        onError();
+        return;
+      }
+
+      if (pendingSpeakTimer !== null) {
+        clearTimeout(pendingSpeakTimer);
+        pendingSpeakTimer = null;
+      }
+      try {
+        const synth = window.speechSynthesis;
+        if (synth.speaking || synth.pending) {
+          cancelSpeech();
+          pendingSpeakTimer = setTimeout(() => {
+            pendingSpeakTimer = null;
+            if (destroyed || myEpoch !== utteranceEpoch) return;
+            try {
+              window.speechSynthesis.speak(utt);
+            } catch {
+              onError();
+            }
+          }, 0);
+        } else {
+          cancelSpeech();
+          synth.speak(utt);
+        }
+      } catch {
+        onError();
+      }
+    },
+    pause() {
+      if (!supported) return;
+      try {
+        window.speechSynthesis.pause();
+      } catch {
+        // Ignore pause errors
+      }
+    },
+    resume() {
+      if (!supported) return;
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // Ignore resume errors
+      }
+    },
+    stop() {
+      utteranceEpoch += 1;
+      if (pendingSpeakTimer !== null) {
+        clearTimeout(pendingSpeakTimer);
+        pendingSpeakTimer = null;
+      }
+      cancelSpeech();
+    },
+    destroy() {
+      destroyed = true;
+      utteranceEpoch += 1;
+      if (pendingSpeakTimer !== null) {
+        clearTimeout(pendingSpeakTimer);
+        pendingSpeakTimer = null;
+      }
+      cancelSpeech();
+    },
+  };
+}
+
+export function createAndroidNativeTtsBackend(): TtsBackend {
+  let cachedVoices: TtsVoiceOption[] = [];
+  let seq = 0;
+  let activeId: string | null = null;
+  let activeCallbacks: { onEnd: () => void; onError: () => void } | null = null;
+  let unlisten: (() => void) | null = null;
+  let listenerPromise: Promise<void> | null = null;
+  let destroyed = false;
+
+  function ensureListener(): Promise<void> {
+    if (listenerPromise) return listenerPromise;
+    listenerPromise = listenAndroidTtsEvent((ev) => {
+      if (destroyed || !activeId || ev.utteranceId !== activeId) return;
+      const cbs = activeCallbacks;
+      activeId = null;
+      activeCallbacks = null;
+      if (ev.type === 'done') {
+        cbs?.onEnd();
+      } else {
+        cbs?.onError();
+      }
+    }).then((fn) => {
+      if (destroyed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return listenerPromise;
+  }
+
+  return {
+    supported: true,
+    getVoices() {
+      return [...cachedVoices];
+    },
+    async refreshVoices() {
+      const voices = await androidTtsGetVoices();
+      cachedVoices = voices;
+      return [...cachedVoices];
+    },
+    speak(text, rate, voiceURI, onEnd, onError) {
+      if (destroyed) return;
+      seq += 1;
+      const myId = `reed-tts-${Date.now()}-${seq}`;
+      activeId = myId;
+      activeCallbacks = { onEnd, onError };
+      void ensureListener().then(() => {
+        if (destroyed || activeId !== myId) return;
+        void androidTtsSpeak(text, rate, voiceURI || null, myId).catch(() => {
+          if (activeId === myId) {
+            const cbs = activeCallbacks;
+            activeId = null;
+            activeCallbacks = null;
+            cbs?.onError();
+          }
+        });
+      });
+    },
+    pause() {
+      activeId = null;
+      activeCallbacks = null;
+      void androidTtsStop();
+    },
+    resume() {
+      // Handled by controller re-speaking current block when paused.
+    },
+    stop() {
+      activeId = null;
+      activeCallbacks = null;
+      void androidTtsStop();
+    },
+    destroy() {
+      destroyed = true;
+      activeId = null;
+      activeCallbacks = null;
+      unlisten?.();
+      unlisten = null;
+      void androidTtsStop();
+    },
+  };
+}
+
 export interface TtsController {
   getVoices(): TtsVoiceOption[];
+  refreshVoices(): Promise<TtsVoiceOption[]>;
   start(container: HTMLElement, startIndex?: number): boolean;
   pause(): void;
   resume(): void;
@@ -74,13 +322,19 @@ export interface TtsController {
   destroy(): void;
 }
 
-export function createTtsController(onStateChange: (state: TtsState) => void): TtsController {
-  const supported = hasSpeechSynthesis();
+export function createTtsController(
+  onStateChange: (state: TtsState) => void,
+  options?: TtsControllerOptions,
+): TtsController {
+  const isAndroidBackend = Boolean(options?.preferAndroidNative && !options?.backend);
+  const backend: TtsBackend =
+    options?.backend ??
+    (options?.preferAndroidNative ? createAndroidNativeTtsBackend() : createWebSpeechTtsBackend());
+  const supported = backend.supported;
   let blocks: HTMLElement[] = [];
   let activeEl: HTMLElement | null = null;
   let utteranceEpoch = 0;
   let destroyed = false;
-  let pendingSpeakTimer: ReturnType<typeof setTimeout> | null = null;
 
   let state: TtsState = {
     supported,
@@ -104,42 +358,25 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
   }
 
   function getVoices(): TtsVoiceOption[] {
-    if (!supported) return [];
-    try {
-      return window.speechSynthesis.getVoices().map((v) => ({
-        voiceURI: v.voiceURI,
-        name: v.name,
-        lang: v.lang,
-        default: v.default,
-      }));
-    } catch {
-      return [];
-    }
+    return backend.getVoices();
   }
 
-  function pickVoice(): SpeechSynthesisVoice | null {
-    if (!supported) return null;
-    const voices = window.speechSynthesis.getVoices();
-    if (voices.length === 0) return null;
+  async function refreshVoices(): Promise<TtsVoiceOption[]> {
+    if (backend.refreshVoices) {
+      return backend.refreshVoices();
+    }
+    return backend.getVoices();
+  }
+
+  function pickVoiceURI(): string {
+    const voices = backend.getVoices();
     if (state.voiceURI) {
       const exact = voices.find((v) => v.voiceURI === state.voiceURI);
-      if (exact) return exact;
+      if (exact) return exact.voiceURI;
     }
-    return (
-      voices.find((v) => /^zh/i.test(v.lang)) ??
-      voices.find((v) => v.default) ??
-      voices[0] ??
-      null
-    );
-  }
-
-  function cancelSpeech() {
-    if (!supported) return;
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // Ignore synthesis cancel errors
-    }
+    const preferred =
+      voices.find((v) => /^zh/i.test(v.lang)) ?? voices.find((v) => v.default) ?? voices[0];
+    return preferred?.voiceURI ?? '';
   }
 
   function speakBlock(index: number) {
@@ -161,65 +398,34 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
     el.classList.add(SPEAKING_CLASS);
     el.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
 
-    const voice = pickVoice();
+    const chosenVoiceURI = pickVoiceURI();
     state = {
       ...state,
       speaking: true,
       paused: false,
       currentIndex: index,
       totalBlocks: blocks.length,
-      voiceURI: voice ? voice.voiceURI : '',
+      voiceURI: chosenVoiceURI,
     };
     emit();
 
-    let utt: SpeechSynthesisUtterance;
-    try {
-      utt = new window.SpeechSynthesisUtterance(text);
-      utt.rate = state.rate;
-      if (voice) {
-        utt.voice = voice;
-      }
-      utt.onend = () => {
+    backend.speak(
+      text,
+      state.rate,
+      chosenVoiceURI,
+      () => {
         if (myEpoch !== utteranceEpoch) return;
         if (index + 1 < blocks.length) {
           speakBlock(index + 1);
         } else {
           stop();
         }
-      };
-      utt.onerror = () => {
+      },
+      () => {
         if (myEpoch !== utteranceEpoch) return;
         stop();
-      };
-    } catch {
-      stop();
-      return;
-    }
-
-    if (pendingSpeakTimer !== null) {
-      clearTimeout(pendingSpeakTimer);
-      pendingSpeakTimer = null;
-    }
-    try {
-      const synth = window.speechSynthesis;
-      if (synth.speaking || synth.pending) {
-        cancelSpeech();
-        pendingSpeakTimer = setTimeout(() => {
-          pendingSpeakTimer = null;
-          if (destroyed || myEpoch !== utteranceEpoch) return;
-          try {
-            window.speechSynthesis.speak(utt);
-          } catch {
-            stop();
-          }
-        }, 0);
-      } else {
-        cancelSpeech();
-        synth.speak(utt);
-      }
-    } catch {
-      stop();
-    }
+      },
+    );
   }
 
   function start(container: HTMLElement, startIndex = 0): boolean {
@@ -241,35 +447,27 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
 
   function pause() {
     if (!supported || !state.speaking || state.paused) return;
-    try {
-      window.speechSynthesis.pause();
-      state = { ...state, paused: true };
-      emit();
-    } catch {
-      // Ignore pause errors
-    }
+    backend.pause();
+    state = { ...state, paused: true };
+    emit();
   }
 
   function resume() {
     if (!supported || !state.speaking || !state.paused) return;
-    try {
-      window.speechSynthesis.resume();
-      state = { ...state, paused: false };
-      emit();
-    } catch {
-      // Ignore resume errors
+    if (isAndroidBackend) {
+      speakBlock(state.currentIndex);
+      return;
     }
+    backend.resume();
+    state = { ...state, paused: false };
+    emit();
   }
 
   function stop() {
     const wasActive =
       state.speaking || state.paused || state.currentIndex !== 0 || state.totalBlocks !== 0;
     utteranceEpoch += 1;
-    if (pendingSpeakTimer !== null) {
-      clearTimeout(pendingSpeakTimer);
-      pendingSpeakTimer = null;
-    }
-    cancelSpeech();
+    backend.stop();
     clearHighlight();
     blocks = [];
     state = {
@@ -311,6 +509,7 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
 
   return {
     getVoices,
+    refreshVoices,
     start,
     pause,
     resume,
@@ -321,7 +520,10 @@ export function createTtsController(onStateChange: (state: TtsState) => void): T
     getState: () => ({ ...state }),
     destroy() {
       destroyed = true;
-      stop();
+      utteranceEpoch += 1;
+      clearHighlight();
+      blocks = [];
+      backend.destroy?.();
     },
   };
 }

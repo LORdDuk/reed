@@ -432,7 +432,7 @@
     type PdfColorFilter,
     type PdfCropBox,
   } from '../pdfEnhance';
-  import { isCenterTapZone } from '../platform';
+  import { clampPinchScale, isCenterTapZone } from '../platform';
   import { validateSafeExternalUrl } from '../urlSafety';
   import type {
     Annotation,
@@ -894,6 +894,18 @@
     return currentPage;
   }
 
+  export function getTotalPages(): number {
+    return totalPages;
+  }
+
+  export function stepPage(delta: 1 | -1): void {
+    if (totalPages === 0) return;
+    const next = Math.min(totalPages, Math.max(1, currentPage + delta));
+    if (next !== currentPage) {
+      jumpToPage(next);
+    }
+  }
+
   export function scrollByPixels(dy: number): boolean {
     if (!viewportEl) return false;
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
@@ -967,9 +979,29 @@
   }
 
   let pdfTouchStart: { x: number; y: number; time: number } | null = null;
+  let pdfPinchState: { startDist: number; startScale: number; lastScale: number } | null = null;
+  let pdfPinchPreviewRatio = $state(1);
+  let lastPdfTap: { x: number; y: number; time: number } | null = null;
+
+  function touchPairDistance(touches: TouchList): number {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    return Math.hypot(dx, dy);
+  }
 
   function handlePdfTouchStart(event: TouchEvent) {
-    if (!mobileMode || event.touches.length !== 1) {
+    if (!mobileMode) return;
+    if (event.touches.length === 2 && totalPages > 0) {
+      pdfTouchStart = null;
+      const dist = touchPairDistance(event.touches);
+      if (dist > 10) {
+        const startScale = pageDisplaySize(currentPage).scale;
+        pdfPinchState = { startDist: dist, startScale, lastScale: startScale };
+        pdfPinchPreviewRatio = 1;
+      }
+      return;
+    }
+    if (event.touches.length !== 1) {
       pdfTouchStart = null;
       return;
     }
@@ -982,7 +1014,32 @@
     pdfTouchStart = { x: t.clientX, y: t.clientY, time: Date.now() };
   }
 
+  function handlePdfTouchMove(event: TouchEvent) {
+    if (!mobileMode || !pdfPinchState || event.touches.length !== 2) return;
+    const dist = touchPairDistance(event.touches);
+    const nextScale = clampPinchScale(
+      pdfPinchState.startScale,
+      pdfPinchState.startDist,
+      dist,
+      MIN_PDF_SCALE,
+      MAX_PDF_SCALE,
+    );
+    pdfPinchState.lastScale = nextScale;
+    pdfPinchPreviewRatio = nextScale / Math.max(0.01, pdfPinchState.startScale);
+    event.preventDefault();
+  }
+
   function handlePdfTouchEnd(event: TouchEvent) {
+    if (pdfPinchState && event.touches.length < 2) {
+      const committed = pdfPinchState.lastScale;
+      const changed = Math.abs(committed - pdfPinchState.startScale) >= 0.04;
+      pdfPinchState = null;
+      pdfPinchPreviewRatio = 1;
+      if (changed) {
+        applyZoomScale(committed);
+      }
+      return;
+    }
     const start = pdfTouchStart;
     pdfTouchStart = null;
     if (!mobileMode || !start || event.changedTouches.length !== 1) return;
@@ -991,7 +1048,22 @@
     const t = event.changedTouches[0];
     const dx = t.clientX - start.x;
     const dy = t.clientY - start.y;
-    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && Date.now() - start.time < 300) {
+    const now = Date.now();
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && now - start.time < 300) {
+      if (
+        lastPdfTap &&
+        now - lastPdfTap.time < 280 &&
+        Math.hypot(t.clientX - lastPdfTap.x, t.clientY - lastPdfTap.y) < 28
+      ) {
+        lastPdfTap = null;
+        if (zoomMode === 'custom') {
+          setFitWidth();
+        } else {
+          applyZoomScale(Math.min(MAX_PDF_SCALE, pageDisplaySize(currentPage).scale * 1.6));
+        }
+        return;
+      }
+      lastPdfTap = { x: t.clientX, y: t.clientY, time: now };
       if (isCenterTapZone(t.clientX, t.clientY, window.innerWidth, window.innerHeight)) {
         onTapCenter?.();
       }
@@ -2980,8 +3052,13 @@
       onUserManualScroll?.();
       handlePdfTouchStart(e);
     }}
+    ontouchmove={handlePdfTouchMove}
     ontouchend={handlePdfTouchEnd}
-    ontouchcancel={() => (pdfTouchStart = null)}
+    ontouchcancel={() => {
+      pdfTouchStart = null;
+      pdfPinchState = null;
+      pdfPinchPreviewRatio = 1;
+    }}
     onmousedown={(event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target?.closest('.pdf-sel-pill') && pdfSelectionPill) {
@@ -3021,6 +3098,9 @@
         class:inverted={colorFilter === 'dark'}
         data-pdf-filter={colorFilter}
         class:is-dual={effectiveDual}
+        style={pdfPinchPreviewRatio !== 1
+          ? `transform: scale(${pdfPinchPreviewRatio}); transform-origin: center top;`
+          : undefined}
       >
         {#each pageMetas as _, idx (idx)}
           {@const pageNum = idx + 1}
@@ -3280,6 +3360,24 @@
     .pdf-controls,
     .pdf-sel-pill {
       display: none !important;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .pdf-controls {
+      overflow-x: auto;
+      flex-wrap: nowrap;
+      -webkit-overflow-scrolling: touch;
+      gap: 6px;
+      padding: 6px 8px;
+    }
+
+    .pdf-controls .control-group {
+      flex-shrink: 0;
+    }
+
+    .pdf-scroll {
+      padding: 12px 8px 64px;
     }
   }
 

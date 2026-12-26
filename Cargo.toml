@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/reader-core", "src-tauri"]
+members = ["crates/reader-core", "crates/tauri-plugin-reed-android", "src-tauri"]
 resolver = "2"
 
 [workspace.package]

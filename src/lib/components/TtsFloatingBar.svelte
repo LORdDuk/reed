@@ -4,6 +4,7 @@
   interface Props {
     state: TtsState;
     voices: TtsVoiceOption[];
+    mobileMode?: boolean;
     onPauseResume: () => void;
     onStep: (delta: 1 | -1) => void;
     onChangeRate: (rate: number) => void;
@@ -14,6 +15,7 @@
   let {
     state: tts,
     voices,
+    mobileMode = false,
     onPauseResume,
     onStep,
     onChangeRate,
@@ -25,7 +27,7 @@
 </script>
 
 {#if tts.speaking || tts.paused}
-  <div class="tts-bar" role="toolbar" aria-label="离线听书控制栏">
+  <div class="tts-bar" class:mobile-tts={mobileMode} role="toolbar" aria-label="离线听书控制栏">
     <span class="tts-dot" class:is-paused={tts.paused} aria-hidden="true"></span>
     <span class="tts-progress">
       第 {tts.currentIndex + 1} / {Math.max(1, tts.totalBlocks)} 段
@@ -209,6 +211,29 @@
 
   .voice-select {
     max-width: 132px;
+  }
+
+  .tts-bar.mobile-tts {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+    height: auto;
+    min-height: 44px;
+    padding: 6px 10px;
+    gap: 6px;
+    max-width: calc(100vw - 16px);
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .tts-bar.mobile-tts .tts-btn {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+  }
+
+  .tts-bar.mobile-tts .tts-select {
+    height: 30px;
+    flex-shrink: 0;
   }
 
   @media print {

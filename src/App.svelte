@@ -96,7 +96,6 @@
     trashScopedFile,
     updateAnnotation,
   } from './lib/api';
-  import AppearancePopover from './lib/components/AppearancePopover.svelte';
   import AppSettingsModal from './lib/components/AppSettingsModal.svelte';
   import BorderlessHoverBar from './lib/components/BorderlessHoverBar.svelte';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
@@ -113,7 +112,15 @@
   import LibraryHome from './lib/components/LibraryHome.svelte';
   import LockedDragHandle from './lib/components/LockedDragHandle.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
+  import MobileActionSheet, {
+    type MobileActionSheetItem,
+  } from './lib/components/MobileActionSheet.svelte';
+  import MobileBottomNav, {
+    type MobileHomeTab,
+  } from './lib/components/MobileBottomNav.svelte';
   import MobileChrome, { type MobileSheetKind } from './lib/components/MobileChrome.svelte';
+  import MobileKnowledgePanel from './lib/components/MobileKnowledgePanel.svelte';
+  import MobileReaderSettingsSheet from './lib/components/MobileReaderSettingsSheet.svelte';
   import PdfExtractDialog from './lib/components/PdfExtractDialog.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
   import ReadingStatsModal from './lib/components/ReadingStatsModal.svelte';
@@ -131,7 +138,25 @@
   import { copyTextToClipboard } from './lib/clipboard';
   import { getFormatBadgeLabel } from './lib/formats';
   import { exportMermaidToPngBase64, exportSvgDocument } from './lib/enhancers/mermaid';
-  import { detectMobileMode } from './lib/platform';
+  import {
+    androidConsumePendingIntents,
+    androidExitApp,
+    androidSetKeepScreenOn,
+    androidSetScreenBrightness,
+    androidSetSystemBars,
+    androidSetVolumeKeyPaging,
+    importIncomingContentUris,
+    listenAndroidBack,
+    listenAndroidIntent,
+    listenAndroidVolumeKey,
+    resolveAndroidSystemBarStyle,
+  } from './lib/androidBridge';
+  import {
+    detectMobileMode,
+    loadMobileReaderPrefs,
+    saveMobileReaderPrefs,
+    type MobileReaderPrefs,
+  } from './lib/platform';
   import { getLocalDateKey } from './lib/readingStats';
   import { applyPaperTheme } from './lib/themePresets';
   import { createTtsController, type TtsController, type TtsState, type TtsVoiceOption } from './lib/tts';
@@ -279,6 +304,10 @@
   let hostIsMobile = $state(false);
   let mobileChromeVisible = $state(true);
   let mobileSheet = $state<MobileSheetKind>(null);
+  let mobileHomeTab = $state<MobileHomeTab>('shelf');
+  let mobilePrefs = $state<MobileReaderPrefs>(loadMobileReaderPrefs());
+  let mobileActionTarget = $state<{ item: LibraryBookItem; inRecent: boolean } | null>(null);
+  let lastAndroidBackPressAt = 0;
   let updateDialogOpen = $state(false);
   let updateDialogPhase = $state<UpdateDialogPhase>('idle');
   let availableUpdate = $state<UpdateAvailableInfo | null>(null);
@@ -589,6 +618,8 @@
   type PdfViewHandle = {
     captureCurrentPosition: () => ReadingPosition | null;
     getCurrentPage: () => number;
+    getTotalPages: () => number;
+    stepPage?: (delta: 1 | -1) => void;
     extractSelectionPageAnchor: () => AnnotationAnchor | null;
     jumpToPage: (pageNumber: number) => void;
     jumpToAnnotation?: (annotationId: string) => boolean;
@@ -704,9 +735,89 @@
     !windowMode.borderless &&
       ((showFiles && filesOverlayMode) || (showToc && tocOverlayMode && !!activeDocument)),
   );
-  const isLibraryStage = $derived(
-    !mobileMode && !windowMode.borderless && viewStage === 'library',
+  const isLibraryStage = $derived(!windowMode.borderless && viewStage === 'library');
+
+  const mobileShelfCount = $derived.by(() => {
+    let count = 0;
+    const walk = (nodes: { isDir: boolean; children: typeof nodes }[]) => {
+      for (const n of nodes) {
+        if (n.isDir) walk(n.children);
+        else count += 1;
+      }
+    };
+    for (const ws of workspaces) {
+      walk(ws.tree);
+    }
+    return count;
+  });
+
+  const anyOverlayModalOpen = $derived(
+    mobileActionTarget !== null ||
+      appSettingsOpen ||
+      globalAnnotationsOpen ||
+      readingStatsOpen ||
+      workspaceSearchOpen ||
+      quickSwitcherOpen ||
+      shortcutsOpen ||
+      metaEditorTarget !== null ||
+      tagEditorTarget !== null ||
+      renameTarget !== null ||
+      closeDialogOpen ||
+      updateDialogOpen ||
+      exportPdfOpen ||
+      pdfExtractOpen,
   );
+
+  function handleChangeMobilePrefs(next: MobileReaderPrefs) {
+    mobilePrefs = next;
+    saveMobileReaderPrefs(next);
+  }
+
+  $effect(() => {
+    if (!hostIsMobile) return;
+    const prefersDark =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const immersive =
+      !isLibraryStage &&
+      mobilePrefs.immersiveReading &&
+      !mobileChromeVisible &&
+      mobileSheet === null &&
+      !findOpen &&
+      !dictionaryPopover.open &&
+      !anyOverlayModalOpen;
+    void androidSetSystemBars(
+      resolveAndroidSystemBarStyle(
+        theme,
+        preferences.paperPreset,
+        preferences.customThemeColors,
+        immersive,
+        prefersDark,
+      ),
+    );
+  });
+
+  $effect(() => {
+    if (!hostIsMobile) return;
+    void androidSetKeepScreenOn(!isLibraryStage && mobilePrefs.keepScreenOn);
+  });
+
+  $effect(() => {
+    if (!hostIsMobile) return;
+    void androidSetScreenBrightness(isLibraryStage ? null : mobilePrefs.screenBrightness);
+  });
+
+  $effect(() => {
+    if (!hostIsMobile) return;
+    void androidSetVolumeKeyPaging(
+      !isLibraryStage &&
+        mobilePrefs.volumeKeyPaging &&
+        !ttsState.speaking &&
+        !anyOverlayModalOpen &&
+        mobileSheet === null,
+    );
+  });
 
   $effect(() => {
     globalThis.document.documentElement.setAttribute('data-theme', theme);
@@ -846,12 +957,24 @@
     }
   }
 
+  let ttsUsesAndroidNative = false;
+
   function ensureTtsController(): TtsController {
-    if (!ttsController) {
-      ttsController = createTtsController((next) => {
-        ttsState = next;
-      });
+    if (!ttsController || (hostIsMobile && !ttsUsesAndroidNative)) {
+      ttsController?.destroy();
+      ttsUsesAndroidNative = hostIsMobile;
+      ttsController = createTtsController(
+        (next) => {
+          ttsState = next;
+        },
+        { preferAndroidNative: hostIsMobile },
+      );
       ttsVoices = ttsController.getVoices();
+      if (hostIsMobile) {
+        void ttsController.refreshVoices().then((v) => {
+          ttsVoices = v;
+        });
+      }
     }
     return ttsController;
   }
@@ -1391,6 +1514,9 @@
     let unlistenUpdateProgress: (() => void) | null = null;
     let unlistenWindowModeChanged: (() => void) | null = null;
     let unlistenWorkspaceChanged: (() => void) | null = null;
+    let unlistenAndroidBack: (() => void) | null = null;
+    let unlistenAndroidIntent: (() => void) | null = null;
+    let unlistenAndroidVolumeKey: (() => void) | null = null;
     let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     consumedLaunchToken = null;
 
@@ -1596,13 +1722,30 @@
         samplesAvailable = payload.samplesAvailable;
         consumedLaunchToken = payload.consumedLaunchToken ?? null;
         if (
-          payload.isMobile === true ||
-          detectMobileMode(false, viewportWidth) ||
-          (consumedLaunchToken !== null && payload.activeDocument !== null)
+          (payload.isMobile === true || detectMobileMode(false, viewportWidth)) &&
+          payload.activeDocument !== null
         ) {
+          viewStage = 'reader';
+        } else if (consumedLaunchToken !== null && payload.activeDocument !== null) {
           viewStage = 'reader';
         } else {
           viewStage = 'library';
+        }
+        if (payload.isMobile === true) {
+          unlistenAndroidBack = await listenAndroidBack(() => {
+            void handleAndroidHardwareBack();
+          });
+          unlistenAndroidIntent = await listenAndroidIntent((intentPayload) => {
+            void handleAndroidIncomingUris(intentPayload.uris);
+          });
+          unlistenAndroidVolumeKey = await listenAndroidVolumeKey((direction) => {
+            handleAndroidVolumeKey(direction);
+          });
+          void androidConsumePendingIntents().then((pending) => {
+            if (active && pending.uris.length > 0) {
+              void handleAndroidIncomingUris(pending.uris);
+            }
+          });
         }
         if (payload.bootstrapError) {
           errorMessage = payload.bootstrapError;
@@ -1637,6 +1780,9 @@
       unlistenUpdateProgress?.();
       unlistenWindowModeChanged?.();
       unlistenWorkspaceChanged?.();
+      unlistenAndroidBack?.();
+      unlistenAndroidIntent?.();
+      unlistenAndroidVolumeKey?.();
       if (windowLockBannerTimer) {
         clearTimeout(windowLockBannerTimer);
         windowLockBannerTimer = null;
@@ -3548,6 +3694,184 @@
     }
     viewStage = 'library';
   }
+
+  async function handleAndroidIncomingUris(uris: string[]) {
+    if (uris.length === 0) return;
+    try {
+      busyLabel = '正在导入文档...';
+      const token = await importIncomingContentUris(uris);
+      if (token !== null) {
+        await loadAuthorizedTarget(token, 'import');
+        viewStage = 'reader';
+        mobileChromeVisible = true;
+      }
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (busyLabel === '正在导入文档...') busyLabel = null;
+    }
+  }
+
+  async function handleAndroidHardwareBack() {
+    if (mobileActionTarget) {
+      mobileActionTarget = null;
+      return;
+    }
+    if (metaEditorTarget) {
+      metaEditorTarget = null;
+      return;
+    }
+    if (tagEditorTarget) {
+      tagEditorTarget = null;
+      return;
+    }
+    if (renameTarget) {
+      renameTarget = null;
+      return;
+    }
+    if (shortcutsOpen) {
+      shortcutsOpen = false;
+      return;
+    }
+    if (workspaceSearchOpen) {
+      workspaceSearchOpen = false;
+      return;
+    }
+    if (globalAnnotationsOpen) {
+      globalAnnotationsOpen = false;
+      return;
+    }
+    if (readingStatsOpen) {
+      readingStatsOpen = false;
+      return;
+    }
+    if (appSettingsOpen) {
+      appSettingsOpen = false;
+      return;
+    }
+    if (quickSwitcherOpen) {
+      quickSwitcherOpen = false;
+      return;
+    }
+    if (dictionaryPopover.open) {
+      closeDictionaryPopover();
+      return;
+    }
+    if (mobileSheet !== null) {
+      mobileSheet = null;
+      return;
+    }
+    if (findOpen) {
+      handleCloseFindBar();
+      return;
+    }
+    if (viewStage === 'reader') {
+      mobileSheet = null;
+      mobileChromeVisible = true;
+      await handleGoHome();
+      return;
+    }
+    if (viewStage === 'library' && mobileHomeTab !== 'shelf') {
+      mobileHomeTab = 'shelf';
+      return;
+    }
+    const now = Date.now();
+    if (now - lastAndroidBackPressAt < 2000) {
+      void androidExitApp();
+    } else {
+      lastAndroidBackPressAt = now;
+      showToast('再按一次返回键退出留白');
+    }
+  }
+
+  function handleAndroidVolumeKey(direction: 'up' | 'down') {
+    if (isLibraryStage || !activeDocument || anyOverlayModalOpen || mobileSheet !== null) return;
+    const delta: 1 | -1 = direction === 'down' ? 1 : -1;
+    if (activeDocument.format === 'pdf') {
+      pdfView?.stepPage?.(delta);
+    } else if (
+      (activeDocument.format === 'cbz' && mobilePrefs.cbzReadingMode !== 'vertical-strip') ||
+      (preferences.readingLayout ?? 'scroll') !== 'scroll'
+    ) {
+      markdownView?.turnPage(delta);
+    } else {
+      markdownView?.scrollByPixels(delta * Math.round((window.innerHeight || 600) * 0.78));
+    }
+  }
+
+  function handleMobileSeekProgress(ratio: number) {
+    if (!activeDocument) return;
+    const safe = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+    progress = safe;
+    if (activeDocument.format === 'pdf') {
+      const total = Math.max(1, pdfView?.getTotalPages() ?? 1);
+      const targetPage = Math.max(1, Math.min(total, Math.round(safe * (total - 1)) + 1));
+      pdfView?.jumpToPage(targetPage);
+    } else {
+      markdownView?.seekToProgress(safe);
+    }
+  }
+
+  const mobileActionSheetItems = $derived.by((): MobileActionSheetItem[] => {
+    const target = mobileActionTarget;
+    if (!target) return [];
+    const { item, inRecent } = target;
+    const isGuide = isGuidePath(item.path);
+    const inShelf = isBookPathInShelf(item.path);
+    const inWorkspace = item.source === 'workspace';
+    const items: MobileActionSheetItem[] = [
+      {
+        id: 'mob-open',
+        label: '打开阅读',
+        onSelect: () => void handleOpenBookFromLibrary(item),
+      },
+      {
+        id: 'mob-fav',
+        label: item.isFavorite ? '取消收藏' : '收藏书籍',
+        onSelect: () => void handleToggleFavorite(item.path, item.title),
+      },
+      {
+        id: 'mob-tags',
+        label: '管理标签',
+        onSelect: () => handleOpenTagEditor(item),
+      },
+      {
+        id: 'mob-meta',
+        label: '编辑元信息',
+        onSelect: () => handleOpenMetaEditor(item),
+      },
+    ];
+    if (!inShelf && !isGuide) {
+      items.push({
+        id: 'mob-add-shelf',
+        label: '加入书架',
+        onSelect: () => void handleAddToShelf(item.path),
+      });
+    }
+    if (item.progress > 0) {
+      items.push({
+        id: 'mob-reset-progress',
+        label: '重置阅读进度',
+        onSelect: () => void handleResetReadingProgress(item.path),
+      });
+    }
+    if (inRecent) {
+      items.push({
+        id: 'mob-remove-recent',
+        label: '从最近阅读移除',
+        onSelect: () => void handleRemoveRecent(item.path),
+      });
+    }
+    if (inWorkspace && !isGuide) {
+      items.push({
+        id: 'mob-remove-file',
+        label: hostIsMobile ? '移除本地副本…' : '移入回收站…',
+        danger: true,
+        onSelect: () => void handleTrashFile(item.path),
+      });
+    }
+    return items;
+  });
 
   async function handleOpenBookFromLibrary(item: LibraryBookItem) {
     if (loading || printingPdf) return;
@@ -6136,49 +6460,128 @@
   {/if}
 
   {#if isLibraryStage}
-    <LibraryHome
-      {workspaces}
-      {recentFiles}
-      {favoriteFiles}
-      {readingProgress}
-      {bookTags}
-      {bookMetadata}
-      {readingStats}
-      {samplesAvailable}
-      updateAvailableVersion={availableUpdate?.latestVersion ?? null}
-      {busyLabel}
-      hasActiveWindowMode={hasActiveWindowMode(windowMode)}
-      disabled={loading || printingPdf}
-      {isMaximized}
-      selectedFolderPath={librarySelectedFolder}
-      onSelectFolderPath={(p) => (librarySelectedFolder = p)}
-      onOpenFile={handleOpenFile}
-      onOpenFolder={handleOpenFolder}
-      onImportFiles={handleImportFiles}
-      onImportFolder={handleImportFolder}
-      onAddToShelf={handleAddToShelf}
-      onOpenSamples={handleOpenSamples}
-      onOpenBook={(item) => void handleOpenBookFromLibrary(item)}
-      onToggleFavorite={(item) => void handleToggleFavorite(item.path, item.title)}
-      onBookContextMenu={handleLibraryBookContextMenu}
-      onBatchUpdateTags={handleBatchUpdateTags}
-      onBatchRemoveShelfItems={handleBatchRemoveLibraryItems}
-      onBatchRemoveRecent={handleBatchRemoveRecent}
-      onFolderContextMenu={handleLibraryFolderContextMenu}
-      onBackgroundContextMenu={handleLibraryBackgroundContextMenu}
-      onRemoveRecent={(path) => void handleRemoveRecent(path)}
-      onPruneMissingRecent={() => void handlePruneMissingRecent()}
-      onClearRecent={() => void handleClearRecentFiles()}
-      onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
-      onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
-      onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
-      onOpenReadingStats={() => (readingStatsOpen = true)}
-      onOpenAppSettings={() => (appSettingsOpen = true)}
-      onResetWindowMode={handleResetWindowMode}
-      onMinimize={() => void minimizeWindow()}
-      onToggleMaximize={() => void handleToggleMaximize()}
-      onCloseWindow={handleRequestClose}
-    />
+    {#if mobileMode && mobileHomeTab === 'knowledge'}
+      <MobileKnowledgePanel
+        {readingStats}
+        shelfCount={mobileShelfCount}
+        disabled={loading || printingPdf}
+        onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
+        onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
+        onOpenReadingStats={() => (readingStatsOpen = true)}
+      />
+    {:else if mobileMode && mobileHomeTab === 'settings'}
+      <AppSettingsModal
+        open={true}
+        embeddedMobile={true}
+        {theme}
+        {closeBehavior}
+        {rawHtmlPolicy}
+        {annotationStorage}
+        {backupBusy}
+        {autoCheckUpdates}
+        {rememberWindowBounds}
+        {preferences}
+        {systemFonts}
+        {appVersion}
+        updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+        {checkingUpdate}
+        updatePhase={updateDialogPhase}
+        {availableUpdate}
+        {updateProgress}
+        {updateErrorMessage}
+        allowCloseWhileInstalling={updateInstallerLaunched}
+        {trayAvailable}
+        {readingStats}
+        {dictionaryInfo}
+        disabled={loading || printingPdf}
+        onClose={() => (mobileHomeTab = 'shelf')}
+        onChangeTheme={handleChangeTheme}
+        onChangePreferences={handleChangePreferences}
+        onRequestSystemFonts={() => void ensureSystemFontsLoaded()}
+        onPickDictionary={() => void handlePickDictionary()}
+        onClearDictionary={() => void handleClearDictionary()}
+        onChangeRememberWindowBounds={(enabled) => void handleChangeRememberWindowBounds(enabled)}
+        onResetWindowBounds={() => void handleResetWindowBounds()}
+        onChangeCloseBehavior={handleChangeCloseBehavior}
+        onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
+        onChangeAnnotationStorage={handleChangeAnnotationStorage}
+        onExportBackup={() => void handleExportBackup()}
+        onImportBackup={() => void handleImportBackup()}
+        onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
+        onCheckUpdates={() => void runUpdateCheck('inline-settings')}
+        onInstallUpdate={() => void handleInstallUpdate()}
+        onOpenRelease={(url) => void handleOpenExternalUrl(url)}
+        onOpenShortcuts={() => (shortcutsOpen = true)}
+      />
+    {:else}
+      <LibraryHome
+        {workspaces}
+        {recentFiles}
+        {favoriteFiles}
+        {readingProgress}
+        {bookTags}
+        {bookMetadata}
+        {readingStats}
+        {samplesAvailable}
+        updateAvailableVersion={availableUpdate?.latestVersion ?? null}
+        {busyLabel}
+        hasActiveWindowMode={hasActiveWindowMode(windowMode)}
+        disabled={loading || printingPdf}
+        {isMaximized}
+        {mobileMode}
+        forcedTab={mobileMode ? (mobileHomeTab === 'recent' ? 'recent' : 'all') : undefined}
+        selectedFolderPath={librarySelectedFolder}
+        onSelectFolderPath={(p) => (librarySelectedFolder = p)}
+        onBookActionSheet={mobileMode
+          ? (item, inRecent) => {
+              mobileActionTarget = { item, inRecent };
+            }
+          : undefined}
+        onOpenFile={handleOpenFile}
+        onOpenFolder={handleOpenFolder}
+        onImportFiles={handleImportFiles}
+        onImportFolder={handleImportFolder}
+        onAddToShelf={handleAddToShelf}
+        onOpenSamples={handleOpenSamples}
+        onOpenBook={(item) => void handleOpenBookFromLibrary(item)}
+        onToggleFavorite={(item) => void handleToggleFavorite(item.path, item.title)}
+        onBookContextMenu={mobileMode ? undefined : handleLibraryBookContextMenu}
+        onBatchUpdateTags={handleBatchUpdateTags}
+        onBatchRemoveShelfItems={handleBatchRemoveLibraryItems}
+        onBatchRemoveRecent={handleBatchRemoveRecent}
+        onFolderContextMenu={mobileMode ? undefined : handleLibraryFolderContextMenu}
+        onBackgroundContextMenu={mobileMode ? undefined : handleLibraryBackgroundContextMenu}
+        onRemoveRecent={(path) => void handleRemoveRecent(path)}
+        onPruneMissingRecent={() => void handlePruneMissingRecent()}
+        onClearRecent={() => void handleClearRecentFiles()}
+        onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
+        onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
+        onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
+        onOpenReadingStats={() => (readingStatsOpen = true)}
+        onOpenAppSettings={() =>
+          mobileMode ? (mobileHomeTab = 'settings') : (appSettingsOpen = true)}
+        onResetWindowMode={handleResetWindowMode}
+        onMinimize={() => void minimizeWindow()}
+        onToggleMaximize={() => void handleToggleMaximize()}
+        onCloseWindow={handleRequestClose}
+      />
+    {/if}
+
+    {#if mobileMode}
+      <MobileBottomNav
+        activeTab={mobileHomeTab}
+        shelfCount={mobileShelfCount}
+        recentCount={recentFiles.length}
+        onSelectTab={(tab) => (mobileHomeTab = tab)}
+      />
+      <MobileActionSheet
+        open={mobileActionTarget !== null}
+        title={mobileActionTarget?.item.title ?? ''}
+        subtitle={mobileActionTarget?.item.fileName ?? ''}
+        actions={mobileActionSheetItems}
+        onClose={() => (mobileActionTarget = null)}
+      />
+    {/if}
   {:else}
   {#if !mobileMode && !windowMode.borderless}
   <Toolbar
@@ -6558,6 +6961,12 @@
                 printing={printingPdf}
                 {focusMode}
                 {mobileMode}
+                tapZoneMode={mobilePrefs.tapZoneMode}
+                cbzReadingMode={mobilePrefs.cbzReadingMode}
+                edgeBrightnessGesture={mobilePrefs.edgeBrightnessGesture}
+                currentBrightness={mobilePrefs.screenBrightness}
+                onAdjustBrightness={(val) =>
+                  handleChangeMobilePrefs({ ...mobilePrefs, screenBrightness: val })}
                 busy={busyLabel !== null}
                 {logTailEnabled}
                 {logTailPaused}
@@ -6880,6 +7289,15 @@
       visible={mobileChromeVisible}
       activeSheet={mobileSheet}
       {busyLabel}
+      onBackToLibrary={() => {
+        mobileSheet = null;
+        mobileChromeVisible = true;
+        void handleGoHome();
+      }}
+      onSeekProgress={handleMobileSeekProgress}
+      ttsSupported={ttsState.supported && activeDocument?.format !== 'pdf'}
+      ttsActive={ttsState.speaking || ttsState.paused}
+      onToggleTts={handleToggleTts}
       onOpenSheet={(sheet) => {
         mobileSheet = sheet;
         if (sheet !== null) {
@@ -7064,32 +7482,27 @@
       {/snippet}
 
       {#snippet appearanceSheet()}
-        <AppearancePopover
+        <MobileReaderSettingsSheet
           {theme}
           {preferences}
-          {closeBehavior}
-          {rawHtmlPolicy}
-          {annotationStorage}
+          {mobilePrefs}
           {backupBusy}
-          {autoCheckUpdates}
-          {appVersion}
-          updateAvailableVersion={availableUpdate?.latestVersion ?? null}
-          {checkingUpdate}
-          {trayAvailable}
-          mobileMode={true}
+          isCbz={activeDocument?.format === 'cbz'}
+          ttsSupported={ttsState.supported && activeDocument?.format !== 'pdf'}
+          ttsActive={ttsState.speaking || ttsState.paused}
+          onToggleTts={() => {
+            mobileSheet = null;
+            handleToggleTts();
+          }}
           disabled={loading || printingPdf}
           onChangeTheme={handleChangeTheme}
           onChangePreferences={handleChangePreferences}
-          onChangeCloseBehavior={handleChangeCloseBehavior}
-          onChangeRawHtmlPolicy={handleChangeRawHtmlPolicy}
-          onChangeAnnotationStorage={handleChangeAnnotationStorage}
+          onChangeMobilePrefs={handleChangeMobilePrefs}
           onExportBackup={() => void handleExportBackup()}
           onImportBackup={() => void handleImportBackup()}
-          onChangeAutoCheckUpdates={handleChangeAutoCheckUpdates}
-          onCheckUpdates={handleSecondaryCheckUpdates}
-          onOpenShortcuts={() => {
+          onOpenAppSettings={() => {
             mobileSheet = null;
-            shortcutsOpen = true;
+            appSettingsOpen = true;
           }}
         />
       {/snippet}
@@ -7125,6 +7538,7 @@
 <TtsFloatingBar
   state={ttsState}
   voices={ttsVoices}
+  {mobileMode}
   onPauseResume={() => {
     const ctrl = ensureTtsController();
     if (ttsState.paused) ctrl.resume();

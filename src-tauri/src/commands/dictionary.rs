@@ -100,7 +100,6 @@ pub async fn get_dictionary_info(app: AppHandle) -> Result<Option<DictionaryInfo
     .await
 }
 
-#[cfg(any(desktop, test))]
 pub(super) fn set_dictionary_file_impl(
     path: &Path,
     state: &AppState,
@@ -131,8 +130,26 @@ pub async fn pick_dictionary_file(
 ) -> Result<Option<DictionaryInfo>, String> {
     #[cfg(mobile)]
     {
-        let _ = (window, app);
-        return Err("移动端暂不支持导入本地离线词典。".to_string());
+        use tauri_plugin_dialog::DialogExt;
+
+        let _ = window;
+        let dialog = app
+            .dialog()
+            .file()
+            .set_title("选择离线词典（TSV / TXT / JSON / StarDict ZIP）")
+            .add_filter("离线词典", &["tsv", "txt", "json", "zip"]);
+        let picked = run_blocking(move || Ok(dialog.blocking_pick_file())).await?;
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let app_clone = app.clone();
+        run_blocking(move || {
+            let staged = crate::mobile_io::import_picked_dictionary_file(&app_clone, file_path)?;
+            let state = app_clone.state::<AppState>();
+            let info = set_dictionary_file_impl(&staged, &state)?;
+            Ok(Some(info))
+        })
+        .await
     }
 
     #[cfg(desktop)]

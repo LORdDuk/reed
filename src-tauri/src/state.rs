@@ -1220,6 +1220,49 @@ impl AppState {
     }
 }
 
+#[cfg(any(mobile, test))]
+const BUNDLED_WELCOME_MD: &str = include_str!("../../samples/welcome.md");
+
+#[cfg(any(mobile, test))]
+pub fn ensure_embedded_samples_dir(app_data_dir: &Path) -> Option<PathBuf> {
+    use std::fs;
+    let samples_dir = app_data_dir.join("samples");
+    match fs::symlink_metadata(&samples_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::create_dir_all(&samples_dir).is_err() {
+                return None;
+            }
+            let meta = fs::symlink_metadata(&samples_dir).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    let welcome_path = samples_dir.join("welcome.md");
+    let needs_write = match fs::symlink_metadata(&welcome_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            fs::read_to_string(&welcome_path)
+                .map(|existing| existing != BUNDLED_WELCOME_MD)
+                .unwrap_or(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return None,
+    };
+    if needs_write && fs::write(&welcome_path, BUNDLED_WELCOME_MD).is_err() {
+        return None;
+    }
+    Some(samples_dir)
+}
+
 /// Locate the bundled `samples/` directory in dev builds or packaged installations.
 pub fn resolve_samples_dir(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
@@ -1247,6 +1290,15 @@ pub fn resolve_samples_dir(app: &AppHandle) -> Option<PathBuf> {
         let up_samples = resource_dir.join("_up_/samples");
         if up_samples.is_dir() {
             return Some(up_samples);
+        }
+    }
+
+    #[cfg(mobile)]
+    {
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            if let Some(embedded) = ensure_embedded_samples_dir(&data_dir) {
+                return Some(embedded);
+            }
         }
     }
 
@@ -1580,5 +1632,18 @@ mod tests {
         state.clear_active_workspace_if_current(stamp);
         assert!(state.get_ephemeral_workspace().is_none());
         assert!(state.get_workspaces().is_empty());
+    }
+
+    #[test]
+    fn ensure_embedded_samples_dir_writes_welcome_guide_idempotently() {
+        let temp = TempDir::new().unwrap();
+        let first = ensure_embedded_samples_dir(temp.path()).expect("samples dir created");
+        let welcome = first.join("welcome.md");
+        assert!(welcome.is_file());
+        let content = fs::read_to_string(&welcome).unwrap();
+        assert!(content.contains("留白"));
+        let second = ensure_embedded_samples_dir(temp.path()).expect("samples dir reused");
+        assert_eq!(first, second);
+        assert_eq!(fs::read_to_string(&welcome).unwrap(), content);
     }
 }

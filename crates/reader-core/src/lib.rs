@@ -40,8 +40,8 @@ pub use cbz::{
 };
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use dictionary::{
-    load_local_dictionary, DictionaryEntry, DictionaryFormat, DictionaryInfo,
-    DictionaryLookupResponse, LoadedDictionary, MAX_DICTIONARY_QUERY_CHARS,
+    extract_stardict_zip_into_dir, load_local_dictionary, DictionaryEntry, DictionaryFormat,
+    DictionaryInfo, DictionaryLookupResponse, LoadedDictionary, MAX_DICTIONARY_QUERY_CHARS,
 };
 pub use docx::{
     extract_docx_cover_image, parse_docx_file, sniff_zip_book_extension, MAX_DOCX_BYTES,

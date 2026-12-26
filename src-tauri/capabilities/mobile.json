@@ -10,6 +10,7 @@
   ],
   "permissions": [
     "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "core:event:allow-unlisten",
+    "reed-android:default"
   ]
 }

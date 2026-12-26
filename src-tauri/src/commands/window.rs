@@ -557,7 +557,10 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn open_external_url(url: String) -> Result<(), String> {
+pub async fn open_external_url(
+    url: String,
+    #[allow(unused_variables)] app: AppHandle,
+) -> Result<(), String> {
     let valid = validate_external_url(&url)?;
 
     run_blocking(move || {
@@ -592,8 +595,8 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
 
         #[cfg(mobile)]
         {
-            let _ = valid;
-            Err("移动端暂不支持直接拉起外部浏览器，已复制链接地址。".to_string())
+            use tauri_plugin_reed_android::ReedAndroidExt;
+            app.reed_android().open_external_url(&valid)
         }
     })
     .await

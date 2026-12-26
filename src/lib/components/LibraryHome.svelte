@@ -152,8 +152,11 @@
     hasActiveWindowMode?: boolean;
     disabled?: boolean;
     isMaximized?: boolean;
+    mobileMode?: boolean;
+    forcedTab?: 'all' | 'recent';
     selectedFolderPath?: string | null;
     onSelectFolderPath?: (path: string | null) => void;
+    onBookActionSheet?: (item: LibraryBookItem, inRecent: boolean) => void;
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onImportFiles?: () => void;
@@ -209,8 +212,11 @@
     hasActiveWindowMode = false,
     disabled = false,
     isMaximized = false,
+    mobileMode = false,
+    forcedTab,
     selectedFolderPath = null,
     onSelectFolderPath,
+    onBookActionSheet,
     onOpenFile,
     onOpenFolder,
     onImportFiles,
@@ -279,6 +285,15 @@
 
   let searchQuery = $state('');
   let filterTab = $state<LibraryFilterTab>('all');
+
+  $effect(() => {
+    if (!mobileMode || !forcedTab) return;
+    if (forcedTab === 'recent') {
+      filterTab = 'recent';
+    } else if (filterTab === 'recent') {
+      filterTab = 'all';
+    }
+  });
   let statusFilter = $state<LibraryStatusFilter>('all');
   let selectedTag = $state<string | null>(null);
   let formatFilter = $state<DocumentFormat | 'all'>('all');
@@ -1134,7 +1149,7 @@
   }
 </script>
 
-<div class="library-shell">
+<div class="library-shell" class:mobile-library={mobileMode}>
   <!-- Minimalist 48px draggable top bar -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header class="lib-topbar" data-tauri-drag-region="" ondblclick={handleHeaderDoubleClick}>
@@ -1211,6 +1226,7 @@
           {#if openMenuOpen}
             <OpenMenu
               {samplesAvailable}
+              {mobileMode}
               {disabled}
               placement="bottom-end"
               onImportFile={onImportFiles
@@ -1410,78 +1426,80 @@
         </button>
       {/if}
 
-      <button
-        type="button"
-        class="lib-settings-pill"
-        {disabled}
-        data-tip={updateAvailableVersion
-          ? `外观、更新与设置（发现新版本 v${updateAvailableVersion}）`
-          : '外观、更新与应用设置'}
-        data-tip-align="end"
-        aria-label="外观与应用设置"
-        onclick={onOpenAppSettings}
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.75" />
-          <path
-            d="M12 3.5v2M12 18.5v2M4.9 6.5l1.5 1.3M17.6 16.2l1.5 1.3M3.5 12h2M18.5 12h2M4.9 17.5l1.5-1.3M17.6 7.8l1.5-1.3"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.75"
-            stroke-linecap="round"
-          />
-        </svg>
-        <span>设置</span>
-        {#if updateAvailableVersion}
-          <span class="lib-update-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-
-      <div class="win-controls" aria-label="窗口控制">
+      {#if !mobileMode}
         <button
           type="button"
-          class="win-btn"
-          data-tip="最小化"
+          class="lib-settings-pill"
+          {disabled}
+          data-tip={updateAvailableVersion
+            ? `外观、更新与设置（发现新版本 v${updateAvailableVersion}）`
+            : '外观、更新与应用设置'}
           data-tip-align="end"
-          aria-label="最小化"
-          onclick={onMinimize}
+          aria-label="外观与应用设置"
+          onclick={onOpenAppSettings}
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M3.5 8h9" />
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.75" />
+            <path
+              d="M12 3.5v2M12 18.5v2M4.9 6.5l1.5 1.3M17.6 16.2l1.5 1.3M3.5 12h2M18.5 12h2M4.9 17.5l1.5-1.3M17.6 7.8l1.5-1.3"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+            />
           </svg>
-        </button>
-        <button
-          type="button"
-          class="win-btn"
-          data-tip={isMaximized ? '向下还原' : '最大化'}
-          data-tip-align="end"
-          aria-label={isMaximized ? '向下还原' : '最大化'}
-          onclick={onToggleMaximize}
-        >
-          {#if isMaximized}
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <rect x="3" y="5" width="7.5" height="7.5" rx="1.5" />
-              <path d="M5.5 5V4.2A1.2 1.2 0 0 1 6.7 3h5.1A1.2 1.2 0 0 1 13 4.2v5.1a1.2 1.2 0 0 1-1.2 1.2h-.8" />
-            </svg>
-          {:else}
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" />
-            </svg>
+          <span>设置</span>
+          {#if updateAvailableVersion}
+            <span class="lib-update-dot" aria-hidden="true"></span>
           {/if}
         </button>
-        <button
-          type="button"
-          class="win-btn win-close"
-          data-tip="关闭"
-          data-tip-align="end"
-          aria-label="关闭"
-          onclick={onCloseWindow}
-        >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
-          </svg>
-        </button>
-      </div>
+
+        <div class="win-controls" aria-label="窗口控制">
+          <button
+            type="button"
+            class="win-btn"
+            data-tip="最小化"
+            data-tip-align="end"
+            aria-label="最小化"
+            onclick={onMinimize}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.5 8h9" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="win-btn"
+            data-tip={isMaximized ? '向下还原' : '最大化'}
+            data-tip-align="end"
+            aria-label={isMaximized ? '向下还原' : '最大化'}
+            onclick={onToggleMaximize}
+          >
+            {#if isMaximized}
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="3" y="5" width="7.5" height="7.5" rx="1.5" />
+                <path d="M5.5 5V4.2A1.2 1.2 0 0 1 6.7 3h5.1A1.2 1.2 0 0 1 13 4.2v5.1a1.2 1.2 0 0 1-1.2 1.2h-.8" />
+              </svg>
+            {:else}
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" />
+              </svg>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="win-btn win-close"
+            data-tip="关闭"
+            data-tip-align="end"
+            aria-label="关闭"
+            onclick={onCloseWindow}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
+            </svg>
+          </button>
+        </div>
+      {/if}
     </div>
   </header>
 
@@ -2124,6 +2142,10 @@
               onAddToShelf={filterTab === 'recent' && onAddToShelf
                 ? () => onAddToShelf(item.path)
                 : undefined}
+              {mobileMode}
+              onOpenActionSheet={onBookActionSheet
+                ? (book) => onBookActionSheet(book, filterTab === 'recent' || recentByKey.has(normalizePathKey(book.path)))
+                : undefined}
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
           {/each}
@@ -2161,6 +2183,10 @@
               inShelf={item.inShelf ?? false}
               onAddToShelf={filterTab === 'recent' && onAddToShelf
                 ? () => onAddToShelf(item.path)
+                : undefined}
+              {mobileMode}
+              onOpenActionSheet={onBookActionSheet
+                ? (book) => onBookActionSheet(book, filterTab === 'recent' || recentByKey.has(normalizePathKey(book.path)))
                 : undefined}
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
@@ -3445,6 +3471,25 @@
 
   .sample-link-btn:hover:not(:disabled) {
     background: var(--bg-pill);
+  }
+
+  .library-shell.mobile-library {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .library-shell.mobile-library .lib-topbar {
+    grid-template-columns: auto minmax(110px, 1fr) auto;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .library-shell.mobile-library .lib-main {
+    padding: 6px 14px calc(env(safe-area-inset-bottom, 0px) + 84px);
+  }
+
+  .library-shell.mobile-library .lib-grid {
+    grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+    gap: 16px 12px;
   }
 
   @media (max-width: 720px) {

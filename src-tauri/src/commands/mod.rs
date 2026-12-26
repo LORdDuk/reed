@@ -1,3 +1,4 @@
+mod android;
 mod annotations;
 mod dictionary;
 mod knowledge;
@@ -7,6 +8,7 @@ mod pdf_ops;
 mod tests;
 mod window;
 
+pub(crate) use android::*;
 pub(crate) use annotations::*;
 pub(crate) use dictionary::*;
 pub(crate) use knowledge::*;
@@ -853,7 +855,7 @@ fn bootstrap_session_with_stamp(
 ) -> Result<BootstrapPayload, String> {
     let samples_available = samples_dir.is_some();
     let sample_guide_target = samples_dir.as_deref().map(resolve_sample_guide_target);
-    let app_version = env!("CARGO_PKG_VERSION").to_string();
+    let app_version = crate::updater::current_app_version();
     let install_kind = crate::updater::detect_install_kind();
     let platform = current_platform_name().to_string();
     let is_mobile = cfg!(mobile);
@@ -1480,8 +1482,19 @@ pub async fn pick_workspace_folder(
 
 #[cfg(mobile)]
 #[tauri::command]
-pub async fn pick_workspace_folder() -> Result<Option<u64>, String> {
-    Err("移动端暂不支持直接挂载文件夹，请使用“打开文件”导入文档（支持多选）。".to_string())
+pub async fn pick_workspace_folder(app: AppHandle) -> Result<Option<u64>, String> {
+    use tauri_plugin_reed_android::ReedAndroidExt;
+
+    let app_clone = app.clone();
+    let picked = run_blocking(move || app_clone.reed_android().pick_saf_directory()).await?;
+    let Some(listing) = picked else {
+        return Ok(None);
+    };
+    let app_sync = app.clone();
+    let summary =
+        run_blocking(move || crate::mobile_io::sync_saf_tree_listing(&app_sync, &listing)).await?;
+    let state = app.state::<AppState>();
+    Ok(Some(state.authorize_targets(vec![summary.root_path])))
 }
 
 #[tauri::command]

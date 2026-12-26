@@ -1,0 +1,721 @@
+<script lang="ts">
+  import type { CbzReadingMode, MobileReaderPrefs, TapZoneMode } from '../platform';
+  import {
+    DEFAULT_CUSTOM_THEME_COLORS,
+    PAPER_THEME_PRESETS,
+    sanitizeHexColor,
+  } from '../themePresets';
+  import { DEFAULT_READER_PREFERENCES } from '../typography';
+  import type {
+    ChineseVariant,
+    FontFamilyPreset,
+    ReaderPreferences,
+    ThemeMode,
+  } from '../types';
+
+  interface Props {
+    theme: ThemeMode;
+    preferences: ReaderPreferences;
+    mobilePrefs: MobileReaderPrefs;
+    backupBusy?: boolean;
+    disabled?: boolean;
+    isCbz?: boolean;
+    ttsSupported?: boolean;
+    ttsActive?: boolean;
+    onChangeTheme: (theme: ThemeMode) => void;
+    onChangePreferences: (prefs: ReaderPreferences) => void;
+    onChangeMobilePrefs: (prefs: MobileReaderPrefs) => void;
+    onToggleTts?: () => void;
+    onExportBackup?: () => void;
+    onImportBackup?: () => void;
+    onOpenAppSettings?: () => void;
+  }
+
+  let {
+    theme,
+    preferences,
+    mobilePrefs,
+    backupBusy = false,
+    disabled = false,
+    isCbz = false,
+    ttsSupported = false,
+    ttsActive = false,
+    onChangeTheme,
+    onChangePreferences,
+    onChangeMobilePrefs,
+    onToggleTts,
+    onExportBackup,
+    onImportBackup,
+    onOpenAppSettings,
+  }: Props = $props();
+
+  const themeOptions: { value: ThemeMode; label: string }[] = [
+    { value: 'system', label: '自动' },
+    { value: 'light', label: '浅色' },
+    { value: 'sepia', label: '护眼' },
+    { value: 'dark', label: '深色' },
+  ];
+
+  const fontPresets: { value: FontFamilyPreset; label: string }[] = [
+    { value: 'system', label: '无衬线' },
+    { value: 'serif', label: '衬线' },
+    { value: 'kai', label: '楷体' },
+    { value: 'mono', label: '等宽' },
+  ];
+
+  const variantOptions: { value: ChineseVariant; label: string }[] = [
+    { value: 'original', label: '原文' },
+    { value: 'simplified', label: '简体' },
+    { value: 'traditional', label: '繁体' },
+  ];
+
+  const tapZoneOptions: { value: TapZoneMode; label: string }[] = [
+    { value: 'standard', label: '左右翻页' },
+    { value: 'left-handed', label: '左手单手' },
+    { value: 'swipe-only', label: '仅滑动' },
+  ];
+
+  const cbzModeOptions: { value: CbzReadingMode; label: string }[] = [
+    { value: 'vertical-strip', label: '条漫竖滑' },
+    { value: 'paged-ltr', label: '左→右翻页' },
+    { value: 'paged-rtl', label: '日漫右→左' },
+  ];
+
+  const brightnessPercent = $derived(
+    mobilePrefs.screenBrightness === null ? null : Math.round(mobilePrefs.screenBrightness * 100),
+  );
+
+  function updatePref<K extends keyof ReaderPreferences>(key: K, value: ReaderPreferences[K]) {
+    onChangePreferences({ ...preferences, [key]: value });
+  }
+
+  function updateCustomColor(key: 'bgApp' | 'bgPaper' | 'textPrimary' | 'textAccent', raw: string) {
+    const clean = sanitizeHexColor(raw);
+    if (!clean) return;
+    onChangePreferences({
+      ...preferences,
+      paperPreset: 'custom',
+      customThemeColors: {
+        ...DEFAULT_CUSTOM_THEME_COLORS,
+        ...(preferences.customThemeColors ?? {}),
+        [key]: clean,
+      },
+    });
+  }
+</script>
+
+<div class="mob-settings" aria-label="移动端外观与阅读设置">
+  <section class="ms-group">
+    <div class="ms-label">主题与纸感预设</div>
+    <div class="ms-seg ms-seg-4">
+      {#each themeOptions as opt (opt.value)}
+        <button
+          type="button"
+          class="ms-seg-btn"
+          class:active={theme === opt.value}
+          {disabled}
+          onclick={() => onChangeTheme(opt.value)}
+        >
+          {opt.label}
+        </button>
+      {/each}
+    </div>
+
+    <div class="ms-preset-grid">
+      {#each PAPER_THEME_PRESETS as preset (preset.id)}
+        {@const active = (preferences.paperPreset ?? 'default') === preset.id}
+        <button
+          type="button"
+          class="ms-preset-chip"
+          class:active
+          {disabled}
+          aria-pressed={active}
+          onclick={() =>
+            onChangePreferences({
+              ...preferences,
+              paperPreset: preset.id,
+              customThemeColors: preferences.customThemeColors ?? {
+                ...DEFAULT_CUSTOM_THEME_COLORS,
+              },
+            })}
+        >
+          <span
+            class="ms-swatch"
+            style={`background: ${preset.swatchPaper}; border-color: ${preset.swatchAccent};`}
+            aria-hidden="true"
+          ></span>
+          <span>{preset.label}</span>
+        </button>
+      {/each}
+    </div>
+
+    {#if preferences.paperPreset === 'custom'}
+      {@const custom = preferences.customThemeColors ?? DEFAULT_CUSTOM_THEME_COLORS}
+      <div class="ms-color-grid">
+        <label class="ms-color-item">
+          <span>背景</span>
+          <input
+            type="color"
+            value={custom.bgApp ?? DEFAULT_CUSTOM_THEME_COLORS.bgApp}
+            oninput={(e) => updateCustomColor('bgApp', (e.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+        <label class="ms-color-item">
+          <span>纸面</span>
+          <input
+            type="color"
+            value={custom.bgPaper ?? DEFAULT_CUSTOM_THEME_COLORS.bgPaper}
+            oninput={(e) => updateCustomColor('bgPaper', (e.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+        <label class="ms-color-item">
+          <span>文字</span>
+          <input
+            type="color"
+            value={custom.textPrimary ?? DEFAULT_CUSTOM_THEME_COLORS.textPrimary}
+            oninput={(e) =>
+              updateCustomColor('textPrimary', (e.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+        <label class="ms-color-item">
+          <span>强调</span>
+          <input
+            type="color"
+            value={custom.textAccent ?? DEFAULT_CUSTOM_THEME_COLORS.textAccent}
+            oninput={(e) =>
+              updateCustomColor('textAccent', (e.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+      </div>
+    {/if}
+  </section>
+
+  <section class="ms-group">
+    <div class="ms-row-head">
+      <span class="ms-label">字号</span>
+      <span class="ms-val">{preferences.fontSize}px</span>
+    </div>
+    <div class="ms-stepper">
+      <button
+        type="button"
+        class="ms-step-btn"
+        {disabled}
+        aria-label="减小字号"
+        onclick={() => updatePref('fontSize', Math.max(13, preferences.fontSize - 1))}
+      >
+        A-
+      </button>
+      <input
+        type="range"
+        min="13"
+        max="24"
+        step="1"
+        value={preferences.fontSize}
+        aria-label="字号滑块"
+        {disabled}
+        oninput={(e) =>
+          updatePref('fontSize', Number((e.currentTarget as HTMLInputElement).value))}
+      />
+      <button
+        type="button"
+        class="ms-step-btn"
+        {disabled}
+        aria-label="增大字号"
+        onclick={() => updatePref('fontSize', Math.min(24, preferences.fontSize + 1))}
+      >
+        A+
+      </button>
+    </div>
+
+    <div class="ms-row-head">
+      <span class="ms-label">行距</span>
+      <span class="ms-val">{preferences.lineHeight.toFixed(2)}</span>
+    </div>
+    <input
+      type="range"
+      min="1.4"
+      max="2.4"
+      step="0.05"
+      value={preferences.lineHeight}
+      aria-label="行距滑块"
+      {disabled}
+      oninput={(e) =>
+        updatePref('lineHeight', Number((e.currentTarget as HTMLInputElement).value))}
+    />
+
+    <div class="ms-row-head">
+      <span class="ms-label">段距</span>
+      <span class="ms-val">{(preferences.paragraphSpacing ?? 1.05).toFixed(2)}em</span>
+    </div>
+    <input
+      type="range"
+      min="0.5"
+      max="2.0"
+      step="0.05"
+      value={preferences.paragraphSpacing ?? 1.05}
+      aria-label="段距滑块"
+      {disabled}
+      oninput={(e) =>
+        updatePref('paragraphSpacing', Number((e.currentTarget as HTMLInputElement).value))}
+    />
+
+    <div class="ms-label">正文字体</div>
+    <div class="ms-seg ms-seg-4">
+      {#each fontPresets as f (f.value)}
+        <button
+          type="button"
+          class="ms-seg-btn"
+          class:active={(preferences.fontFamily ?? 'system') === f.value}
+          {disabled}
+          onclick={() => updatePref('fontFamily', f.value)}
+        >
+          {f.label}
+        </button>
+      {/each}
+    </div>
+
+    <div class="ms-label">繁简转换</div>
+    <div class="ms-seg ms-seg-3">
+      {#each variantOptions as v (v.value)}
+        <button
+          type="button"
+          class="ms-seg-btn"
+          class:active={(preferences.chineseVariant ?? 'original') === v.value}
+          {disabled}
+          onclick={() => updatePref('chineseVariant', v.value)}
+        >
+          {v.label}
+        </button>
+      {/each}
+    </div>
+
+    <div class="ms-toggle-row">
+      <span>段落首行缩进</span>
+      <button
+        type="button"
+        class="ms-switch"
+        class:on={Boolean(preferences.paragraphIndent)}
+        role="switch"
+        aria-checked={Boolean(preferences.paragraphIndent)}
+        {disabled}
+        onclick={() => updatePref('paragraphIndent', !preferences.paragraphIndent)}
+      >
+        {preferences.paragraphIndent ? '开' : '关'}
+      </button>
+    </div>
+
+    <div class="ms-toggle-row">
+      <span>中英盘古间距</span>
+      <button
+        type="button"
+        class="ms-switch"
+        class:on={Boolean(preferences.cjkSpacing)}
+        role="switch"
+        aria-checked={Boolean(preferences.cjkSpacing)}
+        {disabled}
+        onclick={() => updatePref('cjkSpacing', !preferences.cjkSpacing)}
+      >
+        {preferences.cjkSpacing ? '开' : '关'}
+      </button>
+    </div>
+  </section>
+
+  <section class="ms-group">
+    <div class="ms-label">阅读与触控交互</div>
+    <div class="ms-seg ms-seg-2">
+      <button
+        type="button"
+        class="ms-seg-btn"
+        class:active={(preferences.readingLayout ?? 'scroll') === 'scroll'}
+        {disabled}
+        onclick={() => updatePref('readingLayout', 'scroll')}
+      >
+        竖向滚动
+      </button>
+      <button
+        type="button"
+        class="ms-seg-btn"
+        class:active={(preferences.readingLayout ?? 'scroll') !== 'scroll'}
+        {disabled}
+        onclick={() => updatePref('readingLayout', 'paged')}
+      >
+        横向翻页
+      </button>
+    </div>
+
+    <div class="ms-label">点击翻页区域</div>
+    <div class="ms-seg ms-seg-3">
+      {#each tapZoneOptions as tz (tz.value)}
+        <button
+          type="button"
+          class="ms-seg-btn"
+          class:active={mobilePrefs.tapZoneMode === tz.value}
+          {disabled}
+          onclick={() => onChangeMobilePrefs({ ...mobilePrefs, tapZoneMode: tz.value })}
+        >
+          {tz.label}
+        </button>
+      {/each}
+    </div>
+
+    <div class="ms-toggle-row">
+      <span>阅读时保持屏幕常亮</span>
+      <button
+        type="button"
+        class="ms-switch"
+        class:on={mobilePrefs.keepScreenOn}
+        role="switch"
+        aria-checked={mobilePrefs.keepScreenOn}
+        {disabled}
+        onclick={() =>
+          onChangeMobilePrefs({ ...mobilePrefs, keepScreenOn: !mobilePrefs.keepScreenOn })}
+      >
+        {mobilePrefs.keepScreenOn ? '开' : '关'}
+      </button>
+    </div>
+
+    <div class="ms-toggle-row">
+      <span>沉浸隐藏系统状态栏</span>
+      <button
+        type="button"
+        class="ms-switch"
+        class:on={mobilePrefs.immersiveReading}
+        role="switch"
+        aria-checked={mobilePrefs.immersiveReading}
+        {disabled}
+        onclick={() =>
+          onChangeMobilePrefs({
+            ...mobilePrefs,
+            immersiveReading: !mobilePrefs.immersiveReading,
+          })}
+      >
+        {mobilePrefs.immersiveReading ? '开' : '关'}
+      </button>
+    </div>
+
+    <div class="ms-toggle-row">
+      <span>音量键翻页</span>
+      <button
+        type="button"
+        class="ms-switch"
+        class:on={mobilePrefs.volumeKeyPaging}
+        role="switch"
+        aria-checked={mobilePrefs.volumeKeyPaging}
+        {disabled}
+        onclick={() =>
+          onChangeMobilePrefs({
+            ...mobilePrefs,
+            volumeKeyPaging: !mobilePrefs.volumeKeyPaging,
+          })}
+      >
+        {mobilePrefs.volumeKeyPaging ? '开' : '关'}
+      </button>
+    </div>
+
+    <div class="ms-row-head">
+      <span class="ms-label">屏幕亮度</span>
+      <span class="ms-val">{brightnessPercent === null ? '跟随系统' : `${brightnessPercent}%`}</span>
+    </div>
+    <div class="ms-stepper">
+      <input
+        type="range"
+        min="5"
+        max="100"
+        step="1"
+        value={brightnessPercent ?? 60}
+        aria-label="屏幕亮度滑块"
+        {disabled}
+        oninput={(e) => {
+          const pct = Number((e.currentTarget as HTMLInputElement).value);
+          onChangeMobilePrefs({
+            ...mobilePrefs,
+            screenBrightness: Math.round(Math.min(100, Math.max(5, pct))) / 100,
+          });
+        }}
+      />
+      <button
+        type="button"
+        class="ms-step-btn"
+        {disabled}
+        onclick={() => onChangeMobilePrefs({ ...mobilePrefs, screenBrightness: null })}
+      >
+        自动
+      </button>
+    </div>
+
+    <div class="ms-toggle-row">
+      <span>左侧边缘滑动调亮度</span>
+      <button
+        type="button"
+        class="ms-switch"
+        class:on={mobilePrefs.edgeBrightnessGesture}
+        role="switch"
+        aria-checked={mobilePrefs.edgeBrightnessGesture}
+        {disabled}
+        onclick={() =>
+          onChangeMobilePrefs({
+            ...mobilePrefs,
+            edgeBrightnessGesture: !mobilePrefs.edgeBrightnessGesture,
+          })}
+      >
+        {mobilePrefs.edgeBrightnessGesture ? '开' : '关'}
+      </button>
+    </div>
+
+    {#if isCbz}
+      <div class="ms-label">漫画阅读模式</div>
+      <div class="ms-seg ms-seg-3">
+        {#each cbzModeOptions as cm (cm.value)}
+          <button
+            type="button"
+            class="ms-seg-btn"
+            class:active={mobilePrefs.cbzReadingMode === cm.value}
+            {disabled}
+            onclick={() => onChangeMobilePrefs({ ...mobilePrefs, cbzReadingMode: cm.value })}
+          >
+            {cm.label}
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
+  <section class="ms-actions">
+    {#if ttsSupported && onToggleTts}
+      <button type="button" class="ms-action-btn" {disabled} onclick={onToggleTts}>
+        {ttsActive ? '停止听书' : '离线听书'}
+      </button>
+    {/if}
+    {#if onExportBackup}
+      <button
+        type="button"
+        class="ms-action-btn"
+        disabled={disabled || backupBusy}
+        onclick={onExportBackup}
+      >
+        导出备份
+      </button>
+    {/if}
+    {#if onImportBackup}
+      <button
+        type="button"
+        class="ms-action-btn"
+        disabled={disabled || backupBusy}
+        onclick={onImportBackup}
+      >
+        导入备份
+      </button>
+    {/if}
+    {#if onOpenAppSettings}
+      <button type="button" class="ms-action-btn" {disabled} onclick={onOpenAppSettings}>
+        全部设置
+      </button>
+    {/if}
+    <button
+      type="button"
+      class="ms-action-btn"
+      {disabled}
+      onclick={() =>
+        onChangePreferences({
+          ...DEFAULT_READER_PREFERENCES,
+          paperPreset: preferences.paperPreset ?? 'default',
+          customThemeColors: preferences.customThemeColors,
+        })}
+    >
+      恢复默认排版
+    </button>
+  </section>
+</div>
+
+<style>
+  .mob-settings {
+    padding: 12px 16px calc(env(safe-area-inset-bottom, 0px) + 20px);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .ms-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ms-row-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ms-label {
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .ms-val {
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ms-seg {
+    display: grid;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 11px;
+    background: var(--bg-pill);
+  }
+
+  .ms-seg-2 {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .ms-seg-3 {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .ms-seg-4 {
+    grid-template-columns: repeat(4, 1fr);
+  }
+
+  .ms-seg-btn {
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    min-height: 36px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
+    font-weight: 500;
+  }
+
+  .ms-seg-btn.active {
+    background: var(--bg-seg-active);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-sm);
+    font-weight: 600;
+  }
+
+  .ms-preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+
+  .ms-preset-chip {
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    min-height: 38px;
+    padding: 6px 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+  }
+
+  .ms-preset-chip.active {
+    border-color: var(--text-accent);
+    color: var(--text-accent);
+    font-weight: 600;
+  }
+
+  .ms-swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    flex-shrink: 0;
+  }
+
+  .ms-color-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+
+  .ms-color-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+  }
+
+  .ms-color-item input[type='color'] {
+    width: 100%;
+    height: 32px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: transparent;
+    padding: 2px;
+  }
+
+  .ms-stepper {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .ms-stepper input[type='range'] {
+    flex: 1;
+  }
+
+  .ms-step-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    border-radius: 9px;
+    min-width: 44px;
+    min-height: 36px;
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    font-weight: 600;
+  }
+
+  .ms-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 40px;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
+    color: var(--text-primary);
+  }
+
+  .ms-switch {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    min-width: 52px;
+    min-height: 32px;
+    border-radius: 999px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 600;
+  }
+
+  .ms-switch.on {
+    background: var(--text-accent);
+    border-color: var(--text-accent);
+    color: #fff;
+  }
+
+  .ms-actions {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .ms-action-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-pill);
+    color: var(--text-primary);
+    border-radius: 10px;
+    min-height: 40px;
+    font-size: calc(12.5px * var(--ui-font-scale, 1));
+    font-weight: 500;
+  }
+</style>

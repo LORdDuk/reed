@@ -12,6 +12,145 @@ use crate::plaintext::decode_text_bytes;
 use crate::workspace::{canonicalize_local_path, is_unc_path, normalize_display_path};
 
 pub const MAX_DICTIONARY_QUERY_CHARS: usize = 120;
+pub const MAX_STARDICT_ZIP_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_STARDICT_ZIP_ENTRIES: usize = 16;
+pub const MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Safely extract a StarDict `.zip` bundle (`.ifo` + `.idx`/`.dict`/`.dict.dz`/`.syn`)
+/// into `dest_dir` and return the path to the single extracted `.ifo` file.
+pub fn extract_stardict_zip_into_dir(
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<PathBuf, CoreError> {
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
+
+    if zip_bytes.is_empty() || zip_bytes.len() > MAX_STARDICT_ZIP_BYTES {
+        return Err(CoreError::FileTooLarge {
+            path: dest_dir.display().to_string(),
+            size_bytes: zip_bytes.len() as u64,
+            limit_bytes: MAX_STARDICT_ZIP_BYTES as u64,
+        });
+    }
+
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|err| CoreError::InvalidPath(format!("无法解析词典 ZIP 压缩包：{err}")))?;
+
+    if archive.is_empty() || archive.len() > MAX_STARDICT_ZIP_ENTRIES {
+        return Err(CoreError::InvalidPath(format!(
+            "StarDict 压缩包条目数量异常（允许 1–{MAX_STARDICT_ZIP_ENTRIES} 个文件）。"
+        )));
+    }
+
+    match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(CoreError::OutOfScope(
+                    "词典解压目录不允许为符号链接或非目录。".to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dest_dir)
+                .map_err(|e| CoreError::InvalidPath(format!("无法创建词典解压目录：{e}")))?;
+        }
+        Err(err) => {
+            return Err(CoreError::InvalidPath(format!(
+                "无法访问词典解压目录：{err}"
+            )));
+        }
+    }
+
+    let mut total_written = 0u64;
+    let mut seen_names = std::collections::HashSet::new();
+    let mut ifo_paths = Vec::new();
+    let mut created_files = Vec::new();
+
+    let cleanup = |files: &[PathBuf]| {
+        for p in files {
+            let _ = fs::remove_file(p);
+        }
+    };
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).map_err(|err| {
+            cleanup(&created_files);
+            CoreError::InvalidPath(format!("读取词典压缩包条目失败：{err}"))
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name.starts_with('/')
+            || raw_name.contains('\0')
+            || raw_name.split('/').any(|seg| seg == "..")
+        {
+            cleanup(&created_files);
+            return Err(CoreError::InvalidPath(
+                "词典压缩包包含非法路径条目。".to_string(),
+            ));
+        }
+        let file_name = raw_name
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let lower = file_name.to_ascii_lowercase();
+        let allowed = lower.ends_with(".ifo")
+            || lower.ends_with(".idx")
+            || lower.ends_with(".dict")
+            || lower.ends_with(".dict.dz")
+            || lower.ends_with(".syn");
+        if !allowed {
+            continue;
+        }
+        if file_name.contains(':') || !seen_names.insert(lower.clone()) {
+            cleanup(&created_files);
+            return Err(CoreError::InvalidPath(format!(
+                "词典压缩包包含重复或非法文件名：{file_name}"
+            )));
+        }
+
+        let target = dest_dir.join(&file_name);
+        let mut buf = Vec::new();
+        let remaining = MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES.saturating_sub(total_written);
+        let read_n = entry
+            .by_ref()
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|err| {
+                cleanup(&created_files);
+                CoreError::InvalidPath(format!("解压词典文件失败：{err}"))
+            })?;
+        if read_n as u64 > remaining {
+            cleanup(&created_files);
+            return Err(CoreError::FileTooLarge {
+                path: file_name,
+                size_bytes: total_written.saturating_add(read_n as u64),
+                limit_bytes: MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES,
+            });
+        }
+        total_written = total_written.saturating_add(read_n as u64);
+        fs::write(&target, &buf).map_err(|err| {
+            cleanup(&created_files);
+            CoreError::InvalidPath(format!("写入词典文件失败：{err}"))
+        })?;
+        created_files.push(target.clone());
+        if lower.ends_with(".ifo") {
+            ifo_paths.push(target);
+        }
+    }
+
+    if ifo_paths.len() != 1 {
+        cleanup(&created_files);
+        return Err(CoreError::InvalidPath(
+            "StarDict 压缩包中必须且只能包含一个 .ifo 词典描述文件。".to_string(),
+        ));
+    }
+
+    Ok(ifo_paths.remove(0))
+}
 const MAX_IFO_BYTES: u64 = 256 * 1024;
 const MAX_IDX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DICT_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -1920,5 +2059,55 @@ mod tests {
             load_local_dictionary(&file_link),
             Err(CoreError::OutOfScope(_))
         ));
+    }
+
+    #[test]
+    fn extract_stardict_zip_valid_and_rejects_traversal() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let make_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut w = ZipWriter::new(&mut cursor);
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                for (name, data) in files {
+                    w.start_file(*name, opts).unwrap();
+                    w.write_all(data).unwrap();
+                }
+                w.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let dict_data = b"a test word";
+        let mut idx_data = Vec::new();
+        idx_data.extend_from_slice(b"reed\0");
+        idx_data.extend_from_slice(&0u32.to_be_bytes());
+        idx_data.extend_from_slice(&(dict_data.len() as u32).to_be_bytes());
+        let ifo = format!(
+            "StarDict's dict ifo file\nversion=2.4.2\nbookname=Mini\nwordcount=1\nidxfilesize={}\nsametypesequence=m\n",
+            idx_data.len()
+        );
+
+        let valid_zip = make_zip(&[
+            ("mini/mini.ifo", ifo.as_bytes()),
+            ("mini/mini.idx", &idx_data),
+            ("mini/mini.dict", dict_data),
+        ]);
+        let temp = TempDir::new().unwrap();
+        let ifo_path = extract_stardict_zip_into_dir(&valid_zip, &temp.path().join("sd")).unwrap();
+        let loaded = load_local_dictionary(&ifo_path).unwrap();
+        let res = loaded.lookup("reed");
+        assert_eq!(res.entries.len(), 1);
+        assert!(res.entries[0].definition.contains("test word"));
+
+        let bad_zip = make_zip(&[("../evil.ifo", ifo.as_bytes())]);
+        assert!(extract_stardict_zip_into_dir(&bad_zip, &temp.path().join("bad")).is_err());
+
+        let no_ifo_zip = make_zip(&[("mini/mini.dict", dict_data)]);
+        assert!(extract_stardict_zip_into_dir(&no_ifo_zip, &temp.path().join("noifo")).is_err());
     }
 }

@@ -605,4 +605,21 @@
     opacity: 0.45;
     cursor: default;
   }
+
+  @media (max-width: 640px) {
+    .ga-backdrop {
+      padding: 0;
+      align-items: stretch;
+    }
+
+    .ga-modal {
+      width: 100%;
+      max-width: none;
+      max-height: 100vh;
+      height: 100vh;
+      border-radius: 0;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+  }
 </style>

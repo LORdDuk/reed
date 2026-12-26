@@ -78,23 +78,21 @@
     </button>
   {/if}
 
-  {#if !mobileMode}
-    <button
-      type="button"
-      class="menu-item"
-      role="menuitem"
-      {disabled}
-      onclick={() => trigger(onImportFolder ?? onOpenFolder)}
-    >
-      <span class="item-left">
-        <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M2.2 4.2h4.2l1.2 1.4h6.2v7.2H2.2z" />
-        </svg>
-        <span>导入文件夹到书架</span>
-      </span>
-      <span class="action-tag">导入</span>
-    </button>
-  {/if}
+  <button
+    type="button"
+    class="menu-item"
+    role="menuitem"
+    {disabled}
+    onclick={() => trigger(onImportFolder ?? onOpenFolder)}
+  >
+    <span class="item-left">
+      <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M2.2 4.2h4.2l1.2 1.4h6.2v7.2H2.2z" />
+      </svg>
+      <span>{mobileMode ? '同步文件夹到书架' : '导入文件夹到书架'}</span>
+    </span>
+    <span class="action-tag">{mobileMode ? 'SAF' : '导入'}</span>
+  </button>
 
   {#if samplesAvailable}
     <div class="menu-divider" aria-hidden="true"></div>

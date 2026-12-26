@@ -128,6 +128,7 @@ pub fn run() {
 
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_reed_android::init())
         .register_asynchronous_uri_scheme_protocol(
             reader_core::ASSET_PROTOCOL_SCHEME,
             |ctx, request, responder| {
@@ -511,6 +512,16 @@ pub fn run() {
             commands::finalize_exit,
             commands::cancel_graceful_exit,
             commands::show_main_window,
+            commands::android_set_system_bars,
+            commands::android_set_keep_screen_on,
+            commands::android_set_screen_brightness,
+            commands::android_set_volume_key_paging,
+            commands::android_tts_get_voices,
+            commands::android_tts_speak,
+            commands::android_tts_stop,
+            commands::android_consume_pending_intents,
+            commands::android_exit_app,
+            commands::import_incoming_content_uris,
         ])
         .build(tauri::generate_context!())
         .expect("error while building reed")

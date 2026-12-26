@@ -429,4 +429,21 @@
     border-radius: 999px;
     background: var(--text-accent);
   }
+
+  @media (max-width: 640px) {
+    .rs-backdrop {
+      padding: 0;
+      align-items: stretch;
+    }
+
+    .rs-modal {
+      width: 100%;
+      max-width: none;
+      max-height: 100vh;
+      height: 100vh;
+      border-radius: 0;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+  }
 </style>

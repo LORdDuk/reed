@@ -369,9 +369,12 @@ fn backlink_file_identity(file: &fs::File) -> Option<BacklinkFileIdentity> {
             });
         }
     }
-    Some(BacklinkFileIdentity::Fallback {
-        created: meta.created().ok(),
-    })
+    #[cfg(not(unix))]
+    {
+        Some(BacklinkFileIdentity::Fallback {
+            created: meta.created().ok(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

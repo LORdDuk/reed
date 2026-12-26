@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 #[cfg(desktop)]
 use crate::state::AppState;
 
-#[cfg(desktop)]
 const RELEASES_LATEST_URL: &str = "https://github.com/LORdDuk/reed/releases/latest";
-#[cfg(desktop)]
 const RELEASES_TAG_PREFIX: &str = "https://github.com/LORdDuk/reed/releases/tag/";
 #[cfg(desktop)]
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -225,7 +223,7 @@ impl Drop for InstallingGuard {
     }
 }
 
-#[cfg(desktop)]
+#[cfg(any(desktop, test))]
 fn build_release_url(version: &str) -> String {
     let trimmed = version.trim();
     let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
@@ -269,7 +267,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
         return Err("正在下载或安装更新，请稍候。".to_string());
     }
     let install_kind = detect_install_kind();
-    let current_version = app.package_info().version.to_string();
+    let current_version = current_app_version();
 
     let updater = app
         .updater_builder()
@@ -339,14 +337,153 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
     })
 }
 
+#[cfg(any(mobile, test))]
+const EMBEDDED_ANDROID_VERSION_JSON: &str = include_str!("../android-version.json");
+
+#[cfg(any(mobile, test))]
+pub(crate) fn parse_android_version_manifest(raw: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct AndroidVersionFile {
+        version: String,
+    }
+    let parsed: AndroidVersionFile = serde_json::from_str(raw).ok()?;
+    let bare = parsed
+        .version
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(parsed.version.trim());
+    if bare.is_empty()
+        || bare.len() > 64
+        || !bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return None;
+    }
+    Some(bare.to_string())
+}
+
+pub fn current_app_version() -> String {
+    #[cfg(mobile)]
+    {
+        return parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON)
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    }
+    #[cfg(desktop)]
+    {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+}
+
+#[cfg(any(mobile, test))]
+fn build_android_release_url(version: &str) -> String {
+    let trimmed = version.trim();
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if bare.is_empty()
+        || bare.len() > 64
+        || !bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return RELEASES_LATEST_URL.to_string();
+    }
+    format!("{RELEASES_TAG_PREFIX}android-v{bare}")
+}
+
+#[cfg(any(mobile, test))]
+const MOBILE_LATEST_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/LORdDuk/reed/release-metadata/android-latest.json";
+
+#[cfg(any(mobile, test))]
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim();
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let (core, is_pre) = match bare.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (bare, false),
+    };
+    let core = core.split_once('+').map(|(c, _)| c).unwrap_or(core);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, is_pre))
+}
+
+#[cfg(any(mobile, test))]
+pub(crate) fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    let (Some(cur), Some(cand)) = (parse_semver_tuple(current), parse_semver_tuple(candidate))
+    else {
+        return false;
+    };
+    if (cand.0, cand.1, cand.2) != (cur.0, cur.1, cur.2) {
+        return (cand.0, cand.1, cand.2) > (cur.0, cur.1, cur.2);
+    }
+    cur.3 && !cand.3
+}
+
+#[cfg(any(mobile, test))]
+pub(crate) fn parse_mobile_latest_manifest(
+    body: &str,
+    current_version: &str,
+) -> Result<UpdateCheckResponse, String> {
+    #[derive(serde::Deserialize)]
+    struct LatestManifest {
+        version: String,
+        #[serde(default)]
+        notes: Option<String>,
+        #[serde(default)]
+        pub_date: Option<String>,
+    }
+
+    let parsed: LatestManifest =
+        serde_json::from_str(body).map_err(|err| format!("解析更新清单失败：{err}"))?;
+    let latest_version = parsed.version.trim().trim_start_matches('v').to_string();
+    if !is_newer_semver(current_version, &latest_version) {
+        return Ok(UpdateCheckResponse::UpToDate {
+            current_version: current_version.to_string(),
+            install_kind: InstallKind::Mobile,
+        });
+    }
+    let pub_date = parsed
+        .pub_date
+        .map(|d| d.chars().take(10).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let notes = parsed
+        .notes
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let release_url = build_android_release_url(&latest_version);
+    Ok(UpdateCheckResponse::Available {
+        token: 0,
+        current_version: current_version.to_string(),
+        latest_version,
+        pub_date,
+        notes,
+        release_url,
+        install_kind: InstallKind::Mobile,
+        can_auto_install: false,
+    })
+}
+
 #[cfg(mobile)]
 #[tauri::command]
 pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, String> {
-    let current_version = app.package_info().version.to_string();
-    Ok(UpdateCheckResponse::UpToDate {
-        current_version,
-        install_kind: InstallKind::Mobile,
+    use tauri_plugin_reed_android::ReedAndroidExt;
+
+    let current_version = current_app_version();
+    let app_clone = app.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        app_clone
+            .reed_android()
+            .fetch_update_manifest(MOBILE_LATEST_MANIFEST_URL)
     })
+    .await
+    .map_err(|err| format!("检查更新任务异常中止：{err}"))??;
+    parse_mobile_latest_manifest(&body, &current_version)
 }
 
 #[cfg(desktop)]
@@ -644,5 +781,48 @@ mod tests {
 
         drop(guard);
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mobile_latest_manifest_detects_newer_semver_and_builds_url() {
+        assert!(is_newer_semver("1.8.1", "1.9.0"));
+        assert!(is_newer_semver("1.8.1", "v2.0.0"));
+        assert!(is_newer_semver("1.9.0-beta.1", "1.9.0"));
+        assert!(!is_newer_semver("1.8.1", "1.8.1"));
+        assert!(!is_newer_semver("1.9.0", "1.8.9"));
+
+        let json = r#"{
+            "version": "0.2.0",
+            "notes": "Android 客户端升级",
+            "pub_date": "2026-12-26T04:00:00Z"
+        }"#;
+        assert_eq!(
+            parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON).as_deref(),
+            Some("0.1.0")
+        );
+        let res = parse_mobile_latest_manifest(json, "0.1.0").unwrap();
+        match res {
+            UpdateCheckResponse::Available {
+                latest_version,
+                pub_date,
+                notes,
+                release_url,
+                install_kind,
+                can_auto_install,
+                ..
+            } => {
+                assert_eq!(latest_version, "0.2.0");
+                assert_eq!(pub_date.as_deref(), Some("2026-12-26"));
+                assert_eq!(notes.as_deref(), Some("Android 客户端升级"));
+                assert_eq!(
+                    release_url,
+                    "https://github.com/LORdDuk/reed/releases/tag/android-v0.2.0"
+                );
+                assert_eq!(install_kind, InstallKind::Mobile);
+                assert!(!can_auto_install);
+            }
+            UpdateCheckResponse::UpToDate { .. } => panic!("expected available update"),
+        }
+        assert!(MOBILE_LATEST_MANIFEST_URL.starts_with("https://raw.githubusercontent.com/"));
     }
 }

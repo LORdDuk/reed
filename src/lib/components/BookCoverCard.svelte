@@ -14,11 +14,13 @@
     description?: string;
     selectionMode?: boolean;
     selected?: boolean;
+    mobileMode?: boolean;
     onToggleSelect?: () => void;
     onOpen: (item: LibraryBookItem) => void;
     onToggleFavorite?: (item: LibraryBookItem) => void;
     onRemoveRecent?: (item: LibraryBookItem) => void;
     onContextMenu?: (event: MouseEvent, item: LibraryBookItem) => void;
+    onOpenActionSheet?: (item: LibraryBookItem) => void;
   }
 
   let {
@@ -33,11 +35,13 @@
     description,
     selectionMode = false,
     selected = false,
+    mobileMode = false,
     onToggleSelect,
     onOpen,
     onToggleFavorite,
     onRemoveRecent,
     onContextMenu,
+    onOpenActionSheet,
   }: Props = $props();
 
   const badge = $derived(getFormatBadge(item.format, item.fileName));
@@ -82,7 +86,51 @@
     item.format === 'epub' || item.format === 'mobi' || item.format === 'cbz',
   );
 
+  let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let longPressStart: { x: number; y: number } | null = null;
+  let suppressNextClick = false;
+
+  function clearLongPress() {
+    if (longPressTimer !== null) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    longPressStart = null;
+  }
+
+  function handleTouchStart(event: TouchEvent) {
+    if (!onOpenActionSheet || disabled || selectionMode || event.touches.length !== 1) return;
+    if ((event.target as Element | null)?.closest('button')) return;
+    const t = event.touches[0];
+    longPressStart = { x: t.clientX, y: t.clientY };
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null;
+      longPressStart = null;
+      suppressNextClick = true;
+      onOpenActionSheet(item);
+    }, 450);
+  }
+
+  function handleTouchMove(event: TouchEvent) {
+    if (!longPressStart || event.touches.length !== 1) return;
+    const t = event.touches[0];
+    if (Math.hypot(t.clientX - longPressStart.x, t.clientY - longPressStart.y) > 10) {
+      clearLongPress();
+    }
+  }
+
+  function handleActionSheetClick(event: MouseEvent) {
+    event.stopPropagation();
+    if (!disabled && onOpenActionSheet) {
+      onOpenActionSheet(item);
+    }
+  }
+
   function handleOpen() {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
     if (disabled) return;
     if (selectionMode) {
       onToggleSelect?.();
@@ -185,6 +233,10 @@
       : `打开 ${item.title}`}
     aria-pressed={selectionMode ? selected : undefined}
     onclick={handleOpen}
+    ontouchstart={handleTouchStart}
+    ontouchmove={handleTouchMove}
+    ontouchend={clearLongPress}
+    ontouchcancel={clearLongPress}
     onkeydown={(e) => {
       if (e.target !== e.currentTarget) return;
       if (e.key === 'Enter' || e.key === ' ') {
@@ -284,6 +336,22 @@
           </svg>
         </button>
       {/if}
+
+      {#if mobileMode && onOpenActionSheet && !selectionMode}
+        <button
+          type="button"
+          class="cover-more-btn"
+          title="更多操作"
+          aria-label={`更多操作 ${item.title}`}
+          onclick={handleActionSheetClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="6" cy="12" r="1.8" fill="currentColor" />
+            <circle cx="12" cy="12" r="1.8" fill="currentColor" />
+            <circle cx="18" cy="12" r="1.8" fill="currentColor" />
+          </svg>
+        </button>
+      {/if}
     </div>
 
     <div class="card-meta">
@@ -314,6 +382,10 @@
       : `打开 ${item.title}`}
     aria-pressed={selectionMode ? selected : undefined}
     onclick={handleOpen}
+    ontouchstart={handleTouchStart}
+    ontouchmove={handleTouchMove}
+    ontouchend={clearLongPress}
+    ontouchcancel={clearLongPress}
     onkeydown={(e) => {
       if (e.target !== e.currentTarget) return;
       if (e.key === 'Enter' || e.key === ' ') {
@@ -447,6 +519,22 @@
               stroke-width="1.7"
               stroke-linejoin="round"
             />
+          </svg>
+        </button>
+      {/if}
+
+      {#if mobileMode && onOpenActionSheet && !selectionMode}
+        <button
+          type="button"
+          class="list-more-btn"
+          title="更多操作"
+          aria-label={`更多操作 ${item.title}`}
+          onclick={handleActionSheetClick}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="6" r="1.8" fill="currentColor" />
+            <circle cx="12" cy="12" r="1.8" fill="currentColor" />
+            <circle cx="12" cy="18" r="1.8" fill="currentColor" />
           </svg>
         </button>
       {/if}
@@ -1071,6 +1159,44 @@
   .list-shelf-btn svg {
     width: 14px;
     height: 14px;
+  }
+
+  .cover-more-btn {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: rgba(20, 20, 18, 0.56);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    backdrop-filter: blur(4px);
+    z-index: 4;
+  }
+
+  .cover-more-btn svg,
+  .list-more-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .list-more-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
   @media (max-width: 680px) {

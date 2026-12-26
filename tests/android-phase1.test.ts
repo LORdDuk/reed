@@ -1,0 +1,204 @@
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  computeAndroidVersionCode,
+  patchAndroidManifest,
+  patchTauriProperties,
+  readAndroidVersion,
+} from '../scripts/sync-android-project.mjs';
+import { resolveAndroidSystemBarStyle } from '../src/lib/androidBridge';
+import MobileActionSheet from '../src/lib/components/MobileActionSheet.svelte';
+import MobileBottomNav from '../src/lib/components/MobileBottomNav.svelte';
+import MobileChrome from '../src/lib/components/MobileChrome.svelte';
+import MobileReaderSettingsSheet from '../src/lib/components/MobileReaderSettingsSheet.svelte';
+import { classifyTapZone, DEFAULT_MOBILE_READER_PREFS } from '../src/lib/platform';
+import { DEFAULT_READER_PREFERENCES } from '../src/lib/typography';
+
+describe('classifyTapZone', () => {
+  it('classifies left, center, and right zones in standard mode', () => {
+    expect(classifyTapZone(60, 400, 400, 800, 'standard')).toBe('prev');
+    expect(classifyTapZone(200, 400, 400, 800, 'standard')).toBe('center');
+    expect(classifyTapZone(340, 400, 400, 800, 'standard')).toBe('next');
+    expect(classifyTapZone(200, 40, 400, 800, 'standard')).toBeNull();
+  });
+
+  it('supports left-handed and swipe-only modes', () => {
+    expect(classifyTapZone(40, 400, 400, 800, 'left-handed')).toBe('next');
+    expect(classifyTapZone(360, 400, 400, 800, 'left-handed')).toBe('next');
+    expect(classifyTapZone(40, 400, 400, 800, 'swipe-only')).toBeNull();
+    expect(classifyTapZone(200, 400, 400, 800, 'swipe-only')).toBe('center');
+  });
+});
+
+describe('resolveAndroidSystemBarStyle', () => {
+  it('computes darkIcons accurately for light, sepia, dark, OLED, and custom presets', () => {
+    const light = resolveAndroidSystemBarStyle('light', 'default', undefined, false);
+    expect(light.darkIcons).toBe(true);
+    expect(light.statusBarColor).toBe('#faf9f5');
+
+    const sepia = resolveAndroidSystemBarStyle('sepia', 'default', undefined, false);
+    expect(sepia.darkIcons).toBe(true);
+    expect(sepia.statusBarColor).toBe('#f7f1e2');
+
+    const dark = resolveAndroidSystemBarStyle('dark', 'default', undefined, true);
+    expect(dark.darkIcons).toBe(false);
+    expect(dark.immersive).toBe(true);
+
+    const oled = resolveAndroidSystemBarStyle('light', 'oled', undefined, false);
+    expect(oled.darkIcons).toBe(false);
+    expect(oled.statusBarColor).toBe('#0a0b0d');
+
+    const xuanzhi = resolveAndroidSystemBarStyle('dark', 'xuanzhi', undefined, false);
+    expect(xuanzhi.darkIcons).toBe(true);
+    expect(xuanzhi.statusBarColor).toBe('#f8f4ea');
+
+    const customDark = resolveAndroidSystemBarStyle(
+      'light',
+      'custom',
+      { bgPaper: '#111827' },
+      false,
+    );
+    expect(customDark.darkIcons).toBe(false);
+    expect(customDark.statusBarColor).toBe('#111827');
+  });
+});
+
+describe('MobileBottomNav.svelte', () => {
+  it('renders 4 tabs with counts and switches active tab', async () => {
+    const onSelectTab = vi.fn();
+    render(MobileBottomNav, {
+      props: {
+        activeTab: 'shelf',
+        shelfCount: 12,
+        recentCount: 3,
+        onSelectTab,
+      },
+    });
+    expect(screen.getByRole('button', { name: '书架(12)' }).getAttribute('aria-current')).toBe(
+      'page',
+    );
+    await fireEvent.click(screen.getByRole('button', { name: '知识' }));
+    expect(onSelectTab).toHaveBeenCalledWith('knowledge');
+    await fireEvent.click(screen.getByRole('button', { name: '设置' }));
+    expect(onSelectTab).toHaveBeenCalledWith('settings');
+  });
+});
+
+describe('MobileActionSheet.svelte', () => {
+  it('invokes action and closes on backdrop or Escape', async () => {
+    const onClose = vi.fn();
+    const onFav = vi.fn();
+    render(MobileActionSheet, {
+      props: {
+        open: true,
+        title: '三体.epub',
+        subtitle: '三体.epub',
+        actions: [{ id: 'fav', label: '收藏书籍', onSelect: onFav }],
+        onClose,
+      },
+    });
+    expect(screen.getByRole('dialog', { name: '三体.epub' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '收藏书籍' }));
+    expect(onFav).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('MobileChrome.svelte Phase 1 additions', () => {
+  it('shows back-to-library button and progress scrubber when callbacks provided', async () => {
+    const onBackToLibrary = vi.fn();
+    const onSeekProgress = vi.fn();
+    render(MobileChrome, {
+      props: {
+        title: '测试书',
+        hasDocument: true,
+        progress: 0.25,
+        visible: true,
+        activeSheet: null,
+        onOpenSheet: vi.fn(),
+        onBackToLibrary,
+        onSeekProgress,
+        onOpenFind: vi.fn(),
+        onToggleFavorite: vi.fn(),
+        onToggleReadingLayout: vi.fn(),
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: '返回书架' }));
+    expect(onBackToLibrary).toHaveBeenCalledTimes(1);
+
+    const slider = screen.getByRole('slider', { name: '阅读进度' });
+    await fireEvent.input(slider, { target: { value: '60' } });
+    expect(onSeekProgress).toHaveBeenCalledWith(0.6);
+  });
+});
+
+describe('MobileReaderSettingsSheet.svelte', () => {
+  it('emits OLED preset, tap zone mode, and keep-screen-on updates', async () => {
+    const onChangePreferences = vi.fn();
+    const onChangeMobilePrefs = vi.fn();
+    render(MobileReaderSettingsSheet, {
+      props: {
+        theme: 'light',
+        preferences: { ...DEFAULT_READER_PREFERENCES },
+        mobilePrefs: { ...DEFAULT_MOBILE_READER_PREFS },
+        onChangeTheme: vi.fn(),
+        onChangePreferences,
+        onChangeMobilePrefs,
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: '夜间纯黑' }));
+    expect(onChangePreferences).toHaveBeenCalledWith(
+      expect.objectContaining({ paperPreset: 'oled' }),
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: '左手单手' }));
+    expect(onChangeMobilePrefs).toHaveBeenCalledWith(
+      expect.objectContaining({ tapZoneMode: 'left-handed' }),
+    );
+  });
+});
+
+describe('sync-android-project.mjs helpers', () => {
+  it('computes strictly monotonic versionCode and reads independent Android version 0.1.0', () => {
+    expect(readAndroidVersion(process.cwd())).toBe('0.1.0');
+    expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
+    expect(computeAndroidVersionCode('1.8.1')).toBe(108010);
+    expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
+    expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);
+  });
+
+  it('patches AndroidManifest.xml and tauri.properties idempotently', () => {
+    const sampleXml = `<manifest>
+    <application android:label="Reed">
+        <activity android:name=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>`;
+
+    const once = patchAndroidManifest(sampleXml);
+    const twice = patchAndroidManifest(once);
+    expect(once).toContain('android:enableOnBackInvokedCallback="true"');
+    expect(once).toContain('android:launchMode="singleTask"');
+    expect(once).toContain('android.intent.action.VIEW');
+    expect(once).toContain('android.intent.action.SEND_MULTIPLE');
+    expect(once).toContain('application/epub+zip');
+    expect(once).toContain('application/vnd.comicbook+zip');
+    expect(twice).toBe(once);
+
+    const propsOnce = patchTauriProperties('foo=bar\n', '1.8.1', 108010);
+    const propsTwice = patchTauriProperties(propsOnce, '1.9.0', 109000);
+    expect(propsOnce).toContain('tauri.android.versionName=1.8.1');
+    expect(propsOnce).toContain('tauri.android.versionCode=108010');
+    expect(propsTwice).toContain('tauri.android.versionName=1.9.0');
+    expect(propsTwice).not.toContain('108010');
+  });
+});

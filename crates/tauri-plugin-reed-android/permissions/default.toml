@@ -1,0 +1,3 @@
+[default]
+description = "Default permissions for Reed Android plugin event listeners"
+permissions = ["allow-register-listener", "allow-remove-listener"]

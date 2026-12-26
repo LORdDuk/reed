@@ -1550,6 +1550,20 @@ a:focus-visible {
   font-size: 0.88em;
 }
 
+.md-prose.is-cbz.cbz-strip .cbz-reader {
+  gap: 0;
+}
+
+.md-prose.is-cbz.cbz-strip figure.cbz-page img {
+  width: 100%;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.md-prose.is-cbz.cbz-strip figcaption.cbz-page-caption {
+  display: none;
+}
+
 /* Phase 1 (v0.6.0): KaTeX Math, Mermaid Diagrams, Code Block Wrapper, Lightbox & Safe HTML */
 .md-prose img {
   cursor: zoom-in;

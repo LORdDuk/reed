@@ -1,0 +1,278 @@
+name: Release Android
+
+on:
+  push:
+    tags:
+      - 'android-v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Android release tag to build and publish (e.g. android-v0.1.0)'
+        required: true
+        type: string
+      draft:
+        description: 'Publish as a draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-android:
+    name: Build & Publish Android APK (aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Android release tag
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          TAG="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
+          if [[ ! "$TAG" =~ ^android-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid Android release tag '$TAG'. Expected format: android-vX.Y.Z" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Verify Android tag matches src-tauri/android-version.json
+        run: |
+          EXPECTED="$RELEASE_VERSION"
+          ACTUAL="$(node -e "const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync('src-tauri/android-version.json','utf8')).version.trim());")"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Version mismatch for $RELEASE_TAG: expected $EXPECTED, got src-tauri/android-version.json=$ACTUAL" >&2
+            exit 1
+          fi
+          echo "Verified src-tauri/android-version.json matches $EXPECTED ($RELEASE_TAG)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK 27
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (Android aarch64)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-linux-android
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Enable mobile crate-type & initialize Tauri Android project
+        run: |
+          node scripts/prepare-android-cargo.mjs
+          npx tauri android init --ci --skip-targets-install
+
+      - name: Sync Reed Android icons, Manifest Intent filters, volume hook & versionCode
+        run: node scripts/sync-android-project.mjs
+
+      - name: Build Android APK (aarch64 release split-per-abi)
+        run: |
+          set -euo pipefail
+          trap 'node scripts/prepare-android-cargo.mjs --restore' EXIT
+          npx tauri android build --apk --split-per-abi --target aarch64 --ci
+
+      - name: Restore tracked src-tauri/Cargo.toml (always)
+        if: ${{ always() }}
+        run: |
+          node scripts/prepare-android-cargo.mjs --restore
+          git diff --exit-code -- src-tauri/Cargo.toml
+
+      - name: Zipalign, sign & generate android-latest.json and release notes
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
+          fi
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "No APK found after tauri android build" >&2
+            exit 1
+          fi
+
+          mkdir -p dist-apk
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+
+          SIGN_MODE="release"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            APK_NAME="reed-${RELEASE_TAG}-arm64.apk"
+            OUT_APK="dist-apk/$APK_NAME"
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          else
+            SIGN_MODE="testkey"
+            KEYSTORE_FILE="$RUNNER_TEMP/ci-test.keystore"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -alias reed-ci \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Reed CI, O=Reed"
+            APK_NAME="reed-${RELEASE_TAG}-arm64-testkey.apk"
+            OUT_APK="dist-apk/$APK_NAME"
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias reed-ci \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          fi
+
+          "$APKSIGNER" verify --verbose "$OUT_APK"
+          APK_BYTES="$(stat -c%s "$OUT_APK")"
+          APK_SHA="$(sha256sum "$OUT_APK" | awk '{print $1}')"
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          PREV_TAG="$(git tag --list 'android-v*' --sort=-v:refname | grep -Fxv "$RELEASE_TAG" | head -n 1 || true)"
+          if [ -n "$PREV_TAG" ]; then
+            COMMITS="$(git log "${PREV_TAG}..${RELEASE_TAG}" --no-merges --format='- %s (`%h`)' || true)"
+            COMPARE_LINE="**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${RELEASE_TAG}"
+          else
+            COMMITS="$(git log "$RELEASE_TAG" -n 20 --no-merges --format='- %s (`%h`)' || true)"
+            COMPARE_LINE=""
+          fi
+          [ -z "$COMMITS" ] && COMMITS="- Android Release ${RELEASE_TAG}"
+
+          SIGN_DESC="Android arm64-v8a 正式签名安装包"
+          [ "$SIGN_MODE" = "testkey" ] && SIGN_DESC="Android arm64-v8a CI 测试签名安装包（未配置正式 Keystore）"
+          APK_MIB="$(awk -v b="$APK_BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')"
+          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+
+          {
+            echo "# 留白 Android · Reed v${RELEASE_VERSION}"
+            echo ""
+            echo "## 更新摘要"
+            echo ""
+            echo "$COMMITS"
+            if [ -n "$COMPARE_LINE" ]; then
+              echo ""
+              echo "$COMPARE_LINE"
+            fi
+            echo ""
+            echo "---"
+            echo ""
+            echo "## 下载与校验（Android arm64-v8a）"
+            echo ""
+            echo "| 文件名 | 大小 | SHA-256 | 说明 |"
+            echo "|---|---:|---|---|"
+            echo "| \`${APK_NAME}\` | ${APK_BYTES} 字节（\`${APK_MIB} MiB\`） | \`${APK_SHA}\` | ${SIGN_DESC} |"
+          } > dist-apk/notes.md
+
+          node -e "
+            const fs = require('node:fs');
+            fs.writeFileSync('dist-apk/android-latest.json', JSON.stringify({
+              version: process.argv[1],
+              tag: process.argv[2],
+              pub_date: process.argv[3],
+              notes: process.argv[4],
+              apk_name: process.argv[5],
+              sha256: process.argv[6],
+              release_url: process.argv[7],
+            }, null, 2) + '\n');
+          " "$RELEASE_VERSION" "$RELEASE_TAG" "$PUB_DATE" "$COMMITS" "$APK_NAME" "$APK_SHA" "$RELEASE_URL"
+
+          echo "APK_PATH=$PWD/$OUT_APK" >> "$GITHUB_ENV"
+
+      - name: Publish Android GitHub Release (never overwrites PC latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_DRAFT: ${{ inputs.draft || 'false' }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          REPO="$GITHUB_REPOSITORY"
+          TITLE="留白 Android (Reed) v${RELEASE_VERSION}"
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" dist-apk/android-latest.json --repo "$REPO" --clobber
+            EDIT_ARGS=(release edit "$TAG" --repo "$REPO" --title "$TITLE" --notes-file dist-apk/notes.md --latest=false)
+            if [ "$IS_DRAFT" = "true" ]; then
+              EDIT_ARGS+=(--draft=true)
+            else
+              EDIT_ARGS+=(--draft=false --prerelease=false)
+            fi
+            gh "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(release create "$TAG" "$APK_PATH" dist-apk/android-latest.json --repo "$REPO" --title "$TITLE" --notes-file dist-apk/notes.md --latest=false)
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Update release-metadata branch with android-latest.json
+        if: ${{ (inputs.draft || 'false') != 'true' }}
+        run: |
+          set -euo pipefail
+          META_DIR="$RUNNER_TEMP/release-metadata"
+          rm -rf "$META_DIR"
+          mkdir -p "$META_DIR"
+          cp dist-apk/android-latest.json "$META_DIR/android-latest.json"
+          cd "$META_DIR"
+          git init -b release-metadata
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add android-latest.json
+          git commit -m "chore(android): update android-latest.json to ${RELEASE_TAG}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin release-metadata

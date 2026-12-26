@@ -35,6 +35,7 @@
 
   interface Props {
     open: boolean;
+    embeddedMobile?: boolean;
     theme: ThemeMode;
     closeBehavior: CloseBehavior;
     rawHtmlPolicy: RawHtmlPolicy;
@@ -78,6 +79,7 @@
 
   let {
     open,
+    embeddedMobile = false,
     theme,
     closeBehavior,
     rawHtmlPolicy,
@@ -216,7 +218,7 @@
   ];
 
   $effect(() => {
-    if (!open) return;
+    if (!open || embeddedMobile) return;
     previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     void tick().then(() => {
@@ -290,34 +292,38 @@
 {#if open}
   <div
     class="settings-backdrop"
-    data-modal-layer="app-settings-modal"
+    class:embedded-mobile={embeddedMobile}
+    data-modal-layer={embeddedMobile ? undefined : 'app-settings-modal'}
     role="presentation"
-    onclick={requestClose}
+    onclick={embeddedMobile ? undefined : requestClose}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
     <div
       bind:this={dialogEl}
       class="settings-modal"
-      role="dialog"
-      aria-modal="true"
+      class:embedded-mobile={embeddedMobile}
+      role={embeddedMobile ? 'region' : 'dialog'}
+      aria-modal={embeddedMobile ? undefined : 'true'}
       aria-label="外观与应用设置"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
     >
       <div class="sm-header">
         <h2>外观与应用设置</h2>
-        <button
-          bind:this={closeBtnEl}
-          type="button"
-          class="sm-close"
-          aria-label="关闭设置"
-          disabled={isUpdateBusy}
-          onclick={requestClose}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
-        </button>
+        {#if !embeddedMobile}
+          <button
+            bind:this={closeBtnEl}
+            type="button"
+            class="sm-close"
+            aria-label="关闭设置"
+            disabled={isUpdateBusy}
+            onclick={requestClose}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+        {/if}
       </div>
 
       <div class="sm-content">
@@ -1617,6 +1623,47 @@
     border-radius: 5px;
     background: transparent;
     cursor: pointer;
+  }
+
+  .settings-backdrop.embedded-mobile {
+    position: static;
+    inset: auto;
+    z-index: auto;
+    background: var(--bg-app);
+    backdrop-filter: none;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    padding: 0;
+    overflow-y: auto;
+  }
+
+  .settings-modal.embedded-mobile {
+    width: 100%;
+    max-height: none;
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+    background: var(--bg-app);
+    padding: calc(env(safe-area-inset-top, 0px) + 16px) 16px
+      calc(env(safe-area-inset-bottom, 0px) + 84px);
+    overflow-y: visible;
+  }
+
+  @media (max-width: 640px) {
+    .settings-backdrop:not(.embedded-mobile) {
+      padding: 0;
+      align-items: end;
+    }
+
+    .settings-modal:not(.embedded-mobile) {
+      width: 100%;
+      max-height: 92vh;
+      border-bottom-left-radius: 0;
+      border-bottom-right-radius: 0;
+      padding: 16px 16px calc(env(safe-area-inset-bottom, 0px) + 20px);
+    }
   }
 
   .sm-color-reset {

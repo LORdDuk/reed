@@ -15,7 +15,13 @@
     visible: boolean;
     activeSheet: MobileSheetKind;
     busyLabel?: string | null;
+    canSeekProgress?: boolean;
+    ttsSupported?: boolean;
+    ttsActive?: boolean;
     onOpenSheet: (sheet: MobileSheetKind) => void;
+    onBackToLibrary?: () => void;
+    onSeekProgress?: (ratio: number) => void;
+    onToggleTts?: () => void;
     onOpenFind: () => void;
     onToggleFavorite: () => void;
     onToggleReadingLayout: () => void;
@@ -35,7 +41,13 @@
     visible,
     activeSheet,
     busyLabel = null,
+    canSeekProgress = true,
+    ttsSupported = false,
+    ttsActive = false,
     onOpenSheet,
+    onBackToLibrary,
+    onSeekProgress,
+    onToggleTts,
     onOpenFind,
     onToggleFavorite,
     onToggleReadingLayout,
@@ -50,11 +62,17 @@
   let sheetEl = $state<HTMLDivElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
+  let sheetDragStartY = $state<number | null>(null);
+  let sheetDragOffsetY = $state(0);
 
   const isSheetOpen = $derived(activeSheet !== null);
 
   $effect(() => {
-    if (!isSheetOpen) return;
+    if (!isSheetOpen) {
+      sheetDragStartY = null;
+      sheetDragOffsetY = 0;
+      return;
+    }
     previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
@@ -115,6 +133,28 @@
     };
   });
 
+  function handleSheetDragStart(event: PointerEvent) {
+    if ((event.target as Element | null)?.closest('button')) return;
+    sheetDragStartY = event.clientY;
+    sheetDragOffsetY = 0;
+    (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+  }
+
+  function handleSheetDragMove(event: PointerEvent) {
+    if (sheetDragStartY === null) return;
+    sheetDragOffsetY = Math.max(0, event.clientY - sheetDragStartY);
+  }
+
+  function handleSheetDragEnd() {
+    if (sheetDragStartY === null) return;
+    const shouldClose = sheetDragOffsetY >= 80;
+    sheetDragStartY = null;
+    sheetDragOffsetY = 0;
+    if (shouldClose) {
+      onOpenSheet(null);
+    }
+  }
+
   const sheetTitle = $derived.by(() => {
     switch (activeSheet) {
       case 'library':
@@ -133,17 +173,31 @@
 
 {#if visible || !hasDocument}
   <header class="mobile-top-bar" aria-label="移动端阅读顶栏">
-    <button
-      type="button"
-      class="mob-icon-btn"
-      onclick={() => onOpenSheet('library')}
-      aria-label="打开书架"
-      title="书架"
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.5 3.5h11M2.5 8h11M2.5 12.5h7" />
-      </svg>
-    </button>
+    {#if onBackToLibrary}
+      <button
+        type="button"
+        class="mob-icon-btn"
+        onclick={onBackToLibrary}
+        aria-label="返回书架"
+        title="返回书架"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M10.2 3.2L5.4 8l4.8 4.8" />
+        </svg>
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="mob-icon-btn"
+        onclick={() => onOpenSheet('library')}
+        aria-label="打开书架"
+        title="书架"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.5 3.5h11M2.5 8h11M2.5 12.5h7" />
+        </svg>
+      </button>
+    {/if}
 
     <div class="mob-title-wrap">
       <span class="mob-title" {title}>{title || '留白 · Reed'}</span>
@@ -155,6 +209,28 @@
     </div>
 
     <div class="mob-top-actions">
+      {#if hasDocument && ttsSupported && onToggleTts}
+        <button
+          type="button"
+          class="mob-icon-btn"
+          class:is-tts-active={ttsActive}
+          onclick={onToggleTts}
+          aria-label={ttsActive ? '停止朗读' : '开始听书'}
+          title={ttsActive ? '停止朗读' : '离线听书'}
+          aria-pressed={ttsActive}
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.8 6.4h2.4l3-2.6v8.4l-3-2.6H2.8z" />
+            {#if ttsActive}
+              <path d="M10.4 5.5a3.5 3.5 0 0 1 0 5" />
+              <path d="M12.2 3.8a6 6 0 0 1 0 8.4" />
+            {:else}
+              <path d="M10.6 6a2.8 2.8 0 0 1 0 4" />
+            {/if}
+          </svg>
+        </button>
+      {/if}
+
       <button
         type="button"
         class="mob-icon-btn"
@@ -191,71 +267,94 @@
   </header>
 
   <nav class="mobile-bottom-bar" aria-label="移动端阅读底栏">
-    <button
-      type="button"
-      class="mob-nav-btn"
-      class:active={activeSheet === 'library'}
-      onclick={() => onOpenSheet(activeSheet === 'library' ? null : 'library')}
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.5 3h4v10h-4zM6.5 3h3.2v10H6.5zM9.7 4.2l3.4-.8 1.2 9.2-3.4.8z" />
-      </svg>
-      <span>书架</span>
-    </button>
+    {#if hasDocument && onSeekProgress && canSeekProgress}
+      <div class="mob-progress-strip">
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          value={progressPercent}
+          aria-label="阅读进度"
+          class="mob-progress-slider"
+          oninput={(e) => {
+            const pct = Number((e.currentTarget as HTMLInputElement).value);
+            if (Number.isFinite(pct)) {
+              onSeekProgress(Math.min(1, Math.max(0, pct / 100)));
+            }
+          }}
+        />
+        <span class="mob-progress-label">{progressPercent}%</span>
+      </div>
+    {/if}
 
-    <button
-      type="button"
-      class="mob-nav-btn"
-      class:active={activeSheet === 'toc'}
-      disabled={!hasDocument}
-      onclick={() => onOpenSheet(activeSheet === 'toc' ? null : 'toc')}
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M3 4h10M3 8h7.5M3 12h9" />
-      </svg>
-      <span>目录</span>
-    </button>
+    <div class="mob-nav-row">
+      <button
+        type="button"
+        class="mob-nav-btn"
+        class:active={activeSheet === 'library'}
+        onclick={() => onOpenSheet(activeSheet === 'library' ? null : 'library')}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.5 3h4v10h-4zM6.5 3h3.2v10H6.5zM9.7 4.2l3.4-.8 1.2 9.2-3.4.8z" />
+        </svg>
+        <span>书架</span>
+      </button>
 
-    <button
-      type="button"
-      class="mob-nav-btn"
-      class:active={activeSheet === 'annotations'}
-      disabled={!hasDocument}
-      onclick={() => onOpenSheet(activeSheet === 'annotations' ? null : 'annotations')}
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M3 11.2l7.9-7.9 1.8 1.8L4.8 13H3v-1.8z" />
-        <path d="M2.5 13.8h11" />
-      </svg>
-      <span>{annotationCount > 0 ? `批注(${annotationCount})` : '批注'}</span>
-    </button>
+      <button
+        type="button"
+        class="mob-nav-btn"
+        class:active={activeSheet === 'toc'}
+        disabled={!hasDocument}
+        onclick={() => onOpenSheet(activeSheet === 'toc' ? null : 'toc')}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3 4h10M3 8h7.5M3 12h9" />
+        </svg>
+        <span>目录</span>
+      </button>
 
-    <button
-      type="button"
-      class="mob-nav-btn"
-      class:active={activeSheet === 'appearance'}
-      onclick={() => onOpenSheet(activeSheet === 'appearance' ? null : 'appearance')}
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.5 11.8L5.6 4.2l3.1 7.6M3.5 9.5h4.2" />
-        <path d="M10.4 7.5a2.1 2.1 0 0 1 3.1 1.4v2.9" />
-      </svg>
-      <span>外观</span>
-    </button>
+      <button
+        type="button"
+        class="mob-nav-btn"
+        class:active={activeSheet === 'annotations'}
+        disabled={!hasDocument}
+        onclick={() => onOpenSheet(activeSheet === 'annotations' ? null : 'annotations')}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3 11.2l7.9-7.9 1.8 1.8L4.8 13H3v-1.8z" />
+          <path d="M2.5 13.8h11" />
+        </svg>
+        <span>{annotationCount > 0 ? `批注(${annotationCount})` : '批注'}</span>
+      </button>
 
-    <button
-      type="button"
-      class="mob-nav-btn"
-      class:active={isPaged}
-      disabled={!hasDocument}
-      onclick={onToggleReadingLayout}
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6" />
-        <line x1="8" y1="2.8" x2="8" y2="13.2" />
-      </svg>
-      <span>{isPaged ? '翻页' : '滚动'}</span>
-    </button>
+      <button
+        type="button"
+        class="mob-nav-btn"
+        class:active={activeSheet === 'appearance'}
+        onclick={() => onOpenSheet(activeSheet === 'appearance' ? null : 'appearance')}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.5 11.8L5.6 4.2l3.1 7.6M3.5 9.5h4.2" />
+          <path d="M10.4 7.5a2.1 2.1 0 0 1 3.1 1.4v2.9" />
+        </svg>
+        <span>外观</span>
+      </button>
+
+      <button
+        type="button"
+        class="mob-nav-btn"
+        class:active={isPaged}
+        disabled={!hasDocument}
+        onclick={onToggleReadingLayout}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6" />
+          <line x1="8" y1="2.8" x2="8" y2="13.2" />
+        </svg>
+        <span>{isPaged ? '翻页' : '滚动'}</span>
+      </button>
+    </div>
   </nav>
 {/if}
 
@@ -274,21 +373,33 @@
     aria-modal="true"
     aria-label={sheetTitle}
     data-modal-layer="mobile-sheet"
+    style={sheetDragOffsetY > 0
+      ? `transform: translateY(${sheetDragOffsetY}px); transition: none;`
+      : undefined}
   >
-    <div class="sheet-handle-wrap" aria-hidden="true">
-      <span class="sheet-handle"></span>
-    </div>
-    <div class="sheet-header">
-      <h2 class="sheet-title">{sheetTitle}</h2>
-      <button
-        bind:this={closeBtnEl}
-        type="button"
-        class="sheet-close-btn"
-        aria-label="收起面板"
-        onclick={() => onOpenSheet(null)}
-      >
-        完成
-      </button>
+    <div
+      class="sheet-drag-zone"
+      role="presentation"
+      onpointerdown={handleSheetDragStart}
+      onpointermove={handleSheetDragMove}
+      onpointerup={handleSheetDragEnd}
+      onpointercancel={handleSheetDragEnd}
+    >
+      <div class="sheet-handle-wrap" aria-hidden="true">
+        <span class="sheet-handle"></span>
+      </div>
+      <div class="sheet-header">
+        <h2 class="sheet-title">{sheetTitle}</h2>
+        <button
+          bind:this={closeBtnEl}
+          type="button"
+          class="sheet-close-btn"
+          aria-label="收起面板"
+          onclick={() => onOpenSheet(null)}
+        >
+          完成
+        </button>
+      </div>
     </div>
     <div class="sheet-body">
       {#if activeSheet === 'library' && librarySheet}
@@ -369,6 +480,10 @@
     opacity: 0.4;
   }
 
+  .mob-icon-btn.is-tts-active {
+    color: var(--text-accent);
+  }
+
   .mob-icon-btn svg,
   .mob-nav-btn svg {
     width: 18px;
@@ -386,12 +501,40 @@
     right: 0;
     bottom: 0;
     z-index: 70;
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    padding: 6px 4px calc(env(safe-area-inset-bottom, 0px) + 6px);
+    display: flex;
+    flex-direction: column;
+    padding: 4px 4px calc(env(safe-area-inset-bottom, 0px) + 6px);
     background: color-mix(in srgb, var(--bg-paper) 94%, transparent);
     backdrop-filter: blur(12px);
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .mob-progress-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px 6px;
+  }
+
+  .mob-progress-slider {
+    flex: 1;
+    min-width: 0;
+    height: 20px;
+    accent-color: var(--text-accent);
+  }
+
+  .mob-progress-label {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 34px;
+    text-align: right;
+  }
+
+  .mob-nav-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    padding-top: 2px;
   }
 
   .mob-nav-btn {
@@ -432,7 +575,7 @@
     right: 0;
     bottom: 0;
     z-index: 130;
-    max-height: 76vh;
+    max-height: 80vh;
     display: flex;
     flex-direction: column;
     background: var(--bg-paper);
@@ -441,6 +584,11 @@
     border-top: 1px solid var(--border-subtle);
     box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.2);
     padding-bottom: env(safe-area-inset-bottom, 0px);
+    transition: transform 0.18s ease-out;
+  }
+
+  .sheet-drag-zone {
+    touch-action: none;
   }
 
   .sheet-handle-wrap {

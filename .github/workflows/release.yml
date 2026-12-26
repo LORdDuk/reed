@@ -199,7 +199,7 @@ jobs:
           $portableMiB = [string]::Format($culture, '{0:0.00}', $portableFile.Length / 1MB)
           $portableSha = (Get-FileHash -Path $portableFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $prevTag = (git describe --tags --abbrev=0 "$tag^" 2>$null)
+          $prevTag = (git describe --tags --abbrev=0 "$tag^" --match "v*" 2>$null)
           if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag)) {
             $prevTag = $prevTag.Trim()
             $commits = git log "$prevTag..$tag" --no-merges --format='- %s (`%h`)'
@@ -210,8 +210,28 @@ jobs:
           }
           $commitSection = if ($commits) { ($commits -join "`n") } else { "- Release $tag" }
 
+          $androidBanner = "> 📱 **寻找 Android 客户端？** → [前往 Releases 下载 Android 最新 APK](https://github.com/$repo/releases)"
+          git fetch --no-tags origin release-metadata --depth=1 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $androidJsonRaw = git show FETCH_HEAD:android-latest.json 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($androidJsonRaw)) {
+              try {
+                $am = ($androidJsonRaw -join "`n") | ConvertFrom-Json
+                if ($am.tag -and $am.apk_name) {
+                  $androidApkUrl = "https://github.com/$repo/releases/download/$($am.tag)/$($am.apk_name)"
+                  $androidRelUrl = if ($am.release_url) { $am.release_url } else { "https://github.com/$repo/releases/tag/$($am.tag)" }
+                  $androidBanner = "> 📱 **寻找 Android 客户端？** 当前最新正式版 **``$($am.tag)``** → [直接下载 APK]($androidApkUrl) · [查看 Android 发布页]($androidRelUrl)"
+                }
+              } catch {
+                Write-Warning "Failed to parse android-latest.json: $_"
+              }
+            }
+          }
+
           $notesLines = @(
             "# 留白 · Reed $tag",
+            "",
+            $androidBanner,
             "",
             "## 更新摘要",
             "",

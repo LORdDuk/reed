@@ -8,7 +8,8 @@
 
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
-[![Version](https://img.shields.io/badge/version-v1.9.0-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Windows](https://img.shields.io/badge/Windows-v1.9.0-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases/latest)
+[![Android](https://img.shields.io/badge/Android-v1.0.0-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v1.0.0)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -51,13 +52,13 @@
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.9.0**（Android 端独立版本 **android-v1.0.0**）：
+前往 [Windows 最新版 (v1.9.0)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v1.0.0)](https://github.com/LORdDuk/reed/releases/tag/android-v1.0.0) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| `Reed_1.9.0_x64-setup.exe` | Windows x64 安装包 |
-| `reed-v1.9.0-win-x64-portable.zip` | Windows x64 绿色便携版 |
-| `reed-android-v1.0.0-arm64.apk` | Android `arm64-v8a` APK（独立版本号 `v1.0.0`） |
+| [`Reed_1.9.0_x64-setup.exe`](https://github.com/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe) | Windows x64 安装包 |
+| [`reed-v1.9.0-win-x64-portable.zip`](https://github.com/LORdDuk/reed/releases/download/v1.9.0/reed-v1.9.0-win-x64-portable.zip) | Windows x64 绿色便携版 |
+| [`reed-android-v1.0.0-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v1.0.0/reed-android-v1.0.0-arm64.apk) | Android `arm64-v8a` APK（独立版本号 `v1.0.0`） |
 
 ## 常用快捷键
 

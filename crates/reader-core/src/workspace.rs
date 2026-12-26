@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::cbz::{parse_cbz_from_file, MAX_CBZ_BYTES};
 use crate::dialect::MarkdownDialect;
 use crate::docx::{parse_docx_from_file, MAX_DOCX_BYTES};
 use crate::epub::{parse_epub_from_file, MAX_EPUB_BYTES};
@@ -437,7 +438,7 @@ pub fn open_target_with_limits(
     if resolved.is_file() {
         let Some(format) = DocumentFormat::from_path(&resolved) else {
             return Err(CoreError::InvalidPath(format!(
-                "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .xlsx / .pptx / .epub / .mobi / .azw3 / .pdf): {root_path}"
+                "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .xlsx / .pptx / .epub / .mobi / .azw3 / .pdf / .cbz): {root_path}"
             )));
         };
 
@@ -555,7 +556,7 @@ fn read_document_in_scope_internal(
 
     let Some(format) = DocumentFormat::from_path(&resolved) else {
         return Err(CoreError::InvalidPath(format!(
-            "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .xlsx / .pptx / .epub / .mobi / .azw3 / .pdf): {}",
+            "Unsupported file type (expected .md / .mdx / .txt / .log / .csv / .tsv / .html / .htm / .docx / .xlsx / .pptx / .epub / .mobi / .azw3 / .pdf / .cbz): {}",
             normalize_display_path(&resolved)
         )));
     };
@@ -575,6 +576,7 @@ fn read_document_in_scope_internal(
         DocumentFormat::Epub => MAX_EPUB_BYTES,
         DocumentFormat::Mobi => MAX_MOBI_BYTES,
         DocumentFormat::Pdf => MAX_PDF_BYTES,
+        DocumentFormat::Cbz => MAX_CBZ_BYTES,
     });
 
     // Open and verify once after the scope check. Every format parser below consumes this handle;
@@ -627,6 +629,9 @@ fn read_document_in_scope_internal(
         }
         DocumentFormat::Pdf => {
             parse_pdf_metadata_from_file(file, &resolved, Some(scope.asset_root()))
+        }
+        DocumentFormat::Cbz => {
+            parse_cbz_from_file(file, &resolved, section_index, Some(scope.asset_root()))
         }
     }
 }

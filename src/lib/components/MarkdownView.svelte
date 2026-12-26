@@ -2476,6 +2476,7 @@
               class:is-pptx={doc.format === 'pptx'}
               class:is-epub={doc.format === 'epub'}
               class:is-mobi={doc.format === 'mobi'}
+              class:is-cbz={doc.format === 'cbz'}
               bind:this={articleEl}
               onclick={handleArticleClick}
               onauxclick={handleArticleAuxClick}

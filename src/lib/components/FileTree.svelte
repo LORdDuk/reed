@@ -1229,6 +1229,11 @@
     background: color-mix(in srgb, var(--badge-mobi, #8c5a2b) 13%, transparent);
   }
 
+  .format-badge.is-cbz {
+    color: var(--badge-cbz, #6f42c1);
+    background: color-mix(in srgb, var(--badge-cbz, #6f42c1) 13%, transparent);
+  }
+
   .recent-row {
     flex-direction: column;
     align-items: flex-start;

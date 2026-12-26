@@ -410,6 +410,7 @@
     pdf: 'PDF',
     epub: 'EPUB',
     mobi: 'MOBI',
+    cbz: 'CBZ',
     docx: 'Word',
     xlsx: 'Excel',
     pptx: 'PPT',
@@ -463,6 +464,7 @@
     if (ext === 'epub') return 'epub';
     if (['mobi', 'azw3'].includes(ext)) return 'mobi';
     if (ext === 'pdf') return 'pdf';
+    if (ext === 'cbz') return 'cbz';
     return null;
   }
 
@@ -970,6 +972,7 @@
       (b) =>
         b.format === 'epub' ||
         b.format === 'mobi' ||
+        b.format === 'cbz' ||
         b.format === 'docx' ||
         b.format === 'pptx',
     );

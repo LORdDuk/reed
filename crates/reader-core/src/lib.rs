@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod backlinks;
+pub mod cbz;
 pub mod dialect;
 pub mod dictionary;
 pub mod docx;
@@ -33,6 +34,10 @@ pub use backlinks::{
     BacklinkKind, BacklinksResponse, WikilinkPreview, WikilinkResolution, MAX_BACKLINKS_PER_FILE,
     MAX_BACKLINK_ITEMS, MAX_BACKLINK_SCAN_BYTES, MAX_BACKLINK_SCAN_FILES,
 };
+pub use cbz::{
+    extract_cbz_cover_image, parse_cbz_file, CBZ_PAGES_PER_SECTION, MAX_CBZ_BYTES, MAX_CBZ_ENTRIES,
+    MAX_CBZ_PAGES,
+};
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use dictionary::{
     load_local_dictionary, DictionaryEntry, DictionaryFormat, DictionaryInfo,
@@ -54,12 +59,12 @@ pub use extensions::{
     SearchHit,
 };
 pub use format::{
-    is_azw3_file, is_docx_file, is_epub_file, is_html_file, is_log_file, is_markdown_file,
-    is_mdx_file, is_mobi_file, is_pdf_file, is_pptx_file, is_supported_document_file,
-    is_tabular_file, is_tsv_file, is_txt_file, is_xlsx_file, DocumentFormat,
-    ALL_SUPPORTED_EXTENSIONS, DOCX_EXTENSIONS, EPUB_EXTENSIONS, HTML_EXTENSIONS,
-    MARKDOWN_EXTENSIONS, MOBI_EXTENSIONS, PDF_EXTENSIONS, PPTX_EXTENSIONS, TABULAR_EXTENSIONS,
-    TXT_EXTENSIONS, XLSX_EXTENSIONS,
+    is_azw3_file, is_cbz_file, is_docx_file, is_epub_file, is_html_file, is_log_file,
+    is_markdown_file, is_mdx_file, is_mobi_file, is_pdf_file, is_pptx_file,
+    is_supported_document_file, is_tabular_file, is_tsv_file, is_txt_file, is_xlsx_file,
+    DocumentFormat, ALL_SUPPORTED_EXTENSIONS, CBZ_EXTENSIONS, DOCX_EXTENSIONS, EPUB_EXTENSIONS,
+    HTML_EXTENSIONS, MARKDOWN_EXTENSIONS, MOBI_EXTENSIONS, PDF_EXTENSIONS, PPTX_EXTENSIONS,
+    TABULAR_EXTENSIONS, TXT_EXTENSIONS, XLSX_EXTENSIONS,
 };
 pub use html::{
     decode_html_bytes, parse_html_bytes_with_scope, MAX_HTML_BYTES, MAX_HTML_DATA_IMAGE_LEN,

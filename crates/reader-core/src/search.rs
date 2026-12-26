@@ -383,6 +383,9 @@ impl WorkspaceSearchEngine {
                 let Some(format) = DocumentFormat::from_path(&canonical) else {
                     continue;
                 };
+                if format == DocumentFormat::Cbz {
+                    continue;
+                }
                 if let Some(fmt_filter) = options.format_filter {
                     if format != fmt_filter {
                         continue;
@@ -418,6 +421,7 @@ impl WorkspaceSearchEngine {
                     DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
                     DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
                     DocumentFormat::Pdf => MAX_PDF_SEARCH_BYTES,
+                    DocumentFormat::Cbz => 0,
                 };
                 if file_size > max_bytes {
                     skipped_large_files += 1;
@@ -615,6 +619,9 @@ impl SearchEngine for WorkspaceSearchEngine {
             let Some(format) = DocumentFormat::from_path(&doc_canon) else {
                 continue;
             };
+            if format == DocumentFormat::Cbz {
+                continue;
+            }
             let Ok(file) = open_verified_canonical_file(&doc_canon) else {
                 continue;
             };
@@ -632,6 +639,7 @@ impl SearchEngine for WorkspaceSearchEngine {
                 DocumentFormat::Epub => MAX_EPUB_SEARCH_BYTES,
                 DocumentFormat::Mobi => MAX_MOBI_SEARCH_BYTES,
                 DocumentFormat::Pdf => MAX_PDF_SEARCH_BYTES,
+                DocumentFormat::Cbz => 0,
             };
             if meta.len() > max_bytes
                 || indexed_bytes.saturating_add(meta.len()) > MAX_UNREAD_SCAN_BYTES
@@ -999,6 +1007,14 @@ where
                 raw_bytes,
             ))
         }
+        DocumentFormat::Cbz => Ok((
+            CachedDocumentText {
+                title: String::new(),
+                sections: Vec::new(),
+                byte_size: 0,
+            },
+            0,
+        )),
     }
 }
 

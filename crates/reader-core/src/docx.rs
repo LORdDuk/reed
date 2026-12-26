@@ -880,6 +880,8 @@ pub fn sniff_zip_book_extension(path: &Path) -> &'static str {
     }
     let mut has_xlsx = false;
     let mut has_pptx = false;
+    let mut has_epub_marker = false;
+    let mut has_raster_image = false;
     for name in archive.file_names() {
         let norm = normalize_docx_zip_path(name);
         if norm.eq_ignore_ascii_case("word/document.xml") {
@@ -891,11 +893,21 @@ pub fn sniff_zip_book_extension(path: &Path) -> &'static str {
         if norm.eq_ignore_ascii_case("ppt/presentation.xml") {
             has_pptx = true;
         }
+        if norm.eq_ignore_ascii_case("mimetype")
+            || norm.eq_ignore_ascii_case("META-INF/container.xml")
+        {
+            has_epub_marker = true;
+        }
+        if crate::cbz::is_cbz_raster_image_name(&norm) {
+            has_raster_image = true;
+        }
     }
     if has_xlsx {
         "xlsx"
     } else if has_pptx {
         "pptx"
+    } else if !has_epub_marker && has_raster_image {
+        "cbz"
     } else {
         "epub"
     }

@@ -33,6 +33,13 @@
         "description": "EPUB 电子书",
         "mimeType": "application/epub+zip",
         "role": "Viewer"
+      },
+      {
+        "ext": ["cbz"],
+        "name": "Reed.CBZ",
+        "description": "CBZ 漫画归档",
+        "mimeType": "application/vnd.comicbook+zip",
+        "role": "Viewer"
       }
     ],
     "resources": {

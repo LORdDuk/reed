@@ -1503,6 +1503,53 @@ a:focus-visible {
   color: var(--text-muted);
 }
 
+/* v1.8.0: Pure-Rust CBZ comic archive gallery */
+.md-prose.is-cbz .cbz-reader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.25rem;
+}
+
+.md-prose.is-cbz .cbz-meta {
+  width: 100%;
+  text-align: center;
+  font-size: 0.85em;
+  color: var(--text-muted);
+  padding: 0.4rem 0.75rem;
+  border-radius: 999px;
+  background: var(--bg-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.md-prose.is-cbz figure.cbz-page {
+  margin: 0;
+  width: 100%;
+  text-align: center;
+}
+
+.md-prose.is-cbz figure.cbz-page img {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  box-shadow: var(--shadow-sm);
+}
+
+.md-prose.is-cbz figcaption.cbz-page-caption {
+  margin-top: 0.45rem;
+  font-size: 0.78em;
+  color: var(--text-muted);
+}
+
+.md-prose.is-cbz .cbz-page-placeholder {
+  padding: 2rem 1rem;
+  border: 1px dashed var(--border-subtle, rgba(0, 0, 0, 0.16));
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 0.88em;
+}
+
 /* Phase 1 (v0.6.0): KaTeX Math, Mermaid Diagrams, Code Block Wrapper, Lightbox & Safe HTML */
 .md-prose img {
   cursor: zoom-in;

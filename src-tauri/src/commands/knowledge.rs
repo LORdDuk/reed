@@ -260,6 +260,7 @@ pub(super) fn preview_wikilink_impl(
             fallback_title,
             "PowerPoint 演示文稿 · 点击打开查看".to_string(),
         ),
+        DocumentFormat::Cbz => (fallback_title, "CBZ 漫画 · 点击打开查看".to_string()),
     };
 
     let format_str = match format {
@@ -273,6 +274,7 @@ pub(super) fn preview_wikilink_impl(
         DocumentFormat::Epub => "epub",
         DocumentFormat::Mobi => "mobi",
         DocumentFormat::Pdf => "pdf",
+        DocumentFormat::Cbz => "cbz",
     }
     .to_string();
 

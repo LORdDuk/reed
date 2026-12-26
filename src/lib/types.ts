@@ -26,7 +26,8 @@ export type DocumentFormat =
   | 'pptx'
   | 'epub'
   | 'mobi'
-  | 'pdf';
+  | 'pdf'
+  | 'cbz';
 export type RawHtmlPolicy = 'omit' | 'sanitized';
 export type AnnotationStorageMode = 'app-data' | 'workspace-portable';
 export type InstallKind = 'nsis' | 'portable' | 'dev' | 'mobile';

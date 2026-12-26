@@ -22,6 +22,7 @@ describe('formats helpers', () => {
     expect(getFormatBadge('mobi', 'novel.mobi')).toEqual({ label: 'MOBI', tone: 'is-mobi' });
     expect(getFormatBadge('mobi', 'novel.AZW3')).toEqual({ label: 'AZW3', tone: 'is-mobi' });
     expect(getFormatBadge('pdf', 'paper.pdf')).toEqual({ label: 'PDF', tone: 'is-pdf' });
+    expect(getFormatBadge('cbz', 'manga.cbz')).toEqual({ label: 'CBZ', tone: 'is-cbz' });
     expect(getFormatBadge(null, 'unknown.bin')).toBeNull();
   });
 
@@ -54,6 +55,8 @@ describe('formats helpers', () => {
       'novel.mobi',
       'novel.AZW3',
       'paper.pdf',
+      'manga.cbz',
+      'vol1/ch1.CBZ',
     ]) {
       expect(isSupportedDocumentPath(p)).toBe(true);
     }

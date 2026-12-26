@@ -78,7 +78,9 @@
     return parts.join(' · ') || item.fileName;
   });
 
-  const isBookFormat = $derived(item.format === 'epub' || item.format === 'mobi');
+  const isBookFormat = $derived(
+    item.format === 'epub' || item.format === 'mobi' || item.format === 'cbz',
+  );
 
   function handleOpen() {
     if (disabled) return;

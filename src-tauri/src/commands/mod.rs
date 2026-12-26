@@ -21,24 +21,25 @@ use reader_core::{
     build_pdf_from_jpeg_pages, canonical_display_path, canonicalize_local_path, contains_file,
     decode_base64_standard, encode_base64_standard,
     export_all_annotations_markdown as render_all_annotations_markdown,
-    export_annotations_markdown as render_annotations_markdown, extract_docx_cover_image,
-    extract_epub_cover_image, extract_markdown_preview_excerpt, extract_markdown_title_hint,
-    extract_mobi_cover_image, extract_pptx_cover_image, inspect_relative_markdown,
-    is_supported_document_file, is_unc_path, load_local_dictionary, normalize_display_path,
-    open_target, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
-    read_document_in_scope_at_section, read_file_bounded, reject_symlink_components_under,
-    resolve_wikilink_target, strip_prefix_components, validate_exported_svg,
-    write_safe_export_file, Annotation, AnnotationAnchor, AnnotationStorageMode, BacklinksResponse,
-    BookCustomMeta, BookmarkEntry, CloseBehavior, DictionaryInfo, DictionaryLookupResponse,
-    DocumentFormat, FavoriteEntry, FileAnnotationStore, GlobalAnnotationDocumentGroup,
-    GlobalAnnotationsResponse, HighlightColor, PageOrientation, PaperSize, PdfExportOptions,
-    PdfRasterPage, PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
-    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
-    SearchOptions, ThemeMode, WikilinkPreview, WikilinkResolution, WorkspaceKind, WorkspaceNode,
-    WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget,
-    BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES,
-    MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES,
-    MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
+    export_annotations_markdown as render_annotations_markdown, extract_cbz_cover_image,
+    extract_docx_cover_image, extract_epub_cover_image, extract_markdown_preview_excerpt,
+    extract_markdown_title_hint, extract_mobi_cover_image, extract_pptx_cover_image,
+    inspect_relative_markdown, is_supported_document_file, is_unc_path, load_local_dictionary,
+    normalize_display_path, open_target, path_has_ignored_dir_relative_to, path_is_within,
+    paths_equal, read_document_in_scope_at_section, read_file_bounded,
+    reject_symlink_components_under, resolve_wikilink_target, strip_prefix_components,
+    validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor,
+    AnnotationStorageMode, BacklinksResponse, BookCustomMeta, BookmarkEntry, CloseBehavior,
+    DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
+    GlobalAnnotationDocumentGroup, GlobalAnnotationsResponse, HighlightColor, PageOrientation,
+    PaperSize, PdfExportOptions, PdfRasterPage, PortableBackupBundle, PortableDocumentBackup,
+    RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats, RecentEntry,
+    RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode, WikilinkPreview,
+    WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse,
+    WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES,
+    MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES,
+    MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR,
+    PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -596,6 +597,8 @@ pub(crate) fn get_book_cover_impl(
         Some(DocumentFormat::Docx) => extract_docx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
             .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
         Some(DocumentFormat::Pptx) => extract_pptx_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
+            .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
+        Some(DocumentFormat::Cbz) => extract_cbz_cover_image(&canonical, MAX_BOOK_COVER_BYTES)
             .map_err(|_| OPAQUE_COVER_ERR.to_string())?,
         _ => None,
     };
@@ -1405,11 +1408,12 @@ pub async fn pick_workspace_file(
         .dialog()
         .file()
         .add_filter(
-            "支持的文档 (MD / HTML / Office / 表格 / TXT / EPUB / MOBI / AZW3 / PDF)",
+            "支持的文档 (MD / HTML / Office / 表格 / TXT / EPUB / MOBI / AZW3 / PDF / CBZ)",
             reader_core::ALL_SUPPORTED_EXTENSIONS,
         )
         .add_filter("Markdown / MDX", &["md", "markdown", "mdown", "mkd", "mdx"])
         .add_filter("电子书 (EPUB / MOBI / AZW3)", &["epub", "mobi", "azw3"])
+        .add_filter("漫画归档 (CBZ)", &["cbz"])
         .add_filter(
             "Office 文档 (DOCX / XLSX / PPTX)",
             &["docx", "xlsx", "pptx"],
@@ -3634,7 +3638,8 @@ pub async fn open_in_external_editor(path: String, app: AppHandle) -> Result<(),
                 | DocumentFormat::Pptx
                 | DocumentFormat::Epub
                 | DocumentFormat::Mobi
-                | DocumentFormat::Pdf => {
+                | DocumentFormat::Pdf
+                | DocumentFormat::Cbz => {
                     if shell_execute_verb_on_path("openas", &display_path) > 32 {
                         return Ok(());
                     }

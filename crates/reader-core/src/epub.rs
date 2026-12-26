@@ -825,6 +825,11 @@ pub fn read_scoped_book_asset_with_limit(
             &normalized_entry,
             max_bytes,
         ),
+        Some(DocumentFormat::Cbz) => crate::cbz::read_cbz_archive_asset_with_limit(
+            &canonical_book,
+            &normalized_entry,
+            max_bytes,
+        ),
         _ => Err(CoreError::OutOfScope(normalize_display_path(
             &canonical_book,
         ))),

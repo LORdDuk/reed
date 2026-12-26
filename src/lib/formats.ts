@@ -13,7 +13,8 @@ export interface FormatBadgeInfo {
     | 'is-pptx'
     | 'is-epub'
     | 'is-mobi'
-    | 'is-pdf';
+    | 'is-pdf'
+    | 'is-cbz';
 }
 
 export const SUPPORTED_DOCUMENT_EXTENSIONS = [
@@ -35,6 +36,7 @@ export const SUPPORTED_DOCUMENT_EXTENSIONS = [
   'mobi',
   'azw3',
   'pdf',
+  'cbz',
 ] as const;
 
 const SUPPORTED_EXT_SET = new Set<string>(SUPPORTED_DOCUMENT_EXTENSIONS);
@@ -83,6 +85,8 @@ export function getFormatBadge(
       return { label: ext === 'azw3' ? 'AZW3' : 'MOBI', tone: 'is-mobi' };
     case 'pdf':
       return { label: 'PDF', tone: 'is-pdf' };
+    case 'cbz':
+      return { label: 'CBZ', tone: 'is-cbz' };
   }
 }
 

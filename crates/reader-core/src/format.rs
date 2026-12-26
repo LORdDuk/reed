@@ -12,9 +12,10 @@ pub const PPTX_EXTENSIONS: &[&str] = &["pptx"];
 pub const EPUB_EXTENSIONS: &[&str] = &["epub"];
 pub const MOBI_EXTENSIONS: &[&str] = &["mobi", "azw3"];
 pub const PDF_EXTENSIONS: &[&str] = &["pdf"];
+pub const CBZ_EXTENSIONS: &[&str] = &["cbz"];
 pub const ALL_SUPPORTED_EXTENSIONS: &[&str] = &[
     "md", "markdown", "mdown", "mkd", "mdx", "txt", "log", "csv", "tsv", "html", "htm", "docx",
-    "xlsx", "pptx", "epub", "mobi", "azw3", "pdf",
+    "xlsx", "pptx", "epub", "mobi", "azw3", "pdf", "cbz",
 ];
 
 /// Supported document format kinds routed through `reader-core`.
@@ -32,6 +33,7 @@ pub enum DocumentFormat {
     Epub,
     Mobi,
     Pdf,
+    Cbz,
 }
 
 impl DocumentFormat {
@@ -97,6 +99,12 @@ impl DocumentFormat {
         {
             return Some(Self::Pdf);
         }
+        if CBZ_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            return Some(Self::Cbz);
+        }
         None
     }
 
@@ -112,6 +120,7 @@ impl DocumentFormat {
             Self::Epub => "EPUB",
             Self::Mobi => "MOBI/AZW3",
             Self::Pdf => "PDF",
+            Self::Cbz => "CBZ",
         }
     }
 
@@ -206,6 +215,11 @@ pub fn is_pdf_file(path: &Path) -> bool {
     matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Pdf))
 }
 
+/// Return true if `path` has a supported CBZ comic archive (`.cbz`) extension.
+pub fn is_cbz_file(path: &Path) -> bool {
+    matches!(DocumentFormat::from_path(path), Some(DocumentFormat::Cbz))
+}
+
 /// Return true if `path` matches any document format supported by Reed.
 pub fn is_supported_document_file(path: &Path) -> bool {
     DocumentFormat::from_path(path).is_some()
@@ -280,5 +294,11 @@ mod tests {
         assert!(!DocumentFormat::Epub.supports_relative_local_assets());
         assert!(!DocumentFormat::Mobi.supports_relative_local_assets());
         assert!(!DocumentFormat::Pdf.supports_relative_local_assets());
+        assert_eq!(
+            DocumentFormat::from_path(Path::new("comic.CBZ")),
+            Some(DocumentFormat::Cbz)
+        );
+        assert!(is_cbz_file(Path::new("comic.cbz")));
+        assert!(!DocumentFormat::Cbz.supports_relative_local_assets());
     }
 }

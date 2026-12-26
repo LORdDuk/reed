@@ -31,7 +31,7 @@
     "pdfjs-dist": "^4.10.38"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^5",
+    "@sveltejs/vite-plugin-svelte": "^7",
     "@tauri-apps/cli": "^2",
     "@testing-library/svelte": "^5.4.2",
     "@types/node": "^24.19.5",

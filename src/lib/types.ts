@@ -161,6 +161,15 @@ export type PaperSize = 'a4' | 'letter';
 export type PageOrientation = 'portrait' | 'landscape';
 export type PrintTheme = 'light' | 'sepia';
 
+export type PaperPreset = 'default' | 'xuanzhi' | 'eyecare' | 'parchment' | 'oled' | 'custom';
+
+export interface CustomThemeColors {
+  bgApp?: string | null;
+  bgPaper?: string | null;
+  textPrimary?: string | null;
+  textAccent?: string | null;
+}
+
 export interface ReaderPreferences {
   fontSize: number;
   lineHeight: number;
@@ -175,6 +184,8 @@ export interface ReaderPreferences {
   uiFontFamily?: FontFamilyPreset;
   customUiFontFamily?: string;
   uiFontSize?: number;
+  paperPreset?: PaperPreset;
+  customThemeColors?: CustomThemeColors;
 }
 
 export interface DialectInfo {

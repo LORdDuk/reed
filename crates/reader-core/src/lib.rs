@@ -94,13 +94,13 @@ pub use pptx::{
 };
 pub use search::{SearchFileGroup, SearchOptions, WorkspaceSearchEngine, WorkspaceSearchResponse};
 pub use state::{
-    sanitize_custom_font_family, AnnotationStorageMode, BookCustomMeta, BookmarkEntry,
-    ChineseVariant, CloseBehavior, FavoriteEntry, FontFamilyPreset, PersistedState,
-    ReaderPreferences, ReadingLayout, ReadingPosition, ReadingStats, RecentEntry,
-    SavedWindowBounds, StateStore, ThemeMode, TransparencyMode, WindowPreferences, WorkspaceTarget,
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_BOOKMARKS_PER_DOC, MAX_CUSTOM_META_BOOKS,
-    MAX_FAVORITE_FILES, MAX_OPENED_WORKSPACES, MAX_READING_DELTA_SECONDS, MAX_TAGS_PER_BOOK,
-    MAX_TAG_CHARS,
+    sanitize_custom_font_family, sanitize_hex_color, AnnotationStorageMode, BookCustomMeta,
+    BookmarkEntry, ChineseVariant, CloseBehavior, CustomThemeColors, FavoriteEntry,
+    FontFamilyPreset, PaperPreset, PersistedState, ReaderPreferences, ReadingLayout,
+    ReadingPosition, ReadingStats, RecentEntry, SavedWindowBounds, StateStore, ThemeMode,
+    TransparencyMode, WindowPreferences, WorkspaceTarget, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MAX_BOOKMARKS_PER_DOC, MAX_CUSTOM_META_BOOKS, MAX_FAVORITE_FILES,
+    MAX_OPENED_WORKSPACES, MAX_READING_DELTA_SECONDS, MAX_TAGS_PER_BOOK, MAX_TAG_CHARS,
 };
 pub use tabular::{
     parse_delimited_records, parse_tabular_bytes, ParsedTable, TabularRow, MAX_TABULAR_BYTES,

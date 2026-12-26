@@ -108,6 +108,7 @@
   import MobileChrome, { type MobileSheetKind } from './lib/components/MobileChrome.svelte';
   import PdfExtractDialog from './lib/components/PdfExtractDialog.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
+  import ReadingStatsModal from './lib/components/ReadingStatsModal.svelte';
   import RenameDialog from './lib/components/RenameDialog.svelte';
   import ShortcutsDialog from './lib/components/ShortcutsDialog.svelte';
   import TabBar from './lib/components/TabBar.svelte';
@@ -124,6 +125,7 @@
   import { exportMermaidToPngBase64, exportSvgDocument } from './lib/enhancers/mermaid';
   import { detectMobileMode } from './lib/platform';
   import { getLocalDateKey } from './lib/readingStats';
+  import { applyPaperTheme } from './lib/themePresets';
   import { createTtsController, type TtsController, type TtsState, type TtsVoiceOption } from './lib/tts';
   import {
     buildReaderFontStack,
@@ -283,6 +285,20 @@
   let shortcutsOpen = $state(false);
   let workspaceSearchOpen = $state(false);
   let globalAnnotationsOpen = $state(false);
+  let readingStatsOpen = $state(false);
+
+  const readingStatsBookTitles = $derived.by(() => {
+    const map: Record<string, string> = {};
+    for (const r of recentFiles) {
+      map[r.path.replace(/\\/g, '/').toLowerCase()] = r.title || r.fileName;
+    }
+    for (const [k, meta] of Object.entries(bookMetadata)) {
+      if (meta?.title?.trim()) {
+        map[k.replace(/\\/g, '/').toLowerCase()] = meta.title.trim();
+      }
+    }
+    return map;
+  });
 
   const OPEN_TABS_STORAGE_KEY = 'reed:open-tabs';
   const MAX_OPEN_TABS = 16;
@@ -731,6 +747,11 @@
 
   $effect(() => {
     globalThis.document.documentElement.setAttribute('data-theme', theme);
+    applyPaperTheme(
+      globalThis.document.documentElement,
+      preferences.paperPreset,
+      preferences.customThemeColors,
+    );
   });
 
   $effect(() => {
@@ -6175,6 +6196,7 @@
       onRevealInExplorer={(path) => void handleRevealInExplorer(path)}
       onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
       onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
+      onOpenReadingStats={() => (readingStatsOpen = true)}
       onOpenAppSettings={() => (appSettingsOpen = true)}
       onResetWindowMode={handleResetWindowMode}
       onMinimize={() => void minimizeWindow()}
@@ -7368,6 +7390,17 @@
   onJumpToAnnotation={(docPath, ann) => void handleJumpToGlobalAnnotation(docPath, ann)}
   onCopied={(msg) => showToast(msg)}
   onExported={(msg) => showToast(msg)}
+/>
+
+<ReadingStatsModal
+  open={readingStatsOpen}
+  {readingStats}
+  bookTitles={readingStatsBookTitles}
+  onOpenBookPath={(path) => {
+    readingStatsOpen = false;
+    void handleSelectTab(path).then(() => enterReaderStage(viewStage === 'library'));
+  }}
+  onClose={() => (readingStatsOpen = false)}
 />
 
 <ShortcutsDialog open={shortcutsOpen} onClose={() => (shortcutsOpen = false)} />

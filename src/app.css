@@ -2441,3 +2441,67 @@ a:focus-visible {
     color: inherit !important;
   }
 }
+
+/* v1.7.0 Paper theme presets */
+:root[data-paper-preset='xuanzhi'] {
+  --bg-app: #E6DFD0;
+  --bg-sidebar: #E6DFD0;
+  --bg-paper: #F8F4EA;
+  --bg-panel: #F8F4EA;
+  --bg-elevated: #DBD2BF;
+  --bg-seg-active: #F8F4EA;
+  --text-primary: #2D261D;
+  --text-secondary: #5C5042;
+  --text-muted: #7E705E;
+  --text-accent: #7C4F28;
+  --border-subtle: rgba(45, 38, 29, 0.1);
+  color-scheme: light;
+}
+
+:root[data-paper-preset='eyecare'] {
+  --bg-app: #D4E0D3;
+  --bg-sidebar: #D4E0D3;
+  --bg-paper: #EBF2E8;
+  --bg-panel: #EBF2E8;
+  --bg-elevated: #C6D5C4;
+  --bg-seg-active: #EBF2E8;
+  --text-primary: #223026;
+  --text-secondary: #485B4E;
+  --text-muted: #687B6E;
+  --text-accent: #2F6A4A;
+  --border-subtle: rgba(34, 48, 38, 0.1);
+  color-scheme: light;
+}
+
+:root[data-paper-preset='parchment'] {
+  --bg-app: #DCCAA4;
+  --bg-sidebar: #DCCAA4;
+  --bg-paper: #F3E8CE;
+  --bg-panel: #F3E8CE;
+  --bg-elevated: #CEB98D;
+  --bg-seg-active: #F3E8CE;
+  --text-primary: #332415;
+  --text-secondary: #614A34;
+  --text-muted: #82684E;
+  --text-accent: #8C4B1F;
+  --border-subtle: rgba(51, 36, 21, 0.11);
+  color-scheme: light;
+}
+
+:root[data-paper-preset='oled'] {
+  --bg-app: #000000;
+  --bg-sidebar: #000000;
+  --bg-paper: #0A0B0D;
+  --bg-panel: #0A0B0D;
+  --bg-elevated: #14161A;
+  --bg-seg-active: #1C1F26;
+  --bg-pill: rgba(255, 255, 255, 0.08);
+  --bg-pill-hover: rgba(255, 255, 255, 0.13);
+  --bg-hover: rgba(255, 255, 255, 0.07);
+  --text-primary: #D8D5CD;
+  --text-secondary: #9A9891;
+  --text-muted: #6F7178;
+  --text-accent: #7DA8DC;
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  color-scheme: dark;
+}

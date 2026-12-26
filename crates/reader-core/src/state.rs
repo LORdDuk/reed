@@ -173,6 +173,53 @@ pub fn sanitize_custom_font_family(raw: &str) -> String {
     out.trim().to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaperPreset {
+    #[default]
+    Default,
+    Xuanzhi,
+    Eyecare,
+    Parchment,
+    Oled,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomThemeColors {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_paper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_primary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_accent: Option<String>,
+}
+
+pub fn sanitize_hex_color(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() != 7 || !trimmed.starts_with('#') {
+        return None;
+    }
+    if !trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+impl CustomThemeColors {
+    pub fn sanitized(self) -> Self {
+        Self {
+            bg_app: sanitize_hex_color(self.bg_app.as_deref()),
+            bg_paper: sanitize_hex_color(self.bg_paper.as_deref()),
+            text_primary: sanitize_hex_color(self.text_primary.as_deref()),
+            text_accent: sanitize_hex_color(self.text_accent.as_deref()),
+        }
+    }
+}
+
 /// Persisted typography and layout preferences for the reader viewport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +247,10 @@ pub struct ReaderPreferences {
     pub custom_ui_font_family: String,
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size: u16,
+    #[serde(default)]
+    pub paper_preset: PaperPreset,
+    #[serde(default)]
+    pub custom_theme_colors: CustomThemeColors,
 }
 
 impl Default for ReaderPreferences {
@@ -218,6 +269,8 @@ impl Default for ReaderPreferences {
             ui_font_family: FontFamilyPreset::System,
             custom_ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
+            paper_preset: PaperPreset::Default,
+            custom_theme_colors: CustomThemeColors::default(),
         }
     }
 }
@@ -253,6 +306,8 @@ impl ReaderPreferences {
             ui_font_family: self.ui_font_family,
             custom_ui_font_family,
             ui_font_size,
+            paper_preset: self.paper_preset,
+            custom_theme_colors: self.custom_theme_colors.sanitized(),
         }
     }
 }
@@ -3895,6 +3950,33 @@ mod tests {
                 .get(&renamed_key)
                 .and_then(|meta| meta.title.as_deref()),
             Some("Book A")
+        );
+    }
+
+    #[test]
+    fn sanitizes_custom_theme_colors_and_defaults_paper_preset() {
+        assert_eq!(
+            ReaderPreferences::default().paper_preset,
+            PaperPreset::Default
+        );
+        let prefs = ReaderPreferences {
+            paper_preset: PaperPreset::Custom,
+            custom_theme_colors: CustomThemeColors {
+                bg_app: Some("#AABBCC".into()),
+                bg_paper: Some("red; background:url(x)".into()),
+                text_primary: Some("#12345".into()),
+                text_accent: Some(" #2B5998 ".into()),
+            },
+            ..ReaderPreferences::default()
+        }
+        .sanitized();
+        assert_eq!(prefs.paper_preset, PaperPreset::Custom);
+        assert_eq!(prefs.custom_theme_colors.bg_app.as_deref(), Some("#aabbcc"));
+        assert_eq!(prefs.custom_theme_colors.bg_paper, None);
+        assert_eq!(prefs.custom_theme_colors.text_primary, None);
+        assert_eq!(
+            prefs.custom_theme_colors.text_accent.as_deref(),
+            Some("#2b5998")
         );
     }
 }

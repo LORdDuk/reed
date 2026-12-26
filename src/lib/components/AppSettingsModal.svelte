@@ -6,6 +6,11 @@
     getTodayReadingSeconds,
   } from '../readingStats';
   import {
+    DEFAULT_CUSTOM_THEME_COLORS,
+    PAPER_THEME_PRESETS,
+    sanitizeHexColor,
+  } from '../themePresets';
+  import {
     clampUiFontSize,
     DEFAULT_UI_FONT_SIZE,
     MAX_UI_FONT_SIZE,
@@ -332,6 +337,84 @@
               </button>
             {/each}
           </div>
+
+          {#if preferences && onChangePreferences}
+            <div class="sm-preset-label">纸感配色预设</div>
+            <div class="sm-preset-grid" role="group" aria-label="纸感配色预设">
+              {#each PAPER_THEME_PRESETS as preset (preset.id)}
+                {@const active = (preferences.paperPreset ?? 'default') === preset.id}
+                <button
+                  type="button"
+                  class="sm-preset-chip"
+                  class:selected={active}
+                  aria-pressed={active}
+                  {disabled}
+                  onclick={() =>
+                    onChangePreferences({
+                      ...preferences,
+                      paperPreset: preset.id,
+                      customThemeColors: preferences.customThemeColors ?? {
+                        ...DEFAULT_CUSTOM_THEME_COLORS,
+                      },
+                    })}
+                >
+                  <span
+                    class="sm-preset-swatch"
+                    style={`background:${preset.swatchPaper};border-color:${preset.swatchAccent}`}
+                    aria-hidden="true"
+                  ></span>
+                  <span>{preset.label}</span>
+                </button>
+              {/each}
+            </div>
+
+            {#if preferences.paperPreset === 'custom'}
+              {@const custom = preferences.customThemeColors ?? DEFAULT_CUSTOM_THEME_COLORS}
+              <div class="sm-custom-colors">
+                {#each [
+                  { key: 'bgApp', label: '应用底色' },
+                  { key: 'bgPaper', label: '纸张背景' },
+                  { key: 'textPrimary', label: '正文文字' },
+                  { key: 'textAccent', label: '强调色' },
+                ] as const as field (field.key)}
+                  <label class="sm-color-field">
+                    <span>{field.label}</span>
+                    <input
+                      type="color"
+                      {disabled}
+                      value={sanitizeHexColor(custom[field.key]) ??
+                        (DEFAULT_CUSTOM_THEME_COLORS[field.key] ?? '#faf9f5').toLowerCase()}
+                      oninput={(e) => {
+                        const val = sanitizeHexColor((e.currentTarget as HTMLInputElement).value);
+                        if (!val) return;
+                        onChangePreferences({
+                          ...preferences,
+                          paperPreset: 'custom',
+                          customThemeColors: {
+                            ...DEFAULT_CUSTOM_THEME_COLORS,
+                            ...custom,
+                            [field.key]: val,
+                          },
+                        });
+                      }}
+                    />
+                  </label>
+                {/each}
+                <button
+                  type="button"
+                  class="sm-color-reset"
+                  {disabled}
+                  onclick={() =>
+                    onChangePreferences({
+                      ...preferences,
+                      customThemeColors: { ...DEFAULT_CUSTOM_THEME_COLORS },
+                    })}
+                >
+                  恢复默认
+                </button>
+              </div>
+            {/if}
+          {/if}
         </section>
 
         <section class="sm-section">
@@ -1464,5 +1547,87 @@
     align-items: center;
     justify-content: space-between;
     padding-top: 6px;
+  }
+
+  .sm-preset-label {
+    margin: 12px 0 6px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+  }
+
+  .sm-preset-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .sm-preset-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    cursor: pointer;
+  }
+
+  .sm-preset-chip.selected {
+    border-color: var(--text-accent);
+    background: var(--bg-active);
+    color: var(--text-primary);
+    font-weight: 560;
+  }
+
+  .sm-preset-swatch {
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+    border: 2px solid;
+    flex-shrink: 0;
+  }
+
+  .sm-custom-colors {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .sm-color-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+  }
+
+  .sm-color-field input[type='color'] {
+    width: 24px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .sm-color-reset {
+    margin-left: auto;
+    height: 24px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 999px;
+    background: var(--bg-seg-active);
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    cursor: pointer;
   }
 </style>

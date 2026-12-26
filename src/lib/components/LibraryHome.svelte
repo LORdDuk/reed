@@ -187,6 +187,7 @@
     onRevealInExplorer?: (path: string) => void;
     onOpenWorkspaceSearch: () => void;
     onOpenGlobalAnnotations?: () => void;
+    onOpenReadingStats?: () => void;
     onOpenAppSettings: () => void;
     onResetWindowMode?: () => void;
     onMinimize: () => void;
@@ -229,6 +230,7 @@
     onClearRecent,
     onOpenWorkspaceSearch,
     onOpenGlobalAnnotations,
+    onOpenReadingStats,
     onOpenAppSettings,
     onResetWindowMode,
     onMinimize,
@@ -1356,6 +1358,27 @@
         </div>
       {/if}
 
+      {#if onOpenReadingStats}
+        <button
+          type="button"
+          class="lib-icon-btn"
+          {disabled}
+          data-tip="阅读统计"
+          aria-label="阅读统计"
+          onclick={onOpenReadingStats}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M5 19V11M10 19V6M15 19v-5M20 19V9"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            />
+          </svg>
+        </button>
+      {/if}
+
       {#if onOpenGlobalAnnotations}
         <button
           type="button"
@@ -1678,11 +1701,16 @@
       <div class="lib-toolbar-right">
         {#if readingStats && readingStats.totalSeconds >= 60}
           {@const todaySecs = getTodayReadingSeconds(readingStats)}
-          <span class="lib-stats-badge" title={`累计阅读 ${formatReadingDuration(readingStats.totalSeconds)}`}>
+          <button
+            type="button"
+            class="lib-stats-badge"
+            title={`累计阅读 ${formatReadingDuration(readingStats.totalSeconds)}（点击查看统计热力图）`}
+            onclick={() => onOpenReadingStats?.()}
+          >
             {todaySecs >= 60
               ? `今日 ${formatReadingDuration(todaySecs)}`
               : `累计 ${formatReadingDuration(readingStats.totalSeconds)}`}
-          </span>
+          </button>
         {/if}
 
         {#if filterTab !== 'folders' || activeFolder}
@@ -2428,6 +2456,8 @@
   }
 
   .lib-stats-badge {
+    border: none;
+    cursor: pointer;
     font-size: calc(11px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     background: var(--bg-pill);

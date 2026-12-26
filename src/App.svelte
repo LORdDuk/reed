@@ -422,6 +422,7 @@
     getCurrentPage: () => number;
     extractSelectionPageAnchor: () => AnnotationAnchor | null;
     jumpToPage: (pageNumber: number) => void;
+    jumpToAnnotation?: (annotationId: string) => boolean;
     jumpToCheckpoint: (pageNumber: number, pageOffsetRatio: number | null) => void;
     jumpToOutline: (item: TocItem) => void;
     scrollByPixels?: (dy: number) => boolean;
@@ -2621,7 +2622,9 @@
     activeAnnotationId = ann.id;
     if (activeDocument.format === 'pdf') {
       const page = Math.max(1, ann.anchor.sourceLine || (ann.anchor.sectionIndex ?? 0) + 1);
-      pdfView?.jumpToPage(page);
+      if (!pdfView?.jumpToAnnotation?.(ann.id)) {
+        pdfView?.jumpToPage(page);
+      }
       if (tocOverlayMode) {
         showToc = false;
       }
@@ -6249,9 +6252,16 @@
                   bind:this={pdfView}
                   document={activeDocument}
                   {initialPosition}
+                  annotations={documentAnnotations}
+                  {activeAnnotationId}
                   {focusMode}
                   {mobileMode}
                   busy={busyLabel !== null}
+                  onSelectAnnotation={(id) => {
+                    activeAnnotationId = id;
+                    rightTab = 'annotations';
+                    showToc = true;
+                  }}
                   onTapCenter={() => {
                     if (mobileMode) mobileChromeVisible = !mobileChromeVisible;
                   }}
@@ -6302,9 +6312,12 @@
                       samePathCI(pendingAnnotationJump.path, activeDocument.path)
                     ) {
                       const targetPage = pendingAnnotationJump.page;
-                      activeAnnotationId = pendingAnnotationJump.id;
+                      const targetId = pendingAnnotationJump.id;
+                      activeAnnotationId = targetId;
                       pendingAnnotationJump = null;
-                      pdfView?.jumpToPage(targetPage);
+                      if (!pdfView?.jumpToAnnotation?.(targetId)) {
+                        pdfView?.jumpToPage(targetPage);
+                      }
                       return;
                     }
                     if (findOpen && findQuery) {

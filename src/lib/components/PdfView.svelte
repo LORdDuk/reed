@@ -422,6 +422,16 @@
     wrapMatchIndex,
   } from '../findInDocument';
   import { HIGHLIGHT_COLORS } from '../annotations';
+  import {
+    computeCropTransform,
+    detectCanvasCropBox,
+    findPdfAnnotationRange,
+    getPdfAnnotationPage,
+    nextPdfColorFilter,
+    PDF_FILTER_OPTIONS,
+    type PdfColorFilter,
+    type PdfCropBox,
+  } from '../pdfEnhance';
   import { isCenterTapZone } from '../platform';
   import { validateSafeExternalUrl } from '../urlSafety';
   import type {
@@ -447,6 +457,8 @@
   interface Props {
     document: RenderedDocument;
     initialPosition: ReadingPosition | null;
+    annotations?: Annotation[];
+    activeAnnotationId?: string | null;
     focusMode?: boolean;
     mobileMode?: boolean;
     isSecondary?: boolean;
@@ -458,6 +470,7 @@
     onProgressChange: (ratio: number) => void;
     onOutlineLoaded: (items: TocItem[]) => void;
     onCurrentPageChange?: (page: number) => void;
+    onSelectAnnotation?: (id: string) => void;
     onCreateAnnotation?: (
       anchor: AnnotationAnchor,
       color: HighlightColor,
@@ -497,6 +510,8 @@
   let {
     document: doc,
     initialPosition,
+    annotations = [],
+    activeAnnotationId = null,
     focusMode = false,
     mobileMode = false,
     isSecondary = false,
@@ -508,6 +523,7 @@
     onProgressChange,
     onOutlineLoaded,
     onCurrentPageChange,
+    onSelectAnnotation,
     onCreateAnnotation,
     onLookupDictionary,
     onRequestExternalUrl,
@@ -576,7 +592,13 @@
   let zoomMode = $state<'fit-width' | 'custom'>('fit-width');
   let customScale = $state(1.0);
   let userRotation = $state<0 | 90 | 180 | 270>(0);
-  let invertPages = $state(false);
+  let colorFilter = $state<PdfColorFilter>('original');
+  let cropMargins = $state(false);
+  let pageCropBoxes = $state<Record<number, PdfCropBox | null>>({});
+  let pendingAnnotationHighlightId = $state<string | null>(null);
+  const currentFilterOption = $derived(
+    PDF_FILTER_OPTIONS.find((opt) => opt.id === colorFilter) ?? PDF_FILTER_OPTIONS[0],
+  );
   let dualPage = $state(false);
   let pageMetas = $state<PageLayoutMeta[]>([]);
   let pdfSelectionPill = $state<{
@@ -1516,6 +1538,8 @@
   }
 
   const linkEls = new Map<number, HTMLDivElement>();
+  const annotEls = new Map<number, HTMLDivElement>();
+  const cropInnerEls = new Map<number, HTMLDivElement>();
 
   function registerLinkLayer(node: HTMLDivElement, pageNum: number) {
     linkEls.set(pageNum, node);
@@ -1526,6 +1550,125 @@
       },
     };
   }
+
+  function registerAnnotLayer(node: HTMLDivElement, pageNum: number) {
+    annotEls.set(pageNum, node);
+    return {
+      destroy() {
+        node.replaceChildren();
+        annotEls.delete(pageNum);
+      },
+    };
+  }
+
+  function registerCropInner(node: HTMLDivElement, pageNum: number) {
+    cropInnerEls.set(pageNum, node);
+    return {
+      destroy() {
+        cropInnerEls.delete(pageNum);
+      },
+    };
+  }
+
+  function cropStyleForPage(pageNum: number): string {
+    if (!cropMargins) return '';
+    const t = computeCropTransform(pageCropBoxes[pageNum] ?? null);
+    if (!t.active) return '';
+    return `transform: translate(${t.txPct.toFixed(3)}%, ${t.tyPct.toFixed(3)}%) scale(${t.scale.toFixed(4)});`;
+  }
+
+  function renderPageAnnotationHighlights(pageNum: number): void {
+    const annotEl = annotEls.get(pageNum);
+    if (!annotEl) return;
+    annotEl.replaceChildren();
+    if (isSecondary || !annotations.length) return;
+
+    const textEl = textEls.get(pageNum);
+    const cropInnerEl = cropInnerEls.get(pageNum);
+    if (!textEl || !cropInnerEl) return;
+
+    const pageAnns = annotations.filter((ann) => getPdfAnnotationPage(ann) === pageNum);
+    if (pageAnns.length === 0) return;
+
+    const baseRect = cropInnerEl.getBoundingClientRect();
+    if (baseRect.width <= 0 || baseRect.height <= 0) return;
+    const cropScale = cropMargins
+      ? computeCropTransform(pageCropBoxes[pageNum] ?? null).scale
+      : 1;
+    const safeScale = cropScale > 0.01 ? cropScale : 1;
+
+    for (const ann of pageAnns) {
+      const range = findPdfAnnotationRange(textEl, ann);
+      if (!range) continue;
+      const clientRects = Array.from(range.getClientRects()).filter(
+        (r) => r.width >= 1 && r.height >= 1,
+      );
+      if (clientRects.length === 0) continue;
+
+      const isActive = activeAnnotationId === ann.id;
+      const titleText = ann.note?.trim() || ann.anchor.exact;
+      for (const rect of clientRects) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `pdf-annot-rect color-${ann.color}${isActive ? ' is-active' : ''}`;
+        btn.dataset.annotationId = ann.id;
+        btn.title = titleText;
+        btn.setAttribute('aria-label', '查看批注');
+        btn.style.left = `${(rect.left - baseRect.left) / safeScale}px`;
+        btn.style.top = `${(rect.top - baseRect.top) / safeScale}px`;
+        btn.style.width = `${rect.width / safeScale}px`;
+        btn.style.height = `${rect.height / safeScale}px`;
+        btn.onclick = (event) => {
+          event.stopPropagation();
+          onSelectAnnotation?.(ann.id);
+        };
+        annotEl.appendChild(btn);
+      }
+    }
+  }
+
+  function renderAllVisibleAnnotationHighlights(): void {
+    for (const pageNum of annotEls.keys()) {
+      renderPageAnnotationHighlights(pageNum);
+    }
+  }
+
+  function tryScrollToPendingAnnotationHighlight(pageNum: number): void {
+    const targetId = pendingAnnotationHighlightId;
+    if (!targetId || !viewportEl) return;
+    const annotEl = annotEls.get(pageNum);
+    if (!annotEl) return;
+    const hit = Array.from(annotEl.querySelectorAll<HTMLElement>('.pdf-annot-rect')).find(
+      (el) => el.dataset.annotationId === targetId,
+    );
+    if (hit) {
+      pendingAnnotationHighlightId = null;
+      hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+
+  export function jumpToAnnotation(annotationId: string): boolean {
+    const target = annotations.find((ann) => ann.id === annotationId);
+    if (!target) return false;
+    const pageNum = getPdfAnnotationPage(target);
+    pendingAnnotationHighlightId = annotationId;
+    jumpToPage(pageNum);
+    void tick().then(() => {
+      renderPageAnnotationHighlights(pageNum);
+      tryScrollToPendingAnnotationHighlight(pageNum);
+    });
+    return true;
+  }
+
+  $effect(() => {
+    void annotations;
+    void activeAnnotationId;
+    void cropMargins;
+    void pageCropBoxes;
+    void tick().then(() => {
+      renderAllVisibleAnnotationHighlights();
+    });
+  });
 
   async function jumpToPdfInternalTarget(
     docProxy: PDFDocumentProxy,
@@ -1805,7 +1948,18 @@
       await textLayer.render();
 
       if (epoch === renderEpoch) {
+        if (canvas.width > 0 && canvas.height > 0 && !(pageNum in pageCropBoxes)) {
+          try {
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const detected = detectCanvasCropBox(imgData.data, canvas.width, canvas.height);
+            pageCropBoxes = { ...pageCropBoxes, [pageNum]: detected };
+          } catch {
+            // Skip auto-crop if canvas pixels are unavailable
+          }
+        }
         void renderPdfLinkLayer(page, pageNum, viewport, epoch);
+        renderPageAnnotationHighlights(pageNum);
+        tryScrollToPendingAnnotationHighlight(pageNum);
         renderedKeys.set(pageNum, finalRenderKey);
         if (activeFindQuery && pdfFindMatches.length > 0) {
           applyPdfFindHighlights();
@@ -2236,6 +2390,7 @@
     pdfSelectionPill = null;
     const savedPage = currentPage;
     userRotation = ((userRotation + 90) % 360) as 0 | 90 | 180 | 270;
+    pageCropBoxes = {};
     resetAllPageTasks();
     void tick().then(() => {
       if (totalPages > 0) jumpToPage(savedPage);
@@ -2385,6 +2540,8 @@
     pdfError = null;
     totalPages = 0;
     pageMetas = [];
+    pageCropBoxes = {};
+    pendingAnnotationHighlightId = null;
     currentPage = 1;
     pageInput = '1';
     onProgressChange(0);
@@ -2748,12 +2905,23 @@
       <button
         type="button"
         class="ctrl-btn text-btn"
-        class:active={invertPages}
+        class:active={cropMargins}
         disabled={pdfLoading || totalPages === 0}
-        onclick={() => (invertPages = !invertPages)}
-        title="柔和反色（夜间护眼）"
+        onclick={() => (cropMargins = !cropMargins)}
+        title="自动裁剪页面白边以增大阅读视野"
       >
-        反色
+        裁白边
+      </button>
+      <button
+        type="button"
+        class="ctrl-btn text-btn"
+        class:active={colorFilter !== 'original'}
+        data-pdf-filter={colorFilter}
+        disabled={pdfLoading || totalPages === 0}
+        onclick={() => (colorFilter = nextPdfColorFilter(colorFilter))}
+        title={`切换页面护眼滤镜（当前：${currentFilterOption.label}）`}
+      >
+        {currentFilterOption.label}
       </button>
       {#if !isSecondary && !mobileMode && onOpenExtractPages}
         <button
@@ -2845,7 +3013,12 @@
     {:else if pdfLoading}
       <div class="pdf-status-box">正在按需解析 PDF 页面与目录...</div>
     {:else}
-      <div class="pdf-pages" class:inverted={invertPages} class:is-dual={effectiveDual}>
+      <div
+        class="pdf-pages"
+        class:inverted={colorFilter === 'dark'}
+        data-pdf-filter={colorFilter}
+        class:is-dual={effectiveDual}
+      >
         {#each pageMetas as _, idx (idx)}
           {@const pageNum = idx + 1}
           {@const dims = pageDisplaySize(pageNum)}
@@ -2856,9 +3029,16 @@
             use:registerSlot={pageNum}
           >
             <div class="pdf-page-sheet" style={`width:${dims.width}px;height:${dims.height}px`}>
-              <canvas class="pdf-canvas" use:registerCanvas={pageNum}></canvas>
-              <div class="textLayer" use:registerTextLayer={pageNum}></div>
-              <div class="pdf-link-layer" use:registerLinkLayer={pageNum}></div>
+              <div
+                class="pdf-page-crop-inner"
+                style={cropStyleForPage(pageNum)}
+                use:registerCropInner={pageNum}
+              >
+                <canvas class="pdf-canvas" use:registerCanvas={pageNum}></canvas>
+                <div class="textLayer" use:registerTextLayer={pageNum}></div>
+                <div class="pdf-annot-layer" use:registerAnnotLayer={pageNum}></div>
+                <div class="pdf-link-layer" use:registerLinkLayer={pageNum}></div>
+              </div>
             </div>
           </div>
         {/each}
@@ -3142,8 +3322,69 @@
     transition: filter 0.18s ease;
   }
 
+  .pdf-page-crop-inner {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transform-origin: 0 0;
+    transition: transform 0.2s ease;
+  }
+
+  .pdf-pages[data-pdf-filter='sepia'] .pdf-page-sheet {
+    filter: sepia(0.32) brightness(0.97) contrast(0.96);
+  }
+
+  .pdf-pages[data-pdf-filter='eyecare'] .pdf-page-sheet {
+    filter: sepia(0.14) hue-rotate(48deg) saturate(0.85) brightness(0.96);
+  }
+
+  .pdf-pages[data-pdf-filter='dark'] .pdf-page-sheet,
   .pdf-pages.inverted .pdf-page-sheet {
     filter: invert(0.88) hue-rotate(180deg) contrast(0.95);
+  }
+
+  .pdf-annot-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  :global(.pdf-annot-rect) {
+    position: absolute;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 2px;
+    pointer-events: auto;
+    cursor: pointer;
+    mix-blend-mode: multiply;
+    transition: box-shadow 0.16s ease, opacity 0.16s ease;
+  }
+
+  :global(.pdf-annot-rect.color-yellow) {
+    background: rgba(250, 204, 21, 0.36);
+  }
+
+  :global(.pdf-annot-rect.color-green) {
+    background: rgba(74, 222, 128, 0.32);
+  }
+
+  :global(.pdf-annot-rect.color-blue) {
+    background: rgba(96, 165, 250, 0.32);
+  }
+
+  :global(.pdf-annot-rect.color-pink) {
+    background: rgba(244, 114, 182, 0.32);
+  }
+
+  :global(.pdf-annot-rect:hover) {
+    opacity: 0.9;
+  }
+
+  :global(.pdf-annot-rect.is-active) {
+    box-shadow: 0 0 0 2px var(--text-accent);
+    z-index: 4;
   }
 
   .pdf-canvas {

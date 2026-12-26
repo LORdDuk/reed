@@ -134,6 +134,8 @@ describe('Phase 2 mobile UI controls', () => {
       },
     });
 
+    await fireEvent.click(screen.getByRole('tab', { name: '阅读交互' }));
+
     await fireEvent.click(screen.getByRole('button', { name: '日漫右→左' }));
     expect(onChangeMobilePrefs).toHaveBeenCalledWith(
       expect.objectContaining({ cbzReadingMode: 'paged-rtl' }),
@@ -149,19 +151,20 @@ describe('Phase 2 mobile UI controls', () => {
     expect(onToggleTts).toHaveBeenCalledTimes(1);
   });
 
-  it('shows TTS quick action in MobileChrome top bar', async () => {
+  it('shows TTS quick action in MobileChrome more sheet', async () => {
     const onToggleTts = vi.fn();
+    const onOpenSheet = vi.fn();
     render(MobileChrome, {
       props: {
         title: '小说.epub',
         hasDocument: true,
         progress: 0.1,
         visible: true,
-        activeSheet: null,
+        activeSheet: 'more',
         ttsSupported: true,
         ttsActive: false,
         onToggleTts,
-        onOpenSheet: vi.fn(),
+        onOpenSheet,
         onOpenFind: vi.fn(),
         onToggleFavorite: vi.fn(),
         onToggleReadingLayout: vi.fn(),
@@ -169,5 +172,6 @@ describe('Phase 2 mobile UI controls', () => {
     });
     await fireEvent.click(screen.getByRole('button', { name: '开始听书' }));
     expect(onToggleTts).toHaveBeenCalledTimes(1);
+    expect(onOpenSheet).toHaveBeenCalledWith(null);
   });
 });

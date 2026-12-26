@@ -3,12 +3,13 @@
   import type { Snippet } from 'svelte';
   import type { ReadingLayout } from '../types';
 
-  export type MobileSheetKind = 'library' | 'toc' | 'annotations' | 'appearance' | null;
+  export type MobileSheetKind = 'library' | 'toc' | 'annotations' | 'appearance' | 'more' | null;
 
   interface Props {
     title: string;
     hasDocument: boolean;
     isFavorite?: boolean;
+    isDarkTheme?: boolean;
     progress: number;
     annotationCount?: number;
     readingLayout?: ReadingLayout;
@@ -16,11 +17,17 @@
     activeSheet: MobileSheetKind;
     busyLabel?: string | null;
     canSeekProgress?: boolean;
+    canPrevSection?: boolean;
+    canNextSection?: boolean;
     ttsSupported?: boolean;
     ttsActive?: boolean;
     onOpenSheet: (sheet: MobileSheetKind) => void;
     onBackToLibrary?: () => void;
     onSeekProgress?: (ratio: number) => void;
+    onPrevSection?: () => void;
+    onNextSection?: () => void;
+    onToggleDayNight?: () => void;
+    onAddBookmark?: () => void;
     onToggleTts?: () => void;
     onOpenFind: () => void;
     onToggleFavorite: () => void;
@@ -35,6 +42,7 @@
     title,
     hasDocument,
     isFavorite = false,
+    isDarkTheme = false,
     progress,
     annotationCount = 0,
     readingLayout = 'scroll',
@@ -42,11 +50,17 @@
     activeSheet,
     busyLabel = null,
     canSeekProgress = true,
+    canPrevSection = false,
+    canNextSection = false,
     ttsSupported = false,
     ttsActive = false,
     onOpenSheet,
     onBackToLibrary,
     onSeekProgress,
+    onPrevSection,
+    onNextSection,
+    onToggleDayNight,
+    onAddBookmark,
     onToggleTts,
     onOpenFind,
     onToggleFavorite,
@@ -164,7 +178,9 @@
       case 'annotations':
         return annotationCount > 0 ? `批注笔记（${annotationCount}）` : '批注笔记';
       case 'appearance':
-        return '外观与排版';
+        return '阅读设置';
+      case 'more':
+        return '阅读操作';
       default:
         return '';
     }
@@ -176,7 +192,7 @@
     {#if onBackToLibrary}
       <button
         type="button"
-        class="mob-icon-btn"
+        class="mob-icon-btn mob-back-btn"
         onclick={onBackToLibrary}
         aria-label="返回书架"
         title="返回书架"
@@ -188,7 +204,7 @@
     {:else}
       <button
         type="button"
-        class="mob-icon-btn"
+        class="mob-icon-btn mob-back-btn"
         onclick={() => onOpenSheet('library')}
         aria-label="打开书架"
         title="书架"
@@ -209,25 +225,24 @@
     </div>
 
     <div class="mob-top-actions">
-      {#if hasDocument && ttsSupported && onToggleTts}
+      {#if onToggleDayNight}
         <button
           type="button"
           class="mob-icon-btn"
-          class:is-tts-active={ttsActive}
-          onclick={onToggleTts}
-          aria-label={ttsActive ? '停止朗读' : '开始听书'}
-          title={ttsActive ? '停止朗读' : '离线听书'}
-          aria-pressed={ttsActive}
+          onclick={onToggleDayNight}
+          aria-label="切换日夜主题"
+          title={isDarkTheme ? '切换至浅色' : '切换至深色'}
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2.8 6.4h2.4l3-2.6v8.4l-3-2.6H2.8z" />
-            {#if ttsActive}
-              <path d="M10.4 5.5a3.5 3.5 0 0 1 0 5" />
-              <path d="M12.2 3.8a6 6 0 0 1 0 8.4" />
-            {:else}
-              <path d="M10.6 6a2.8 2.8 0 0 1 0 4" />
-            {/if}
-          </svg>
+          {#if isDarkTheme}
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.2" />
+              <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 14.5A8 8 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z" />
+            </svg>
+          {/if}
         </button>
       {/if}
 
@@ -248,19 +263,17 @@
       <button
         type="button"
         class="mob-icon-btn"
-        class:is-fav={isFavorite}
+        class:is-active={activeSheet === 'more'}
+        class:is-tts-active={ttsActive}
         disabled={!hasDocument}
-        onclick={onToggleFavorite}
-        aria-label={isFavorite ? '取消收藏' : '收藏文档'}
-        title={isFavorite ? '取消收藏' : '收藏'}
-        aria-pressed={isFavorite}
+        onclick={() => onOpenSheet(activeSheet === 'more' ? null : 'more')}
+        aria-label="更多选项"
+        title="更多选项"
       >
-        <svg viewBox="0 0 16 16" aria-hidden="true">
-          <path
-            d="M8 2.4l1.7 3.45 3.8.55-2.75 2.68.65 3.78L8 11.08l-3.4 1.78.65-3.78L2.5 6.4l3.8-.55z"
-            fill={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'none'}
-            stroke={isFavorite ? 'var(--brand-dot, #c86a3b)' : 'currentColor'}
-          />
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="5.5" r="1.8" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="18.5" r="1.8" fill="currentColor" stroke="none" />
         </svg>
       </button>
     </div>
@@ -269,6 +282,16 @@
   <nav class="mobile-bottom-bar" aria-label="移动端阅读底栏">
     {#if hasDocument && onSeekProgress && canSeekProgress}
       <div class="mob-progress-strip">
+        {#if onPrevSection}
+          <button
+            type="button"
+            class="mob-chapter-btn"
+            disabled={!canPrevSection}
+            onclick={onPrevSection}
+          >
+            上一章
+          </button>
+        {/if}
         <input
           type="range"
           min="0"
@@ -276,7 +299,8 @@
           step="1"
           value={progressPercent}
           aria-label="阅读进度"
-          class="mob-progress-slider"
+          class="mob-progress-slider reed-mobile-slider"
+          style={`--slider-pct: ${progressPercent}%`}
           oninput={(e) => {
             const pct = Number((e.currentTarget as HTMLInputElement).value);
             if (Number.isFinite(pct)) {
@@ -284,23 +308,22 @@
             }
           }}
         />
-        <span class="mob-progress-label">{progressPercent}%</span>
+        {#if onNextSection}
+          <button
+            type="button"
+            class="mob-chapter-btn"
+            disabled={!canNextSection}
+            onclick={onNextSection}
+          >
+            下一章
+          </button>
+        {:else}
+          <span class="mob-progress-label">{progressPercent}%</span>
+        {/if}
       </div>
     {/if}
 
     <div class="mob-nav-row">
-      <button
-        type="button"
-        class="mob-nav-btn"
-        class:active={activeSheet === 'library'}
-        onclick={() => onOpenSheet(activeSheet === 'library' ? null : 'library')}
-      >
-        <svg viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M2.5 3h4v10h-4zM6.5 3h3.2v10H6.5zM9.7 4.2l3.4-.8 1.2 9.2-3.4.8z" />
-        </svg>
-        <span>书架</span>
-      </button>
-
       <button
         type="button"
         class="mob-nav-btn"
@@ -338,7 +361,7 @@
           <path d="M2.5 11.8L5.6 4.2l3.1 7.6M3.5 9.5h4.2" />
           <path d="M10.4 7.5a2.1 2.1 0 0 1 3.1 1.4v2.9" />
         </svg>
-        <span>外观</span>
+        <span>排版</span>
       </button>
 
       <button
@@ -410,6 +433,44 @@
         {@render annotationsSheet()}
       {:else if activeSheet === 'appearance' && appearanceSheet}
         {@render appearanceSheet()}
+      {:else if activeSheet === 'more'}
+        <div class="mob-more-list">
+          <button
+            type="button"
+            class="mob-more-item"
+            onclick={() => {
+              onOpenSheet(null);
+              onToggleFavorite();
+            }}
+          >
+            <span>{isFavorite ? '取消收藏' : '收藏文档'}</span>
+          </button>
+          {#if ttsSupported && onToggleTts}
+            <button
+              type="button"
+              class="mob-more-item"
+              class:is-accent={ttsActive}
+              onclick={() => {
+                onOpenSheet(null);
+                onToggleTts();
+              }}
+            >
+              <span>{ttsActive ? '停止朗读' : '开始听书'}</span>
+            </button>
+          {/if}
+          {#if onAddBookmark}
+            <button
+              type="button"
+              class="mob-more-item"
+              onclick={() => {
+                onOpenSheet(null);
+                onAddBookmark();
+              }}
+            >
+              <span>添加当前位置书签</span>
+            </button>
+          {/if}
+        </div>
       {/if}
     </div>
   </div>
@@ -466,7 +527,7 @@
 
   .mob-title {
     max-width: 100%;
-    font-size: calc(13.5px * var(--ui-font-scale, 1));
+    font-size: calc(14px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
     overflow: hidden;
@@ -475,7 +536,7 @@
   }
 
   .mob-sub {
-    font-size: calc(10.5px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -483,25 +544,35 @@
   .mob-top-actions {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 0;
   }
 
   .mob-icon-btn {
-    width: 36px;
-    height: 36px;
+    width: 44px;
+    height: 44px;
     padding: 0;
     border: none;
-    border-radius: 10px;
+    border-radius: 999px;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--text-primary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mob-back-btn {
+    width: 46px;
+    height: 46px;
+  }
+
+  .mob-icon-btn.is-active {
+    color: var(--text-accent);
   }
 
   .mob-icon-btn:disabled {
-    opacity: 0.4;
+    opacity: 0.38;
   }
 
   .mob-icon-btn.is-tts-active {
@@ -510,11 +581,11 @@
 
   .mob-icon-btn svg,
   .mob-nav-btn svg {
-    width: 18px;
-    height: 18px;
+    width: 19px;
+    height: 19px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1.6;
+    stroke-width: 1.75;
     stroke-linecap: round;
     stroke-linejoin: round;
   }
@@ -527,8 +598,8 @@
     z-index: 70;
     display: flex;
     flex-direction: column;
-    padding: 8px 6px 6px;
-    border-radius: 20px;
+    padding: 6px 8px 6px;
+    border-radius: 22px;
     background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 90%, transparent));
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
@@ -547,28 +618,44 @@
   .mob-progress-strip {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 4px 12px 6px;
+    gap: 6px;
+    padding: 0 4px 2px;
   }
 
   .mob-progress-slider {
     flex: 1;
     min-width: 0;
-    height: 20px;
-    accent-color: var(--text-accent);
+  }
+
+  .mob-chapter-btn {
+    min-height: 44px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .mob-chapter-btn:disabled {
+    opacity: 0.35;
   }
 
   .mob-progress-label {
-    font-size: calc(11px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
-    min-width: 34px;
+    min-width: 38px;
     text-align: right;
   }
 
   .mob-nav-row {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
     padding-top: 2px;
   }
 
@@ -576,22 +663,51 @@
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: calc(10.5px * var(--ui-font-scale, 1));
+    min-height: 48px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 500;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 3px;
     padding: 4px 2px;
-    border-radius: 8px;
+    border-radius: 14px;
+    -webkit-tap-highlight-color: transparent;
   }
 
   .mob-nav-btn.active {
+    background: var(--bg-active);
     color: var(--text-accent);
+    font-weight: 600;
   }
 
   .mob-nav-btn:disabled {
     opacity: 0.38;
+  }
+
+  .mob-more-list {
+    padding: 14px 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mob-more-item {
+    min-height: 48px;
+    padding: 0 16px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 14px;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: calc(14px * var(--ui-font-scale, 1));
+    font-weight: 500;
+    text-align: left;
+  }
+
+  .mob-more-item.is-accent {
+    color: var(--text-accent);
+    font-weight: 600;
   }
 
   .mobile-sheet-backdrop {
@@ -655,12 +771,14 @@
   }
 
   .sheet-close-btn {
+    min-height: 44px;
+    min-width: 44px;
     border: none;
     background: transparent;
     color: var(--text-accent);
     font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 500;
-    padding: 4px 6px;
+    padding: 0 10px;
   }
 
   .sheet-body {

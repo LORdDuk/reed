@@ -70,6 +70,15 @@
         <span class={`mk-cell lvl-${cell.level}`}></span>
       {/each}
     </div>
+    <div class="mk-heatmap-legend" aria-hidden="true">
+      <span>少</span>
+      <span class="mk-legend-cell lvl-0"></span>
+      <span class="mk-legend-cell lvl-1"></span>
+      <span class="mk-legend-cell lvl-2"></span>
+      <span class="mk-legend-cell lvl-3"></span>
+      <span class="mk-legend-cell lvl-4"></span>
+      <span>多</span>
+    </div>
   </button>
 
   <div class="mk-bento-grid">
@@ -155,7 +164,7 @@
   }
 
   .mk-stat-label {
-    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
   }
 
@@ -180,6 +189,10 @@
     color: var(--text-primary);
   }
 
+  .mk-heatmap-card:disabled {
+    opacity: 0.48;
+  }
+
   .mk-heatmap-head {
     display: flex;
     align-items: center;
@@ -192,7 +205,7 @@
   }
 
   .mk-heatmap-streak {
-    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
@@ -210,19 +223,39 @@
     background: var(--bg-elevated);
   }
 
-  .mk-cell.lvl-1 {
+  .mk-heatmap-legend {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+  }
+
+  .mk-legend-cell {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--bg-elevated);
+  }
+
+  .mk-cell.lvl-1,
+  .mk-legend-cell.lvl-1 {
     background: color-mix(in srgb, var(--text-accent) 26%, var(--bg-elevated));
   }
 
-  .mk-cell.lvl-2 {
+  .mk-cell.lvl-2,
+  .mk-legend-cell.lvl-2 {
     background: color-mix(in srgb, var(--text-accent) 48%, var(--bg-elevated));
   }
 
-  .mk-cell.lvl-3 {
+  .mk-cell.lvl-3,
+  .mk-legend-cell.lvl-3 {
     background: color-mix(in srgb, var(--text-accent) 72%, var(--bg-elevated));
   }
 
-  .mk-cell.lvl-4 {
+  .mk-cell.lvl-4,
+  .mk-legend-cell.lvl-4 {
     background: var(--text-accent);
   }
 
@@ -283,7 +316,7 @@
   }
 
   .mk-entry-desc {
-    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     line-height: 1.4;
   }

@@ -9,7 +9,7 @@
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
 [![Windows](https://img.shields.io/badge/Windows-v1.9.0-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases/latest)
-[![Android](https://img.shields.io/badge/Android-v1.0.0-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v1.0.0)
+[![Android](https://img.shields.io/badge/Android-v1.1.0-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v1.1.0)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -52,13 +52,13 @@
 
 ## 下载与使用
 
-前往 [Windows 最新版 (v1.9.0)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v1.0.0)](https://github.com/LORdDuk/reed/releases/tag/android-v1.0.0) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
+前往 [Windows 最新版 (v1.9.0)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v1.1.0)](https://github.com/LORdDuk/reed/releases/tag/android-v1.1.0) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
 
 | 发布包 | 说明 |
 | :--- | :--- |
 | [`Reed_1.9.0_x64-setup.exe`](https://github.com/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe) | Windows x64 安装包 |
 | [`reed-v1.9.0-win-x64-portable.zip`](https://github.com/LORdDuk/reed/releases/download/v1.9.0/reed-v1.9.0-win-x64-portable.zip) | Windows x64 绿色便携版 |
-| [`reed-android-v1.0.0-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v1.0.0/reed-android-v1.0.0-arm64.apk) | Android `arm64-v8a` APK（独立版本号 `v1.0.0`） |
+| [`reed-android-v1.1.0-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v1.1.0/reed-android-v1.1.0-arm64.apk) | Android `arm64-v8a` APK（独立版本号 `v1.1.0`） |
 
 ## 常用快捷键
 
@@ -83,6 +83,8 @@
 <summary>展开查看历史版本记录（v0.1.0 – v1.9.0）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
+
+- **Android v1.1.0**：重构独立移动端 UI 壳层（解决阅读工具栏叠层问题），全新「素笺扉页」单标题封面卡片、简洁书架与筛选/排序底栏、时间分组最近阅读、纯净移动端设置页、双 Tab 排版与阅读交互设置及定制松绿滑块；同时修复 Android 全量代码审核发现的 3 项 P1 与多项 P2/P3 问题（草稿发布元数据保护、批量选择与全选可见集隔离、硬件返回补齐全局模态层、SAF 空值与大小写防护、插件有界线程池、WCAG sRGB 亮度对齐、触控热区 44px 与弹层焦点管理、封面队列共享取消修复、继续阅读排除已读完等），并同步合并本地 14 项核心审计修复。
 
 - **v1.9.0 / Android v1.0.0**：全面升级为「现代纸墨 · 方案 D」视觉体系（暖宣纸底色 + 墨青主色 + 陶土红点缀 + 极细发丝描边），书架升级为 Bento 继续阅读条与阅读统计卡片，封面卡片新增阅读进度与索引卡片样式；移动端升级为悬浮胶囊导航栏与独立知识面板，并同步发布 **Android v1.0.0**（独立版本号与 `release-metadata` 签名校验发布通道）。同时修复全局批注便携 sidecar 路径映射、SAF 增量同步配额与防误删、更新器 URL 端口/凭据校验、暗色/OLED 对比度与纸感预设泄漏、Android Kotlin 线程安全等全量审计问题。
 

@@ -80,7 +80,9 @@ pub struct SafTreeEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafTreeListing {
+    #[serde(default)]
     pub tree_uri: String,
+    #[serde(default)]
     pub display_name: String,
     #[serde(default)]
     pub entries: Vec<SafTreeEntry>,

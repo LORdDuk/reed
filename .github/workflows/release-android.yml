@@ -20,7 +20,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-android-${{ inputs.tag || github.ref_name }}
+  group: release-android
   cancel-in-progress: false
 
 jobs:
@@ -45,6 +45,7 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify Android tag matches src-tauri/android-version.json
         run: |
@@ -149,6 +150,7 @@ jobs:
 
           SIGN_MODE="release"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            umask 077
             KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
@@ -163,7 +165,12 @@ jobs:
               --out "$OUT_APK" \
               "$ALIGNED_APK"
           else
+            if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+              echo "ERROR: Release tag push requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets." >&2
+              exit 1
+            fi
             SIGN_MODE="testkey"
+            umask 077
             KEYSTORE_FILE="$RUNNER_TEMP/ci-test.keystore"
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
@@ -248,15 +255,19 @@ jobs:
       - name: Publish Android GitHub Release (never overwrites PC latest)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IS_DRAFT: ${{ inputs.draft || 'false' }}
+          IS_DRAFT: ${{ inputs.draft == true }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG"
           REPO="$GITHUB_REPOSITORY"
           TITLE="留白 Android (Reed) v${RELEASE_VERSION}"
+          RELEASE_ASSETS=("$APK_PATH")
+          if [ "$SIGN_MODE" = "release" ]; then
+            RELEASE_ASSETS+=("dist-apk/android-latest.json")
+          fi
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_PATH" dist-apk/android-latest.json --repo "$REPO" --clobber
+            gh release upload "$TAG" "${RELEASE_ASSETS[@]}" --repo "$REPO" --clobber
             EDIT_ARGS=(release edit "$TAG" --repo "$REPO" --title "$TITLE" --notes-file dist-apk/notes.md --latest=false)
             if [ "$IS_DRAFT" = "true" ]; then
               EDIT_ARGS+=(--draft=true)
@@ -265,7 +276,7 @@ jobs:
             fi
             gh "${EDIT_ARGS[@]}"
           else
-            CREATE_ARGS=(release create "$TAG" "$APK_PATH" dist-apk/android-latest.json --repo "$REPO" --title "$TITLE" --notes-file dist-apk/notes.md --latest=false)
+            CREATE_ARGS=(release create "$TAG" "${RELEASE_ASSETS[@]}" --repo "$REPO" --title "$TITLE" --notes-file dist-apk/notes.md --latest=false)
             if [ "$IS_DRAFT" = "true" ]; then
               CREATE_ARGS+=(--draft)
             fi
@@ -273,21 +284,62 @@ jobs:
           fi
 
       - name: Update release-metadata branch with android-latest.json
-        if: ${{ (inputs.draft || 'false') != 'true' && env.SIGN_MODE == 'release' }}
+        if: ${{ !inputs.draft && env.SIGN_MODE == 'release' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           META_DIR="$RUNNER_TEMP/release-metadata"
           rm -rf "$META_DIR"
-          mkdir -p "$META_DIR"
-          cp dist-apk/android-latest.json "$META_DIR/android-latest.json"
-          cd "$META_DIR"
-          git init -b release-metadata
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add android-latest.json
-          git commit -m "chore(android): update android-latest.json to ${RELEASE_TAG}"
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push --force origin release-metadata
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" release-metadata >/dev/null 2>&1; then
+            git clone --depth 1 --branch release-metadata "$REPO_URL" "$META_DIR"
+            if [ -f "$META_DIR/android-latest.json" ]; then
+              SHOULD_SKIP="$(node -e "
+                const fs = require('node:fs');
+                const parse = (v) => {
+                  const m = String(v ?? '').trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+                  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+                };
+                const existing = parse(JSON.parse(fs.readFileSync(process.argv[1], 'utf8')).version);
+                const next = parse(process.argv[2]);
+                if (!existing || !next) { console.log('no'); process.exit(0); }
+                for (let i = 0; i < 3; i += 1) {
+                  if (next[i] < existing[i]) { console.log('yes'); process.exit(0); }
+                  if (next[i] > existing[i]) { console.log('no'); process.exit(0); }
+                }
+                console.log('no');
+              " "$META_DIR/android-latest.json" "$RELEASE_VERSION")"
+              if [ "$SHOULD_SKIP" = "yes" ]; then
+                echo "Skipping release-metadata update: ${RELEASE_VERSION} is older than existing android-latest.json."
+                exit 0
+              fi
+            fi
+            cp dist-apk/android-latest.json "$META_DIR/android-latest.json"
+            cd "$META_DIR"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add android-latest.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(android): update android-latest.json to ${RELEASE_TAG}"
+              git push origin HEAD:refs/heads/release-metadata
+            else
+              echo "release-metadata android-latest.json already up to date."
+            fi
+          else
+            mkdir -p "$META_DIR"
+            cp dist-apk/android-latest.json "$META_DIR/android-latest.json"
+            cd "$META_DIR"
+            git init -b release-metadata
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add android-latest.json
+            git commit -m "chore(android): update android-latest.json to ${RELEASE_TAG}"
+            git remote add origin "$REPO_URL"
+            git push origin HEAD:refs/heads/release-metadata
+          fi

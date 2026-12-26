@@ -7,6 +7,7 @@
     bookmarks: BookmarkEntry[];
     defaultLabel: string;
     disabled?: boolean;
+    mobileMode?: boolean;
     onAddBookmark?: (customLabel?: string) => void;
     onJumpBookmark?: (bm: BookmarkEntry) => void;
     onDeleteBookmark?: (id: string) => void;
@@ -18,6 +19,7 @@
     bookmarks = [],
     defaultLabel,
     disabled = false,
+    mobileMode = false,
     onAddBookmark,
     onJumpBookmark,
     onDeleteBookmark,
@@ -64,7 +66,7 @@
   }
 </script>
 
-<div class="bm-panel">
+<div class="bm-panel" class:mobile={mobileMode}>
   <div class="bm-actions">
     <button
       type="button"
@@ -115,7 +117,11 @@
   <div class="bm-scroll">
     {#if bookmarks.length === 0}
       <p class="bm-empty">
-        当前文档还没有书签，按 Ctrl+Shift+B 或点击上方按钮标记当前位置。
+        {#if mobileMode}
+          当前文档还没有书签，点击上方按钮标记当前位置。
+        {:else}
+          当前文档还没有书签，按 Ctrl+Shift+B 或点击上方按钮标记当前位置。
+        {/if}
       </p>
     {:else}
       <ul class="bm-list">
@@ -323,6 +329,22 @@
   .bm-item:hover .bm-del-btn,
   .bm-del-btn:focus-visible {
     opacity: 1;
+  }
+
+  .bm-panel.mobile .bm-add-btn {
+    height: 44px;
+  }
+
+  .bm-panel.mobile .bm-jump {
+    min-height: 48px;
+    justify-content: center;
+  }
+
+  .bm-panel.mobile .bm-del-btn {
+    opacity: 1;
+    flex: 0 0 40px;
+    width: 40px;
+    height: 40px;
   }
 
   .bm-del-btn:hover {

@@ -80,8 +80,8 @@ object SafTreeBridge {
         return
       }
       cursor.use { rows ->
-        if (rows.extras.getBoolean(DocumentsContract.EXTRA_LOADING, false) ||
-          rows.extras.containsKey(DocumentsContract.EXTRA_ERROR)) complete = false
+        if (rows.extras?.getBoolean(DocumentsContract.EXTRA_LOADING, false) == true ||
+          rows.extras?.containsKey(DocumentsContract.EXTRA_ERROR) == true) complete = false
         val idColumn = rows.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
         val nameColumn = rows.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
         val mimeColumn = rows.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
@@ -109,9 +109,10 @@ object SafTreeBridge {
           }
           if (name.startsWith(".")) continue
           val ext = lower.substringAfterLast('.', "")
-          if (relPrefix == ".reed/annotations") {
+          val lowerPrefix = relPrefix.lowercase(Locale.ROOT)
+          if (lowerPrefix == ".reed/annotations") {
             if (ext != "json") continue
-          } else if (relPrefix.startsWith(".reed") || ext !in EXTENSIONS) continue
+          } else if (lowerPrefix == ".reed" || lowerPrefix.startsWith(".reed/") || ext !in EXTENSIONS) continue
           val child = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
           entries.put(JSObject().apply {
             put("uri", child.toString())

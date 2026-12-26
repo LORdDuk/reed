@@ -33,17 +33,18 @@ describe('platform helpers', () => {
 });
 
 describe('MobileChrome.svelte', () => {
-  it('toggles bottom bar actions, shows sheet content, and closes via backdrop', async () => {
+  it('renders 4 bottom actions, quick day/night toggle, toc sheet, and closes via backdrop', async () => {
     const onOpenSheet = vi.fn();
     const onOpenFind = vi.fn();
     const onToggleFavorite = vi.fn();
     const onToggleReadingLayout = vi.fn();
+    const onToggleDayNight = vi.fn();
 
     const tocSnippet = createRawSnippet(() => ({
       render: () => `<div data-testid="toc-slot">第一章 序言</div>`,
     }));
 
-    render(MobileChrome, {
+    const { rerender } = render(MobileChrome, {
       props: {
         title: '测试文档',
         hasDocument: true,
@@ -57,29 +58,53 @@ describe('MobileChrome.svelte', () => {
         onOpenFind,
         onToggleFavorite,
         onToggleReadingLayout,
+        onToggleDayNight,
         tocSheet: tocSnippet,
       },
     });
 
     expect(screen.getByText('测试文档')).toBeTruthy();
     expect(screen.getByText('42%')).toBeTruthy();
+    expect(screen.getByText('目录')).toBeTruthy();
     expect(screen.getByText('批注(2)')).toBeTruthy();
+    expect(screen.getByText('排版')).toBeTruthy();
     expect(screen.getByText('翻页')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '书架' })).toBeNull();
     expect(screen.getByTestId('toc-slot').textContent).toBe('第一章 序言');
+
+    await fireEvent.click(screen.getByRole('button', { name: '切换日夜主题' }));
+    expect(onToggleDayNight).toHaveBeenCalledTimes(1);
 
     await fireEvent.click(screen.getByRole('button', { name: '文内查找' }));
     expect(onOpenFind).toHaveBeenCalledTimes(1);
 
-    await fireEvent.click(screen.getByRole('button', { name: '收藏文档' }));
-    expect(onToggleFavorite).toHaveBeenCalledTimes(1);
-
     await fireEvent.click(screen.getByRole('button', { name: '翻页' }));
     expect(onToggleReadingLayout).toHaveBeenCalledTimes(1);
 
-    await fireEvent.click(screen.getByRole('button', { name: '书架' }));
-    expect(onOpenSheet).toHaveBeenCalledWith('library');
+    await fireEvent.click(screen.getByRole('button', { name: '更多选项' }));
+    expect(onOpenSheet).toHaveBeenCalledWith('more');
 
     await fireEvent.click(screen.getByRole('button', { name: '关闭底部面板' }));
     expect(onOpenSheet).toHaveBeenCalledWith(null);
+
+    await rerender({
+      title: '测试文档',
+      hasDocument: true,
+      isFavorite: false,
+      progress: 0.42,
+      annotationCount: 2,
+      readingLayout: 'paged',
+      visible: true,
+      activeSheet: 'more',
+      onOpenSheet,
+      onOpenFind,
+      onToggleFavorite,
+      onToggleReadingLayout,
+      onToggleDayNight,
+      tocSheet: tocSnippet,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: '收藏文档' }));
+    expect(onToggleFavorite).toHaveBeenCalledTimes(1);
   });
 });

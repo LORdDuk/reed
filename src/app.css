@@ -1770,19 +1770,90 @@ a:focus-visible {
 }
 
 .reading-canvas.mobile-mode.mobile-chrome-visible {
-  padding-top: calc(env(safe-area-inset-top, 0px) + 52px);
-  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 108px);
+  padding-top: calc(env(safe-area-inset-top, 0px) + 60px);
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 124px);
 }
 
 .reading-canvas.mobile-mode .find-bar {
-  top: calc(env(safe-area-inset-top, 0px) + 56px) !important;
+  top: calc(env(safe-area-inset-top, 0px) + 62px) !important;
   right: 10px !important;
   left: 10px !important;
   z-index: 80 !important;
 }
 
 .app-shell.mobile-shell ~ .toast-notice {
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 112px) !important;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 124px) !important;
+}
+
+.reed-mobile-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 44px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+}
+
+.reed-mobile-slider:focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+
+.reed-mobile-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.reed-mobile-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--text-accent) 0%,
+    var(--text-accent) var(--slider-pct, 0%),
+    color-mix(in srgb, var(--text-muted) 26%, transparent) var(--slider-pct, 0%),
+    color-mix(in srgb, var(--text-muted) 26%, transparent) 100%
+  );
+}
+
+.reed-mobile-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--bg-paper);
+  border: 2.5px solid var(--text-accent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  margin-top: -9px;
+  transition: transform 0.12s ease;
+}
+
+.reed-mobile-slider:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+
+.reed-mobile-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-muted) 26%, transparent);
+}
+
+.reed-mobile-slider::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--text-accent);
+}
+
+.reed-mobile-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--bg-paper);
+  border: 2.5px solid var(--text-accent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
 }
 
 .md-prose .reed-mermaid-fallback {

@@ -9,6 +9,7 @@
     activeMatchIndex: number;
     searching?: boolean;
     hasWorkspaces?: boolean;
+    mobileMode?: boolean;
     onQueryChange: (value: string) => void;
     onToggleCase: () => void;
     onNext: () => void;
@@ -25,6 +26,7 @@
     activeMatchIndex,
     searching = false,
     hasWorkspaces = false,
+    mobileMode = false,
     onQueryChange,
     onToggleCase,
     onNext,
@@ -80,7 +82,7 @@
 </script>
 
 {#if open}
-  <div class="find-bar" role="search" aria-label="文内查找">
+  <div class="find-bar" class:mobile={mobileMode} role="search" aria-label="文内查找">
     <input
       bind:this={inputEl}
       type="text"
@@ -126,7 +128,7 @@
       class="find-btn"
       disabled={matchCount === 0}
       onclick={onPrev}
-      title="上一个匹配 (Shift+Enter)"
+      title={mobileMode ? '上一个匹配' : '上一个匹配 (Shift+Enter)'}
       aria-label="上一个匹配"
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -139,7 +141,7 @@
       class="find-btn"
       disabled={matchCount === 0}
       onclick={onNext}
-      title="下一个匹配 (Enter)"
+      title={mobileMode ? '下一个匹配' : '下一个匹配 (Enter)'}
       aria-label="下一个匹配"
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -155,7 +157,7 @@
           onClose();
           onOpenWorkspaceSearch?.();
         }}
-        title="工作区全文检索 (Ctrl+Shift+F)"
+        title={mobileMode ? '工作区全文检索' : '工作区全文检索 (Ctrl+Shift+F)'}
         aria-label="工作区全文检索"
       >
         <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -170,7 +172,7 @@
       type="button"
       class="find-btn"
       onclick={onClose}
-      title="关闭查找 (Esc)"
+      title={mobileMode ? '关闭查找' : '关闭查找 (Esc)'}
       aria-label="关闭查找"
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -271,5 +273,17 @@
   .case-btn.active {
     background: var(--bg-active);
     color: var(--text-accent);
+  }
+
+  .find-bar.mobile .find-input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    height: 36px;
+  }
+
+  .find-bar.mobile .find-btn {
+    width: 38px;
+    height: 38px;
   }
 </style>

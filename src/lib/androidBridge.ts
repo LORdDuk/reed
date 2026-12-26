@@ -26,12 +26,17 @@ const BASE_THEME_BAR_COLORS: Record<'light' | 'sepia' | 'dark', string> = {
   dark: '#1f221f',
 };
 
+function linearizeSrgb(byte: number): number {
+  const s = byte / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}
+
 function relativeLuminance(hex: string): number {
   const clean = sanitizeHexColor(hex);
   if (!clean) return 0.9;
-  const r = Number.parseInt(clean.slice(1, 3), 16) / 255;
-  const g = Number.parseInt(clean.slice(3, 5), 16) / 255;
-  const b = Number.parseInt(clean.slice(5, 7), 16) / 255;
+  const r = linearizeSrgb(Number.parseInt(clean.slice(1, 3), 16));
+  const g = linearizeSrgb(Number.parseInt(clean.slice(3, 5), 16));
+  const b = linearizeSrgb(Number.parseInt(clean.slice(5, 7), 16));
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
@@ -64,7 +69,7 @@ export function resolveAndroidSystemBarStyle(
 
   return {
     immersive,
-    darkIcons: relativeLuminance(paperHex) > 0.5,
+    darkIcons: relativeLuminance(paperHex) > 0.179,
     statusBarColor: paperHex,
     navBarColor: paperHex,
   };

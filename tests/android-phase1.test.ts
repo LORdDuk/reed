@@ -61,6 +61,14 @@ describe('resolveAndroidSystemBarStyle', () => {
     );
     expect(customDark.darkIcons).toBe(false);
     expect(customDark.statusBarColor).toBe('#111827');
+
+    // WCAG sRGB linearized luminance threshold (~0.179)
+    expect(
+      resolveAndroidSystemBarStyle('light', 'custom', { bgPaper: '#6e6e6e' }, false).darkIcons,
+    ).toBe(false);
+    expect(
+      resolveAndroidSystemBarStyle('light', 'custom', { bgPaper: '#808080' }, false).darkIcons,
+    ).toBe(true);
   });
 });
 
@@ -159,6 +167,7 @@ describe('MobileReaderSettingsSheet.svelte', () => {
       expect.objectContaining({ paperPreset: 'oled' }),
     );
 
+    await fireEvent.click(screen.getByRole('tab', { name: '阅读交互' }));
     await fireEvent.click(screen.getByRole('button', { name: '左手单手' }));
     expect(onChangeMobilePrefs).toHaveBeenCalledWith(
       expect.objectContaining({ tapZoneMode: 'left-handed' }),
@@ -167,15 +176,18 @@ describe('MobileReaderSettingsSheet.svelte', () => {
 });
 
 describe('sync-android-project.mjs helpers', () => {
-  it('computes strictly monotonic versionCode and reads independent Android version 1.0.0', () => {
-    expect(readAndroidVersion(process.cwd())).toBe('1.0.0');
+  it('computes strictly monotonic versionCode and reads independent Android version 1.1.0', () => {
+    expect(readAndroidVersion(process.cwd())).toBe('1.1.0');
     expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
     expect(computeAndroidVersionCode('1.0.0')).toBe(100000);
+    expect(computeAndroidVersionCode('1.1.0')).toBe(101000);
     expect(computeAndroidVersionCode('1.9.0')).toBe(109000);
     expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
     expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);
     expect(() => computeAndroidVersionCode('1.100.0')).toThrow();
     expect(() => computeAndroidVersionCode('1.0.100')).toThrow();
+    expect(() => computeAndroidVersionCode('1.0.0abc')).toThrow();
+    expect(() => computeAndroidVersionCode('21001.0.0')).toThrow();
   });
 
   it('patches AndroidManifest.xml and tauri.properties idempotently', () => {

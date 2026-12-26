@@ -27,6 +27,9 @@ import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import javax.net.ssl.HttpsURLConnection
 
 @InvokeArg
@@ -111,6 +114,19 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   private val ttsLock = Any()
   @Volatile
   private var ttsEngine: AndroidTtsEngine? = null
+  private val bgExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+
+  private fun runBackground(invoke: Invoke, block: () -> Unit) {
+    if (bgExecutor.isShutdown) {
+      invoke.reject("Plugin is shutting down")
+      return
+    }
+    try {
+      bgExecutor.execute { block() }
+    } catch (_: RejectedExecutionException) {
+      invoke.reject("Plugin background worker unavailable")
+    }
+  }
 
   private val backCallback = object : OnBackPressedCallback(false) {
     override fun handleOnBackPressed() {
@@ -269,6 +285,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
+    bgExecutor.shutdownNow()
     val engineToShutdown = synchronized(ttsLock) {
       val e = ttsEngine
       ttsEngine = null
@@ -437,7 +454,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve()
       return
     }
-    Thread {
+    runBackground(invoke) {
       try {
         SafTreeBridge.takeReadPermission(activity, treeUri)
         val listing = SafTreeBridge.enumerateTree(activity, treeUri)
@@ -445,7 +462,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       } catch (ex: Exception) {
         invoke.reject(ex.message ?: "Failed to read selected folder")
       }
-    }.start()
+    }
   }
 
   @Command
@@ -461,14 +478,14 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.reject("Only content:// SAF tree URIs are supported")
       return
     }
-    Thread {
+    runBackground(invoke) {
       try {
         val listing = SafTreeBridge.enumerateTree(activity, uri)
         invoke.resolve(listing)
       } catch (ex: Exception) {
         invoke.reject(ex.message ?: "Failed to enumerate SAF directory")
       }
-    }.start()
+    }
   }
 
   @Command
@@ -479,14 +496,14 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.reject("Disallowed update manifest URL")
       return
     }
-    Thread {
+    runBackground(invoke) {
       try {
         val body = downloadManifestHttps(targetUrl)
         invoke.resolve(JSObject().apply { put("body", body) })
       } catch (ex: Exception) {
         invoke.reject(ex.message ?: "检查更新失败，请检查网络连接。")
       }
-    }.start()
+    }
   }
 
   private fun downloadManifestHttps(initialUrl: String): String {
@@ -595,7 +612,8 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             // Fall through to standard ACTION_VIEW browser launch.
           }
         }
-        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        val intentAction = if (scheme == "mailto") Intent.ACTION_SENDTO else Intent.ACTION_VIEW
+        val viewIntent = Intent(intentAction, uri).apply {
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         activity.startActivity(viewIntent)

@@ -35,7 +35,7 @@ const SUPPORTED_MIME_TYPES = [
 export function computeAndroidVersionCode(semver) {
   const match = String(semver ?? '')
     .trim()
-    .match(/^v?(\d+)\.(\d+)\.(\d+)/);
+    .match(/^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/);
   if (!match) {
     throw new Error(`Invalid SemVer version for Android versionCode: "${semver}"`);
   }
@@ -47,7 +47,11 @@ export function computeAndroidVersionCode(semver) {
       `Android versionCode overflow risk for "${semver}": minor and patch must be < 100`,
     );
   }
-  return major * 100000 + minor * 1000 + patch * 10;
+  const code = major * 100000 + minor * 1000 + patch * 10;
+  if (!Number.isSafeInteger(code) || code > 2100000000) {
+    throw new Error(`Android versionCode exceeds int32 safe maximum for "${semver}": ${code}`);
+  }
+  return code;
 }
 
 function buildIntentFilterBlock() {
@@ -197,7 +201,8 @@ export function patchMainActivity(kt) {
     'import io.github.lordduk.reed.android.ReedAndroidPlugin',
   ];
   for (const imp of importsToAdd) {
-    if (!out.includes(imp)) {
+    const impRegex = new RegExp(`^\\s*${imp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm');
+    if (!impRegex.test(out)) {
       if (/^package\s+[^\r\n]+/m.test(out)) {
         out = out.replace(/^(package\s+[^\r\n]+\r?\n)/m, `$1\n${imp}\n`);
       } else {

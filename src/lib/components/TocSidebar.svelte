@@ -28,6 +28,7 @@
     orphanedAnnotationIds?: Set<string>;
     exportBusy?: boolean;
     overlay?: boolean;
+    mobileMode?: boolean;
     onClose?: () => void;
     onChangeTab?: (tab: RightSidebarTab) => void;
     onJump: (item: TocItem) => void;
@@ -64,6 +65,7 @@
     orphanedAnnotationIds = new Set<string>(),
     exportBusy = false,
     overlay = false,
+    mobileMode = false,
     onClose,
     onChangeTab,
     onJump,
@@ -187,6 +189,7 @@
       {activeAnnotationId}
       orphanedIds={orphanedAnnotationIds}
       {exportBusy}
+      {mobileMode}
       onJump={(ann) => onJumpAnnotation?.(ann)}
       onUpdate={(id, color, note) => onUpdateAnnotation?.(id, color, note)}
       onDelete={(id) => onDeleteAnnotation?.(id)}
@@ -200,6 +203,7 @@
       {documentFormat}
       {bookmarks}
       defaultLabel={defaultBookmarkLabel}
+      {mobileMode}
       {onAddBookmark}
       {onJumpBookmark}
       {onDeleteBookmark}

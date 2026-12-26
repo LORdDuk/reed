@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+
   export interface MobileActionSheetItem {
     id: string;
     label: string;
@@ -19,6 +21,8 @@
 
   let dragStartY = $state<number | null>(null);
   let dragOffsetY = $state(0);
+  let sheetEl = $state<HTMLDivElement | null>(null);
+  let previouslyFocused: HTMLElement | null = null;
 
   $effect(() => {
     if (!open) {
@@ -26,16 +30,65 @@
       dragOffsetY = 0;
       return;
     }
+    previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    void tick().then(() => {
+      if (!open || !sheetEl) return;
+      const firstFocusable = sheetEl.querySelector<HTMLElement>(
+        'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      );
+      firstFocusable?.focus();
+    });
+
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
+        if (
+          document.querySelector(
+            '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="pdf-extract-dialog"], [data-modal-layer="book-meta-modal"], [data-modal-layer="tag-editor-modal"]',
+          ) !== null ||
+          (event.target instanceof Element && event.target.closest('[data-escape-local]') !== null) ||
+          document.activeElement?.closest('[data-escape-local]') !== null
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab' && sheetEl) {
+        const focusables = Array.from(
+          sheetEl.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !sheetEl.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !sheetEl.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus();
+      }
+      previouslyFocused = null;
     };
   });
 
@@ -71,6 +124,7 @@
   ></button>
 
   <div
+    bind:this={sheetEl}
     class="action-sheet"
     role="dialog"
     aria-modal="true"

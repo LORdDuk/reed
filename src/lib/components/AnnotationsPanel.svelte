@@ -10,6 +10,7 @@
     activeAnnotationId: string | null;
     orphanedIds: Set<string>;
     exportBusy?: boolean;
+    mobileMode?: boolean;
     onJump: (ann: Annotation) => void;
     onUpdate: (id: string, color: HighlightColor | null, note: string | null) => void;
     onDelete: (id: string) => void;
@@ -30,6 +31,7 @@
     activeAnnotationId,
     orphanedIds,
     exportBusy = false,
+    mobileMode = false,
     onJump,
     onUpdate,
     onDelete,
@@ -208,7 +210,7 @@
           <textarea
             rows="3"
             bind:value={pdfDraftNote}
-            placeholder="记录本页要点或想法... (Ctrl+Enter 保存)"
+            placeholder={mobileMode ? '记录本页要点或想法...' : '记录本页要点或想法... (Ctrl+Enter 保存)'}
             onkeydown={(e) => {
               if (e.isComposing || e.keyCode === 229) return;
               if (e.key === 'Escape') {
@@ -280,7 +282,7 @@
                   <textarea
                     rows="3"
                     bind:value={draftNote}
-                    placeholder="写下你的批注想法... (Ctrl+Enter 保存)"
+                    placeholder={mobileMode ? '写下你的批注想法...' : '写下你的批注想法... (Ctrl+Enter 保存)'}
                     onkeydown={(event) => handleNoteKeyDown(event, ann)}
                   ></textarea>
                   <div class="ann-edit-actions">

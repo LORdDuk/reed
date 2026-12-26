@@ -119,9 +119,11 @@ impl<R: Runtime> ReedAndroid<R> {
     }
 
     pub fn pick_saf_directory(&self) -> Result<Option<SafTreeListing>, String> {
-        self.0
+        let res: Option<SafTreeListing> = self
+            .0
             .run_mobile_plugin("pickSafDirectory", ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        Ok(res.filter(|listing| !listing.tree_uri.trim().is_empty()))
     }
 
     pub fn list_saf_directory(&self, tree_uri: &str) -> Result<SafTreeListing, String> {

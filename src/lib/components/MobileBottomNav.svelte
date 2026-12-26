@@ -90,14 +90,14 @@
 <style>
   .mobile-home-nav {
     position: fixed;
-    left: 14px;
-    right: 14px;
+    left: max(14px, env(safe-area-inset-left, 0px));
+    right: max(14px, env(safe-area-inset-right, 0px));
     bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
     z-index: 80;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    min-height: 58px;
-    padding: 5px;
+    min-height: 60px;
+    padding: 6px;
     border-radius: 999px;
     background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 88%, transparent));
     backdrop-filter: blur(18px);
@@ -118,7 +118,7 @@
     align-items: center;
     justify-content: center;
     gap: 2px;
-    font-size: calc(11px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     -webkit-tap-highlight-color: transparent;
     transition: background-color 0.16s ease, color 0.16s ease;
@@ -135,17 +135,17 @@
 
   .nav-badge {
     position: absolute;
-    top: -4px;
-    right: -12px;
-    min-width: 15px;
-    height: 15px;
+    top: -5px;
+    right: -13px;
+    min-width: 16px;
+    height: 16px;
     padding: 0 4px;
     border-radius: 999px;
-    background: #a84d24;
+    background: var(--brand-dot, #c86a3b);
     color: #ffffff;
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 700;
-    line-height: 15px;
+    line-height: 16px;
     text-align: center;
     font-variant-numeric: tabular-nums;
   }

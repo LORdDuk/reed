@@ -1371,7 +1371,7 @@
 
   .sm-action-btn.primary {
     background: var(--text-accent);
-    color: #ffffff;
+    color: var(--bg-paper);
   }
 
   .sm-action-btn.primary:hover:not(:disabled) {
@@ -1647,7 +1647,7 @@
     box-shadow: none;
     background: var(--bg-app);
     padding: calc(env(safe-area-inset-top, 0px) + 16px) 16px
-      calc(env(safe-area-inset-bottom, 0px) + 84px);
+      calc(env(safe-area-inset-bottom, 0px) + 96px);
     overflow-y: visible;
   }
 

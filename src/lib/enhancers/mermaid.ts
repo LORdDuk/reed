@@ -49,18 +49,18 @@ function buildMermaidConfig(theme: ThemeMode) {
       fontFamily,
       theme: 'dark' as const,
       themeVariables: {
-        background: '#1B1C1F',
-        primaryColor: '#232830',
-        primaryTextColor: '#DDDAD2',
-        primaryBorderColor: '#4A5568',
-        lineColor: '#8AAEDB',
-        secondaryColor: '#1E2228',
-        tertiaryColor: '#24262B',
-        clusterBkg: '#18191C',
-        clusterBorder: '#373A42',
-        noteBkgColor: '#24262B',
-        noteTextColor: '#DDDAD2',
-        noteBorderColor: '#373A42',
+        background: '#1F221F',
+        primaryColor: '#262B26',
+        primaryTextColor: '#E7E2D8',
+        primaryBorderColor: '#4F5950',
+        lineColor: '#7DB8A4',
+        secondaryColor: '#1A1D1A',
+        tertiaryColor: '#2C312C',
+        clusterBkg: '#161916',
+        clusterBorder: '#313731',
+        noteBkgColor: '#2C312C',
+        noteTextColor: '#E7E2D8',
+        noteBorderColor: '#3C423C',
         fontFamily,
       },
     };
@@ -73,18 +73,18 @@ function buildMermaidConfig(theme: ThemeMode) {
       fontFamily,
       theme: 'base' as const,
       themeVariables: {
-        background: '#F7F1E3',
-        primaryColor: '#EFE7D4',
-        primaryTextColor: '#31261B',
-        primaryBorderColor: '#C4AC84',
-        lineColor: '#944E1E',
-        secondaryColor: '#EDE4CE',
-        tertiaryColor: '#F7F1E3',
-        clusterBkg: '#EDE4CE',
-        clusterBorder: '#C9B99A',
-        noteBkgColor: '#EFE7D4',
-        noteTextColor: '#31261B',
-        noteBorderColor: '#C4AC84',
+        background: '#F7F0DE',
+        primaryColor: '#EFE6D1',
+        primaryTextColor: '#302418',
+        primaryBorderColor: '#C0A67A',
+        lineColor: '#8C4B1F',
+        secondaryColor: '#E5D8BA',
+        tertiaryColor: '#F7F0DE',
+        clusterBkg: '#E5D8BA',
+        clusterBorder: '#C5B28B',
+        noteBkgColor: '#EFE6D1',
+        noteTextColor: '#302418',
+        noteBorderColor: '#C0A67A',
         fontFamily,
       },
     };
@@ -96,18 +96,18 @@ function buildMermaidConfig(theme: ThemeMode) {
     fontFamily,
     theme: 'base' as const,
     themeVariables: {
-      background: '#FCFBF8',
-      primaryColor: '#F2F1EC',
-      primaryTextColor: '#292923',
-      primaryBorderColor: '#CFCBC0',
-      lineColor: '#2F5E9E',
-      secondaryColor: '#ECEBE5',
-      tertiaryColor: '#FCFBF8',
-      clusterBkg: '#F2F1EC',
-      clusterBorder: '#DEDAD0',
-      noteBkgColor: '#F3F1EA',
-      noteTextColor: '#292923',
-      noteBorderColor: '#CFCBC0',
+      background: '#FCFBF7',
+      primaryColor: '#F3F0E8',
+      primaryTextColor: '#24221D',
+      primaryBorderColor: '#C6BFAE',
+      lineColor: '#233E38',
+      secondaryColor: '#EFEAE0',
+      tertiaryColor: '#FCFBF7',
+      clusterBkg: '#F3F0E8',
+      clusterBorder: '#DDD7C9',
+      noteBkgColor: '#F3F0E8',
+      noteTextColor: '#24221D',
+      noteBorderColor: '#C6BFAE',
       fontFamily,
     },
   };
@@ -124,9 +124,9 @@ function cleanupMermaidOrphans(renderId: string) {
 
 function resolvePaperBg(theme: ThemeMode): string {
   const palette = resolvePaletteTheme(theme);
-  if (palette === 'dark') return '#1B1C1F';
-  if (palette === 'sepia') return '#F7F1E3';
-  return '#FCFBF8';
+  if (palette === 'dark') return '#1F221F';
+  if (palette === 'sepia') return '#F7F0DE';
+  return '#FCFBF7';
 }
 
 const SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;

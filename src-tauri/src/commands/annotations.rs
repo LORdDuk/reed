@@ -366,9 +366,36 @@ pub(crate) fn list_all_annotations_impl(
         }
         let root_path = Path::new(&ws.snapshot.root_path);
         if let Ok(portable_docs) = FileAnnotationStore::list_all_portable_sidecars(root_path) {
-            for (rel_posix, doc_anns) in portable_docs {
+            for (root_str, doc_anns) in portable_docs {
+                let rel_posix = doc_anns.doc_path.replace('\\', "/");
+                if rel_posix.is_empty()
+                    || rel_posix.starts_with('/')
+                    || rel_posix.contains('\0')
+                    || rel_posix.contains(':')
+                    || rel_posix.chars().any(char::is_control)
+                {
+                    continue;
+                }
+                let rel_path = Path::new(&rel_posix);
+                if rel_path.is_absolute()
+                    || rel_path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::CurDir
+                                | std::path::Component::Prefix(_)
+                                | std::path::Component::RootDir
+                        )
+                    })
+                {
+                    continue;
+                }
+                let base_root = Path::new(&root_str);
                 let full_path =
-                    root_path.join(rel_posix.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    base_root.join(rel_posix.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if !full_path.starts_with(base_root) {
+                    continue;
+                }
                 push_doc(
                     &full_path.to_string_lossy(),
                     Some(ws.snapshot.root_path.clone()),

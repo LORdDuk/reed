@@ -331,7 +331,7 @@ describe('BookCoverCard.svelte', () => {
 });
 
 describe('LibraryHome.svelte', () => {
-  it('defaults to detailed list view, deduplicates books, filters tabs & search, toggles view mode, and opens settings', async () => {
+  it('defaults to cover grid view, deduplicates books, filters tabs & search, toggles view mode, and opens settings', async () => {
     window.localStorage.clear();
     const onOpenBook = vi.fn();
     const onOpenAppSettings = vi.fn();
@@ -374,8 +374,8 @@ describe('LibraryHome.svelte', () => {
       },
     });
 
-    // Default view mode is detailed list (toggle button offers switching to grid).
-    expect(screen.getByRole('button', { name: '切换为封面网格' })).toBeTruthy();
+    // Default view mode is cover grid (toggle button offers switching to list).
+    expect(screen.getByRole('button', { name: '切换为列表视图' })).toBeTruthy();
 
     // Deduped shelf count across workspace (4) = 4 (history & favorites do not inflate shelf count)
     expect(screen.getByRole('tab', { name: /书架\s*4/ })).toBeTruthy();
@@ -402,7 +402,9 @@ describe('LibraryHome.svelte', () => {
     await fireEvent.click(screen.getByRole('button', { name: '打开 paper' }));
     expect(onOpenBook).toHaveBeenCalledTimes(1);
 
-    // Toggle to grid mode and back
+    // Toggle to list mode and back
+    await fireEvent.click(screen.getByRole('button', { name: '切换为列表视图' }));
+    expect(screen.getByRole('button', { name: '切换为封面网格' })).toBeTruthy();
     await fireEvent.click(screen.getByRole('button', { name: '切换为封面网格' }));
     expect(screen.getByRole('button', { name: '切换为列表视图' })).toBeTruthy();
 

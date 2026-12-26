@@ -783,7 +783,7 @@ describe('WorkspaceSearchModal #34 format chips wrap safely', () => {
 describe('app.css #32 + #34 layout, dark palette and print styles', () => {
   it('fills system-dark theme palette with --badge-xlsx and --badge-pptx', () => {
     const systemDark = ruleBody(appCss, ":root[data-theme='system']");
-    expect(systemDark).toContain('--bg-app: #16181D;');
+    expect(systemDark).toContain('--bg-app: #151715;');
     expect(systemDark).toContain('--badge-xlsx: #63C492;');
     expect(systemDark).toContain('--badge-pptx: #EA8F6F;');
   });

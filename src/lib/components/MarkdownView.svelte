@@ -452,6 +452,14 @@
     }, 900);
   }
 
+  $effect(() => () => {
+    if (brightnessHudTimer) {
+      clearTimeout(brightnessHudTimer);
+      brightnessHudTimer = null;
+    }
+    clearMouseUpTimer();
+  });
+
   function handleTouchStart(event: TouchEvent) {
     onUserManualScroll?.();
     if (mobileMode && isCbz && event.touches.length === 2) {

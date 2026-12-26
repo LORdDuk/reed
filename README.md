@@ -8,7 +8,7 @@
 
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
-[![Version](https://img.shields.io/badge/version-v1.8.1-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.9.0-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -51,13 +51,13 @@
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.8.1**：
+前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.9.0**（Android 端独立版本 **android-v1.0.0**）：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| `Reed_1.8.1_x64-setup.exe` | Windows x64 安装包 |
-| `reed-v1.8.1-win-x64-portable.zip` | Windows x64 绿色便携版 |
-| `reed-android-aarch64-apk` | Android `arm64-v8a` APK |
+| `Reed_1.9.0_x64-setup.exe` | Windows x64 安装包 |
+| `reed-v1.9.0-win-x64-portable.zip` | Windows x64 绿色便携版 |
+| `reed-android-v1.0.0-arm64.apk` | Android `arm64-v8a` APK（独立版本号 `v1.0.0`） |
 
 ## 常用快捷键
 
@@ -79,9 +79,11 @@
 ## 历史版本
 
 <details>
-<summary>展开查看历史版本记录（v0.1.0 – v1.8.1）</summary>
+<summary>展开查看历史版本记录（v0.1.0 – v1.9.0）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
+
+- **v1.9.0 / Android v1.0.0**：全面升级为「现代纸墨 · 方案 D」视觉体系（暖宣纸底色 + 墨青主色 + 陶土红点缀 + 极细发丝描边），书架升级为 Bento 继续阅读条与阅读统计卡片，封面卡片新增阅读进度与索引卡片样式；移动端升级为悬浮胶囊导航栏与独立知识面板，并同步发布 **Android v1.0.0**（独立版本号与 `release-metadata` 签名校验发布通道）。同时修复全局批注便携 sidecar 路径映射、SAF 增量同步配额与防误删、更新器 URL 端口/凭据校验、暗色/OLED 对比度与纸感预设泄漏、Android Kotlin 线程安全等全量审计问题。
 
 - **v1.8.1**：全量代码审计安全与稳定性加固——Windows reparse point/junction 统一校验、分屏协议 `token` 令牌隔离与 `mdasset:`/`bookasset:` `Origin` 校验、Android CBZ/ZIP 嗅探与体积上限、IPv6 非公网段补全、Markdown 块 ID 线性化、PDF 总解压预算/CMap 上限/可取消解析、状态文件 16 MiB 防护、缓存锁毒化恢复、SVG `xlink:href` 与 CSS 注释绕过修复、双链预览竞态/弹窗焦点陷阱/Escape 关闭修复。
 - **v1.8.0**：`backlinks` 新增 `mtime + size` 与文件句柄标识增量缓存（别名与出链解析提速）；将 `src-tauri/src/commands.rs` 按领域拆分为 8 个模块并从 `App.svelte` 提取 `tabSession.ts` / `bookCatalog.ts`；新增零依赖纯 Rust `.cbz` 漫画归档阅读器（11 大格式 / 19 种扩展名），支持自然页序分页、光栅魔数安全校验、书架封面提取与文件关联。

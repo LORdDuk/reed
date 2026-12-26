@@ -86,14 +86,14 @@
 
 <style>
   .reed-tabbar {
-    height: 32px;
-    min-height: 32px;
+    height: 34px;
+    min-height: 34px;
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 0 10px;
-    background: var(--bg-section-bar);
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 2px 10px 6px;
+    background: var(--surface-app-bg, var(--bg-app));
+    border-bottom: none;
     flex-shrink: 0;
   }
 
@@ -114,13 +114,14 @@
   .reed-tab {
     display: inline-flex;
     align-items: center;
-    max-width: 220px;
-    min-width: 72px;
-    height: 24px;
-    border-radius: 6px;
+    max-width: 224px;
+    min-width: 74px;
+    height: 26px;
+    border-radius: 999px;
     background: transparent;
+    border: 1px solid transparent;
     color: var(--text-secondary);
-    transition: background 0.14s ease, color 0.14s ease;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
     flex-shrink: 0;
   }
 
@@ -130,9 +131,10 @@
   }
 
   .reed-tab.is-active {
-    background: var(--bg-seg-active);
+    background: var(--bg-paper);
+    border-color: var(--border-hairline);
     color: var(--text-primary);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    box-shadow: var(--shadow-sm);
   }
 
   .reed-tab-btn {
@@ -158,8 +160,8 @@
   .reed-tab-badge {
     font-size: 9.5px;
     line-height: 1;
-    padding: 2px 4px;
-    border-radius: 4px;
+    padding: 2px 5px;
+    border-radius: 999px;
     background: var(--bg-pill);
     color: var(--text-muted);
     flex-shrink: 0;

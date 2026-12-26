@@ -368,7 +368,7 @@
 
   .meta-footer-btn.primary {
     background: var(--text-accent);
-    color: #fff;
+    color: var(--bg-paper);
     font-weight: 550;
   }
 

@@ -529,8 +529,10 @@ impl AppState {
     pub fn get_raw_html_policy(&self) -> RawHtmlPolicy {
         self.session
             .lock()
-            .map(|guard| guard.store.state().raw_html_policy)
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .state()
+            .raw_html_policy
     }
 
     pub fn current_dialect(&self) -> MarkdownDialect {
@@ -769,8 +771,10 @@ impl AppState {
     pub fn get_close_behavior(&self) -> CloseBehavior {
         self.session
             .lock()
-            .map(|guard| guard.store.state().close_behavior)
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .state()
+            .close_behavior
     }
 
     #[cfg(any(desktop, test))]

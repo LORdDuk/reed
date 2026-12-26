@@ -26,6 +26,7 @@ import app.tauri.plugin.Plugin
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URL
+import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
 @InvokeArg
@@ -107,6 +108,8 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Volatile
   private var volumeKeyPagingEnabled = false
+  private val ttsLock = Any()
+  @Volatile
   private var ttsEngine: AndroidTtsEngine? = null
 
   private val backCallback = object : OnBackPressedCallback(false) {
@@ -131,13 +134,16 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun ensureTts(): AndroidTtsEngine {
     ttsEngine?.let { return it }
-    return AndroidTtsEngine(activity) { type, utteranceId ->
-      val payload = JSObject().apply {
-        put("type", type)
-        put("utteranceId", utteranceId)
-      }
-      trigger(EVENT_TTS, payload)
-    }.also { ttsEngine = it }
+    synchronized(ttsLock) {
+      ttsEngine?.let { return it }
+      return AndroidTtsEngine(activity) { type, utteranceId ->
+        val payload = JSObject().apply {
+          put("type", type)
+          put("utteranceId", utteranceId)
+        }
+        trigger(EVENT_TTS, payload)
+      }.also { ttsEngine = it }
+    }
   }
 
   private fun onDispatchKeyEvent(event: KeyEvent): Boolean {
@@ -263,9 +269,15 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
-    ttsEngine?.shutdown()
-    ttsEngine = null
-    activeInstance?.clear()
+    val engineToShutdown = synchronized(ttsLock) {
+      val e = ttsEngine
+      ttsEngine = null
+      e
+    }
+    engineToShutdown?.shutdown()
+    if (activeInstance?.get() === this) {
+      activeInstance = null
+    }
     super.onDestroy(activity)
   }
 
@@ -483,7 +495,13 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       if (!current.protocol.equals("https", ignoreCase = true)) {
         throw SecurityException("Only HTTPS update redirects are permitted")
       }
-      val host = current.host.lowercase()
+      if (current.userInfo != null) {
+        throw SecurityException("Update URL must not contain userinfo")
+      }
+      if (current.port != -1 && current.port != 443) {
+        throw SecurityException("Update URL must use standard HTTPS port 443")
+      }
+      val host = current.host.lowercase(Locale.ROOT)
       if (!ALLOWED_MANIFEST_HOSTS.contains(host)) {
         throw SecurityException("Disallowed update redirect host: $host")
       }
@@ -560,7 +578,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.reject("Malformed URL")
       return
     }
-    val scheme = uri.scheme?.lowercase()
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)
     if (scheme != "http" && scheme != "https" && scheme != "mailto") {
       invoke.reject("Unsupported URL scheme")
       return

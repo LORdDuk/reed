@@ -5,6 +5,7 @@
     listAllAnnotations,
     saveAllAnnotationsMarkdown,
   } from '../api';
+  import { copyTextToClipboard } from '../clipboard';
   import type {
     Annotation,
     GlobalAnnotationDocumentGroup,
@@ -74,6 +75,13 @@
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
+        if (
+          document.querySelector(
+            '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="pdf-extract-dialog"], [data-modal-layer="app-settings-modal"], [data-modal-layer="workspace-search"], [data-modal-layer="quick-switcher"], [data-modal-layer="shortcuts-dialog"], [data-modal-layer="book-meta-modal"], [data-modal-layer="tag-editor-modal"], [data-modal-layer="mobile-action-sheet"]',
+          ) !== null
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
@@ -115,7 +123,14 @@
 
   $effect(() => {
     if (!open) return;
-    void refresh(colorFilter, query);
+    const c = colorFilter;
+    const q = query;
+    const timer = setTimeout(() => {
+      void refresh(c, q);
+    }, 150);
+    return () => {
+      clearTimeout(timer);
+    };
   });
 
   function selectColor(color: HighlightColor | null) {
@@ -165,10 +180,12 @@
     error = null;
     try {
       const md = await exportAllAnnotationsMarkdown(colorFilter, query.trim() || null);
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(md);
+      const copied = await copyTextToClipboard(md);
+      if (copied) {
+        onCopied?.('已复制全部批注 Markdown');
+      } else {
+        error = '无法写入剪贴板，请使用导出文件功能。';
       }
-      onCopied?.('已复制全部批注 Markdown');
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     } finally {
@@ -597,7 +614,7 @@
 
   .ga-btn.primary {
     background: var(--text-accent);
-    color: #fff;
+    color: var(--bg-paper);
     font-weight: 550;
   }
 

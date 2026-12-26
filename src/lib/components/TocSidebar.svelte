@@ -450,15 +450,16 @@
 
   .toc-list {
     list-style: none;
-    margin: 0;
+    margin: 0 0 0 10px;
     padding: 0;
+    border-left: 1px solid var(--border-hairline);
   }
 
   .toc-item {
-    width: calc(100% - 12px);
-    margin: 1px 6px;
+    width: calc(100% - 10px);
+    margin: 1px 6px 1px 4px;
     border: none;
-    border-radius: var(--radius-sm);
+    border-radius: 9px;
     background: transparent;
     text-align: left;
     cursor: pointer;
@@ -502,11 +503,11 @@
 
   .toc-filter-input {
     width: 100%;
-    height: 27px;
-    padding: 0 24px 0 9px;
-    border: none;
+    height: 28px;
+    padding: 0 24px 0 10px;
+    border: 1px solid var(--border-hairline);
     border-radius: 999px;
-    background: var(--bg-pill);
+    background: var(--bg-paper);
     color: var(--text-primary);
     font-size: calc(11.5px * var(--ui-font-scale, 1));
     outline: none;

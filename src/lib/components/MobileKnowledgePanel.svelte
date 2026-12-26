@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
+  import {
+    buildReadingHeatmap,
+    computeReadingStreak,
+    formatReadingDuration,
+    getTodayReadingSeconds,
+  } from '../readingStats';
   import type { ReadingStats } from '../types';
 
   interface Props {
@@ -22,6 +27,8 @@
 
   const todayLabel = $derived(formatReadingDuration(getTodayReadingSeconds(readingStats)));
   const totalLabel = $derived(formatReadingDuration(readingStats?.totalSeconds ?? 0));
+  const streak = $derived(computeReadingStreak(readingStats));
+  const heatmapCells = $derived(buildReadingHeatmap(readingStats, 12));
 </script>
 
 <section class="mobile-knowledge" aria-label="知识库与阅读统计">
@@ -45,11 +52,32 @@
     </div>
   </div>
 
-  <div class="mk-list">
+  <button
+    type="button"
+    class="mk-heatmap-card"
+    {disabled}
+    aria-label="12 周阅读热力图"
+    onclick={onOpenReadingStats}
+  >
+    <div class="mk-heatmap-head">
+      <span class="mk-heatmap-title">阅读热力图</span>
+      <span class="mk-heatmap-streak">
+        {streak.current > 0 ? `连续 ${streak.current} 天` : '查看详情 ›'}
+      </span>
+    </div>
+    <div class="mk-heatmap-grid" aria-hidden="true">
+      {#each heatmapCells as cell (cell.dateKey)}
+        <span class={`mk-cell lvl-${cell.level}`}></span>
+      {/each}
+    </div>
+  </button>
+
+  <div class="mk-bento-grid">
     <button
       type="button"
-      class="mk-entry"
+      class="mk-bento-tile"
       disabled={disabled || shelfCount === 0}
+      aria-label="跨文档全文检索"
       onclick={onOpenWorkspaceSearch}
     >
       <div class="mk-entry-icon" aria-hidden="true">
@@ -59,48 +87,25 @@
           <path d="M19.2 18.2L21 20" />
         </svg>
       </div>
-      <div class="mk-entry-copy">
-        <span class="mk-entry-title">跨文档全文检索</span>
-        <span class="mk-entry-desc">检索书架所有 Markdown、Office、电子书与 PDF 正文</span>
-      </div>
-      <span class="mk-chevron" aria-hidden="true">›</span>
+      <span class="mk-entry-title">跨文档检索</span>
+      <span class="mk-entry-desc">检索书架全部格式正文</span>
     </button>
 
     <button
       type="button"
-      class="mk-entry"
+      class="mk-bento-tile"
       {disabled}
+      aria-label="全局批注汇总"
       onclick={onOpenGlobalAnnotations}
     >
-      <div class="mk-entry-icon" aria-hidden="true">
+      <div class="mk-entry-icon is-dot" aria-hidden="true">
         <svg viewBox="0 0 24 24">
           <path d="M5 17.5l10.5-10.5 2.5 2.5L7.5 20H5v-2.5z" />
           <path d="M4 21h16" />
         </svg>
       </div>
-      <div class="mk-entry-copy">
-        <span class="mk-entry-title">全局批注汇总</span>
-        <span class="mk-entry-desc">按颜色或关键词浏览全部高亮笔记，支持导出 Markdown</span>
-      </div>
-      <span class="mk-chevron" aria-hidden="true">›</span>
-    </button>
-
-    <button
-      type="button"
-      class="mk-entry"
-      {disabled}
-      onclick={onOpenReadingStats}
-    >
-      <div class="mk-entry-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24">
-          <path d="M4 19h16M7 16V10M12 16V6M17 16v-4" />
-        </svg>
-      </div>
-      <div class="mk-entry-copy">
-        <span class="mk-entry-title">16 周阅读热力图</span>
-        <span class="mk-entry-desc">查看每日阅读活跃度与书籍耗时排行</span>
-      </div>
-      <span class="mk-chevron" aria-hidden="true">›</span>
+      <span class="mk-entry-title">全局批注</span>
+      <span class="mk-entry-desc">汇总高亮并导出 MD</span>
     </button>
   </div>
 </section>
@@ -112,15 +117,16 @@
     overflow-y: auto;
     background: var(--bg-app);
     padding: calc(env(safe-area-inset-top, 0px) + 18px) 16px
-      calc(env(safe-area-inset-bottom, 0px) + 84px);
+      calc(env(safe-area-inset-bottom, 0px) + 96px);
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
   }
 
   .mk-header h1 {
     margin: 0;
-    font-size: calc(22px * var(--ui-font-scale, 1));
+    font-family: var(--display-font-family, inherit);
+    font-size: calc(24px * var(--ui-font-scale, 1));
     font-weight: 700;
     color: var(--text-primary);
   }
@@ -139,8 +145,9 @@
 
   .mk-stat-card {
     background: var(--bg-paper);
-    border: 1px solid var(--border-subtle);
-    border-radius: 14px;
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-sm);
+    border-radius: 16px;
     padding: 12px 10px;
     display: flex;
     flex-direction: column;
@@ -159,45 +166,110 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .mk-list {
+  .mk-heatmap-card {
+    width: 100%;
+    border: 1px solid var(--border-hairline);
+    border-radius: 18px;
+    background: var(--bg-paper);
+    box-shadow: var(--shadow-card);
+    padding: 14px;
     display: flex;
     flex-direction: column;
     gap: 10px;
+    text-align: left;
+    color: var(--text-primary);
   }
 
-  .mk-entry {
-    width: 100%;
-    border: 1px solid var(--border-subtle);
-    border-radius: 16px;
-    background: var(--bg-paper);
-    color: var(--text-primary);
-    padding: 14px;
+  .mk-heatmap-head {
     display: flex;
     align-items: center;
-    gap: 12px;
-    text-align: left;
-    min-height: 68px;
+    justify-content: space-between;
   }
 
-  .mk-entry:disabled {
-    opacity: 0.5;
+  .mk-heatmap-title {
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
+    font-weight: 600;
+  }
+
+  .mk-heatmap-streak {
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mk-heatmap-grid {
+    display: grid;
+    grid-template-rows: repeat(7, 1fr);
+    grid-auto-flow: column;
+    gap: 4px;
+  }
+
+  .mk-cell {
+    aspect-ratio: 1 / 1;
+    border-radius: 3px;
+    background: var(--bg-elevated);
+  }
+
+  .mk-cell.lvl-1 {
+    background: color-mix(in srgb, var(--text-accent) 26%, var(--bg-elevated));
+  }
+
+  .mk-cell.lvl-2 {
+    background: color-mix(in srgb, var(--text-accent) 48%, var(--bg-elevated));
+  }
+
+  .mk-cell.lvl-3 {
+    background: color-mix(in srgb, var(--text-accent) 72%, var(--bg-elevated));
+  }
+
+  .mk-cell.lvl-4 {
+    background: var(--text-accent);
+  }
+
+  .mk-bento-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+
+  .mk-bento-tile {
+    border: 1px solid var(--border-hairline);
+    border-radius: 18px;
+    background: var(--bg-paper);
+    box-shadow: var(--shadow-card);
+    color: var(--text-primary);
+    padding: 15px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    text-align: left;
+  }
+
+  .mk-bento-tile:disabled {
+    opacity: 0.48;
   }
 
   .mk-entry-icon {
-    width: 40px;
-    height: 40px;
+    width: 38px;
+    height: 38px;
     border-radius: 12px;
-    background: var(--bg-pill);
+    background: var(--bg-active);
     color: var(--text-accent);
     display: flex;
     align-items: center;
     justify-content: center;
-    flex-shrink: 0;
+    margin-bottom: 4px;
+  }
+
+  .mk-entry-icon.is-dot {
+    background: color-mix(in srgb, var(--brand-dot, #c86a3b) 14%, transparent);
+    color: var(--brand-dot, #c86a3b);
   }
 
   .mk-entry-icon svg {
-    width: 20px;
-    height: 20px;
+    width: 19px;
+    height: 19px;
     fill: none;
     stroke: currentColor;
     stroke-width: 1.8;
@@ -205,28 +277,14 @@
     stroke-linejoin: round;
   }
 
-  .mk-entry-copy {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
   .mk-entry-title {
-    font-size: calc(14.5px * var(--ui-font-scale, 1));
+    font-size: calc(14px * var(--ui-font-scale, 1));
     font-weight: 600;
   }
 
   .mk-entry-desc {
-    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     line-height: 1.4;
-  }
-
-  .mk-chevron {
-    font-size: 20px;
-    color: var(--text-muted);
-    flex-shrink: 0;
   }
 </style>

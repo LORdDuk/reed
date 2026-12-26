@@ -231,7 +231,7 @@
     border: none;
     border-radius: 999px;
     background: var(--text-accent);
-    color: #fff;
+    color: var(--bg-paper);
     font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 550;
     cursor: pointer;

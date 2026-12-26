@@ -711,8 +711,9 @@ impl SearchEngine for WorkspaceSearchEngine {
         let roots: Vec<PathBuf> = self
             .cache
             .lock()
-            .map(|guard| guard.indexed_roots.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|e| e.into_inner())
+            .indexed_roots
+            .clone();
 
         let mut workspaces = Vec::new();
         for root in roots {

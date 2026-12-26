@@ -250,8 +250,11 @@ pub fn run() {
             let initial_window_prefs = app_state
                 .session
                 .lock()
-                .map(|guard| guard.store.state().window_preferences.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|e| e.into_inner())
+                .store
+                .state()
+                .window_preferences
+                .clone();
             #[cfg(desktop)]
             {
                 let launch_args: Vec<String> = std::env::args().collect();
@@ -260,14 +263,11 @@ pub fn run() {
                 }
             }
             #[cfg(desktop)]
-            let (remember_window_bounds, saved_window_bounds) = app_state
-                .session
-                .lock()
-                .map(|guard| {
-                    let st = guard.store.state();
-                    (st.remember_window_bounds, st.saved_window_bounds.clone())
-                })
-                .unwrap_or((true, None));
+            let (remember_window_bounds, saved_window_bounds) = {
+                let guard = app_state.session.lock().unwrap_or_else(|e| e.into_inner());
+                let st = guard.store.state();
+                (st.remember_window_bounds, st.saved_window_bounds.clone())
+            };
             #[cfg(mobile)]
             app_state.set_tray_available(false);
             app.manage(app_state);
@@ -354,6 +354,7 @@ pub fn run() {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .on_navigation(is_allowed_webview_navigation)
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
             .build()?;
 
             #[cfg(desktop)]

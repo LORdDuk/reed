@@ -80,7 +80,7 @@
     annotationStorage = 'app-data',
     backupBusy = false,
     autoCheckUpdates = true,
-    appVersion = '1.4.1',
+    appVersion = '',
     updateAvailableVersion = null,
     checkingUpdate = false,
     trayAvailable = true,

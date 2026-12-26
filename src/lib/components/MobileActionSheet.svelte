@@ -135,10 +135,10 @@
     bottom: 0;
     z-index: 200;
     background: var(--bg-paper);
-    border-top-left-radius: 18px;
-    border-top-right-radius: 18px;
-    border-top: 1px solid var(--border-subtle);
-    box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.22);
+    border-top-left-radius: 22px;
+    border-top-right-radius: 22px;
+    border-top: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-floating);
     padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
     transition: transform 0.18s ease-out;
     max-height: 76vh;

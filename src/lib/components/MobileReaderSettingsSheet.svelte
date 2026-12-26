@@ -563,8 +563,8 @@
     display: grid;
     gap: 4px;
     padding: 4px;
-    border-radius: 11px;
-    background: var(--bg-pill);
+    border-radius: 999px;
+    background: var(--bg-elevated);
   }
 
   .ms-seg-2 {
@@ -581,7 +581,7 @@
 
   .ms-seg-btn {
     border: none;
-    border-radius: 8px;
+    border-radius: 999px;
     background: transparent;
     color: var(--text-secondary);
     min-height: 36px;
@@ -603,8 +603,8 @@
   }
 
   .ms-preset-chip {
-    border: 1px solid var(--border-subtle);
-    border-radius: 10px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 12px;
     background: var(--bg-paper);
     color: var(--text-primary);
     min-height: 38px;
@@ -617,7 +617,8 @@
   }
 
   .ms-preset-chip.active {
-    border-color: var(--text-accent);
+    background: var(--bg-active);
+    border-color: color-mix(in srgb, var(--text-accent) 55%, transparent);
     color: var(--text-accent);
     font-weight: 600;
   }
@@ -698,7 +699,7 @@
   .ms-switch.on {
     background: var(--text-accent);
     border-color: var(--text-accent);
-    color: #fff;
+    color: var(--bg-paper);
   }
 
   .ms-actions {

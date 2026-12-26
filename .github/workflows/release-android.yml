@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Android release tag to build and publish (e.g. android-v0.1.0)'
+        description: 'Android release tag to build and publish (e.g. android-v1.0.0)'
         required: true
         type: string
       draft:
@@ -128,7 +128,13 @@ jobs:
           ZIPALIGN="$BUILD_TOOLS/zipalign"
           APKSIGNER="$BUILD_TOOLS/apksigner"
 
-          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'release' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
+          fi
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | head -n 1 || true)"
+          fi
           if [ -z "$RAW_APK" ]; then
             RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
           fi
@@ -146,13 +152,14 @@ jobs:
             KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            export KEY_PASS
             APK_NAME="reed-${RELEASE_TAG}-arm64.apk"
             OUT_APK="dist-apk/$APK_NAME"
             "$APKSIGNER" sign \
               --ks "$KEYSTORE_FILE" \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
-              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
-              --key-pass "pass:$KEY_PASS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:KEY_PASS \
               --out "$OUT_APK" \
               "$ALIGNED_APK"
           else
@@ -232,6 +239,11 @@ jobs:
           " "$RELEASE_VERSION" "$RELEASE_TAG" "$PUB_DATE" "$COMMITS" "$APK_NAME" "$APK_SHA" "$RELEASE_URL"
 
           echo "APK_PATH=$PWD/$OUT_APK" >> "$GITHUB_ENV"
+          echo "SIGN_MODE=$SIGN_MODE" >> "$GITHUB_ENV"
+
+      - name: Cleanup temporary keystores (always)
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP"/*.keystore "$RUNNER_TEMP/aligned.apk"
 
       - name: Publish Android GitHub Release (never overwrites PC latest)
         env:
@@ -261,7 +273,9 @@ jobs:
           fi
 
       - name: Update release-metadata branch with android-latest.json
-        if: ${{ (inputs.draft || 'false') != 'true' }}
+        if: ${{ (inputs.draft || 'false') != 'true' && env.SIGN_MODE == 'release' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           META_DIR="$RUNNER_TEMP/release-metadata"
@@ -274,5 +288,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add android-latest.json
           git commit -m "chore(android): update android-latest.json to ${RELEASE_TAG}"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force origin release-metadata
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push --force origin release-metadata

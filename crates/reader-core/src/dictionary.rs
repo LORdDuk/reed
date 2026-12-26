@@ -53,6 +53,13 @@ pub fn extract_stardict_zip_into_dir(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dest_dir)
                 .map_err(|e| CoreError::InvalidPath(format!("无法创建词典解压目录：{e}")))?;
+            let created_meta = fs::symlink_metadata(dest_dir)
+                .map_err(|e| CoreError::InvalidPath(format!("无法校验词典解压目录：{e}")))?;
+            if is_reparse_or_symlink(&created_meta) || !created_meta.is_dir() {
+                return Err(CoreError::OutOfScope(
+                    "词典解压目录不允许为符号链接或非目录。".to_string(),
+                ));
+            }
         }
         Err(err) => {
             return Err(CoreError::InvalidPath(format!(
@@ -105,7 +112,33 @@ pub fn extract_stardict_zip_into_dir(
         if !allowed {
             continue;
         }
-        if file_name.contains(':') || !seen_names.insert(lower.clone()) {
+        let stem = file_name.split('.').next().unwrap_or("").trim();
+        let is_reserved = matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if file_name.contains(':') || is_reserved || !seen_names.insert(lower.clone()) {
             cleanup(&created_files);
             return Err(CoreError::InvalidPath(format!(
                 "词典压缩包包含重复或非法文件名：{file_name}"
@@ -113,6 +146,14 @@ pub fn extract_stardict_zip_into_dir(
         }
 
         let target = dest_dir.join(&file_name);
+        if let Ok(existing_meta) = fs::symlink_metadata(&target) {
+            if is_reparse_or_symlink(&existing_meta) || !existing_meta.is_file() {
+                cleanup(&created_files);
+                return Err(CoreError::OutOfScope(format!(
+                    "词典目标文件不允许为符号链接或非普通文件：{file_name}"
+                )));
+            }
+        }
         let mut buf = Vec::new();
         let remaining = MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES.saturating_sub(total_written);
         let read_n = entry
@@ -2109,5 +2150,10 @@ mod tests {
 
         let no_ifo_zip = make_zip(&[("mini/mini.dict", dict_data)]);
         assert!(extract_stardict_zip_into_dir(&no_ifo_zip, &temp.path().join("noifo")).is_err());
+
+        let reserved_zip = make_zip(&[("mini/CON.ifo", ifo.as_bytes())]);
+        assert!(
+            extract_stardict_zip_into_dir(&reserved_zip, &temp.path().join("reserved")).is_err()
+        );
     }
 }

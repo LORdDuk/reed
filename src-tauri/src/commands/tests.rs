@@ -1236,6 +1236,15 @@ fn list_and_export_all_annotations_aggregates_portable_and_app_data() {
     assert_eq!(yellow_only.total_documents, 1);
     assert_eq!(yellow_only.total_annotations, 1);
     assert_eq!(yellow_only.groups[0].storage_source, "portable");
+    assert_eq!(yellow_only.groups[0].file_name, "alpha.md");
+    assert!(
+        yellow_only.groups[0]
+            .doc_path
+            .replace('\\', "/")
+            .ends_with("/alpha.md"),
+        "expected portable doc_path to end with /alpha.md, got {}",
+        yellow_only.groups[0].doc_path
+    );
 
     let by_query = list_all_annotations_impl(None, Some("appdata note"), &state).unwrap();
     assert_eq!(by_query.total_documents, 1);

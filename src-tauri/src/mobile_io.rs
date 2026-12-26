@@ -420,7 +420,40 @@ pub fn stage_dictionary_stream_into_dir<R: Read>(
         .rsplit('/')
         .find(|s| !s.trim().is_empty())
         .unwrap_or("dictionary");
-    let safe_name = sanitize_segment_name(strip_saf_volume_prefix(last_seg));
+    let safe_name = {
+        let base_name = sanitize_segment_name(strip_saf_volume_prefix(last_seg));
+        let stem = base_name.split('.').next().unwrap_or("").trim();
+        let is_reserved = matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if is_reserved {
+            format!("dict_{base_name}")
+        } else {
+            base_name
+        }
+    };
     let ext = Path::new(&safe_name)
         .extension()
         .and_then(|s| s.to_str())
@@ -458,8 +491,13 @@ pub fn stage_dictionary_stream_into_dir<R: Read>(
             .unwrap_or(0);
         let seq = UNIQUE_SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let dest = dict_root_dir.join(format!("stardict-{ts}-{seq}"));
-        let ifo_path =
-            reader_core::extract_stardict_zip_into_dir(&buf, &dest).map_err(|e| e.to_string())?;
+        let ifo_path = match reader_core::extract_stardict_zip_into_dir(&buf, &dest) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dest);
+                return Err(e.to_string());
+            }
+        };
         return Ok(PathBuf::from(normalize_display_path(&ifo_path)));
     }
 
@@ -534,6 +572,16 @@ struct SafManifestFile {
 struct SafManifestEntry {
     size: u64,
     last_modified: i64,
+}
+
+pub fn is_valid_saf_content_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    trimmed
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("content://"))
 }
 
 fn normalize_saf_relative_path(raw: &str) -> Option<String> {
@@ -643,11 +691,13 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
     let mut skipped = 0usize;
     let mut removed = 0usize;
     let mut total_bytes = 0u64;
+    let mut stopped_early = false;
 
-    for entry in entries.iter().take(MAX_SAF_SYNC_FILES) {
-        if !is_allowed_saf_sync_relative_path(&entry.relative_path) {
-            continue;
-        }
+    for entry in entries
+        .iter()
+        .filter(|e| is_allowed_saf_sync_relative_path(&e.relative_path))
+        .take(MAX_SAF_SYNC_FILES)
+    {
         let Some(rel) = normalize_saf_relative_path(&entry.relative_path) else {
             continue;
         };
@@ -662,7 +712,7 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
                 if let Ok(meta) = fs::symlink_metadata(&target_path) {
                     if !meta.file_type().is_symlink() && meta.is_file() {
                         skipped += 1;
-                        total_bytes = total_bytes.saturating_add(entry.size);
+                        total_bytes = total_bytes.saturating_add(meta.len());
                         next_manifest.entries.insert(rel, stamp);
                         continue;
                     }
@@ -680,6 +730,7 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
             24 * 1024 * 1024
         };
         if total_bytes.saturating_add(entry.size) > MAX_SAF_SYNC_TOTAL_BYTES {
+            stopped_early = true;
             break;
         }
 
@@ -724,18 +775,27 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
         );
     }
 
-    for old_rel in prev_manifest.entries.keys() {
-        if !next_manifest.entries.contains_key(old_rel) {
-            let old_path = dest_root.join(old_rel);
-            if fs::symlink_metadata(&old_path)
-                .map(|m| !m.file_type().is_symlink() && m.is_file())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_file(&old_path);
-                if let Some(parent) = old_path.parent() {
-                    prune_empty_ancestors(parent, dest_root);
+    if stopped_early {
+        for (old_rel, old_stamp) in &prev_manifest.entries {
+            next_manifest
+                .entries
+                .entry(old_rel.clone())
+                .or_insert_with(|| old_stamp.clone());
+        }
+    } else {
+        for old_rel in prev_manifest.entries.keys() {
+            if !next_manifest.entries.contains_key(old_rel) {
+                let old_path = dest_root.join(old_rel);
+                if fs::symlink_metadata(&old_path)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(&old_path);
+                    if let Some(parent) = old_path.parent() {
+                        prune_empty_ancestors(parent, dest_root);
+                    }
+                    removed += 1;
                 }
-                removed += 1;
             }
         }
     }
@@ -805,6 +865,9 @@ pub fn sync_saf_tree_listing(
         &listing.display_name,
         &entries,
         |uri_str| {
+            if !is_valid_saf_content_uri(uri_str) {
+                return Err("仅支持合法的 content:// SAF 文件 URI。".to_string());
+            }
             let url = tauri::Url::parse(uri_str).map_err(|e| format!("无效的 SAF URI：{e}"))?;
             let mut opts = OpenOptions::new();
             opts.read(true);
@@ -1155,6 +1218,13 @@ mod tests {
         )
         .unwrap();
         assert!(path.ends_with("g.tsv"));
+        let reserved = stage_dictionary_stream_into_dir(
+            io::Cursor::new(tsv),
+            &dict_dir,
+            "content://provider/document/primary%3ACON.tsv",
+        )
+        .unwrap();
+        assert!(reserved.ends_with("dict_CON.tsv"));
         assert!(stage_dictionary_stream_into_dir(
             io::Cursor::new(b"x"),
             &dict_dir,
@@ -1249,5 +1319,74 @@ mod tests {
             fs::read_to_string(dest.join("notes/a.md")).unwrap(),
             "# Updated"
         );
+    }
+
+    #[test]
+    fn saf_sync_filters_before_cap_and_preserves_existing_on_byte_cap() {
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("vault-cap");
+
+        // 2005 ignored entries followed by 1 valid markdown note should still sync the note.
+        let mut entries: Vec<SafSyncEntryMeta> = (0..(MAX_SAF_SYNC_FILES + 5))
+            .map(|i| SafSyncEntryMeta {
+                uri: format!("content://t/ign-{i}"),
+                relative_path: format!("node_modules/pkg/f{i}.js"),
+                size: 1,
+                last_modified: 1,
+            })
+            .collect();
+        entries.push(SafSyncEntryMeta {
+            uri: "content://t/keep".to_string(),
+            relative_path: "keep.md".to_string(),
+            size: 6,
+            last_modified: 10,
+        });
+        let s1 = sync_saf_entries_into_dir(&dest, "content://tree/cap", "Cap", &entries, |u| {
+            assert_eq!(u, "content://t/keep");
+            Ok(io::Cursor::new(b"# Keep".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(s1.copied, 1);
+        assert!(dest.join("keep.md").is_file());
+
+        // Stopping early on byte cap must NOT prune previously synced keep.md.
+        let capped_entries = vec![
+            SafSyncEntryMeta {
+                uri: "content://t/huge".to_string(),
+                relative_path: "huge.pdf".to_string(),
+                size: MAX_SAF_SYNC_TOTAL_BYTES + 1,
+                last_modified: 20,
+            },
+            SafSyncEntryMeta {
+                uri: "content://t/keep".to_string(),
+                relative_path: "keep.md".to_string(),
+                size: 6,
+                last_modified: 10,
+            },
+        ];
+        let s2 = sync_saf_entries_into_dir(
+            &dest,
+            "content://tree/cap",
+            "Cap",
+            &capped_entries,
+            |_| -> Result<io::Cursor<Vec<u8>>, String> {
+                panic!("huge file should trigger early break before opening")
+            },
+        )
+        .unwrap();
+        assert_eq!(s2.removed, 0);
+        assert!(dest.join("keep.md").is_file());
+
+        // URI validation
+        assert!(is_valid_saf_content_uri(
+            "content://com.android.externalstorage/doc/1"
+        ));
+        assert!(is_valid_saf_content_uri("CONTENT://provider/item"));
+        assert!(!is_valid_saf_content_uri("file:///etc/passwd"));
+        assert!(!is_valid_saf_content_uri("content://bad\nuri"));
+        assert!(!is_valid_saf_content_uri(&format!(
+            "content://{}",
+            "a".repeat(4096)
+        )));
     }
 }

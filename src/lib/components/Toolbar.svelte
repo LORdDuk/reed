@@ -108,7 +108,7 @@
     annotationStorage = 'app-data',
     backupBusy = false,
     autoCheckUpdates = true,
-    appVersion = '1.4.1',
+    appVersion = '',
     updateAvailableVersion,
     checkingUpdate = false,
     trayAvailable = true,
@@ -873,10 +873,10 @@
     max-height: calc(100vh - 58px);
     overflow-y: auto;
     padding: 6px;
-    border-radius: 12px;
+    border-radius: 14px;
     background: var(--bg-paper);
-    border: 1px solid color-mix(in srgb, var(--text-muted) 16%, transparent);
-    box-shadow: var(--shadow-popover);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-floating);
     display: flex;
     flex-direction: column;
     gap: 1px;

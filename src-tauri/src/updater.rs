@@ -37,12 +37,18 @@ const MAX_UPDATE_REDIRECTS: usize = 5;
 #[cfg(desktop)]
 const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
 
-#[cfg(desktop)]
+#[cfg(any(desktop, test))]
 fn validate_update_download_url(raw: &str) -> Result<(), String> {
     let parsed =
         tauri::Url::parse(raw.trim()).map_err(|_| "更新包下载地址格式无效。".to_string())?;
     if parsed.scheme() != "https" {
         return Err("更新包下载地址必须使用 HTTPS。".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("更新包下载地址不允许包含用户凭据信息。".to_string());
+    }
+    if parsed.port().is_some_and(|p| p != 443) {
+        return Err("更新包下载地址仅允许标准 HTTPS 443 端口。".to_string());
     }
     let Some(host) = parsed.host_str() else {
         return Err("更新包下载地址缺少主机名。".to_string());
@@ -393,16 +399,23 @@ fn build_android_release_url(version: &str) -> String {
 #[cfg(any(mobile, test))]
 const MOBILE_LATEST_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/LORdDuk/reed/release-metadata/android-latest.json";
+#[cfg(any(mobile, test))]
+const MAX_MOBILE_MANIFEST_BYTES: usize = 256 * 1024;
 
 #[cfg(any(mobile, test))]
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, bool)> {
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     let trimmed = raw.trim();
     let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let (core, is_pre) = match bare.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (bare, false),
+    let without_build = bare.split_once('+').map(|(c, _)| c).unwrap_or(bare);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => {
+            if p.is_empty() {
+                return None;
+            }
+            (c, Some(p.to_string()))
+        }
+        None => (without_build, None),
     };
-    let core = core.split_once('+').map(|(c, _)| c).unwrap_or(core);
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
@@ -410,7 +423,32 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, bool)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch, is_pre))
+    Some((major, minor, patch, pre))
+}
+
+#[cfg(any(mobile, test))]
+fn compare_prerelease(cur_pre: &str, cand_pre: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut a_it = cur_pre.split('.');
+    let mut b_it = cand_pre.split('.');
+    loop {
+        match (a_it.next(), b_it.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(a), Some(b)) => {
+                if a == b {
+                    continue;
+                }
+                match (a.parse::<u64>(), b.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => return an.cmp(&bn),
+                    (Ok(_), Err(_)) => return Ordering::Less,
+                    (Err(_), Ok(_)) => return Ordering::Greater,
+                    (Err(_), Err(_)) => return a.cmp(b),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(mobile, test))]
@@ -419,10 +457,20 @@ pub(crate) fn is_newer_semver(current: &str, candidate: &str) -> bool {
     else {
         return false;
     };
+    // Do not offer prerelease updates to users on a stable channel build.
+    if cur.3.is_none() && cand.3.is_some() {
+        return false;
+    }
     if (cand.0, cand.1, cand.2) != (cur.0, cur.1, cur.2) {
         return (cand.0, cand.1, cand.2) > (cur.0, cur.1, cur.2);
     }
-    cur.3 && !cand.3
+    match (cur.3.as_deref(), cand.3.as_deref()) {
+        (Some(_), None) => true,
+        (Some(cur_p), Some(cand_p)) => {
+            compare_prerelease(cur_p, cand_p) == std::cmp::Ordering::Less
+        }
+        (None, Some(_)) | (None, None) => false,
+    }
 }
 
 #[cfg(any(mobile, test))]
@@ -430,6 +478,9 @@ pub(crate) fn parse_mobile_latest_manifest(
     body: &str,
     current_version: &str,
 ) -> Result<UpdateCheckResponse, String> {
+    if body.len() > MAX_MOBILE_MANIFEST_BYTES {
+        return Err("更新清单体积超过安全上限。".to_string());
+    }
     #[derive(serde::Deserialize)]
     struct LatestManifest {
         version: String,
@@ -784,23 +835,48 @@ mod tests {
     }
 
     #[test]
+    fn validate_update_download_url_rejects_userinfo_and_non_443_ports() {
+        assert!(validate_update_download_url(
+            "https://github.com/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_update_download_url(
+            "https://github.com:443/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_update_download_url(
+            "https://github.com:8443/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe"
+        )
+        .is_err());
+        assert!(validate_update_download_url(
+            "https://user:pass@github.com/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe"
+        )
+        .is_err());
+        assert!(
+            validate_update_download_url("https://evil.example/Reed_1.9.0_x64-setup.exe").is_err()
+        );
+    }
+
+    #[test]
     fn mobile_latest_manifest_detects_newer_semver_and_builds_url() {
         assert!(is_newer_semver("1.8.1", "1.9.0"));
-        assert!(is_newer_semver("1.8.1", "v2.0.0"));
+        assert!(is_newer_semver("1.9.0", "v2.0.0"));
         assert!(is_newer_semver("1.9.0-beta.1", "1.9.0"));
-        assert!(!is_newer_semver("1.8.1", "1.8.1"));
+        assert!(is_newer_semver("1.0.0-alpha.1", "1.0.0-alpha.2"));
+        assert!(!is_newer_semver("1.0.0", "1.1.0-beta.1"));
+        assert!(!is_newer_semver("1.9.0", "1.9.0"));
         assert!(!is_newer_semver("1.9.0", "1.8.9"));
 
         let json = r#"{
-            "version": "0.2.0",
+            "version": "1.1.0",
             "notes": "Android 客户端升级",
             "pub_date": "2026-12-26T04:00:00Z"
         }"#;
         assert_eq!(
             parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON).as_deref(),
-            Some("0.1.0")
+            Some("1.0.0")
         );
-        let res = parse_mobile_latest_manifest(json, "0.1.0").unwrap();
+        let res = parse_mobile_latest_manifest(json, "1.0.0").unwrap();
         match res {
             UpdateCheckResponse::Available {
                 latest_version,
@@ -811,18 +887,20 @@ mod tests {
                 can_auto_install,
                 ..
             } => {
-                assert_eq!(latest_version, "0.2.0");
+                assert_eq!(latest_version, "1.1.0");
                 assert_eq!(pub_date.as_deref(), Some("2026-12-26"));
                 assert_eq!(notes.as_deref(), Some("Android 客户端升级"));
                 assert_eq!(
                     release_url,
-                    "https://github.com/LORdDuk/reed/releases/tag/android-v0.2.0"
+                    "https://github.com/LORdDuk/reed/releases/tag/android-v1.1.0"
                 );
                 assert_eq!(install_kind, InstallKind::Mobile);
                 assert!(!can_auto_install);
             }
             UpdateCheckResponse::UpToDate { .. } => panic!("expected available update"),
         }
+        let oversized = "x".repeat(MAX_MOBILE_MANIFEST_BYTES + 1);
+        assert!(parse_mobile_latest_manifest(&oversized, "1.0.0").is_err());
         assert!(MOBILE_LATEST_MANIFEST_URL.starts_with("https://raw.githubusercontent.com/"));
     }
 }

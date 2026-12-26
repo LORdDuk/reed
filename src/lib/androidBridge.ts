@@ -21,9 +21,9 @@ export interface AndroidTtsEvent {
 }
 
 const BASE_THEME_BAR_COLORS: Record<'light' | 'sepia' | 'dark', string> = {
-  light: '#faf9f5',
-  sepia: '#f7f1e2',
-  dark: '#191a1d',
+  light: '#fcfbf7',
+  sepia: '#f7f0de',
+  dark: '#1f221f',
 };
 
 function relativeLuminance(hex: string): number {

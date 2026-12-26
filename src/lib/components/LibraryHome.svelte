@@ -118,7 +118,11 @@
   import { untrack } from 'svelte';
   import { getBookCover } from '../api';
   import { getFormatBadge } from '../formats';
-  import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
+  import {
+    computeReadingStreak,
+    formatReadingDuration,
+    getTodayReadingSeconds,
+  } from '../readingStats';
   import BookCoverCard from './BookCoverCard.svelte';
   import OpenMenu from './OpenMenu.svelte';
   import type {
@@ -262,7 +266,7 @@
     } catch {
       // Ignore storage access errors
     }
-    return 'list';
+    return 'grid';
   }
 
   function loadInitialSortMode(): LibrarySortMode {
@@ -952,20 +956,44 @@
     return historyBooks[0] ?? null;
   });
 
+  const hasReadingStatsBadge = $derived(
+    Boolean(readingStats && readingStats.totalSeconds >= 60),
+  );
+  const todayReadingSeconds = $derived(getTodayReadingSeconds(readingStats));
+  const readingStatsLabel = $derived(
+    readingStats && readingStats.totalSeconds >= 60
+      ? todayReadingSeconds >= 60
+        ? `今日 ${formatReadingDuration(todayReadingSeconds)}`
+        : `累计 ${formatReadingDuration(readingStats.totalSeconds)}`
+      : '',
+  );
+  const readingStreak = $derived(computeReadingStreak(readingStats));
+
   const showShelfContinueBar = $derived(
     !isWelcomeScreen &&
       filterTab === 'all' &&
       !hasShelfFilters &&
       !shelfIsEmpty &&
-      continueBook !== null,
+      (mobileMode ? continueBook !== null : continueBook !== null || hasReadingStatsBadge),
   );
 
-  const filterTabs = $derived<Array<{ id: LibraryFilterTab; label: string; count: number }>>([
-    { id: 'all', label: '书架', count: shelfBooks.length },
-    { id: 'recent', label: '浏览记录', count: historyBooks.length },
-    { id: 'favorites', label: '收藏', count: favoriteBooks.length },
-    { id: 'folders', label: '文件夹', count: folderEntries.length },
-  ]);
+  const visibleFilterTabs = $derived.by(() => {
+    const allTabs: Array<{ id: LibraryFilterTab; label: string; count: number }> = [
+      { id: 'all', label: '书架', count: shelfBooks.length },
+      { id: 'recent', label: '浏览记录', count: historyBooks.length },
+      { id: 'favorites', label: '收藏', count: favoriteBooks.length },
+      { id: 'folders', label: '文件夹', count: folderEntries.length },
+    ];
+    if (mobileMode && forcedTab === 'recent') {
+      return [];
+    }
+    if (mobileMode && forcedTab === 'all') {
+      return allTabs.filter((t) => t.id !== 'recent');
+    }
+    return allTabs;
+  });
+
+  const filterTabs = $derived(visibleFilterTabs);
 
   const sortLabel = $derived(
     SORT_OPTIONS.find((opt) => opt.id === sortMode)?.label ?? '最近阅读',
@@ -1509,228 +1537,238 @@
     {#if isWelcomeScreen}
       <div class="lib-scroll lib-welcome-scroll">
         <section class="lib-welcome" aria-label="欢迎使用留白">
-          <div class="welcome-hero">
-            <svg class="welcome-glyph" viewBox="0 0 1024 1024" aria-hidden="true">
-              <path
-                d="M 82 68 C 198 68, 304 94, 386 148 L 386 956 L 82 956 Z"
-                fill="var(--brand-mark)"
-              />
-              <path
-                d="M 502 148 C 600 94, 734 68, 892 68 L 892 372 C 892 518, 824 614, 728 652 L 948 956 L 774 956 L 594 696 C 564 706, 532 712, 502 718 L 502 574 C 638 552, 748 488, 748 364 L 748 224 C 660 224, 568 258, 502 318 Z"
-                fill="var(--brand-mark)"
-              />
-              <circle cx="642" cy="408" r="64" fill="var(--brand-dot)" />
-            </svg>
-            <h1 class="welcome-title">留白 · Reed</h1>
-            <p class="welcome-subtitle">把本地文档或文件夹导入书架，开始你的阅读</p>
-          </div>
-
-          <div class="welcome-actions">
-            <button
-              type="button"
-              class="welcome-btn welcome-btn-primary"
-              {disabled}
-              onclick={() => (onImportFiles ?? onOpenFile)()}
-            >
-              <span>导入文件到书架</span>
-            </button>
-            <button
-              type="button"
-              class="welcome-btn welcome-btn-primary"
-              {disabled}
-              onclick={() => (onImportFolder ?? onOpenFolder)()}
-            >
-              <span>导入文件夹</span>
-              <kbd class="welcome-kbd" aria-hidden="true">Ctrl+Shift+O</kbd>
-            </button>
-            <button
-              type="button"
-              class="welcome-btn welcome-btn-secondary"
-              {disabled}
-              onclick={onOpenFile}
-            >
-              <span>打开文件阅读</span>
-              <kbd class="welcome-kbd" aria-hidden="true">Ctrl+O</kbd>
-            </button>
-          </div>
-
-          {#if busyLabel}
-            <p class="welcome-busy" role="status">{busyLabel}</p>
-          {/if}
-
-          <div class="welcome-dropzone" aria-label="拖拽导入引导区">
-            <span class="dropzone-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24">
-                <path
-                  d="M12 15V4"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                />
-                <path
-                  d="M8 8l4-4 4 4"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-                <path
-                  d="M4 15.5v2.7A1.8 1.8 0 0 0 5.8 20h12.4a1.8 1.8 0 0 0 1.8-1.8v-2.7"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </span>
-            <span class="dropzone-title">拖拽文件到此处，导入到书架</span>
-            <span class="dropzone-desc">
-              支持 10 大格式：MD · TXT · CSV · HTML · DOCX · XLSX · PPTX · EPUB · MOBI · PDF
-            </span>
-          </div>
-
-          <div class="welcome-guide-wrap">
-            <span class="welcome-guide-label">快速上手</span>
-            <button
-              type="button"
-              class="welcome-guide-card"
-              {disabled}
-              aria-label="打开 留白 · Reed 使用指南"
-              onclick={() => (starterGuide ? onOpenBook(starterGuide) : onOpenSamples())}
-              oncontextmenu={(e) => {
-                if (starterGuide && onBookContextMenu) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  handleBookContext(e, starterGuide);
-                }
-              }}
-            >
-              <span class="guide-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24">
+          <div class="welcome-spread">
+            <div class="welcome-lead">
+              <div class="welcome-eyebrow">
+                <svg class="welcome-glyph" viewBox="0 0 1024 1024" aria-hidden="true">
                   <path
-                    d="M6.5 3.5h7.8L18.5 7.7V19a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                    stroke-linejoin="round"
+                    d="M 82 68 C 198 68, 304 94, 386 148 L 386 956 L 82 956 Z"
+                    fill="var(--brand-mark)"
                   />
                   <path
-                    d="M14 3.5V8h4.5"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.4"
-                    stroke-linejoin="round"
+                    d="M 502 148 C 600 94, 734 68, 892 68 L 892 372 C 892 518, 824 614, 728 652 L 948 956 L 774 956 L 594 696 C 564 706, 532 712, 502 718 L 502 574 C 638 552, 748 488, 748 364 L 748 224 C 660 224, 568 258, 502 318 Z"
+                    fill="var(--brand-mark)"
                   />
-                  <line x1="8.5" y1="12" x2="15.5" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                  <line x1="8.5" y1="15.5" x2="13.5" y2="15.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  <circle cx="642" cy="408" r="64" fill="var(--brand-dot)" />
                 </svg>
-              </span>
-              <span class="guide-meta">
-                <span class="guide-title-row">
-                  <span class="guide-title">留白 · Reed 使用指南</span>
-                  <span class="guide-badge">MD</span>
-                </span>
-                <span class="guide-desc">
-                  {#if starterGuide && starterGuide.progress > 0}
-                    继续阅读 · {progressPercent(starterGuide.progress)}%
-                  {:else}
-                    了解支持格式、阅读模式与常用快捷键
-                  {/if}
-                </span>
-              </span>
-              <span class="guide-arrow" aria-hidden="true">→</span>
-            </button>
-          </div>
-
-          {#if historyBooks.length > 0 && lastReadBook}
-            {@const continueBadge = getFormatBadge(lastReadBook.format, lastReadBook.fileName)}
-            {@const continuePercent = progressPercent(lastReadBook.progress)}
-            {@const continueTime = formatLastOpened(
-              lastReadBook.lastOpenedAt ?? lastReadBook.modifiedAt,
-            )}
-            <div class="welcome-continue-wrap">
-              <span class="welcome-guide-label">继续上次阅读</span>
-              <div class="welcome-continue-card">
-                <div class="continue-card-head">
-                  <span class="continue-card-title" title={lastReadBook.title}>
-                    {lastReadBook.title}
-                  </span>
-                  {#if continueBadge}
-                    <span class="continue-format-badge">{continueBadge.label}</span>
-                  {/if}
-                </div>
-                <div class="continue-card-progress">
-                  <div
-                    class="continue-progress-track"
-                    role="progressbar"
-                    aria-label={`${lastReadBook.title} 阅读进度`}
-                    aria-valuemin="0"
-                    aria-valuemax="100"
-                    aria-valuenow={continuePercent}
-                  >
-                    <div class="continue-progress-fill" style={`width: ${continuePercent}%`}></div>
-                  </div>
-                  <span class="continue-percent">{continuePercent}%</span>
-                </div>
-                <div class="continue-card-foot">
-                  {#if continueTime}
-                    <span class="continue-time">上次阅读：{continueTime}</span>
-                  {:else}
-                    <span class="continue-time">最近打开</span>
-                  {/if}
-                  <button
-                    type="button"
-                    class="welcome-btn continue-resume-btn"
-                    {disabled}
-                    onclick={() => onOpenBook(lastReadBook)}
-                  >
-                    继续阅读
-                  </button>
-                </div>
+                <span>留白 · REED</span>
               </div>
+              <h1 class="welcome-title">静心阅读你的每一份本地文档</h1>
+              <p class="welcome-subtitle">
+                无云端、无打扰。原生支持 Markdown、PDF、EPUB、MOBI、Office 与 CBZ，一站式批注与知识双链。
+              </p>
+
+              <div class="welcome-actions">
+                <button
+                  type="button"
+                  class="welcome-btn welcome-btn-primary"
+                  {disabled}
+                  onclick={() => (onImportFiles ?? onOpenFile)()}
+                >
+                  <span>导入文件到书架</span>
+                </button>
+                <button
+                  type="button"
+                  class="welcome-btn welcome-btn-surface"
+                  {disabled}
+                  onclick={() => (onImportFolder ?? onOpenFolder)()}
+                >
+                  <span>导入文件夹</span>
+                  <kbd class="welcome-kbd" aria-hidden="true">Ctrl+Shift+O</kbd>
+                </button>
+                <button
+                  type="button"
+                  class="welcome-btn welcome-btn-secondary"
+                  {disabled}
+                  onclick={onOpenFile}
+                >
+                  <span>打开文件阅读</span>
+                  <kbd class="welcome-kbd" aria-hidden="true">Ctrl+O</kbd>
+                </button>
+              </div>
+
+              {#if busyLabel}
+                <p class="welcome-busy" role="status">{busyLabel}</p>
+              {/if}
             </div>
-          {/if}
+
+            <div class="welcome-side">
+              <div class="welcome-dropzone" aria-label="拖拽导入引导区">
+                <span class="dropzone-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24">
+                    <path
+                      d="M12 15V4"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                    />
+                    <path
+                      d="M8 8l4-4 4 4"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M4 15.5v2.7A1.8 1.8 0 0 0 5.8 20h12.4a1.8 1.8 0 0 0 1.8-1.8v-2.7"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                    />
+                  </svg>
+                </span>
+                <span class="dropzone-title">拖拽文件到此处，导入到书架</span>
+                <span class="dropzone-desc">
+                  MD · TXT · CSV · HTML · DOCX · XLSX · PPTX · EPUB · MOBI · PDF · CBZ
+                </span>
+              </div>
+
+              <div class="welcome-guide-wrap">
+                <span class="welcome-guide-label">快速上手</span>
+                <button
+                  type="button"
+                  class="welcome-guide-card"
+                  {disabled}
+                  aria-label="打开 留白 · Reed 使用指南"
+                  onclick={() => (starterGuide ? onOpenBook(starterGuide) : onOpenSamples())}
+                  oncontextmenu={(e) => {
+                    if (starterGuide && onBookContextMenu) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleBookContext(e, starterGuide);
+                    }
+                  }}
+                >
+                  <span class="guide-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24">
+                      <path
+                        d="M6.5 3.5h7.8L18.5 7.7V19a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linejoin="round"
+                      />
+                      <path
+                        d="M14 3.5V8h4.5"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                        stroke-linejoin="round"
+                      />
+                      <line x1="8.5" y1="12" x2="15.5" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                      <line x1="8.5" y1="15.5" x2="13.5" y2="15.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <span class="guide-meta">
+                    <span class="guide-title-row">
+                      <span class="guide-title">留白 · Reed 使用指南</span>
+                      <span class="guide-badge">MD</span>
+                    </span>
+                    <span class="guide-desc">
+                      {#if starterGuide && starterGuide.progress > 0}
+                        继续阅读 · {progressPercent(starterGuide.progress)}%
+                      {:else}
+                        了解支持格式、阅读模式与常用快捷键
+                      {/if}
+                    </span>
+                  </span>
+                  <span class="guide-arrow" aria-hidden="true">→</span>
+                </button>
+              </div>
+
+              {#if historyBooks.length > 0 && lastReadBook}
+                {@const continueBadge = getFormatBadge(lastReadBook.format, lastReadBook.fileName)}
+                {@const continuePercent = progressPercent(lastReadBook.progress)}
+                {@const continueTime = formatLastOpened(
+                  lastReadBook.lastOpenedAt ?? lastReadBook.modifiedAt,
+                )}
+                <div class="welcome-continue-wrap">
+                  <span class="welcome-guide-label">继续上次阅读</span>
+                  <div class="welcome-continue-card">
+                    <div class="continue-card-head">
+                      <span class="continue-card-title" title={lastReadBook.title}>
+                        {lastReadBook.title}
+                      </span>
+                      {#if continueBadge}
+                        <span class="continue-format-badge">{continueBadge.label}</span>
+                      {/if}
+                    </div>
+                    <div class="continue-card-progress">
+                      <div
+                        class="continue-progress-track"
+                        role="progressbar"
+                        aria-label={`${lastReadBook.title} 阅读进度`}
+                        aria-valuemin="0"
+                        aria-valuemax="100"
+                        aria-valuenow={continuePercent}
+                      >
+                        <div class="continue-progress-fill" style={`width: ${continuePercent}%`}></div>
+                      </div>
+                      <span class="continue-percent">{continuePercent}%</span>
+                    </div>
+                    <div class="continue-card-foot">
+                      {#if continueTime}
+                        <span class="continue-time">上次阅读：{continueTime}</span>
+                      {:else}
+                        <span class="continue-time">最近打开</span>
+                      {/if}
+                      <button
+                        type="button"
+                        class="welcome-btn continue-resume-btn"
+                        {disabled}
+                        onclick={() => onOpenBook(lastReadBook)}
+                      >
+                        继续阅读
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          </div>
         </section>
       </div>
     {:else}
       <div class="lib-content-inner lib-toolbar-row">
-      <div class="lib-filter-pills" role="tablist" aria-label="书架筛选">
-        {#each filterTabs as tab}
-          <button
-            type="button"
-            role="tab"
-            class="filter-pill"
-            class:active={filterTab === tab.id}
-            aria-selected={filterTab === tab.id}
-            onclick={() => {
-              filterTab = tab.id;
-              if (tab.id !== 'folders') {
-                onSelectFolderPath?.(null);
-              }
-            }}
-          >
-            <span>{tab.label}</span>
-            {#if tab.count > 0}
-              <span class="filter-count">{tab.count}</span>
-            {/if}
-          </button>
-        {/each}
-      </div>
+      {#if filterTabs.length > 0}
+        <div class="lib-filter-pills" role="tablist" aria-label="书架筛选">
+          {#each filterTabs as tab}
+            <button
+              type="button"
+              role="tab"
+              class="filter-pill"
+              class:active={filterTab === tab.id}
+              aria-selected={filterTab === tab.id}
+              onclick={() => {
+                filterTab = tab.id;
+                if (tab.id !== 'folders') {
+                  onSelectFolderPath?.(null);
+                }
+              }}
+            >
+              <span>{tab.label}</span>
+              {#if tab.count > 0}
+                <span class="filter-count">{tab.count}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {:else if mobileMode && forcedTab === 'recent'}
+        <h1 class="mobile-section-heading">浏览记录</h1>
+      {/if}
 
       <div class="lib-toolbar-right">
-        {#if readingStats && readingStats.totalSeconds >= 60}
-          {@const todaySecs = getTodayReadingSeconds(readingStats)}
+        {#if hasReadingStatsBadge && (mobileMode || !(showShelfContinueBar && !continueBarCollapsed))}
           <button
             type="button"
             class="lib-stats-badge"
-            title={`累计阅读 ${formatReadingDuration(readingStats.totalSeconds)}（点击查看统计热力图）`}
+            title={`累计阅读 ${formatReadingDuration(readingStats?.totalSeconds ?? 0)}（点击查看统计热力图）`}
             onclick={() => onOpenReadingStats?.()}
           >
-            {todaySecs >= 60
-              ? `今日 ${formatReadingDuration(todaySecs)}`
-              : `累计 ${formatReadingDuration(readingStats.totalSeconds)}`}
+            {readingStatsLabel}
           </button>
         {/if}
 
@@ -1948,9 +1986,7 @@
 
     <div class="lib-scroll">
       <div class="lib-content-inner">
-      {#if showShelfContinueBar && continueBook}
-        {@const shelfContinuePercent = progressPercent(continueBook.progress)}
-        {@const shelfContinueBadge = getFormatBadge(continueBook.format, continueBook.fileName)}
+      {#if showShelfContinueBar}
         {#if continueBarCollapsed}
           <div class="continue-strip-collapsed">
             <button
@@ -1962,50 +1998,113 @@
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
-              <span>继续阅读 · {continueBook.title}</span>
+              <span>{continueBook ? `继续阅读 · ${continueBook.title}` : '展开阅读概览'}</span>
             </button>
           </div>
         {:else}
-          <div class="continue-strip" role="region" aria-label="继续阅读">
-            <span class="continue-strip-label">继续阅读</span>
-            <span class="continue-strip-title" title={continueBook.title}>
-              {continueBook.title}
-            </span>
-            {#if shelfContinueBadge}
-              <span class="continue-format-badge">{shelfContinueBadge.label}</span>
+          <div class="bento-strip" class:has-continue={continueBook !== null}>
+            {#if continueBook}
+              {@const shelfContinuePercent = progressPercent(continueBook.progress)}
+              {@const shelfContinueBadge = getFormatBadge(continueBook.format, continueBook.fileName)}
+              {@const continueCover = covers[normalizeCoverKey(continueBook.path, continueBook.modifiedAt)] ?? null}
+              <div class="bento-card bento-continue" role="region" aria-label="继续阅读">
+                <div class="bento-mini-cover" aria-hidden="true">
+                  {#if continueCover}
+                    <img src={continueCover} alt="" />
+                  {:else}
+                    <span>{shelfContinueBadge?.label ?? 'DOC'}</span>
+                  {/if}
+                </div>
+                <div class="bento-continue-body">
+                  <div class="bento-eyebrow-row">
+                    <span class="bento-eyebrow">继续阅读</span>
+                    {#if shelfContinueBadge}
+                      <span class="continue-format-badge">{shelfContinueBadge.label}</span>
+                    {/if}
+                  </div>
+                  <div class="bento-continue-title" title={continueBook.title}>
+                    {continueBook.title}
+                  </div>
+                  <div class="bento-progress-row">
+                    <div
+                      class="continue-strip-progress"
+                      role="progressbar"
+                      aria-label={`${continueBook.title} 阅读进度`}
+                      aria-valuemin="0"
+                      aria-valuemax="100"
+                      aria-valuenow={shelfContinuePercent}
+                    >
+                      <div
+                        class="continue-progress-fill"
+                        style={`width: ${shelfContinuePercent}%`}
+                      ></div>
+                    </div>
+                    <span class="continue-percent">{shelfContinuePercent}%</span>
+                  </div>
+                </div>
+                <div class="bento-continue-actions">
+                  <button
+                    type="button"
+                    class="bento-resume-btn"
+                    {disabled}
+                    onclick={() => onOpenBook(continueBook)}
+                  >
+                    继续
+                  </button>
+                  <button
+                    type="button"
+                    class="continue-strip-collapse"
+                    aria-label="收起继续阅读"
+                    title="收起"
+                    onclick={() => (continueBarCollapsed = true)}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
             {/if}
-            <div
-              class="continue-strip-progress"
-              role="progressbar"
-              aria-label={`${continueBook.title} 阅读进度`}
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow={shelfContinuePercent}
-            >
-              <div
-                class="continue-progress-fill"
-                style={`width: ${shelfContinuePercent}%`}
-              ></div>
-            </div>
-            <span class="continue-percent">{shelfContinuePercent}%</span>
+
             <button
               type="button"
-              class="continue-strip-resume"
+              class="bento-card bento-stats"
               {disabled}
-              onclick={() => onOpenBook(continueBook)}
+              title={`累计阅读 ${formatReadingDuration(readingStats?.totalSeconds ?? 0)}（点击查看统计热力图）`}
+              onclick={() => onOpenReadingStats?.()}
             >
-              继续阅读
+              <span class="bento-stats-label">
+                {todayReadingSeconds >= 60
+                  ? '今日专注阅读'
+                  : hasReadingStatsBadge
+                    ? '累计阅读时长'
+                    : '阅读统计'}
+              </span>
+              <span class="bento-stats-value">
+                {#if hasReadingStatsBadge}
+                  {readingStatsLabel}
+                {:else}
+                  开始今日阅读
+                {/if}
+              </span>
+              <span class="bento-stats-sub">
+                {#if readingStreak.current > 0}
+                  连续阅读 {readingStreak.current} 天
+                {:else}
+                  书架共 {shelfBooks.length} 份文档
+                {/if}
+              </span>
             </button>
+
             <button
               type="button"
-              class="continue-strip-collapse"
-              aria-label="收起继续阅读"
-              title="收起"
-              onclick={() => (continueBarCollapsed = true)}
+              class="bento-card bento-import"
+              {disabled}
+              aria-label="快速导入文档"
+              onclick={() => (onImportFiles ?? onOpenFile)()}
             >
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-              </svg>
+              <span class="bento-import-plus" aria-hidden="true">+</span>
+              <span class="bento-import-label">导入文档</span>
             </button>
           </div>
         {/if}
@@ -2220,16 +2319,18 @@
   }
 
   .lib-topbar {
-    flex: 0 0 48px;
-    height: 48px;
+    flex: 0 0 50px;
+    height: 50px;
     display: grid;
     grid-template-columns: auto minmax(220px, 520px) auto;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 0 0 0 16px;
+    padding: 0 0 0 18px;
     user-select: none;
-    background: transparent;
+    background: var(--surface-glass, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border-hairline);
     position: relative;
     z-index: 60;
   }
@@ -2266,17 +2367,19 @@
     align-items: center;
     gap: 6px;
     width: 100%;
-    height: 32px;
-    padding: 0 6px 0 12px;
+    height: 34px;
+    padding: 0 6px 0 13px;
     border-radius: 999px;
-    background: var(--bg-pill);
-    border: none;
-    transition: background-color 0.14s ease, box-shadow 0.14s ease;
+    background: var(--surface-paper-bg, var(--bg-paper));
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-sm);
+    transition: background-color 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
   }
 
   .lib-search-pill:focus-within {
-    background: var(--bg-paper);
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+    background: var(--surface-paper-bg, var(--bg-paper));
+    border-color: color-mix(in srgb, var(--text-accent) 42%, var(--border-hairline));
+    box-shadow: 0 2px 12px rgba(45, 36, 24, 0.09);
   }
 
   .pill-search-icon {
@@ -2402,6 +2505,7 @@
     padding: 4px;
     border-radius: 12px;
     background: var(--bg-elevated, var(--bg-paper));
+    border: 1px solid var(--border-hairline);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
     z-index: 80;
     display: flex;
@@ -2469,7 +2573,7 @@
   }
 
   .lib-clear-recent-btn:hover:not(:disabled) {
-    color: var(--danger-text, #c24136);
+    color: var(--error-text);
   }
 
   .lib-prune-btn:disabled {
@@ -2687,57 +2791,84 @@
 
   .lib-welcome {
     width: 100%;
-    max-width: 480px;
+    max-width: 820px;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    text-align: center;
-    padding: 24px 0;
+    align-items: stretch;
+    padding: 28px 4px;
   }
 
-  .welcome-hero {
+  .welcome-spread {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+    gap: 36px;
+    align-items: center;
+  }
+
+  .welcome-lead {
     display: flex;
     flex-direction: column;
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  .welcome-eyebrow {
+    display: inline-flex;
     align-items: center;
-    gap: 10px;
+    gap: 9px;
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--brand-dot);
+    margin-bottom: 14px;
   }
 
   .welcome-glyph {
-    width: 36px;
-    height: 36px;
-    margin-bottom: 4px;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
   }
 
   .welcome-title {
     margin: 0;
-    font-size: calc(22px * var(--ui-font-scale, 1));
-    font-weight: 600;
-    letter-spacing: 0.03em;
+    font-family: var(--display-font-family, inherit);
+    font-size: calc(30px * var(--ui-font-scale, 1));
+    font-weight: 700;
+    line-height: 1.28;
+    letter-spacing: 0.01em;
     color: var(--text-primary);
   }
 
   .welcome-subtitle {
-    margin: 0;
-    font-size: calc(13px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-    line-height: 1.6;
+    margin: 12px 0 0;
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+    line-height: 1.7;
+    max-width: 390px;
   }
 
   .welcome-actions {
     display: flex;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     flex-wrap: wrap;
     gap: 10px;
     margin-top: 26px;
+  }
+
+  .welcome-side {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
   }
 
   .welcome-btn {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    height: 36px;
-    padding: 0 16px;
+    height: 38px;
+    padding: 0 18px;
     border: none;
     border-radius: 999px;
     background: var(--bg-pill);
@@ -2745,7 +2876,7 @@
     font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s ease, transform 0.12s ease;
+    transition: background-color 0.14s ease, transform 0.12s ease, opacity 0.14s ease;
   }
 
   .welcome-btn:hover:not(:disabled) {
@@ -2762,18 +2893,31 @@
   }
 
   .welcome-btn-primary {
-    background: var(--bg-paper);
-    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.08);
-    font-weight: 550;
+    background: var(--text-accent);
+    color: var(--bg-paper);
+    box-shadow: var(--shadow-sm);
+    font-weight: 600;
   }
 
   .welcome-btn-primary:hover:not(:disabled) {
-    background: var(--bg-elevated, var(--bg-paper));
+    background: color-mix(in srgb, var(--text-accent) 90%, #000);
+  }
+
+  .welcome-btn-surface {
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-sm);
+    font-weight: 550;
+  }
+
+  .welcome-btn-surface:hover:not(:disabled) {
+    background: var(--bg-elevated);
   }
 
   .welcome-btn-secondary {
     background: transparent;
-    box-shadow: inset 0 0 0 1px var(--border-subtle, rgba(0, 0, 0, 0.12));
+    box-shadow: inset 0 0 0 1px var(--border-hairline);
     color: var(--text-secondary);
   }
 
@@ -2783,10 +2927,10 @@
   }
 
   .welcome-kbd {
-    font-family: inherit;
+    font-family: ui-monospace, 'Cascadia Mono', monospace;
     font-size: calc(10.5px * var(--ui-font-scale, 1));
     font-weight: 400;
-    color: var(--text-muted);
+    opacity: 0.72;
   }
 
   .welcome-busy {
@@ -2797,8 +2941,6 @@
 
   .welcome-guide-wrap {
     width: 100%;
-    max-width: 420px;
-    margin-top: 34px;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -2912,16 +3054,14 @@
 
   .welcome-dropzone {
     width: 100%;
-    max-width: 460px;
-    margin-top: 26px;
-    padding: 20px 18px;
-    border: 1.5px dashed color-mix(in srgb, var(--text-muted) 45%, transparent);
-    border-radius: 16px;
-    background: color-mix(in srgb, var(--bg-paper) 55%, transparent);
+    padding: 24px 18px;
+    border: 1.5px dashed color-mix(in srgb, var(--text-muted) 42%, transparent);
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--bg-paper) 72%, transparent);
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     text-align: center;
   }
 
@@ -2955,8 +3095,6 @@
 
   .welcome-continue-wrap {
     width: 100%;
-    max-width: 420px;
-    margin-top: 26px;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -3058,36 +3196,199 @@
     background: var(--bg-pill);
   }
 
-  .continue-strip {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 14px;
-    padding: 8px 12px;
-    border-radius: 12px;
-    background: var(--bg-paper);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
-    min-height: 40px;
+  .bento-strip {
+    display: grid;
+    grid-template-columns: minmax(0, 1.8fr) minmax(180px, 0.9fr) minmax(112px, 0.48fr);
+    gap: 12px;
+    margin-bottom: 18px;
+    align-items: stretch;
   }
 
-  .continue-strip-label {
-    flex: 0 0 auto;
+  .bento-strip:not(.has-continue) {
+    grid-template-columns: minmax(0, 1fr) minmax(140px, 0.4fr);
+  }
+
+  .bento-card {
+    border-radius: 16px;
+    background: var(--surface-paper-bg, var(--bg-paper));
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-card);
+    padding: 12px 14px;
+    min-width: 0;
+    transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+  }
+
+  .bento-continue {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .bento-mini-cover {
+    position: relative;
+    flex: 0 0 44px;
+    width: 44px;
+    height: 60px;
+    border-radius: 8px;
+    overflow: hidden;
+    background: linear-gradient(155deg, #233e38, #3b645a);
+    color: #fcfbf7;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-start;
+    padding: 5px;
+    font-size: calc(9.5px * var(--ui-font-scale, 1));
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  }
+
+  .bento-mini-cover img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    margin: 0;
+  }
+
+  .bento-continue-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bento-eyebrow-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .bento-eyebrow {
     font-size: calc(11px * var(--ui-font-scale, 1));
     font-weight: 600;
-    color: var(--text-accent);
+    color: var(--brand-dot, #c86a3b);
     letter-spacing: 0.03em;
   }
 
-  .continue-strip-title {
-    flex: 0 1 auto;
-    min-width: 0;
-    max-width: 260px;
-    font-size: calc(12.5px * var(--ui-font-scale, 1));
-    font-weight: 550;
+  .bento-continue-title {
+    font-family: var(--display-font-family, inherit);
+    font-size: calc(14px * var(--ui-font-scale, 1));
+    font-weight: 650;
     color: var(--text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .bento-progress-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .bento-continue-actions {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .bento-resume-btn {
+    height: 30px;
+    padding: 0 14px;
+    border: none;
+    border-radius: 999px;
+    background: var(--text-accent);
+    color: var(--bg-paper);
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.14s ease, transform 0.12s ease;
+  }
+
+  .bento-resume-btn:hover:not(:disabled) {
+    opacity: 0.9;
+  }
+
+  .bento-resume-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .bento-stats {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: flex-start;
+    gap: 3px;
+    text-align: left;
+    cursor: pointer;
+    color: var(--text-primary);
+  }
+
+  .bento-stats:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-card-hover);
+  }
+
+  .bento-stats-label {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-muted);
+  }
+
+  .bento-stats-value {
+    font-size: calc(16px * var(--ui-font-scale, 1));
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bento-stats-sub {
+    font-size: calc(11px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+  }
+
+  .bento-import {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    cursor: pointer;
+    background: var(--bg-active);
+    border: 1px dashed color-mix(in srgb, var(--text-accent) 42%, transparent);
+    box-shadow: none;
+    color: var(--text-accent);
+  }
+
+  .bento-import:hover:not(:disabled) {
+    transform: translateY(-1px);
+    background: color-mix(in srgb, var(--text-accent) 15%, transparent);
+  }
+
+  .bento-import-plus {
+    font-size: 20px;
+    font-weight: 300;
+    line-height: 1;
+  }
+
+  .bento-import-label {
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .mobile-section-heading {
+    margin: 0;
+    font-family: var(--display-font-family, inherit);
+    font-size: calc(20px * var(--ui-font-scale, 1));
+    font-weight: 700;
+    color: var(--text-primary);
   }
 
   .continue-strip-progress {
@@ -3095,30 +3396,8 @@
     min-width: 60px;
     height: 4px;
     border-radius: 999px;
-    background: var(--bg-pill-hover);
+    background: var(--bg-elevated);
     overflow: hidden;
-  }
-
-  .continue-strip-resume {
-    flex: 0 0 auto;
-    height: 26px;
-    padding: 0 12px;
-    border: none;
-    border-radius: 999px;
-    background: var(--bg-pill);
-    color: var(--text-primary);
-    font-size: calc(11.5px * var(--ui-font-scale, 1));
-    font-weight: 550;
-    cursor: pointer;
-  }
-
-  .continue-strip-resume:hover:not(:disabled) {
-    background: var(--bg-pill-hover);
-  }
-
-  .continue-strip-resume:disabled {
-    opacity: 0.45;
-    cursor: default;
   }
 
   .continue-strip-collapse {
@@ -3192,35 +3471,37 @@
   .lib-filter-pills {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
   }
 
   .filter-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 28px;
+    height: 26px;
     padding: 0 12px;
     border: none;
     border-radius: 999px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: calc(12.5px * var(--ui-font-scale, 1));
+    font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .filter-pill:hover {
-    background: var(--bg-pill);
     color: var(--text-primary);
   }
 
   .filter-pill.active {
-    background: var(--bg-paper);
+    background: var(--surface-paper-bg, var(--bg-paper));
     color: var(--text-primary);
     font-weight: 600;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    box-shadow: var(--shadow-sm);
   }
 
   .filter-count {
@@ -3484,12 +3765,41 @@
   }
 
   .library-shell.mobile-library .lib-main {
-    padding: 6px 14px calc(env(safe-area-inset-bottom, 0px) + 84px);
+    padding: 10px 14px 0;
+  }
+
+  .library-shell.mobile-library .lib-scroll {
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 96px);
+  }
+
+  .library-shell.mobile-library .bento-strip {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .library-shell.mobile-library .bento-stats,
+  .library-shell.mobile-library .bento-import {
+    display: none;
+  }
+
+  .library-shell.mobile-library .welcome-spread {
+    grid-template-columns: 1fr;
+    gap: 22px;
   }
 
   .library-shell.mobile-library .lib-grid {
     grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
     gap: 16px 12px;
+  }
+
+  @media (max-width: 780px) {
+    .bento-strip {
+      grid-template-columns: 1fr;
+    }
+
+    .bento-import {
+      display: none;
+    }
   }
 
   @media (max-width: 720px) {
@@ -3504,7 +3814,16 @@
     }
 
     .lib-main {
-      padding: 4px 16px 0;
+      padding: 8px 16px 0;
+    }
+
+    .welcome-spread {
+      grid-template-columns: 1fr;
+      gap: 24px;
+    }
+
+    .welcome-title {
+      font-size: calc(24px * var(--ui-font-scale, 1));
     }
 
     .lib-grid {
@@ -3517,41 +3836,46 @@
   .lib-status-pills {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 4px;
   }
 
   .format-chip,
   .lib-batch-toggle {
-    padding: 4px 10px;
-    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--border-hairline);
     border-radius: 999px;
-    background: transparent;
-    color: inherit;
-    font-size: 12px;
+    background: var(--bg-paper);
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     line-height: 1.4;
     cursor: pointer;
-    transition: background 0.15s ease, border-color 0.15s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .format-chip:hover,
   .lib-batch-toggle:hover {
-    background: var(--bg-pill);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
   }
 
   .format-chip.active,
   .lib-batch-toggle.active {
-    background: var(--bg-pill);
-    border-color: var(--accent, #8a5a2b);
-    color: var(--accent, #8a5a2b);
+    background: var(--bg-active);
+    border-color: color-mix(in srgb, var(--text-accent) 42%, transparent);
+    color: var(--text-accent);
+    font-weight: 600;
   }
 
   .lib-folder-filter {
-    padding: 4px 8px;
-    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
-    border-radius: 8px;
-    background: var(--bg-pill);
-    color: inherit;
-    font-size: 12px;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 999px;
+    background: var(--bg-paper);
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
+    cursor: pointer;
   }
 
   .lib-batch-bar {
@@ -3560,38 +3884,44 @@
     align-items: center;
     gap: 8px;
     margin: 0 0 12px;
-    padding: 8px 12px;
-    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
-    border-radius: 10px;
-    background: var(--bg-pill);
-    font-size: 12px;
+    padding: 8px 14px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 14px;
+    background: var(--bg-paper);
+    box-shadow: var(--shadow-sm);
+    font-size: calc(12px * var(--ui-font-scale, 1));
   }
 
   .lib-batch-count {
     font-weight: 600;
+    color: var(--text-primary);
   }
 
   .lib-batch-btn {
-    padding: 4px 10px;
-    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
-    border-radius: 8px;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 999px;
     background: transparent;
-    color: inherit;
-    font-size: 12px;
+    color: var(--text-secondary);
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
   }
 
   .lib-batch-btn:hover:not(:disabled) {
-    background: var(--bg-pill);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
   }
 
   .lib-batch-btn.active {
-    border-color: var(--accent, #8a5a2b);
-    color: var(--accent, #8a5a2b);
+    background: var(--bg-active);
+    border-color: color-mix(in srgb, var(--text-accent) 42%, transparent);
+    color: var(--text-accent);
   }
 
   .lib-batch-danger {
-    color: #b0413e;
+    color: var(--error-text, #9f2d20);
   }
 
   .lib-batch-tag-form {
@@ -3600,19 +3930,20 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding-top: 6px;
-    border-top: 1px dashed var(--border-subtle, rgba(120, 96, 64, 0.22));
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-hairline);
   }
 
   .lib-batch-tag-input {
     min-width: 180px;
     flex: 1;
-    padding: 4px 8px;
-    border: 1px solid var(--border-subtle, rgba(120, 96, 64, 0.22));
-    border-radius: 8px;
-    background: transparent;
-    color: inherit;
-    font-size: 12px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 999px;
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-size: calc(12px * var(--ui-font-scale, 1));
   }
 
   .lib-batch-tag-remove {

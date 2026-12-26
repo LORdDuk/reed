@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
+import java.util.Locale
 
 object SafTreeBridge {
   private const val MAX_DEPTH = 12
@@ -48,10 +49,13 @@ object SafTreeBridge {
       ?: throw IllegalArgumentException("无法访问所选文件夹。")
     val displayName = root.name?.trim().takeUnless { it.isNullOrEmpty() } ?: "SAF 书架"
     val entries = JSArray()
+    val visited = mutableSetOf<String>()
     var count = 0
 
     fun walk(dir: DocumentFile, relPrefix: String, depth: Int) {
       if (depth > MAX_DEPTH || count >= MAX_ENTRIES) return
+      val dirKey = dir.uri.toString()
+      if (!visited.add(dirKey)) return
       val children = try {
         dir.listFiles()
       } catch (_: Exception) {
@@ -61,7 +65,7 @@ object SafTreeBridge {
         if (count >= MAX_ENTRIES) break
         val name = child.name?.trim() ?: continue
         if (name.isEmpty() || name == "." || name == "..") continue
-        val lower = name.lowercase()
+        val lower = name.lowercase(Locale.ROOT)
         val rel = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
         if (child.isDirectory) {
           if (IGNORED_DIRS.contains(lower)) continue

@@ -543,7 +543,7 @@
   .btn-primary {
     background: var(--text-accent);
     border: 1px solid var(--text-accent);
-    color: #ffffff;
+    color: var(--bg-paper);
   }
 
   .btn-primary:not(:disabled):hover {

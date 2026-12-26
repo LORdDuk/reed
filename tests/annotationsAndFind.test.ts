@@ -140,13 +140,13 @@ describe('annotations & findInDocument helpers', () => {
     const lightOut = exportSvgDocument(validSvg, 'light');
     expect(lightOut.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
     expect(lightOut).toContain('xmlns="http://www.w3.org/2000/svg"');
-    expect(lightOut).toContain('fill="#FCFBF8"');
+    expect(lightOut).toContain('fill="#FCFBF7"');
 
     const sepiaOut = exportSvgDocument(validSvg, 'sepia');
-    expect(sepiaOut).toContain('fill="#F7F1E3"');
+    expect(sepiaOut).toContain('fill="#F7F0DE"');
 
     const darkOut = exportSvgDocument(validSvg, 'dark');
-    expect(darkOut).toContain('fill="#1B1C1F"');
+    expect(darkOut).toContain('fill="#1F221F"');
 
     // Unescaped HTML-like entity (&nbsp;) fails XML parser and should fall back to text/html parser.
     const htmlFallbackSvg = `<svg viewBox="0 0 120 60"><text>A&nbsp;B</text></svg>`;

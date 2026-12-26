@@ -86,6 +86,33 @@
     item.format === 'epub' || item.format === 'mobi' || item.format === 'cbz',
   );
 
+  const cardAccent = $derived.by(() => {
+    switch (item.format) {
+      case 'markdown':
+        return 'var(--badge-md, #2e6f5e)';
+      case 'pdf':
+        return 'var(--badge-pdf, #b13b2e)';
+      case 'epub':
+        return 'var(--badge-epub, #2f6a4a)';
+      case 'mobi':
+        return 'var(--badge-mobi, #8c5a2b)';
+      case 'cbz':
+        return 'var(--badge-cbz, #6f4f9e)';
+      case 'docx':
+        return 'var(--badge-docx, #2b5ca8)';
+      case 'xlsx':
+        return 'var(--badge-xlsx, #1b7a4b)';
+      case 'pptx':
+        return 'var(--badge-pptx, #b84b2c)';
+      case 'tabular':
+        return 'var(--badge-tabular, #1d6f63)';
+      case 'html':
+        return 'var(--badge-html, #b45309)';
+      default:
+        return 'var(--text-accent)';
+    }
+  });
+
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
   let longPressStart: { x: number; y: number } | null = null;
   let suppressNextClick = false;
@@ -97,6 +124,10 @@
     }
     longPressStart = null;
   }
+
+  $effect(() => () => {
+    clearLongPress();
+  });
 
   function handleTouchStart(event: TouchEvent) {
     if (!onOpenActionSheet || disabled || selectionMode || event.touches.length !== 1) return;
@@ -226,6 +257,7 @@
     class:is-disabled={disabled}
     class:is-selected={selectionMode && selected}
     class:is-selection-mode={selectionMode}
+    style={`--card-accent: ${cardAccent};`}
     role="button"
     tabindex={disabled ? -1 : 0}
     aria-label={selectionMode
@@ -271,17 +303,26 @@
 
       {#if coverUrl}
         <img class="cover-img" src={coverUrl} alt={item.title} loading="lazy" decoding="async" />
+        {#if progressPercent > 0}
+          <div class="cover-progress-overlay" aria-hidden="true">
+            <div class="cover-progress-overlay-fill" style={`width: ${progressPercent}%`}></div>
+          </div>
+        {/if}
       {:else}
         <div class="index-card" aria-hidden="true">
+          <div class="index-top-band"></div>
           <div class="index-top">
             {#if badge}
               <span class="index-format-pill">{badge.label}</span>
             {/if}
-            <span class="index-icon">{@render docGlyph()}</span>
+            <span class="index-status-dot" class:is-started={progressPercent > 0}></span>
           </div>
           <div class="index-body">
             <span class="index-title">{item.title}</span>
             <span class="index-file">{item.fileName}</span>
+          </div>
+          <div class="index-bottom-track">
+            <div class="index-bottom-fill" style={`width: ${progressPercent}%`}></div>
           </div>
         </div>
       {/if}
@@ -375,6 +416,7 @@
     class:is-disabled={disabled}
     class:is-selected={selectionMode && selected}
     class:is-selection-mode={selectionMode}
+    style={`--card-accent: ${cardAccent};`}
     role="button"
     tabindex={disabled ? -1 : 0}
     aria-label={selectionMode
@@ -568,12 +610,12 @@
   }
 
   .book-card-grid:hover:not(.is-disabled) .cover-frame {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.11);
+    transform: translateY(-3px);
+    box-shadow: var(--shadow-card-hover);
   }
 
   .book-card-grid.is-selected .cover-frame {
-    box-shadow: 0 0 0 2px var(--text-accent), 0 8px 20px rgba(0, 0, 0, 0.11);
+    box-shadow: 0 0 0 2px var(--text-accent), var(--shadow-card-hover);
   }
 
   .book-card-list.is-selected {
@@ -632,17 +674,51 @@
 
   .cover-frame {
     position: relative;
-    aspect-ratio: 3 / 4.1;
+    aspect-ratio: 3 / 4.05;
     width: 100%;
-    border-radius: 10px;
+    border-radius: 12px;
     overflow: hidden;
-    background: var(--bg-paper);
-    transition: transform 0.18s ease, box-shadow 0.18s ease;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+    background: var(--surface-paper-bg, var(--bg-paper));
+    border: 1px solid var(--border-hairline);
+    transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+    box-shadow: var(--shadow-card);
+  }
+
+  .cover-frame::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 10px;
+    background: linear-gradient(
+      90deg,
+      rgba(0, 0, 0, 0.13) 0%,
+      rgba(255, 255, 255, 0.16) 45%,
+      rgba(0, 0, 0, 0.03) 75%,
+      transparent 100%
+    );
+    pointer-events: none;
+    z-index: 1;
   }
 
   .cover-frame.has-real-cover {
-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+    box-shadow: var(--shadow-card);
+  }
+
+  .cover-progress-overlay {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background: rgba(0, 0, 0, 0.22);
+    z-index: 2;
+    pointer-events: none;
+  }
+
+  .cover-progress-overlay-fill {
+    height: 100%;
+    background: var(--card-accent, var(--text-accent));
+    transition: width 0.2s ease;
   }
 
   .cover-img {
@@ -653,12 +729,23 @@
   }
 
   .index-card {
+    position: relative;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     height: 100%;
-    padding: 13px 13px 12px;
+    padding: 15px 13px 12px 15px;
     color: var(--text-primary);
+  }
+
+  .index-top-band {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3.5px;
+    background: var(--card-accent, var(--text-accent));
+    opacity: 0.9;
   }
 
   .index-top {
@@ -674,16 +761,30 @@
     height: 18px;
     padding: 0 7px;
     border-radius: 999px;
-    background: var(--bg-pill);
-    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--card-accent, var(--text-accent)) 13%, transparent);
+    color: var(--card-accent, var(--text-secondary));
     font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
     letter-spacing: 0.04em;
   }
 
-  .index-icon {
-    color: var(--text-muted);
-    opacity: 0.72;
+  .index-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    flex-shrink: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .book-card-grid:hover .index-status-dot,
+  .book-card-grid:focus-within .index-status-dot,
+  .book-card-grid:has(.cover-fav-btn.is-fav) .index-status-dot {
+    opacity: 0;
+  }
+
+  .index-status-dot.is-started {
+    background: var(--brand-dot, #c86a3b);
   }
 
   .index-body {
@@ -691,12 +792,15 @@
     flex-direction: column;
     gap: 6px;
     min-width: 0;
+    margin: auto 0;
+    padding: 6px 0;
   }
 
   .index-title {
-    font-size: calc(13px * var(--ui-font-scale, 1));
+    font-family: var(--display-font-family, inherit);
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
     font-weight: 600;
-    line-height: 1.42;
+    line-height: 1.44;
     color: var(--text-primary);
     display: -webkit-box;
     -webkit-line-clamp: 4;
@@ -712,6 +816,22 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .index-bottom-track {
+    width: 100%;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .index-bottom-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--card-accent, var(--text-accent));
+    transition: width 0.2s ease;
   }
 
   .cover-remove-btn {
@@ -875,7 +995,7 @@
     white-space: nowrap;
   }
 
-  /* Detailed List mode (default) */
+  /* Detailed List mode */
   .book-card-list {
     display: flex;
     align-items: center;
@@ -883,13 +1003,16 @@
     padding: 10px 14px;
     border-radius: 12px;
     background: transparent;
+    border: 1px solid transparent;
     cursor: pointer;
     outline: none;
-    transition: background-color 0.14s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .book-card-list:hover:not(.is-disabled) {
     background: var(--bg-paper);
+    border-color: var(--border-hairline);
+    box-shadow: var(--shadow-sm);
   }
 
   .book-card-list:focus-visible {
@@ -916,12 +1039,13 @@
   .list-thumb-icon {
     flex: 0 0 36px;
     width: 36px;
-    height: 36px;
-    border-radius: 9px;
-    background: var(--bg-pill);
-    color: var(--text-secondary);
+    height: 44px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--card-accent, var(--text-accent)) 12%, transparent);
+    color: var(--card-accent, var(--text-secondary));
     display: grid;
     place-items: center;
+    border: 1px solid color-mix(in srgb, var(--card-accent, var(--text-accent)) 18%, transparent);
   }
 
   .list-info {
@@ -952,10 +1076,10 @@
     flex: 0 0 auto;
     font-size: calc(9.5px * var(--ui-font-scale, 1));
     font-weight: 600;
-    padding: 1px 6px;
+    padding: 1px 7px;
     border-radius: 999px;
-    background: var(--bg-pill);
-    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--card-accent, var(--text-accent)) 12%, transparent);
+    color: var(--card-accent, var(--text-secondary));
     letter-spacing: 0.03em;
   }
 

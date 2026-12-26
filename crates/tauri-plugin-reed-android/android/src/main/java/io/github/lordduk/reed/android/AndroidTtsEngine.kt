@@ -22,6 +22,7 @@ class AndroidTtsEngine(
   private var tts: TextToSpeech? = null
   private var ready = false
   private var destroyed = false
+  private var activeUtteranceId: String? = null
   private var focusRequest: AudioFocusRequest? = null
 
   private data class PendingSpeak(
@@ -63,22 +64,58 @@ class AndroidTtsEngine(
       engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) {}
         override fun onDone(utteranceId: String?) {
-          abandonAudioFocus()
+          val shouldAbandon = synchronized(lock) {
+            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
+              activeUtteranceId = null
+              true
+            } else {
+              false
+            }
+          }
+          if (shouldAbandon) abandonAudioFocus()
           if (!utteranceId.isNullOrEmpty()) {
             onEvent("done", utteranceId)
           }
         }
 
+        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+          val shouldAbandon = synchronized(lock) {
+            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
+              activeUtteranceId = null
+              true
+            } else {
+              false
+            }
+          }
+          if (shouldAbandon) abandonAudioFocus()
+        }
+
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String?) {
-          abandonAudioFocus()
+          val shouldAbandon = synchronized(lock) {
+            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
+              activeUtteranceId = null
+              true
+            } else {
+              false
+            }
+          }
+          if (shouldAbandon) abandonAudioFocus()
           if (!utteranceId.isNullOrEmpty()) {
             onEvent("error", utteranceId)
           }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
-          abandonAudioFocus()
+          val shouldAbandon = synchronized(lock) {
+            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
+              activeUtteranceId = null
+              true
+            } else {
+              false
+            }
+          }
+          if (shouldAbandon) abandonAudioFocus()
           if (!utteranceId.isNullOrEmpty()) {
             onEvent("error", utteranceId)
           }
@@ -132,18 +169,25 @@ class AndroidTtsEngine(
   }
 
   fun getVoices(): List<JSObject> {
-    val engine = ensureTts()
-    val isReady = synchronized(lock) { ready }
-    if (!isReady) return emptyList()
-    val defaultVoice = try {
-      engine.defaultVoice
-    } catch (_: Exception) {
-      null
+    val (defaultVoice, voices) = synchronized(lock) {
+      if (destroyed) return emptyList()
+      val engine = tts ?: return@synchronized (null to emptyList<android.speech.tts.Voice>())
+      if (!ready) return emptyList()
+      val def = try {
+        engine.defaultVoice
+      } catch (_: Exception) {
+        null
+      }
+      val list = try {
+        engine.voices?.toList().orEmpty()
+      } catch (_: Exception) {
+        emptyList()
+      }
+      def to list
     }
-    val voices = try {
-      engine.voices?.toList().orEmpty()
-    } catch (_: Exception) {
-      emptyList()
+    if (voices.isEmpty()) {
+      ensureTts()
+      return emptyList()
     }
     val sorted = voices.sortedWith(
       compareByDescending<android.speech.tts.Voice> {
@@ -191,23 +235,33 @@ class AndroidTtsEngine(
   }
 
   private fun speakNow(text: String, rate: Float, voiceId: String?, utteranceId: String) {
-    val engine = synchronized(lock) { tts } ?: return
     val clampedRate = rate.coerceIn(0.5f, 2.0f)
-    try {
-      engine.setSpeechRate(clampedRate)
-      if (!voiceId.isNullOrBlank()) {
-        val match = engine.voices?.firstOrNull { it.name == voiceId }
-        if (match != null) {
-          engine.voice = match
+    val failed = synchronized(lock) {
+      val engine = tts
+      if (destroyed || engine == null) return
+      try {
+        engine.setSpeechRate(clampedRate)
+        if (!voiceId.isNullOrBlank()) {
+          val match = engine.voices?.firstOrNull { it.name == voiceId }
+          if (match != null) {
+            engine.voice = match
+          }
         }
+        activeUtteranceId = utteranceId
+        requestAudioFocus()
+        val rc = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (rc != TextToSpeech.SUCCESS) {
+          activeUtteranceId = null
+          true
+        } else {
+          false
+        }
+      } catch (_: Exception) {
+        activeUtteranceId = null
+        true
       }
-      requestAudioFocus()
-      val rc = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-      if (rc != TextToSpeech.SUCCESS) {
-        abandonAudioFocus()
-        onEvent("error", utteranceId)
-      }
-    } catch (_: Exception) {
+    }
+    if (failed) {
       abandonAudioFocus()
       onEvent("error", utteranceId)
     }
@@ -216,6 +270,7 @@ class AndroidTtsEngine(
   private fun stopInternal() {
     synchronized(lock) {
       pendingSpeak = null
+      activeUtteranceId = null
       try {
         tts?.stop()
       } catch (_: Exception) {
@@ -235,6 +290,7 @@ class AndroidTtsEngine(
       destroyed = true
       ready = false
       pendingSpeak = null
+      activeUtteranceId = null
       engine = tts
       tts = null
     }

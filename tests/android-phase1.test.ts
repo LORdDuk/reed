@@ -34,14 +34,15 @@ describe('resolveAndroidSystemBarStyle', () => {
   it('computes darkIcons accurately for light, sepia, dark, OLED, and custom presets', () => {
     const light = resolveAndroidSystemBarStyle('light', 'default', undefined, false);
     expect(light.darkIcons).toBe(true);
-    expect(light.statusBarColor).toBe('#faf9f5');
+    expect(light.statusBarColor).toBe('#fcfbf7');
 
     const sepia = resolveAndroidSystemBarStyle('sepia', 'default', undefined, false);
     expect(sepia.darkIcons).toBe(true);
-    expect(sepia.statusBarColor).toBe('#f7f1e2');
+    expect(sepia.statusBarColor).toBe('#f7f0de');
 
     const dark = resolveAndroidSystemBarStyle('dark', 'default', undefined, true);
     expect(dark.darkIcons).toBe(false);
+    expect(dark.statusBarColor).toBe('#1f221f');
     expect(dark.immersive).toBe(true);
 
     const oled = resolveAndroidSystemBarStyle('light', 'oled', undefined, false);
@@ -74,9 +75,11 @@ describe('MobileBottomNav.svelte', () => {
         onSelectTab,
       },
     });
-    expect(screen.getByRole('button', { name: '书架(12)' }).getAttribute('aria-current')).toBe(
-      'page',
-    );
+    const shelfBtn = screen.getByRole('button', { name: '书架（12）' });
+    expect(shelfBtn.getAttribute('aria-current')).toBe('page');
+    expect(shelfBtn.textContent).toContain('12');
+    const recentBtn = screen.getByRole('button', { name: '最近（3）' });
+    expect(recentBtn.textContent).toContain('3');
     await fireEvent.click(screen.getByRole('button', { name: '知识' }));
     expect(onSelectTab).toHaveBeenCalledWith('knowledge');
     await fireEvent.click(screen.getByRole('button', { name: '设置' }));
@@ -164,12 +167,15 @@ describe('MobileReaderSettingsSheet.svelte', () => {
 });
 
 describe('sync-android-project.mjs helpers', () => {
-  it('computes strictly monotonic versionCode and reads independent Android version 0.1.0', () => {
-    expect(readAndroidVersion(process.cwd())).toBe('0.1.0');
+  it('computes strictly monotonic versionCode and reads independent Android version 1.0.0', () => {
+    expect(readAndroidVersion(process.cwd())).toBe('1.0.0');
     expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
-    expect(computeAndroidVersionCode('1.8.1')).toBe(108010);
+    expect(computeAndroidVersionCode('1.0.0')).toBe(100000);
+    expect(computeAndroidVersionCode('1.9.0')).toBe(109000);
     expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
     expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);
+    expect(() => computeAndroidVersionCode('1.100.0')).toThrow();
+    expect(() => computeAndroidVersionCode('1.0.100')).toThrow();
   });
 
   it('patches AndroidManifest.xml and tauri.properties idempotently', () => {
@@ -194,11 +200,11 @@ describe('sync-android-project.mjs helpers', () => {
     expect(once).toContain('application/vnd.comicbook+zip');
     expect(twice).toBe(once);
 
-    const propsOnce = patchTauriProperties('foo=bar\n', '1.8.1', 108010);
-    const propsTwice = patchTauriProperties(propsOnce, '1.9.0', 109000);
-    expect(propsOnce).toContain('tauri.android.versionName=1.8.1');
-    expect(propsOnce).toContain('tauri.android.versionCode=108010');
-    expect(propsTwice).toContain('tauri.android.versionName=1.9.0');
-    expect(propsTwice).not.toContain('108010');
+    const propsOnce = patchTauriProperties('foo=bar\n', '1.0.0', 100000);
+    const propsTwice = patchTauriProperties(propsOnce, '1.1.0', 101000);
+    expect(propsOnce).toContain('tauri.android.versionName=1.0.0');
+    expect(propsOnce).toContain('tauri.android.versionCode=100000');
+    expect(propsTwice).toContain('tauri.android.versionName=1.1.0');
+    expect(propsTwice).not.toContain('100000');
   });
 });

@@ -86,7 +86,7 @@
       if (event.key === 'Escape') {
         if (
           document.querySelector(
-            '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="app-settings-modal"], [data-modal-layer="workspace-search"], [data-modal-layer="quick-switcher"], [data-modal-layer="shortcuts-dialog"]',
+            '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="pdf-extract-dialog"], [data-modal-layer="app-settings-modal"], [data-modal-layer="global-annotations-modal"], [data-modal-layer="reading-stats-modal"], [data-modal-layer="book-meta-modal"], [data-modal-layer="tag-editor-modal"], [data-modal-layer="mobile-action-sheet"], [data-modal-layer="workspace-search"], [data-modal-layer="quick-switcher"], [data-modal-layer="shortcuts-dialog"]',
           ) !== null ||
           (event.target instanceof Element && event.target.closest('[data-escape-local]') !== null) ||
           document.activeElement?.closest('[data-escape-local]') !== null
@@ -426,9 +426,33 @@
     align-items: center;
     gap: 6px;
     padding: calc(env(safe-area-inset-top, 0px) + 6px) 10px 8px;
-    background: color-mix(in srgb, var(--bg-paper) 92%, transparent);
-    backdrop-filter: blur(12px);
-    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 90%, transparent));
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--border-hairline);
+    animation: mob-bar-in-top 0.18s ease-out;
+  }
+
+  @keyframes mob-bar-in-top {
+    from {
+      opacity: 0;
+      transform: translateY(-6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes mob-bar-in-bottom {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
   }
 
   .mob-title-wrap {
@@ -497,16 +521,27 @@
 
   .mobile-bottom-bar {
     position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    left: max(12px, env(safe-area-inset-left, 0px));
+    right: max(12px, env(safe-area-inset-right, 0px));
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
     z-index: 70;
     display: flex;
     flex-direction: column;
-    padding: 4px 4px calc(env(safe-area-inset-bottom, 0px) + 6px);
-    background: color-mix(in srgb, var(--bg-paper) 94%, transparent);
-    backdrop-filter: blur(12px);
-    border-top: 1px solid var(--border-subtle);
+    padding: 8px 6px 6px;
+    border-radius: 20px;
+    background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 90%, transparent));
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-floating);
+    animation: mob-bar-in-bottom 0.18s ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mobile-top-bar,
+    .mobile-bottom-bar {
+      animation: none;
+    }
   }
 
   .mob-progress-strip {
@@ -575,14 +610,14 @@
     right: 0;
     bottom: 0;
     z-index: 130;
-    max-height: 80vh;
+    max-height: 82vh;
     display: flex;
     flex-direction: column;
     background: var(--bg-paper);
-    border-top-left-radius: 16px;
-    border-top-right-radius: 16px;
-    border-top: 1px solid var(--border-subtle);
-    box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.2);
+    border-top-left-radius: 22px;
+    border-top-right-radius: 22px;
+    border-top: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-floating);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     transition: transform 0.18s ease-out;
   }

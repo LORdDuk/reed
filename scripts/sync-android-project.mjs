@@ -28,7 +28,7 @@ const SUPPORTED_MIME_TYPES = [
 
 /**
  * Derive a strictly monotonic Android versionCode from a SemVer string.
- * Example: "1.8.1" -> 108010
+ * Example: "1.9.0" -> 109000, "1.0.0" -> 100000
  * @param {string} semver
  * @returns {number}
  */
@@ -42,6 +42,11 @@ export function computeAndroidVersionCode(semver) {
   const major = Number.parseInt(match[1], 10);
   const minor = Number.parseInt(match[2], 10);
   const patch = Number.parseInt(match[3], 10);
+  if (minor >= 100 || patch >= 100) {
+    throw new Error(
+      `Android versionCode overflow risk for "${semver}": minor and patch must be < 100`,
+    );
+  }
   return major * 100000 + minor * 1000 + patch * 10;
 }
 
@@ -218,16 +223,30 @@ export function patchMainActivity(kt) {
     const before = out.slice(0, startIdx).replace(/[ \t]*$/, '');
     const after = out.slice(endIdx + VOLUME_HOOK_END.length);
     out = `${before}${hookBlock}${after}`;
-  } else if (/class\s+MainActivity\b[\s\S]*?\}/.test(out)) {
-    const lastBrace = out.lastIndexOf('}');
-    if (lastBrace !== -1) {
-      out = `${out.slice(0, lastBrace).trimEnd()}\n\n${hookBlock}\n${out.slice(lastBrace)}`;
+  } else if (/class\s+MainActivity\b/.test(out)) {
+    const classMatch = out.match(/class\s+MainActivity\b[^{}\r\n]*\{/);
+    if (classMatch && classMatch.index !== undefined) {
+      let depth = 0;
+      let closeIdx = -1;
+      for (let i = classMatch.index + classMatch[0].length - 1; i < out.length; i += 1) {
+        if (out[i] === '{') depth += 1;
+        else if (out[i] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            closeIdx = i;
+            break;
+          }
+        }
+      }
+      if (closeIdx !== -1) {
+        out = `${out.slice(0, closeIdx).trimEnd()}\n\n${hookBlock}\n${out.slice(closeIdx)}`;
+      }
+    } else if (/class\s+MainActivity\b[^\r\n]*/.test(out)) {
+      out = out.replace(
+        /(class\s+MainActivity\b[^\r\n]*)/,
+        `$1 {\n${hookBlock}\n}`,
+      );
     }
-  } else if (/class\s+MainActivity\b[^\r\n]*/.test(out)) {
-    out = out.replace(
-      /(class\s+MainActivity\b[^\r\n]*)/,
-      `$1 {\n${hookBlock}\n}`,
-    );
   }
   return out;
 }

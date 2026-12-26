@@ -6769,6 +6769,14 @@
       class:mobile-mode={mobileMode}
       class:mobile-chrome-visible={mobileMode && (mobileChromeVisible || !activeDocument)}
     >
+      {#if activeDocument}
+        <div class="reading-progress-bar" aria-hidden="true">
+          <div
+            class="reading-progress-fill"
+            style={`width: ${Math.round(Math.min(1, Math.max(0, progress)) * 100)}%`}
+          ></div>
+        </div>
+      {/if}
       {#if pdfExternallyChanged && activeDocument?.format === 'pdf'}
         <div class="scope-prompt" role="status" aria-label="PDF 文件已在外部更新">
           <div class="scope-prompt-text">当前 PDF 文件已在外部更新</div>
@@ -7922,11 +7930,27 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--surface-paper-bg, var(--bg-paper));
-    border: none;
+    border: 1px solid var(--border-hairline);
     border-radius: var(--radius-canvas);
     margin: 0 10px 10px 0;
-    box-shadow: none;
-    transition: margin 0.16s ease;
+    box-shadow: var(--shadow-canvas);
+    transition: margin 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .reading-progress-bar {
+    height: 2px;
+    width: 100%;
+    flex-shrink: 0;
+    background: transparent;
+    position: relative;
+    z-index: 15;
+    pointer-events: none;
+  }
+
+  .reading-progress-fill {
+    height: 100%;
+    background: color-mix(in srgb, var(--text-accent) 82%, transparent);
+    transition: width 0.2s ease-out;
   }
 
   .reading-canvas.no-left-rail {
@@ -8000,15 +8024,15 @@
   }
 
   .split-pane-header {
-    height: 32px;
+    height: 34px;
     padding: 0 8px 0 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     flex-shrink: 0;
-    border-bottom: none;
-    background: var(--bg-pill);
+    border-bottom: 1px solid var(--border-hairline);
+    background: var(--bg-elevated);
   }
 
   .split-header-title-wrap {

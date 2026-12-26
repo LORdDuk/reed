@@ -9,19 +9,19 @@ export interface PaperThemePresetOption {
 }
 
 export const DEFAULT_CUSTOM_THEME_COLORS: Required<CustomThemeColors> = {
-  bgApp: '#EAE7DF',
-  bgPaper: '#FAF9F5',
-  textPrimary: '#262620',
-  textAccent: '#2B5998',
+  bgApp: '#EAE5DA',
+  bgPaper: '#FCFBF7',
+  textPrimary: '#24221D',
+  textAccent: '#233E38',
 };
 
 export const PAPER_THEME_PRESETS: PaperThemePresetOption[] = [
   {
     id: 'default',
     label: '默认',
-    swatchBg: '#EAE7DF',
-    swatchPaper: '#FAF9F5',
-    swatchAccent: '#2B5998',
+    swatchBg: '#EAE5DA',
+    swatchPaper: '#FCFBF7',
+    swatchAccent: '#233E38',
   },
   {
     id: 'xuanzhi',
@@ -54,9 +54,9 @@ export const PAPER_THEME_PRESETS: PaperThemePresetOption[] = [
   {
     id: 'custom',
     label: '自定义',
-    swatchBg: '#EAE7DF',
-    swatchPaper: '#FAF9F5',
-    swatchAccent: '#4A6B5D',
+    swatchBg: '#EAE5DA',
+    swatchPaper: '#FCFBF7',
+    swatchAccent: '#233E38',
   },
 ];
 

@@ -1108,7 +1108,7 @@
     width: calc(100% - 14px);
     margin: 1px 7px;
     border: none;
-    border-radius: 7px;
+    border-radius: 9px;
     background: transparent;
     text-align: left;
     cursor: pointer;
@@ -1230,8 +1230,8 @@
   }
 
   .format-badge.is-cbz {
-    color: var(--badge-cbz, #6f42c1);
-    background: color-mix(in srgb, var(--badge-cbz, #6f42c1) 13%, transparent);
+    color: var(--badge-cbz, #6F4F9E);
+    background: color-mix(in srgb, var(--badge-cbz, #6F4F9E) 13%, transparent);
   }
 
   .recent-row {

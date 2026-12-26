@@ -8,6 +8,14 @@
 
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { buildReadingStatsBookTitles } from './lib/bookCatalog';
+  import {
+    keepOnlyOpenTab,
+    loadInitialOpenTabs,
+    persistOpenTabs,
+    removeOpenTab,
+    upsertOpenTab,
+  } from './lib/tabSession';
   import type { BookCustomMeta, OpenTargetMode } from './lib/types';
   import {
     ackCloseEvent,
@@ -287,43 +295,9 @@
   let globalAnnotationsOpen = $state(false);
   let readingStatsOpen = $state(false);
 
-  const readingStatsBookTitles = $derived.by(() => {
-    const map: Record<string, string> = {};
-    for (const r of recentFiles) {
-      map[r.path.replace(/\\/g, '/').toLowerCase()] = r.title || r.fileName;
-    }
-    for (const [k, meta] of Object.entries(bookMetadata)) {
-      if (meta?.title?.trim()) {
-        map[k.replace(/\\/g, '/').toLowerCase()] = meta.title.trim();
-      }
-    }
-    return map;
-  });
-
-  const OPEN_TABS_STORAGE_KEY = 'reed:open-tabs';
-  const MAX_OPEN_TABS = 16;
-
-  function loadInitialOpenTabs(): OpenDocumentTab[] {
-    try {
-      const raw = window.localStorage.getItem(OPEN_TABS_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((t): t is OpenDocumentTab => t && typeof t.path === 'string' && t.path.trim().length > 0)
-        .slice(0, MAX_OPEN_TABS);
-    } catch {
-      return [];
-    }
-  }
-
-  function persistOpenTabs(tabs: OpenDocumentTab[]) {
-    try {
-      window.localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(tabs.slice(0, MAX_OPEN_TABS)));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }
+  const readingStatsBookTitles = $derived.by(() =>
+    buildReadingStatsBookTitles(recentFiles, bookMetadata),
+  );
 
   let openTabs = $state<OpenDocumentTab[]>(loadInitialOpenTabs());
 
@@ -336,20 +310,11 @@
       fileName: doc.fileName || doc.path,
       format: doc.format,
     };
-    const existingIdx = openTabs.findIndex((t) => samePathCI(t.path, doc.path));
-    if (existingIdx >= 0) {
-      const prev = openTabs[existingIdx];
-      if (prev.title !== entry.title || prev.fileName !== entry.fileName || prev.format !== entry.format) {
-        const next = openTabs.slice();
-        next[existingIdx] = entry;
-        openTabs = next;
-        persistOpenTabs(next);
-      }
-      return;
+    const next = upsertOpenTab(openTabs, entry);
+    if (next) {
+      openTabs = next;
+      persistOpenTabs(next);
     }
-    const next = [...openTabs, entry].slice(-MAX_OPEN_TABS);
-    openTabs = next;
-    persistOpenTabs(next);
   });
 
   async function handleSelectTab(path: string) {
@@ -361,20 +326,17 @@
   }
 
   function handleCloseTab(path: string) {
-    const idx = openTabs.findIndex((t) => samePathCI(t.path, path));
-    if (idx < 0) return;
-    const wasActive = Boolean(activeDocument?.path && samePathCI(activeDocument.path, path));
-    const next = openTabs.filter((_, i) => i !== idx);
-    openTabs = next;
-    persistOpenTabs(next);
-    if (wasActive && next.length > 0) {
-      const targetTab = next[Math.min(idx, next.length - 1)];
-      void handleSelectTab(targetTab.path);
+    const result = removeOpenTab(openTabs, path, activeDocument?.path);
+    if (!result.changed) return;
+    openTabs = result.tabs;
+    persistOpenTabs(result.tabs);
+    if (result.nextActivePath) {
+      void handleSelectTab(result.nextActivePath);
     }
   }
 
   function handleCloseOtherTabs(keepPath: string) {
-    const kept = openTabs.filter((t) => samePathCI(t.path, keepPath));
+    const kept = keepOnlyOpenTab(openTabs, keepPath);
     openTabs = kept;
     persistOpenTabs(kept);
   }

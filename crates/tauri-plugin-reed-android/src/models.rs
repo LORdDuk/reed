@@ -84,6 +84,8 @@ pub struct SafTreeListing {
     pub display_name: String,
     #[serde(default)]
     pub entries: Vec<SafTreeEntry>,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

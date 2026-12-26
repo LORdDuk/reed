@@ -7,7 +7,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { buildReadingStatsBookTitles } from './lib/bookCatalog';
   import {
     keepOnlyOpenTab,
@@ -339,7 +339,9 @@
       fileName: doc.fileName || doc.path,
       format: doc.format,
     };
-    const next = upsertOpenTab(openTabs, entry);
+    // Only a document change should register a tab. Closing A mutates openTabs
+    // while A is still displayed until the asynchronous switch to B finishes.
+    const next = untrack(() => upsertOpenTab(openTabs, entry));
     if (next) {
       openTabs = next;
       persistOpenTabs(next);
@@ -354,13 +356,20 @@
     await openFromSwitcher(inFav ? 'favorite' : inRecent ? 'recent' : 'workspace', path);
   }
 
-  function handleCloseTab(path: string) {
-    const result = removeOpenTab(openTabs, path, activeDocument?.path);
+  async function handleCloseTab(path: string) {
+    if (loading || printingPdf) return;
+    const previous = openTabs;
+    const result = removeOpenTab(previous, path, activeDocument?.path);
     if (!result.changed) return;
     openTabs = result.tabs;
     persistOpenTabs(result.tabs);
     if (result.nextActivePath) {
-      void handleSelectTab(result.nextActivePath);
+      await handleSelectTab(result.nextActivePath);
+      // A failed read leaves the old document on screen. Restore its tab too.
+      if (samePathCI(activeDocument?.path, path)) {
+        openTabs = previous;
+        persistOpenTabs(previous);
+      }
     }
   }
 
@@ -1848,8 +1857,9 @@
         const items = await listAnnotations(docPath);
         if (myDocSeq !== annotationDocSeq) return;
         documentAnnotations = items;
-      } catch {
+      } catch (err) {
         if (myDocSeq !== annotationDocSeq) return;
+        errorMessage = `批注加载失败：${err instanceof Error ? err.message : String(err)}`;
         documentAnnotations = [];
       } finally {
         if (myDocSeq === annotationDocSeq) {
@@ -4316,6 +4326,12 @@
       }
       if (samePathCI(activeDocument?.path, path)) {
         initialPosition = null;
+        // The cached document contains the old chapter's HTML, not just its scroll offset.
+        activeDocument = null;
+        clearPendingJumps();
+        pendingJumpTarget = null;
+        navHistory.removePath(path);
+        syncHistoryFlags();
       }
       showToast('已重置阅读进度');
     } catch (err) {
@@ -4385,6 +4401,14 @@
         if (metaEditorTarget && samePathCI(metaEditorTarget.path, target.path)) {
           metaEditorTarget = { ...metaEditorTarget, path: nextPath };
         }
+        if (openTabs.some((tab) => samePathCI(tab.path, target.path))) {
+          openTabs = openTabs
+            .filter((tab) => samePathCI(tab.path, target.path) || !samePathCI(tab.path, nextPath))
+            .map((tab) => samePathCI(tab.path, target.path)
+              ? { ...tab, path: nextPath, fileName: newName, title: tab.title === tab.fileName ? newName : tab.title }
+              : tab);
+          persistOpenTabs(openTabs);
+        }
         navHistory.renamePath(target.path, nextPath);
         syncHistoryFlags();
         if (
@@ -4415,7 +4439,8 @@
       // Always apply completed disk mutations & close the rename dialog!
       applyFileMutation(res, seq === requestSeq);
       renameTarget = null;
-      showToast(`已重命名为 ${newName}`);
+      if (res.warning) errorMessage = res.warning;
+      else showToast(`已重命名为 ${newName}`);
     } catch (err) {
       renameError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -4436,6 +4461,8 @@
         seq,
       );
       if (!res) return;
+      openTabs = openTabs.filter((tab) => !samePathCI(tab.path, path));
+      persistOpenTabs(openTabs);
       const trashedKey = normalizeProgressKey(path);
       if (trashedKey in readingProgress) {
         const nextMap = { ...readingProgress };
@@ -4467,7 +4494,7 @@
         handleCloseSplit();
       }
       applyFileMutation(res, seq === requestSeq);
-      showToast('已移入系统回收站');
+      showToast(hostIsMobile ? '已移除本地副本' : '已移入系统回收站');
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);

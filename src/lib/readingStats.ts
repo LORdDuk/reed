@@ -124,7 +124,7 @@ export function computeReadingStreak(
   const todayKey = getLocalDateKey(today);
   const startOffset = activeSet.has(todayKey) ? 0 : 1;
   let current = 0;
-  for (let i = startOffset; i < 3650; i++) {
+  for (let i = startOffset; i < activeDays + startOffset; i++) {
     const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
     const k = getLocalDateKey(d);
     if (!activeSet.has(k)) break;

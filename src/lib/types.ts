@@ -299,6 +299,7 @@ export interface ReadingPosition {
   scrollRatio: number;
   activeHeadingId: string | null;
   sectionIndex?: number | null;
+  sectionTotal?: number | null;
   pageOffsetRatio?: number | null;
   updatedAt: number;
 }
@@ -367,6 +368,7 @@ export interface FileMutationResponse {
   document: RenderedDocument | null;
   position: ReadingPosition | null;
   renamedPath?: string | null;
+  warning?: string | null;
 }
 
 export interface PendingRelativePrompt {

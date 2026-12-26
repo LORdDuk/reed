@@ -413,12 +413,13 @@
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      if (doc?.path !== docPath) return;
+      if (doc?.path !== docPath || (doc.section?.index ?? null) !== activeSectionIdx) return;
       onPositionChange(docPath, {
         scrollTop: current.scrollTop,
         scrollRatio: current.scrollRatio,
         activeHeadingId: current.activeHeadingId,
         sectionIndex: activeSectionIdx,
+        sectionTotal: doc.section?.total ?? null,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }, 240);
@@ -1188,6 +1189,7 @@
       scrollRatio: current.scrollRatio,
       activeHeadingId: current.activeHeadingId,
       sectionIndex: doc.section?.index ?? null,
+      sectionTotal: doc.section?.total ?? null,
       updatedAt: Math.floor(Date.now() / 1000),
     };
   }
@@ -1839,12 +1841,13 @@
     const activeSectionIdx = doc.section?.index ?? null;
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      if (doc?.path !== docPath) return;
+      if (doc?.path !== docPath || (doc.section?.index ?? null) !== activeSectionIdx) return;
       onPositionChange(docPath, {
         scrollTop: current.scrollTop,
         scrollRatio: current.scrollRatio,
         activeHeadingId: current.activeHeadingId,
         sectionIndex: activeSectionIdx,
+        sectionTotal: doc.section?.total ?? null,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     }, 300);

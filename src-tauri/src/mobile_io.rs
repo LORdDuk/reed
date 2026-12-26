@@ -557,6 +557,7 @@ pub struct SafSyncSummary {
     pub copied: usize,
     pub skipped: usize,
     pub removed: usize,
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -572,6 +573,8 @@ struct SafManifestFile {
 struct SafManifestEntry {
     size: u64,
     last_modified: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    annotation_revisions: Option<std::collections::BTreeMap<String, String>>,
 }
 
 pub fn is_valid_saf_content_uri(raw: &str) -> bool {
@@ -616,7 +619,7 @@ pub fn is_allowed_saf_sync_relative_path(raw: &str) -> bool {
     }) {
         return false;
     }
-    if segments.len() >= 3 && segments[0] == ".reed" && segments[1] == "annotations" {
+    if segments.len() == 3 && segments[0] == ".reed" && segments[1] == "annotations" {
         return lower.ends_with(".json");
     }
     if segments.iter().any(|s| s.starts_with('.')) {
@@ -667,11 +670,33 @@ fn prune_empty_ancestors(start: &Path, stop_root: &Path) {
 }
 
 /// Incrementally mirror allowed SAF tree entries into a local sandbox directory.
-pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
+#[cfg(test)]
+fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
     dest_root: &Path,
     tree_uri: &str,
     display_name: &str,
     entries: &[SafSyncEntryMeta],
+    open_entry: F,
+) -> Result<SafSyncSummary, String> {
+    let store = reader_core::FileAnnotationStore::new(dest_root.join("app-notes"));
+    sync_saf_listing(
+        dest_root,
+        tree_uri,
+        display_name,
+        entries,
+        true,
+        &store,
+        open_entry,
+    )
+}
+
+fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
+    dest_root: &Path,
+    tree_uri: &str,
+    display_name: &str,
+    entries: &[SafSyncEntryMeta],
+    complete: bool,
+    annotations: &reader_core::FileAnnotationStore,
     mut open_entry: F,
 ) -> Result<SafSyncSummary, String> {
     ensure_library_dir_safe(dest_root)?;
@@ -691,29 +716,37 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
     let mut skipped = 0usize;
     let mut removed = 0usize;
     let mut total_bytes = 0u64;
-    let mut stopped_early = false;
+    let mut stopped_early = !complete;
 
     for entry in entries
         .iter()
         .filter(|e| is_allowed_saf_sync_relative_path(&e.relative_path))
-        .take(MAX_SAF_SYNC_FILES)
     {
+        if copied + skipped >= MAX_SAF_SYNC_FILES {
+            stopped_early = true;
+            break;
+        }
         let Some(rel) = normalize_saf_relative_path(&entry.relative_path) else {
             continue;
         };
         let target_path = dest_root.join(&rel);
-        let stamp = SafManifestEntry {
-            size: entry.size,
-            last_modified: entry.last_modified,
-        };
-
-        if let Some(old_stamp) = prev_manifest.entries.get(&rel) {
-            if *old_stamp == stamp {
+        let annotation = rel.to_ascii_lowercase().starts_with(".reed/annotations/");
+        let old = prev_manifest.entries.get(&rel);
+        if let Some(old_stamp) = old {
+            if entry.last_modified > 0
+                && old_stamp.last_modified == entry.last_modified
+                && old_stamp.size == entry.size
+                && (!annotation || old_stamp.annotation_revisions.is_some())
+            {
                 if let Ok(meta) = fs::symlink_metadata(&target_path) {
                     if !meta.file_type().is_symlink() && meta.is_file() {
+                        if total_bytes.saturating_add(meta.len()) > MAX_SAF_SYNC_TOTAL_BYTES {
+                            stopped_early = true;
+                            break;
+                        }
                         skipped += 1;
                         total_bytes = total_bytes.saturating_add(meta.len());
-                        next_manifest.entries.insert(rel, stamp);
+                        next_manifest.entries.insert(rel, old_stamp.clone());
                         continue;
                     }
                 }
@@ -724,7 +757,9 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let per_file_cap = if is_supported_document_file(Path::new(&rel)) {
+        let per_file_cap = if annotation {
+            reader_core::MAX_SIDECAR_BYTES as u64
+        } else if is_supported_document_file(Path::new(&rel)) {
             max_import_bytes_for_ext(ext)
         } else {
             24 * 1024 * 1024
@@ -761,8 +796,21 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
                 .map_err(|e| format!("写入同步文件失败：{e}"))?;
         }
         io::Write::flush(&mut temp).map_err(|e| format!("刷新同步文件失败：{e}"))?;
-        temp.persist(&target_path)
-            .map_err(|e| format!("保存同步文件失败：{}", e.error))?;
+        let annotation_revisions = if annotation {
+            Some(
+                annotations
+                    .sync_portable_sidecar(
+                        temp.path(),
+                        &target_path,
+                        old.and_then(|s| s.annotation_revisions.as_ref()),
+                    )
+                    .map_err(|err| format!("同步批注 {rel} 失败：{err}"))?,
+            )
+        } else {
+            temp.persist(&target_path)
+                .map_err(|e| format!("保存同步文件失败：{}", e.error))?;
+            None
+        };
 
         total_bytes = total_bytes.saturating_add(written);
         copied += 1;
@@ -771,6 +819,7 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
             SafManifestEntry {
                 size: entry.size,
                 last_modified: entry.last_modified,
+                annotation_revisions,
             },
         );
     }
@@ -784,6 +833,14 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
         }
     } else {
         for old_rel in prev_manifest.entries.keys() {
+            // A missing source sidecar must never remove unsynced local notes.
+            if !is_allowed_saf_sync_relative_path(old_rel)
+                || old_rel
+                    .to_ascii_lowercase()
+                    .starts_with(".reed/annotations/")
+            {
+                continue;
+            }
             if !next_manifest.entries.contains_key(old_rel) {
                 let old_path = dest_root.join(old_rel);
                 if fs::symlink_metadata(&old_path)
@@ -816,6 +873,7 @@ pub fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
         copied,
         skipped,
         removed,
+        incomplete: stopped_early,
     })
 }
 
@@ -859,11 +917,14 @@ pub fn sync_saf_tree_listing(
             last_modified: e.last_modified,
         })
         .collect();
-    sync_saf_entries_into_dir(
+    let state = app.state::<crate::state::AppState>();
+    sync_saf_listing(
         &dest_root,
         &listing.tree_uri,
         &listing.display_name,
         &entries,
+        listing.complete,
+        &state.annotations,
         |uri_str| {
             if !is_valid_saf_content_uri(uri_str) {
                 return Err("仅支持合法的 content:// SAF 文件 URI。".to_string());
@@ -1234,13 +1295,124 @@ mod tests {
     }
 
     #[test]
+    fn saf_unknown_timestamp_refreshes_and_partial_listings_never_prune() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("vault");
+        let store = reader_core::FileAnnotationStore::new(temp.path().join("store"));
+        let sync = |entries: &[SafSyncEntryMeta], complete, byte: u8| {
+            sync_saf_listing(&root, "tree", "Vault", entries, complete, &store, |_| {
+                Ok(io::Cursor::new([byte]))
+            })
+            .unwrap()
+        };
+        let entry = [SafSyncEntryMeta {
+            uri: "content://t/a".into(),
+            relative_path: "a.md".into(),
+            size: 1,
+            last_modified: 0,
+        }];
+        sync(&entry, true, b'A');
+        assert_eq!(sync(&entry, true, b'B').skipped, 0);
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"B");
+        let filtered: Vec<_> = (0..MAX_SAF_SYNC_FILES)
+            .map(|i| SafSyncEntryMeta {
+                uri: format!("content://t/{i}"),
+                relative_path: format!("{i}.dat"),
+                size: 1,
+                last_modified: 1,
+            })
+            .collect();
+        for entries in [&filtered[..], &[]] {
+            let partial = sync(entries, false, 0);
+            assert!(partial.incomplete);
+            assert_eq!(partial.removed, 0);
+            assert!(root.join("a.md").is_file());
+        }
+        assert_eq!(sync(&[], true, 0).removed, 1);
+        assert!(!root.join("a.md").exists());
+    }
+
+    #[test]
+    fn saf_keeps_local_edits_and_resolves_conflicts_across_reimports() {
+        use serde_json::{json, Value};
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("vault");
+        let rel = ".reed/annotations/a.json";
+        let note = |id: &str, text: &str, time: i32| {
+            json!({
+                "id":id, "note":text, "createdAt":1, "updatedAt":time,
+                "anchor":{"exact":"quote", "prefix":"", "suffix":"", "sourceLine":1}
+            })
+        };
+        let encode = |notes: Vec<Value>| {
+            serde_json::to_vec(&json!({
+                "version":1, "docPath":"a.md", "annotations":notes
+            }))
+            .unwrap()
+        };
+        let sync = |notes| {
+            let bytes = encode(notes);
+            let entry = SafSyncEntryMeta {
+                uri: "content://t/notes".into(),
+                relative_path: rel.into(),
+                size: bytes.len() as u64,
+                last_modified: 0,
+            };
+            sync_saf_entries_into_dir(&root, "tree", "Vault", &[entry], |_| {
+                Ok(io::Cursor::new(&bytes))
+            })
+            .unwrap();
+        };
+        let read = || {
+            let doc: Value = serde_json::from_slice(&fs::read(root.join(rel)).unwrap()).unwrap();
+            let mut texts = doc["annotations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["note"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            texts.sort();
+            texts
+        };
+        let a = note("a", "A", 1);
+        let b = note("b", "B", 2);
+        let c = note("c", "C", 3);
+        sync(vec![a.clone()]);
+        fs::write(root.join(rel), encode(vec![a.clone(), b.clone()])).unwrap();
+        sync(vec![a, c.clone()]);
+        assert_eq!(read(), ["A", "B", "C"]);
+
+        fs::write(
+            root.join(rel),
+            encode(vec![note("a", "local", 4), b, c.clone()]),
+        )
+        .unwrap();
+        let remote = note("a", "remote", 5);
+        for _ in 0..2 {
+            sync(vec![remote.clone(), c.clone()]);
+            assert_eq!(read(), ["B", "C", "local", "remote"]);
+        }
+        sync(vec![remote.clone()]);
+        assert_eq!(read(), ["B", "local", "remote"]);
+        // Explicit local deletion survives a refresh of an unchanged source revision.
+        fs::write(root.join(rel), encode(vec![note("b", "B", 2)])).unwrap();
+        sync(vec![remote]);
+        assert_eq!(read(), ["B"]);
+        sync_saf_entries_into_dir(&root, "tree", "Vault", &[], |_| Ok(io::empty())).unwrap();
+        assert_eq!(read(), ["B"]);
+    }
+
+    #[test]
     fn sync_saf_entries_is_incremental_and_blocks_traversal() {
         let temp = TempDir::new().unwrap();
         let dest = temp.path().join("vault");
         let mut blobs = std::collections::HashMap::new();
         blobs.insert("content://t/a".to_string(), b"# Hello".to_vec());
         blobs.insert("content://t/img".to_string(), vec![1, 2, 3, 4]);
-        blobs.insert("content://t/ann".to_string(), b"{}".to_vec());
+        blobs.insert(
+            "content://t/ann".to_string(),
+            br#"{"version":1,"docPath":"notes/a.md","annotations":[]}"#.to_vec(),
+        );
         blobs.insert("content://t/bad".to_string(), b"nope".to_vec());
 
         let entries_v1 = vec![

@@ -639,6 +639,7 @@ pub(crate) fn add_to_shelf_with_stamp(
             workspace: session.active.as_ref().map(|w| w.snapshot.clone()),
             position: None,
             renamed_path: None,
+            warning: None,
             workspaces: session
                 .workspaces
                 .iter()
@@ -682,6 +683,7 @@ pub(crate) fn add_to_shelf_with_stamp(
         workspace: session.active.as_ref().map(|w| w.snapshot.clone()),
         position: None,
         renamed_path: None,
+        warning: None,
         workspaces: session
             .workspaces
             .iter()
@@ -790,6 +792,7 @@ pub(crate) fn remove_library_item_with_stamp(
             document: None,
             position: None,
             renamed_path: None,
+            warning: None,
         });
     }
 
@@ -843,6 +846,7 @@ pub(crate) fn remove_library_item_with_stamp(
             document: None,
             position: None,
             renamed_path: None,
+            warning: None,
         });
     }
 
@@ -891,6 +895,7 @@ pub(crate) fn remove_library_item_with_stamp(
         document: commit_doc,
         position: pos_out,
         renamed_path: None,
+        warning: None,
     })
 }
 
@@ -1001,6 +1006,7 @@ pub(crate) fn batch_remove_library_items_with_stamp(
             document: None,
             position: None,
             renamed_path: None,
+            warning: None,
         });
     }
 
@@ -1054,6 +1060,7 @@ pub(crate) fn batch_remove_library_items_with_stamp(
             document: None,
             position: None,
             renamed_path: None,
+            warning: None,
         });
     }
 
@@ -1102,6 +1109,7 @@ pub(crate) fn batch_remove_library_items_with_stamp(
         document: commit_doc,
         position: pos_out,
         renamed_path: None,
+        warning: None,
     })
 }
 
@@ -1212,6 +1220,7 @@ pub(crate) fn clear_library_records_with_stamp(
         document: None,
         position: None,
         renamed_path: None,
+        warning: None,
     })
 }
 
@@ -1236,6 +1245,8 @@ pub(crate) fn reset_reading_position_impl(path: &str, state: &AppState) -> Resul
             removed = persisted.clear_position(path);
         })
         .map_err(|err| err.to_string())?;
+    let reset_seq = state.next_position_save_seq();
+    session.record_position_seq(position_seq_key(path), reset_seq);
     Ok(removed)
 }
 
@@ -1497,7 +1508,14 @@ pub(crate) fn rename_scoped_file_with_stamp(
             .get_active_document_path()
             .is_some_and(|p| paths_equal(&p, &canonical));
 
+    let portable_root = resolve_portable_root_for_doc(&canonical, state, true);
     if old_name != valid_name {
+        // Check both stores before touching the original file. A repaired
+        // sidecar can then be retried with the exact same rename operation.
+        state
+            .annotations
+            .validate_rename_source(&canonical, portable_root.as_deref())
+            .map_err(|e| format!("无法读取原文批注，已取消重命名。请检查批注文件后重试：{e}"))?;
         let rename_res = if same_file_case {
             fs::rename(&canonical, &dest)
         } else {
@@ -1559,23 +1577,44 @@ pub(crate) fn rename_scoped_file_with_stamp(
     };
 
     let new_title_opt = next_doc.as_ref().map(|d| d.title.as_str());
-    // Migrate sidecar annotations outside `session` lock after readability rollback checks passed.
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let save = ensure_pdf_export_navigation_allowed(state).and_then(|()| {
+        session
+            .store
+            .update_and_save(|persisted| {
+                persisted.rename_file_history(
+                    &old_display,
+                    &new_display,
+                    &valid_name,
+                    new_title_opt,
+                );
+            })
+            .map_err(|e| e.to_string())
+    });
+    if let Err(err) = save {
+        // No annotation file has moved yet. Do not replace a new file at the old path.
+        if old_name != valid_name {
+            let rollback = if same_file_case {
+                fs::rename(&dest, &canonical)
+            } else {
+                rename_no_replace(&dest, &canonical)
+            };
+            if let Err(revert) = rollback {
+                return Err(format!("文件已改名为 {new_display}，阅读记录仍在 {old_display}。保存失败：{err}。恢复原名失败：{revert}"));
+            }
+        }
+        return Err(format!("无法保存阅读记录，已保留原文件名：{err}"));
+    }
+    let mut warning = None;
     if !paths_equal(&canonical, &new_canonical) || old_name != valid_name {
-        let portable_root = resolve_portable_root_for_doc(&canonical, state, true);
         if let Err(err) = state.annotations.rename_document_with_root(
             &canonical,
             &new_canonical,
             portable_root.as_deref(),
         ) {
-            eprintln!("Failed to migrate annotations on rename: {err}");
+            warning = Some(format!("已重命名为 {valid_name}，但批注未完整迁移。请保留原路径 {old_display} 的批注文件：{err}"));
         }
     }
-
-    let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    ensure_pdf_export_navigation_allowed(state)?;
-    let _ = session.store.update_and_save(|persisted| {
-        persisted.rename_file_history(&old_display, &new_display, &valid_name, new_title_opt);
-    });
 
     // Patch matching workspaces inside the *current* `session.workspaces` so concurrent opens/closes aren't lost.
     let mut merged: Vec<ActiveWorkspace> = Vec::with_capacity(session.workspaces.len());
@@ -1726,6 +1765,7 @@ pub(crate) fn rename_scoped_file_with_stamp(
         },
         position: pos,
         renamed_path: Some(new_display),
+        warning,
     })
 }
 
@@ -1921,7 +1961,7 @@ pub async fn trash_scoped_file(
     let (dialog_title, dialog_msg, confirm_label) = (
         "确认移入回收站",
         format!(
-            "确定要将以下文件移入回收站吗？\n\n{}\n{}\n\n你可以随时从系统回收站恢复该文件。",
+            "确定要将以下文件移入回收站吗？\n\n{}\n{}\n\n批注会单独归档。将原文件从回收站还原到原路径后，重新打开可恢复匹配的批注。",
             file_name, display
         ),
         "移入回收站".to_string(),
@@ -2032,13 +2072,20 @@ where
             .get_active_document_path()
             .is_some_and(|p| paths_equal(&p, &canonical));
 
-    deleter(&canonical)?;
     let portable_root = resolve_portable_root_for_doc(&canonical, state, true);
-    if let Err(err) = state
+    #[cfg(not(mobile))]
+    state
         .annotations
-        .remove_document_with_root(&canonical, portable_root.as_deref())
+        .trash_with_archive(&canonical, portable_root.as_deref(), deleter)?;
+    #[cfg(mobile)]
     {
-        eprintln!("Failed to remove trashed file annotations: {err}");
+        deleter(&canonical)?;
+        if let Err(err) = state
+            .annotations
+            .remove_document_with_root(&canonical, portable_root.as_deref())
+        {
+            eprintln!("Failed to remove trashed file annotations: {err}");
+        }
     }
 
     let current_workspaces = state.get_workspaces();
@@ -2214,6 +2261,7 @@ where
         },
         position: pos,
         renamed_path: None,
+        warning: None,
     })
 }
 

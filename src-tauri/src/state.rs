@@ -123,6 +123,22 @@ pub struct SessionState {
     pub last_position_save_seq: HashMap<String, u64>,
 }
 
+impl SessionState {
+    pub fn record_position_seq(&mut self, key: String, seq: u64) {
+        let saved = &mut self.last_position_save_seq;
+        if saved.len() >= 256 && !saved.contains_key(&key) {
+            if let Some(oldest) = saved
+                .iter()
+                .min_by_key(|(_, s)| **s)
+                .map(|(k, _)| k.clone())
+            {
+                saved.remove(&oldest);
+            }
+        }
+        saved.insert(key, seq);
+    }
+}
+
 /// Authorized single-use PDF export target bound to its source document and session epoch.
 #[derive(Debug, Clone)]
 pub struct AuthorizedPdfExport {

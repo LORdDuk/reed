@@ -261,6 +261,104 @@ async function mountReader(overrides: Partial<BootstrapPayload> = {}) {
   return render(App);
 }
 
+describe('Reader session regression checks', () => {
+  it('does not restore a closed active tab during the next asynchronous read', async () => {
+    const a = makeMarkdownDoc();
+    const b = makeMarkdownDoc({
+      path: 'C:\\vault\\B.md', fileName: 'B.md', title: 'Doc B', html: '<p>Body B</p>',
+    });
+    const key = 'reed:open-tabs';
+    const savedTabs = [a, b].map(({ path, fileName, title, format }) => ({ path, fileName, title, format }));
+    localStorage.setItem(key, JSON.stringify(savedTabs));
+    try {
+      const next = deferred<Awaited<ReturnType<typeof api.readMarkdownFile>>>();
+      vi.mocked(api.readMarkdownFile).mockImplementationOnce(() => next.promise);
+      vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
+      await mountReader();
+      await screen.findByText(/Hello world from A/);
+      await fireEvent.click(await screen.findByRole('button', { name: '关闭标签 Doc A' }));
+      await waitFor(() => expect(api.readMarkdownFile).toHaveBeenCalled());
+      next.resolve({ document: b, workspace: makeWorkspace(), position: null, recentFiles: [] });
+      await screen.findByText(/Body B/);
+      expect(JSON.parse(localStorage.getItem(key) ?? '[]')).toEqual([savedTabs[1]]);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('keeps the active tab when opening its replacement fails', async () => {
+    const a = makeMarkdownDoc();
+    const b = makeMarkdownDoc({ path: 'C:\\vault\\gone.md', fileName: 'gone.md', title: 'Gone' });
+    const key = 'reed:open-tabs';
+    const saved = [a, b].map(({ path, fileName, title, format }) => ({ path, fileName, title, format }));
+    localStorage.setItem(key, JSON.stringify(saved));
+    try {
+      vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
+      vi.mocked(api.readMarkdownFile).mockRejectedValueOnce(new Error('替代文件读取失败'));
+      await mountReader();
+      await screen.findByText(/Hello world from A/);
+      await fireEvent.click(await screen.findByRole('button', { name: '关闭标签 Doc A' }));
+      await screen.findByText(/替代文件读取失败/);
+      expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(key) ?? '[]')).toEqual(saved));
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('reloads chapter one and never saves the cached chapter after resetting progress', async () => {
+    const path = 'C:\\docs\\alpha.txt';
+    const fileName = 'alpha.txt';
+    const section = { index: 7, total: 10, title: 'Chapter 8', hasPrev: true, hasNext: true };
+    const doc = makeMarkdownDoc({
+      path, fileName, title: 'Alpha Book', format: 'plain-text', html: '<p>OLD SECTION EIGHT</p>', section,
+    });
+    const single: WorkspaceSnapshot = {
+      kind: 'single-file', rootPath: path, displayName: fileName, fileCount: 1, truncated: false,
+      initialFile: path, tree: [{ name: fileName, path, isDir: false, format: doc.format, children: [] }],
+    };
+    const first = {
+      ...doc, html: '<p>FIRST SECTION</p>',
+      section: { ...section, index: 0, title: 'Chapter 1', hasPrev: false },
+    };
+    const res = { document: first, workspace: single, position: null, recentFiles: [], workspaces: [single] };
+    vi.mocked(api.resetReadingPosition).mockResolvedValue(true);
+    vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
+    vi.mocked(api.readMarkdownFile).mockResolvedValue(res);
+    vi.mocked(api.openRecentFile).mockResolvedValue(res);
+    await mountReader({
+      workspace: single, workspaces: [single], activeDocument: doc,
+      activePosition: { scrollRatio: 0.3, scrollTop: 100, sectionIndex: 7, activeHeadingId: null, updatedAt: 100 },
+      consumedLaunchToken: null, recentFiles: [{ path, title: doc.title, fileName, lastOpenedAt: 200 }],
+    });
+    const card = () => screen.findByRole('button', { name: '打开 Alpha Book' });
+    await fireEvent.contextMenu(await card());
+    await fireEvent.click(await screen.findByRole('menuitem', { name: '重置阅读进度' }));
+    await waitFor(() => expect(api.resetReadingPosition).toHaveBeenCalledWith(path));
+    await fireEvent.click(await card());
+    await screen.findByText('FIRST SECTION');
+    await fireEvent.keyDown(window, { key: 'Home', altKey: true });
+    await waitFor(() => expect(api.saveReadingPosition).toHaveBeenCalledWith(
+      path, expect.objectContaining({ sectionIndex: 0, sectionTotal: 10 }), true,
+    ));
+    expect(vi.mocked(api.saveReadingPosition).mock.calls.map((c) => c[1].sectionIndex)).not.toContain(7);
+  });
+
+  it('keeps the reader visible after importing a folder', async () => {
+    vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
+    vi.mocked(api.pickWorkspaceFolder).mockResolvedValue(301);
+    const other = { ...makeWorkspace(), rootPath: 'C:\\other', displayName: 'other', tree: [], fileCount: 0, initialFile: null };
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValue({
+      workspace: other, workspaces: [other, makeWorkspace()], document: null, position: null, recentFiles: [],
+    });
+    await mountReader();
+    await screen.findByText(/Hello world from A/);
+    await fireEvent.keyDown(window, { key: 'O', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(api.openAuthorizedTarget).toHaveBeenCalledWith(301, 1, expect.any(Number), 'import'));
+    expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+  });
+});
+
 async function openAppSettings() {
   await fireEvent.click(await screen.findByRole('button', { name: '更多操作' }));
   const item = await screen.findByRole('menuitem', { name: /外观与应用设置/ });

@@ -557,6 +557,7 @@ fn pdf_workspace_opens_and_persists_saved_page_position() {
                 persisted.save_position(
                     &canonical_key,
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 420.0,
                         scroll_ratio: 0.45,
                         active_heading_id: Some("pdf-page-5".to_string()),
@@ -904,6 +905,7 @@ fn save_reading_position_ignores_out_of_order_older_sequence() {
     save_reading_position_with_seq(
         &doc_str,
         ReadingPosition {
+            section_total: None,
             scroll_top: 900.0,
             scroll_ratio: 0.9,
             active_heading_id: Some("newer".to_string()),
@@ -921,6 +923,7 @@ fn save_reading_position_ignores_out_of_order_older_sequence() {
     save_reading_position_with_seq(
         &doc_str,
         ReadingPosition {
+            section_total: None,
             scroll_top: 100.0,
             scroll_ratio: 0.1,
             active_heading_id: Some("older".to_string()),
@@ -955,6 +958,7 @@ fn save_reading_position_handles_deleted_in_scope_doc_without_blocking_and_rejec
 
     fs::remove_file(&doc).unwrap();
     let pos = ReadingPosition {
+        section_total: None,
         scroll_top: 120.0,
         scroll_ratio: 0.4,
         active_heading_id: Some("sec-1".to_string()),
@@ -1255,6 +1259,51 @@ fn list_and_export_all_annotations_aggregates_portable_and_app_data() {
     assert!(md.contains("Portable highlight quote."));
     assert!(md.contains("AppData highlight quote."));
     assert!(export_all_annotations_markdown_impl(None, Some("no-such-match"), &state).is_err());
+
+    // Equal timestamps, same original ID, two independently edited note bodies.
+    let mut other = state
+        .annotations
+        .list_with_root(&note_a, Some(&docs))
+        .unwrap()[0]
+        .clone();
+    other.note = "Independent revision".into();
+    state
+        .annotations
+        .merge_annotations_with_root(&note_a, None, &[other])
+        .unwrap();
+    let all = list_all_annotations_impl(None, None, &state).unwrap();
+    assert_eq!(all.total_annotations, 3);
+    assert_eq!(
+        list_all_annotations_impl(None, Some("Independent revision"), &state)
+            .unwrap()
+            .total_annotations,
+        1
+    );
+
+    // Restore a serialized backup into an entirely different, empty app folder.
+    let recovery = temp.path().join("recovery");
+    let target = recovery.join("docs");
+    fs::create_dir_all(&target).unwrap();
+    for name in ["alpha.md", "beta.md"] {
+        fs::copy(docs.join(name), target.join(name)).unwrap();
+    }
+    let fresh = AppState::new(recovery.join("state.json"));
+    open_workspace_internal(&target, None, &fresh).unwrap();
+    let bytes = serde_json::to_vec(&build_sync_backup_bundle(&state).unwrap()).unwrap();
+    let summary =
+        apply_sync_backup_bundle(serde_json::from_slice(&bytes).unwrap(), &fresh).unwrap();
+    assert_eq!(summary.restored_documents, 2);
+    assert_eq!(summary.merged_annotations, 3);
+    for original in all.groups {
+        let recovered = fresh
+            .annotations
+            .list(&target.join(&original.file_name))
+            .unwrap();
+        assert_eq!(recovered.len(), original.annotations.len());
+        for item in original.annotations {
+            assert!(recovered.contains(&item));
+        }
+    }
 }
 
 #[test]
@@ -1658,6 +1707,7 @@ fn clear_recent_files_and_reset_reading_position_and_clear_library_records_work_
     save_reading_position_with_seq(
         &note_canon,
         ReadingPosition {
+            section_total: None,
             scroll_top: 240.0,
             scroll_ratio: 0.5,
             active_heading_id: None,
@@ -1733,6 +1783,7 @@ fn browse_mode_single_file_uses_ephemeral_workspace_without_polluting_shelf() {
     save_reading_position_with_seq(
         &file_str,
         ReadingPosition {
+            section_total: None,
             scroll_top: 120.0,
             scroll_ratio: 0.25,
             active_heading_id: None,
@@ -1746,6 +1797,159 @@ fn browse_mode_single_file_uses_ephemeral_workspace_without_polluting_shelf() {
     )
     .unwrap();
     assert!(reset_reading_position_impl(&file_str, &state).unwrap());
+}
+
+#[test]
+fn import_during_reading_keeps_live_document_scope_and_startup_target() {
+    let tmp = TempDir::new().unwrap();
+    let a = tmp.path().join("a.md");
+    fs::write(&a, "# A").unwrap();
+    let other = tmp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("b.md"), "# B").unwrap();
+    let state = AppState::new(tmp.path().join("state.json"));
+    open_workspace_internal(&a, None, &state).unwrap();
+    let previous = state
+        .session
+        .lock()
+        .unwrap()
+        .store
+        .state()
+        .last_target
+        .clone();
+    let active = ensure_active_exportable_document(&state).unwrap();
+    let token = state.authorize_targets(vec![other]);
+    let stamp = state.register_request(None, None);
+    let res = open_authorized_target_with_stamp(token, stamp, Some(OpenTargetMode::Import), &state)
+        .unwrap();
+    assert!(res.document.is_none());
+    assert_eq!(ensure_active_exportable_document(&state).unwrap(), active);
+    assert!(state.get_active_scope().unwrap().allows_document(&active));
+    assert_eq!(
+        state.session.lock().unwrap().store.state().last_target,
+        previous
+    );
+}
+
+#[test]
+fn shelf_progress_is_global_and_reset_invalidates_late_position_saves() {
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(tmp.path().join("state.json"));
+    let file = tmp.path().join("a.txt");
+    fs::write(&file, "hello").unwrap();
+    open_workspace_internal(&file, None, &state).unwrap();
+    let path = normalize_display_path(&canonical_display_path(&file));
+    let pos = ReadingPosition {
+        scroll_top: 100.0,
+        scroll_ratio: 0.2,
+        active_heading_id: None,
+        section_index: Some(7),
+        section_total: Some(10),
+        page_offset_ratio: None,
+        updated_at: 10,
+    };
+    save_reading_position_with_seq(
+        &path,
+        pos.clone(),
+        true,
+        state.next_position_save_seq(),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_reading_progress_map(&state)[&normalized_progress_key(&path)],
+        0.72
+    );
+    let reopened = AppState::new(tmp.path().join("state.json"));
+    let recovered = reopened
+        .session
+        .lock()
+        .unwrap()
+        .store
+        .get_position(&path)
+        .unwrap();
+    assert_eq!(recovered.section_total, Some(10));
+    assert_eq!(recovered.scroll_ratio, 0.2);
+    open_workspace_internal(&file, None, &reopened).unwrap();
+    assert_eq!(
+        collect_reading_progress_map(&reopened)[&normalized_progress_key(&path)],
+        0.72
+    );
+    let pending = state.next_position_save_seq();
+    assert!(reset_reading_position_impl(&path, &state).unwrap());
+    save_reading_position_with_seq(&path, pos, false, pending, &state).unwrap();
+    assert!(!collect_reading_progress_map(&state).contains_key(&normalized_progress_key(&path)));
+}
+
+#[test]
+fn rejected_history_save_restores_file_name_and_position() {
+    let tmp = TempDir::new().unwrap();
+    let a = tmp.path().join("a.md");
+    fs::write(&a, "# A").unwrap();
+    let file = tmp.path().join("state.json");
+    let state = AppState::new(file.clone());
+    open_workspace_internal(&a, None, &state).unwrap();
+    let p = a.to_string_lossy();
+    save_reading_position_with_seq(
+        &p,
+        ReadingPosition {
+            scroll_top: 0.0,
+            scroll_ratio: 0.6,
+            active_heading_id: None,
+            section_index: None,
+            section_total: None,
+            page_offset_ratio: None,
+            updated_at: 10,
+        },
+        true,
+        1,
+        &state,
+    )
+    .unwrap();
+    fs::rename(&file, tmp.path().join("saved-state.json")).unwrap();
+    fs::create_dir(&file).unwrap();
+    let res = rename_scoped_file_with_stamp(
+        &p,
+        "b.md",
+        Some(&p),
+        state.register_request(None, None),
+        &state,
+    );
+    assert!(res.is_err());
+    assert!(a.exists());
+    assert!(!tmp.path().join("b.md").exists());
+    assert_eq!(
+        state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .get_position(&p)
+            .unwrap()
+            .scroll_ratio,
+        0.6
+    );
+}
+
+#[test]
+fn backup_rejects_unreadable_and_truncated_scans() {
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(tmp.path().join("state.json"));
+    let dir = tmp.path().join("annotations");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("0.json");
+    fs::write(&path, "{").unwrap();
+    assert!(build_sync_backup_bundle(&state).is_err());
+    // Each valid file fits the per-document limit. Together they exceed 20 MiB.
+    let padding = " ".repeat(3 * 1024 * 1024);
+    for i in 0..7 {
+        let json = serde_json::json!({"version":1,"docPath":format!("book{i}.md"),
+            "annotations":[{"id":"ann", "anchor":{"exact":"quote","prefix":"","suffix":"","sourceLine":1},"createdAt":1,"updatedAt":1}]});
+        fs::write(dir.join(format!("{i}.json")), format!("{json}{padding}")).unwrap();
+    }
+    assert!(build_sync_backup_bundle(&state)
+        .unwrap_err()
+        .contains("20 MiB"));
 }
 
 #[test]
@@ -2155,6 +2359,28 @@ fn annotation_commands_enforce_scope_crud_export_and_migrate_on_rename() {
     assert!(exported.contains("靛蓝"));
     assert!(exported.contains("Updated note"));
 
+    // An unreadable sidecar must not strand the file at its new path.
+    let sidecar = fs::read_dir(temp.path().join("annotations"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&sidecar).unwrap();
+    fs::write(&sidecar, "{").unwrap();
+    let failed = rename_scoped_file_with_stamp(
+        &note.to_string_lossy(),
+        "book-renamed.md",
+        Some(&note.to_string_lossy()),
+        state.register_request(None, None),
+        &state,
+    );
+    assert!(failed.unwrap_err().contains("批注"));
+    assert!(note.exists());
+    assert!(!docs.join("book-renamed.md").exists());
+    assert_eq!(fs::read(&sidecar).unwrap(), b"{");
+    fs::write(sidecar, original).unwrap();
+
     // Renaming document migrates sidecar annotations seamlessly.
     let s = state.register_request(None, None);
     rename_scoped_file_with_stamp(
@@ -2481,6 +2707,7 @@ fn v0101_rename_active_single_file_checks_backend_active_path() {
     save_reading_position_with_seq(
         &txt_file.to_string_lossy(),
         ReadingPosition {
+            section_total: None,
             scroll_top: 10.0,
             scroll_ratio: 0.1,
             active_heading_id: None,
@@ -2702,6 +2929,10 @@ fn v0120_split_view_portable_annotations_and_sync_backup() {
     assert_eq!(summary.theme, ThemeMode::Sepia);
     assert_eq!(summary.restored_documents, 1);
     assert_eq!(summary.unmatched_documents, 1);
+    assert_eq!(
+        list_annotations_impl(&doc_a.to_string_lossy(), &state2).unwrap(),
+        vec![ann]
+    );
     let session2 = state2.session.lock().unwrap();
     assert_eq!(session2.store.state().raw_html_policy, RawHtmlPolicy::Omit);
 }
@@ -2785,6 +3016,7 @@ fn bootstrap_includes_reading_progress_map() {
                 s.save_position(
                     &doc_path,
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 120.0,
                         scroll_ratio: 0.42,
                         active_heading_id: None,

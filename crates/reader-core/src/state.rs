@@ -36,7 +36,9 @@ pub const MAX_CUSTOM_META_TITLE_CHARS: usize = 160;
 pub const MAX_CUSTOM_META_AUTHOR_CHARS: usize = 120;
 pub const MAX_CUSTOM_META_DESC_CHARS: usize = 500;
 pub const MAX_CUSTOM_META_BOOKS: usize = 1_000;
-const MAX_READING_STATS_DAYS: usize = 90;
+// One daily counter is small. Keep a lifetime of history for streaks and the
+// 16-week heatmap, with an independent hard limit for imported state.
+const MAX_READING_STATS_DAYS: usize = 36_525;
 const MAX_READING_STATS_DOCS: usize = 1_000;
 pub const MAX_READING_DELTA_SECONDS: u64 = 120;
 
@@ -343,6 +345,9 @@ pub struct ReadingPosition {
     pub active_heading_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_index: Option<usize>,
+    /// Keep chapter-local scroll_ratio for restoring the viewport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_total: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_offset_ratio: Option<f64>,
     pub updated_at: u64,
@@ -1903,6 +1908,9 @@ fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
     } else {
         0.0
     };
+    position.section_total = position
+        .section_total
+        .filter(|&total| total > 1 && position.section_index.is_some_and(|idx| idx < total));
     position.page_offset_ratio = position
         .page_offset_ratio
         .filter(|v| v.is_finite())
@@ -1981,6 +1989,7 @@ pub struct StateStore {
 }
 
 const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LEGACY_STATE_BYTES: u64 = 2 * MAX_STATE_FILE_BYTES;
 
 impl StateStore {
     /// Load persisted state from `state_file`, falling back to defaults if missing or invalid.
@@ -1998,11 +2007,25 @@ impl StateStore {
             _ => None,
         };
         let mut state = if let Some(size_bytes) = oversize_err {
+            // Some older versions wrote pretty-printed files above the normal
+            // cap. Recover a bounded, read-only snapshot without rewriting them.
+            let recovered = if size_bytes <= MAX_LEGACY_STATE_BYTES {
+                crate::workspace::read_file_bounded(&state_file, MAX_LEGACY_STATE_BYTES)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<PersistedState>(&raw).ok())
+            } else {
+                None
+            };
+            let status = if recovered.is_some() {
+                "已按只读方式载入，无法保存更改"
+            } else {
+                "无法载入，已保留原件并禁用写入"
+            };
             read_only_reason = Some(format!(
-                "State file {} exceeds size limit ({size_bytes} > {MAX_STATE_FILE_BYTES} bytes); refusing to overwrite.",
+                "状态文件超过 16 MiB，{status}。请先备份原文件：{}",
                 state_file.display()
             ));
-            PersistedState::default()
+            recovered.unwrap_or_default()
         } else {
             match fs::read_to_string(&state_file) {
                 Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
@@ -2226,7 +2249,17 @@ impl StateStore {
             .unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&parent)?;
 
-        let payload = serde_json::to_string_pretty(state)?;
+        let mut payload = serde_json::to_string_pretty(state)?;
+        if payload.len() as u64 > MAX_STATE_FILE_BYTES {
+            payload = serde_json::to_string(state)?;
+            if payload.len() as u64 > MAX_STATE_FILE_BYTES {
+                return Err(CoreError::FileTooLarge {
+                    path: normalize_display_path(state_file),
+                    size_bytes: payload.len() as u64,
+                    limit_bytes: MAX_STATE_FILE_BYTES,
+                });
+            }
+        }
         let mut tmp = NamedTempFile::new_in(&parent)?;
         tmp.write_all(payload.as_bytes())?;
         if sync_disk {
@@ -2323,6 +2356,7 @@ mod tests {
                 s.save_position(
                     r"C:\Docs\Intro.md",
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 420.5,
                         scroll_ratio: 1.4,
                         active_heading_id: Some("intro".to_string()),
@@ -2478,6 +2512,7 @@ mod tests {
                 (
                     r"\\?\c:\docs\guide.md".to_string(),
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 120.0,
                         scroll_ratio: 0.25,
                         active_heading_id: Some("old".to_string()),
@@ -2489,6 +2524,7 @@ mod tests {
                 (
                     "c:/docs/guide.md".to_string(),
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 640.0,
                         scroll_ratio: 0.8,
                         active_heading_id: Some("latest".to_string()),
@@ -2636,6 +2672,7 @@ mod tests {
                 s.save_position(
                     r"C:\Docs\nan.md",
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: f64::INFINITY,
                         scroll_ratio: f64::NAN,
                         active_heading_id: Some("h1".to_string()),
@@ -2648,6 +2685,7 @@ mod tests {
                     s.save_position(
                         &format!(r"C:\Docs\doc-{idx}.md"),
                         ReadingPosition {
+                            section_total: None,
                             scroll_top: idx as f64,
                             scroll_ratio: 0.5,
                             active_heading_id: None,
@@ -2684,6 +2722,7 @@ mod tests {
                 s.save_position(
                     r"C:\Docs\Story.md",
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 240.0,
                         scroll_ratio: 0.4,
                         active_heading_id: Some("ch-1".to_string()),
@@ -2745,6 +2784,7 @@ mod tests {
                 s.save_position(
                     &alias_note,
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 120.0,
                         scroll_ratio: 0.25,
                         active_heading_id: Some("intro".to_string()),
@@ -2862,6 +2902,7 @@ mod tests {
                 s.save_position(
                     &inside_str,
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 200.0,
                         scroll_ratio: 0.5,
                         active_heading_id: Some("sec-1".to_string()),
@@ -2953,6 +2994,7 @@ mod tests {
                 s.save_position(
                     &renamed_str,
                     ReadingPosition {
+                        section_total: None,
                         scroll_top: 777.0,
                         scroll_ratio: 0.9,
                         active_heading_id: Some("stale".to_string()),
@@ -3378,6 +3420,7 @@ mod tests {
 
         // 4. sanitize_reading_position strips control chars, trims, caps at 256, empty -> None.
         let cleaned = sanitize_reading_position(ReadingPosition {
+            section_total: None,
             scroll_top: 10.0,
             scroll_ratio: 0.5,
             active_heading_id: Some(format!("  \x07{}\n  ", "a".repeat(300))),
@@ -3387,6 +3430,7 @@ mod tests {
         });
         assert_eq!(cleaned.active_heading_id.as_deref().unwrap().len(), 256);
         let empty = sanitize_reading_position(ReadingPosition {
+            section_total: None,
             scroll_top: 0.0,
             scroll_ratio: 0.0,
             active_heading_id: Some("  \x00\t\n ".to_string()),
@@ -3454,7 +3498,7 @@ mod tests {
         assert_eq!(saved_tags[0], "Rust");
         assert_eq!(saved_tags[1], "架构 设计");
 
-        // Reading stats: clamp delta > MAX_READING_DELTA_SECONDS, ignore invalid date keys, prune >90 days.
+        // Reading stats: clamp delta > MAX_READING_DELTA_SECONDS, ignore invalid date keys, retain the full 16-week calendar.
         st.record_reading_time(src, "2026-12-22", 500);
         st.record_reading_time(src, "bad-date", 30);
         assert_eq!(
@@ -3471,7 +3515,7 @@ mod tests {
                 st.record_reading_time(src, &format!("2025-{month:02}-{day:02}"), 1);
             }
         }
-        assert_eq!(st.reading_stats.daily_seconds.len(), MAX_READING_STATS_DAYS);
+        assert_eq!(st.reading_stats.daily_seconds.len(), 113);
 
         // Rename migrates bookmarks, tags, and per-doc reading seconds while evicting dst orphans.
         let dst_key = persisted_path_compare_key(dst);
@@ -3692,6 +3736,7 @@ mod tests {
         state.save_position(
             &a_str,
             ReadingPosition {
+                section_total: None,
                 scroll_top: 120.0,
                 scroll_ratio: 0.4,
                 active_heading_id: None,
@@ -3755,6 +3800,7 @@ mod tests {
         state.save_position(
             &a_str,
             ReadingPosition {
+                section_total: None,
                 scroll_top: 10.0,
                 scroll_ratio: 0.2,
                 active_heading_id: None,
@@ -3992,6 +4038,42 @@ mod tests {
             prefs.custom_theme_colors.text_accent.as_deref(),
             Some("#2b5998")
         );
+    }
+
+    #[test]
+    fn oversized_state_write_rolls_back_in_memory_and_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("state.json");
+        let mut store = StateStore::load(path.clone());
+        store
+            .update_and_save(|s| s.set_theme(ThemeMode::Sepia))
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let result = store.update_and_save_relaxed(|s| {
+            s.last_active_file = Some("a".repeat(MAX_STATE_FILE_BYTES as usize));
+        });
+        assert!(matches!(result, Err(CoreError::FileTooLarge { .. })));
+        assert!(store.state().last_active_file.is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let reopened = StateStore::load(path);
+        assert_eq!(reopened.state().theme, ThemeMode::Sepia);
+        assert!(reopened.save().is_ok());
+    }
+
+    #[test]
+    fn legacy_large_state_recovers_read_only_without_replacing_the_original() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("state.json");
+        let mut state = PersistedState::default();
+        state.set_theme(ThemeMode::Sepia);
+        let mut bytes = serde_json::to_vec(&state).unwrap();
+        bytes.resize(MAX_STATE_FILE_BYTES as usize + 1, b' ');
+        fs::write(&file, &bytes).unwrap();
+        let store = StateStore::load(file.clone());
+        assert_eq!(store.state().theme, ThemeMode::Sepia);
+        assert!(store.is_read_only());
+        assert!(store.save().is_err());
+        assert_eq!(fs::read(file).unwrap(), bytes);
     }
 
     #[test]

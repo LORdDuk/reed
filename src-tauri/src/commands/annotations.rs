@@ -283,16 +283,16 @@ pub(crate) fn list_all_annotations_impl(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
 
-    let mut group_map: HashMap<String, (GlobalAnnotationDocumentGroup, HashSet<String>)> =
-        HashMap::new();
+    let mut group_map: HashMap<String, GlobalAnnotationDocumentGroup> = HashMap::new();
 
     let mut push_doc = |doc_path_raw: &str,
                         workspace_root: Option<String>,
                         workspace_name: Option<String>,
                         storage_source: &str,
-                        annotations: Vec<Annotation>| {
+                        annotations: Vec<Annotation>|
+     -> Result<(), String> {
         if annotations.is_empty() {
-            return;
+            return Ok(());
         }
         let norm_path = normalize_display_path(Path::new(doc_path_raw));
         let key = path_compare_key_local(&norm_path);
@@ -310,62 +310,34 @@ pub(crate) fn list_all_annotations_impl(
             .cloned()
             .unwrap_or(fallback_stem);
 
-        let entry = group_map.entry(key).or_insert_with(|| {
-            (
-                GlobalAnnotationDocumentGroup {
-                    doc_path: norm_path.clone(),
-                    doc_title: doc_title.clone(),
-                    file_name,
-                    workspace_root: workspace_root.clone(),
-                    workspace_name: workspace_name.clone(),
-                    storage_source: storage_source.to_string(),
-                    annotations: Vec::new(),
-                },
-                HashSet::new(),
-            )
-        });
-        if storage_source == "portable" {
-            entry.0.storage_source = "portable".to_string();
+        let entry = group_map
+            .entry(key)
+            .or_insert_with(|| GlobalAnnotationDocumentGroup {
+                doc_path: norm_path.clone(),
+                doc_title,
+                file_name,
+                workspace_root: workspace_root.clone(),
+                workspace_name: workspace_name.clone(),
+                storage_source: storage_source.to_string(),
+                annotations: Vec::new(),
+            });
+        if entry.workspace_root.is_none() && workspace_root.is_some() {
+            entry.workspace_root = workspace_root;
+            entry.workspace_name = workspace_name;
         }
-        if entry.0.workspace_root.is_none() && workspace_root.is_some() {
-            entry.0.workspace_root = workspace_root;
-            entry.0.workspace_name = workspace_name;
-        }
-
-        for ann in annotations {
-            if !entry.1.insert(ann.id.clone()) {
-                continue;
-            }
-            if let Some(color) = color_filter {
-                if ann.color != color {
-                    continue;
-                }
-            }
-            if let Some(ref needle) = q_lower {
-                let matched = entry.0.doc_title.to_lowercase().contains(needle)
-                    || entry.0.file_name.to_lowercase().contains(needle)
-                    || ann.anchor.exact.to_lowercase().contains(needle)
-                    || ann.note.to_lowercase().contains(needle)
-                    || ann
-                        .anchor
-                        .heading_title
-                        .as_deref()
-                        .is_some_and(|h| h.to_lowercase().contains(needle));
-                if !matched {
-                    continue;
-                }
-            }
-            entry.0.annotations.push(ann);
-        }
+        FileAnnotationStore::merge_distinct(&mut entry.annotations, annotations)
+            .map_err(|e| e.to_string())
     };
 
-    // Scan portable `.reed/annotations` first so dedup prefers authoritative workspace notes.
+    // Merge both stores before filtering so a differing revision remains searchable.
     for ws in &workspaces {
         if ws.snapshot.kind != WorkspaceKind::Folder {
             continue;
         }
         let root_path = Path::new(&ws.snapshot.root_path);
-        if let Ok(portable_docs) = FileAnnotationStore::list_all_portable_sidecars(root_path) {
+        {
+            let portable_docs = FileAnnotationStore::list_all_portable_sidecars(root_path)
+                .map_err(|e| e.to_string())?;
             for (root_str, doc_anns) in portable_docs {
                 let rel_posix = doc_anns.doc_path.replace('\\', "/");
                 if rel_posix.is_empty()
@@ -402,12 +374,16 @@ pub(crate) fn list_all_annotations_impl(
                     Some(ws.snapshot.display_name.clone()),
                     "portable",
                     doc_anns.annotations,
-                );
+                )?;
             }
         }
     }
 
-    if let Ok(app_docs) = state.annotations.list_all_app_data_sidecars() {
+    {
+        let app_docs = state
+            .annotations
+            .list_all_app_data_sidecars()
+            .map_err(|e| e.to_string())?;
         for doc_anns in app_docs {
             let p = PathBuf::from(&doc_anns.doc_path);
             let matched_ws = workspaces.iter().find(|ws| {
@@ -419,13 +395,30 @@ pub(crate) fn list_all_annotations_impl(
                 matched_ws.map(|ws| ws.snapshot.display_name.clone()),
                 "app-data",
                 doc_anns.annotations,
-            );
+            )?;
         }
     }
 
     let mut groups: Vec<GlobalAnnotationDocumentGroup> = group_map
         .into_values()
-        .map(|(mut g, _)| {
+        .map(|mut g| {
+            let title_matches = q_lower.as_ref().is_none_or(|needle| {
+                g.doc_title.to_lowercase().contains(needle)
+                    || g.file_name.to_lowercase().contains(needle)
+            });
+            g.annotations.retain(|ann| {
+                color_filter.is_none_or(|color| ann.color == color)
+                    && (title_matches
+                        || q_lower.as_ref().is_some_and(|needle| {
+                            ann.anchor.exact.to_lowercase().contains(needle)
+                                || ann.note.to_lowercase().contains(needle)
+                                || ann
+                                    .anchor
+                                    .heading_title
+                                    .as_ref()
+                                    .is_some_and(|title| title.to_lowercase().contains(needle))
+                        }))
+            });
             g.annotations.sort_by(|a, b| {
                 b.updated_at
                     .cmp(&a.updated_at)
@@ -675,9 +668,9 @@ pub(super) fn collect_workspace_file_index(
                     .unwrap_or_else(|| node.name.clone());
                 out.push((
                     PathBuf::from(&canon_str),
-                    canon_str.replace('\\', "/").to_lowercase(),
-                    rel_hint.replace('\\', "/").to_lowercase(),
-                    node.name.to_lowercase(),
+                    path_compare_key_local(&canon_str),
+                    path_compare_key_local(&rel_hint),
+                    path_compare_key_local(&node.name),
                 ));
             }
         }
@@ -704,33 +697,32 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
     let mut merged: std::collections::BTreeMap<String, PortableDocumentBackup> =
         std::collections::BTreeMap::new();
 
-    let mut insert_sidecar = |doc_path_str: String, rel_hint: String, anns: Vec<Annotation>| {
-        let file_name = Path::new(&doc_path_str)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| doc_path_str.clone());
-        let key = normalize_display_path(Path::new(&doc_path_str))
-            .replace('\\', "/")
-            .to_lowercase();
-        if !merged.contains_key(&key) && merged.len() >= MAX_BACKUP_DOCUMENTS {
-            return;
-        }
-        let entry = merged.entry(key).or_insert_with(|| PortableDocumentBackup {
-            file_name,
-            relative_hint: rel_hint,
-            doc_path: doc_path_str,
-            annotations: Vec::new(),
-        });
-        for ann in anns {
-            if let Some(existing) = entry.annotations.iter_mut().find(|a| a.id == ann.id) {
-                if ann.updated_at > existing.updated_at {
-                    *existing = ann;
-                }
-            } else {
-                entry.annotations.push(ann);
+    let mut remaining_bytes = MAX_BACKUP_BYTES;
+    let mut insert_sidecar =
+        |doc_path_str: String, rel_hint: String, anns: Vec<Annotation>| -> Result<(), String> {
+            let bytes = serde_json::to_vec(&anns).map_err(|e| e.to_string())?.len();
+            remaining_bytes = remaining_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| "批注总量超过 20 MiB，无法生成完整备份。".to_owned())?;
+            let file_name = Path::new(&doc_path_str)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| doc_path_str.clone());
+            let key = path_compare_key_local(&normalize_display_path(Path::new(&doc_path_str)));
+            if !merged.contains_key(&key) && merged.len() >= MAX_BACKUP_DOCUMENTS {
+                return Err(format!(
+                    "批注文档超过 {MAX_BACKUP_DOCUMENTS} 篇，无法生成完整备份。"
+                ));
             }
-        }
-    };
+            let entry = merged.entry(key).or_insert_with(|| PortableDocumentBackup {
+                file_name,
+                relative_hint: rel_hint,
+                doc_path: doc_path_str,
+                annotations: Vec::new(),
+            });
+            FileAnnotationStore::merge_distinct(&mut entry.annotations, anns)
+                .map_err(|e| e.to_string())
+        };
 
     for sidecar in state
         .annotations
@@ -756,36 +748,37 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
                 })
             })
             .unwrap_or_default();
-        insert_sidecar(sidecar.doc_path, rel_hint, sidecar.annotations);
+        insert_sidecar(sidecar.doc_path, rel_hint, sidecar.annotations)?;
     }
 
     for ws in &workspaces {
         if ws.snapshot.kind != WorkspaceKind::Folder {
             continue;
         }
-        let Ok(portable_list) =
+        let portable_list =
             FileAnnotationStore::list_all_portable_sidecars(Path::new(&ws.snapshot.root_path))
-        else {
-            continue;
-        };
+                .map_err(|e| format!("无法完整读取工作区批注：{e}"))?;
         for (root_str, sidecar) in portable_list {
             let rel_posix = sidecar.doc_path.replace('\\', "/");
             let rel_path = Path::new(&rel_posix);
             if is_unc_path(rel_path)
+                || rel_posix.is_empty()
+                || rel_posix.contains(':')
+                || rel_posix.chars().any(char::is_control)
                 || rel_path.is_absolute()
                 || rel_path
                     .components()
                     .any(|c| !matches!(c, std::path::Component::Normal(_)))
             {
-                continue;
+                return Err("便携批注的文档路径无效，无法生成完整备份。".into());
             }
             let root_path = Path::new(&root_str);
             let joined = root_path.join(rel_path);
             if !path_is_within(&joined, root_path) {
-                continue;
+                return Err("便携批注超出工作区，无法生成完整备份。".into());
             }
             let full_path = normalize_display_path(&joined);
-            insert_sidecar(full_path, rel_posix, sidecar.annotations);
+            insert_sidecar(full_path, rel_posix, sidecar.annotations)?;
         }
     }
 
@@ -827,17 +820,12 @@ pub(crate) fn apply_sync_backup_bundle(
         if doc_backup.annotations.is_empty() {
             continue;
         }
-        let abs_key = normalize_display_path(Path::new(&doc_backup.doc_path))
-            .replace('\\', "/")
-            .to_lowercase();
-        let rel_key = doc_backup
-            .relative_hint
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_lowercase();
-        let name_key = doc_backup.file_name.trim().to_lowercase();
+        let abs_key =
+            path_compare_key_local(&normalize_display_path(Path::new(&doc_backup.doc_path)));
+        let relative = doc_backup.relative_hint.trim().replace('\\', "/");
+        let rel_key =
+            path_compare_key_local(relative.trim_start_matches("./").trim_start_matches('/'));
+        let name_key = path_compare_key_local(doc_backup.file_name.trim());
 
         let target_path = file_index
             .iter()

@@ -4,6 +4,7 @@ import ReadingStatsModal from '../src/lib/components/ReadingStatsModal.svelte';
 import {
   buildReadingHeatmap,
   computeReadingStreak,
+  getLocalDateKey,
   getTopDocumentReadingStats,
 } from '../src/lib/readingStats';
 import { applyPaperTheme, sanitizeHexColor } from '../src/lib/themePresets';
@@ -72,6 +73,21 @@ describe('v1.7.0 readingStats heatmap and streaks', () => {
     expect(byKey.get('2026-12-25')?.level).toBe(3);
     expect(byKey.get('2026-12-26')?.level).toBe(4);
     expect(byKey.get('2026-12-22')?.level).toBe(0);
+  });
+
+  it('covers all 16 weeks across New Year and retains the longest streak after a break', () => {
+    const end = new Date(2027, 0, 2);
+    const dailySeconds: Record<string, number> = {};
+    for (let i = 0; i < 112; i++) {
+      dailySeconds[getLocalDateKey(new Date(2027, 0, 2 - i))] = 60;
+    }
+    const stats = { ...sampleStats, dailySeconds };
+    expect(buildReadingHeatmap(stats, 16, end).filter((c) => c.seconds === 60)).toHaveLength(112);
+    expect(computeReadingStreak(stats, end)).toEqual({ current: 112, longest: 112, activeDays: 112 });
+    dailySeconds['2027-01-04'] = 60;
+    expect(computeReadingStreak(stats, new Date(2027, 0, 4))).toEqual({
+      current: 1, longest: 112, activeDays: 113,
+    });
   });
 
   it('computes current/longest reading streaks and top ranked books', () => {

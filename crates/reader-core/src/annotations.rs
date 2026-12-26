@@ -1,7 +1,9 @@
+mod recycle;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -270,7 +272,10 @@ impl FileAnnotationStore {
         self.dir.join(format!("{hash}.json"))
     }
 
-    fn read_file_bounded(sidecar_path: &Path) -> Result<Option<(String, usize)>, CoreError> {
+    fn read_file_bounded(
+        sidecar_path: &Path,
+        limit: usize,
+    ) -> Result<Option<(String, usize)>, CoreError> {
         let meta = match fs::symlink_metadata(sidecar_path) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -284,16 +289,7 @@ impl FileAnnotationStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(CoreError::Io(err)),
         };
-        let mut buf = Vec::new();
-        file.take(MAX_SIDECAR_BYTES as u64 + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_SIDECAR_BYTES {
-            return Err(CoreError::FileTooLarge {
-                path: normalize_display_path(sidecar_path),
-                size_bytes: buf.len() as u64,
-                limit_bytes: MAX_SIDECAR_BYTES as u64,
-            });
-        }
+        let buf = crate::workspace::read_file_bounded_from_file(file, sidecar_path, limit as u64)?;
         let len = buf.len();
         let text = String::from_utf8(buf)
             .map_err(|_| CoreError::NotUtf8(normalize_display_path(sidecar_path)))?;
@@ -338,7 +334,15 @@ impl FileAnnotationStore {
         sidecar_path: &Path,
         doc_path: &str,
     ) -> Result<DocumentAnnotations, CoreError> {
-        let Some((raw, _)) = Self::read_file_bounded(sidecar_path)? else {
+        Self::read_file_with_limit(sidecar_path, doc_path, MAX_SIDECAR_BYTES)
+    }
+
+    fn read_file_with_limit(
+        sidecar_path: &Path,
+        doc_path: &str,
+        limit: usize,
+    ) -> Result<DocumentAnnotations, CoreError> {
+        let Some((raw, _)) = Self::read_file_bounded(sidecar_path, limit)? else {
             return Ok(DocumentAnnotations {
                 version: ANNOTATION_SCHEMA_VERSION,
                 doc_path: doc_path.to_string(),
@@ -347,7 +351,15 @@ impl FileAnnotationStore {
         };
         let parsed =
             serde_json::from_str::<DocumentAnnotations>(&raw).map_err(CoreError::Serialization)?;
-        Ok(Self::sanitize_document_annotations(parsed))
+        let count = parsed.annotations.len();
+        let clean = Self::sanitize_document_annotations(parsed);
+        if count != clean.annotations.len() || clean.version != ANNOTATION_SCHEMA_VERSION {
+            return Err(CoreError::Render(format!(
+                "批注记录异常，已保留原件：{}",
+                sidecar_path.display()
+            )));
+        }
+        Ok(clean)
     }
 
     /// Atomically write exported Markdown notes to an existing local directory.
@@ -517,7 +529,19 @@ impl FileAnnotationStore {
         sidecar_path: &Path,
         payload: &DocumentAnnotations,
     ) -> Result<(), CoreError> {
+        if payload.annotations.len() > MAX_ANNOTATIONS_PER_DOC {
+            return Err(CoreError::Render(format!(
+                "单篇批注合并后超过 {MAX_ANNOTATIONS_PER_DOC} 条，已保留原文件。"
+            )));
+        }
         let json = serde_json::to_string_pretty(payload)?;
+        if json.len() > MAX_SIDECAR_BYTES {
+            return Err(CoreError::FileTooLarge {
+                path: normalize_display_path(sidecar_path),
+                size_bytes: json.len() as u64,
+                limit_bytes: MAX_SIDECAR_BYTES as u64,
+            });
+        }
         let mut tmp = NamedTempFile::new_in(dir)?;
         tmp.write_all(json.as_bytes())?;
         tmp.flush()?;
@@ -616,23 +640,13 @@ impl FileAnnotationStore {
             "{}.json",
             collision_portable_annotation_sidecar_hash(&rel_posix)
         ));
-        // Symlinks/directories at the primary slot must reach the rejection check below rather
-        // than silently falling through to another slot.
-        let primary_is_unsafe = fs::symlink_metadata(&primary_sidecar)
-            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir());
-        let primary_belongs = primary_is_unsafe
-            || (primary_sidecar.exists()
-                && Self::portable_sidecar_belongs_to(&primary_sidecar, &rel_posix));
-        let sidecar_path = if primary_belongs {
-            primary_sidecar
-        } else if collision_sidecar.exists() {
-            collision_sidecar
-        } else if primary_sidecar.exists() {
-            // The primary slot is attributable to another case variant. Never share it; write
-            // this document's annotations to a collision-only slot.
-            collision_sidecar
-        } else {
-            primary_sidecar
+        // A damaged or oversized primary is not evidence of a case collision.
+        // Propagate the error instead of silently opening a new, empty file.
+        let sidecar_path = match Self::portable_sidecar_belongs_to(&primary_sidecar, &rel_posix)? {
+            Some(true) => primary_sidecar,
+            Some(false) => collision_sidecar,
+            None if collision_sidecar.try_exists()? => collision_sidecar,
+            None => primary_sidecar,
         };
         match fs::symlink_metadata(&sidecar_path) {
             Ok(meta) => {
@@ -650,27 +664,19 @@ impl FileAnnotationStore {
     /// filesystem. Trust it for this document only when its recorded `doc_path` names this
     /// relative path; on Windows the filesystem is case-insensitive, so a case-only rename
     /// still refers to the same document and must keep its annotations.
-    fn portable_sidecar_belongs_to(sidecar_path: &Path, rel_posix: &str) -> bool {
-        let Ok(meta) = fs::symlink_metadata(sidecar_path) else {
-            return false;
+    fn portable_sidecar_belongs_to(
+        sidecar_path: &Path,
+        rel_posix: &str,
+    ) -> Result<Option<bool>, CoreError> {
+        let Some((raw, _)) = Self::read_file_bounded(sidecar_path, MAX_BACKUP_BYTES)? else {
+            return Ok(None);
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-        let Ok(Some((raw, _))) = Self::read_file_bounded(sidecar_path) else {
-            return false;
-        };
-        let Ok(doc) = serde_json::from_str::<DocumentAnnotations>(&raw) else {
-            return false;
-        };
+        let doc = serde_json::from_str::<DocumentAnnotations>(&raw)?;
         #[cfg(windows)]
-        {
-            path_compare_key(&doc.doc_path) == path_compare_key(rel_posix)
-        }
+        let matches = path_compare_key(&doc.doc_path) == path_compare_key(rel_posix);
         #[cfg(not(windows))]
-        {
-            doc.doc_path == rel_posix
-        }
+        let matches = doc.doc_path == rel_posix;
+        Ok(Some(matches))
     }
 
     fn sanitize_anchor(anchor: &AnnotationAnchor) -> Option<AnnotationAnchor> {
@@ -699,30 +705,118 @@ impl FileAnnotationStore {
 
     fn read_seed_annotations_locked(
         &self,
-        doc_path: &Path,
         normalized_doc: &str,
         portable_sidecar: Option<&Path>,
         rel_posix: Option<&str>,
+        limit: usize,
     ) -> Result<DocumentAnnotations, CoreError> {
-        if let Some(p_sidecar) = portable_sidecar {
-            if p_sidecar.exists() {
-                return self.read_file(p_sidecar, rel_posix.unwrap_or(normalized_doc));
-            }
-        }
         let app_sidecar = self.sidecar_path_for_normalized(normalized_doc);
-        if app_sidecar.exists() {
-            let mut seeded = self.read_file(&app_sidecar, normalized_doc)?;
-            if let Some(rel) = rel_posix {
-                seeded.doc_path = rel.to_string();
+        let mut doc = Self::read_file_with_limit(&app_sidecar, normalized_doc, limit)?;
+        if let (Some(path), Some(rel)) = (portable_sidecar, rel_posix) {
+            doc.doc_path = rel.to_string();
+            if path.try_exists()? {
+                let mut portable = Self::read_file_with_limit(path, rel, limit)?;
+                // A second store can contain independent edits after switching modes.
+                // Only discard the old file after the complete union was persisted.
+                Self::merge_distinct(&mut portable.annotations, doc.annotations)?;
+                return Ok(portable);
             }
-            return Ok(seeded);
         }
-        let _ = doc_path;
-        Ok(DocumentAnnotations {
-            version: ANNOTATION_SCHEMA_VERSION,
-            doc_path: rel_posix.unwrap_or(normalized_doc).to_string(),
-            annotations: Vec::new(),
-        })
+        Ok(doc)
+    }
+
+    /// Combine independent stores. A divergent revision is kept under a stable
+    /// alternate ID so repeating a transfer cannot duplicate it.
+    pub fn merge_distinct(
+        items: &mut Vec<Annotation>,
+        incoming: Vec<Annotation>,
+    ) -> Result<(), CoreError> {
+        for mut candidate in incoming {
+            if let Some(current) = items.iter_mut().find(|a| a.id == candidate.id) {
+                if *current == candidate {
+                    continue;
+                }
+                // Backups and the reader may visit the stores in opposite order.
+                // A deterministic tie-breaker gives the same ID to both copies.
+                if current.updated_at < candidate.updated_at
+                    || (current.updated_at == candidate.updated_at
+                        && serde_json::to_vec(current)? < serde_json::to_vec(&candidate)?)
+                {
+                    std::mem::swap(&mut candidate, current);
+                }
+                candidate.id = format!("conflict-{}", sha256_hex(&serde_json::to_vec(&candidate)?));
+                if let Some(saved) = items.iter().find(|a| a.id == candidate.id) {
+                    if saved == &candidate {
+                        continue;
+                    }
+                    return Err(CoreError::Render("批注标识冲突，已保留原文件。".into()));
+                }
+            }
+            if items.len() >= MAX_ANNOTATIONS_PER_DOC {
+                return Err(CoreError::Render(format!(
+                    "单篇批注合并后超过 {MAX_ANNOTATIONS_PER_DOC} 条，已保留原文件。"
+                )));
+            }
+            items.push(candidate);
+        }
+        Ok(())
+    }
+
+    /// Reconcile an imported SAF sidecar with local edits, under the same lock as
+    /// annotation CRUD. The manifest retains hashes of the last source revisions,
+    /// never copies of note text. Missing baseline = conservative first import.
+    pub fn sync_portable_sidecar(
+        &self,
+        source: &Path,
+        destination: &Path,
+        baseline: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = destination
+            .parent()
+            .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(destination)))?;
+        Self::ensure_portable_dir_safe(dir)?;
+        let incoming = self.read_file(source, "")?;
+        let mut local = self.read_file(destination, &incoming.doc_path)?;
+        if incoming.doc_path.is_empty() || local.doc_path != incoming.doc_path {
+            return Err(CoreError::Render(
+                "同步批注的文档路径不一致，已保留本地批注。".into(),
+            ));
+        }
+        let fingerprint = |a: &Annotation| -> Result<String, CoreError> {
+            Ok(sha256_hex(&serde_json::to_vec(a)?))
+        };
+        let mut next = std::collections::BTreeMap::new();
+        for remote in incoming.annotations {
+            let hash = fingerprint(&remote)?;
+            let previous = baseline.and_then(|map| map.get(&remote.id));
+            let unchanged = previous == Some(&hash);
+            next.insert(remote.id.clone(), hash);
+            // Locally removed or edited, while the source stayed the same.
+            if unchanged {
+                continue;
+            }
+            if let Some(current) = local.annotations.iter_mut().find(|a| a.id == remote.id) {
+                if previous == Some(&fingerprint(current)?) {
+                    *current = remote;
+                    continue;
+                }
+            }
+            Self::merge_distinct(&mut local.annotations, vec![remote])?;
+        }
+        if let Some(base) = baseline {
+            // Only propagate a source deletion if that exact revision is still local.
+            let mut kept = Vec::new();
+            for item in local.annotations {
+                if next.contains_key(&item.id) || base.get(&item.id) != Some(&fingerprint(&item)?) {
+                    kept.push(item);
+                }
+            }
+            local.annotations = kept;
+        }
+        Self::sort_annotations(&mut local.annotations);
+        Self::write_file_atomic_in_portable(dir, destination, &local)?;
+        Ok(next)
     }
 
     fn sort_annotations(items: &mut [Annotation]) {
@@ -746,24 +840,43 @@ impl FileAnnotationStore {
         doc_path: &Path,
         portable_root: Option<&Path>,
     ) -> Result<Vec<Annotation>, CoreError> {
+        // Older versions could write more than 4 MiB. Allow viewing and
+        // Markdown export up to the backup limit, but keep all edits strict.
+        self.list_with_limit(doc_path, portable_root, MAX_BACKUP_BYTES)
+    }
+
+    pub fn validate_rename_source(
+        &self,
+        doc_path: &Path,
+        portable_root: Option<&Path>,
+    ) -> Result<(), CoreError> {
+        self.list_with_limit(doc_path, portable_root, MAX_SIDECAR_BYTES)
+            .map(|_| ())
+    }
+
+    fn list_with_limit(
+        &self,
+        doc_path: &Path,
+        portable_root: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<Annotation>, CoreError> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = Self::normalized_doc_path(doc_path);
         let portable = match portable_root {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
             None => None,
         };
-        if let Some((_, ref p_sidecar, ref rel_posix)) = portable {
-            if p_sidecar.exists() {
-                let mut doc = self.read_file(p_sidecar, rel_posix)?;
-                Self::sort_annotations(&mut doc.annotations);
-                return Ok(doc.annotations);
-            }
-        }
-        let sidecar = self.sidecar_path_for_normalized(&normalized);
-        if !sidecar.exists() {
-            return Ok(Vec::new());
-        }
-        let mut doc = self.read_file(&sidecar, &normalized)?;
+        self.restore_archived_locked(
+            doc_path,
+            &normalized,
+            portable.as_ref().map(|(_, path, _)| path.as_path()),
+        )?;
+        let mut doc = self.read_seed_annotations_locked(
+            &normalized,
+            portable.as_ref().map(|(_, s, _)| s.as_path()),
+            portable.as_ref().map(|(_, _, r)| r.as_str()),
+            limit,
+        )?;
         Self::sort_annotations(&mut doc.annotations);
         Ok(doc.annotations)
     }
@@ -797,11 +910,16 @@ impl FileAnnotationStore {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
             None => None,
         };
-        let mut doc = self.read_seed_annotations_locked(
+        self.restore_archived_locked(
             doc_path,
+            &normalized,
+            portable.as_ref().map(|(_, path, _)| path.as_path()),
+        )?;
+        let mut doc = self.read_seed_annotations_locked(
             &normalized,
             portable.as_ref().map(|(_, s, _)| s.as_path()),
             portable.as_ref().map(|(_, _, r)| r.as_str()),
+            MAX_SIDECAR_BYTES,
         )?;
 
         if doc.annotations.len() >= MAX_ANNOTATIONS_PER_DOC {
@@ -875,6 +993,11 @@ impl FileAnnotationStore {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
             None => None,
         };
+        self.restore_archived_locked(
+            doc_path,
+            &normalized,
+            portable.as_ref().map(|(_, path, _)| path.as_path()),
+        )?;
         let app_sidecar = self.sidecar_path_for_normalized(&normalized);
         let has_any = portable.as_ref().is_some_and(|(_, s, _)| s.exists()) || app_sidecar.exists();
         if !has_any {
@@ -882,10 +1005,10 @@ impl FileAnnotationStore {
         }
 
         let mut doc = self.read_seed_annotations_locked(
-            doc_path,
             &normalized,
             portable.as_ref().map(|(_, s, _)| s.as_path()),
             portable.as_ref().map(|(_, _, r)| r.as_str()),
+            MAX_SIDECAR_BYTES,
         )?;
         let Some(target) = doc.annotations.iter_mut().find(|item| item.id == id) else {
             return Err(CoreError::NotFound(format!("未找到批注: {id}")));
@@ -928,52 +1051,33 @@ impl FileAnnotationStore {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
             None => None,
         };
+        self.restore_archived_locked(
+            doc_path,
+            &normalized,
+            portable.as_ref().map(|(_, path, _)| path.as_path()),
+        )?;
         let app_sidecar = self.sidecar_path_for_normalized(&normalized);
-        let mut deleted = false;
-
-        if let Some((ref ann_dir, ref p_sidecar, ref rel_posix)) = portable {
-            let mut emptied_portable = false;
-            if p_sidecar.exists() || app_sidecar.exists() {
-                let mut doc = self.read_seed_annotations_locked(
-                    doc_path,
-                    &normalized,
-                    Some(p_sidecar.as_path()),
-                    Some(rel_posix.as_str()),
-                )?;
-                let before = doc.annotations.len();
-                doc.annotations.retain(|item| item.id != id);
-                if doc.annotations.len() != before {
-                    deleted = true;
-                    if doc.annotations.is_empty() {
-                        remove_file_ignore_not_found(p_sidecar)?;
-                        emptied_portable = true;
-                    } else {
-                        doc.version = ANNOTATION_SCHEMA_VERSION;
-                        doc.doc_path = rel_posix.clone();
-                        Self::write_file_atomic_in_portable(ann_dir, p_sidecar, &doc)?;
-                        remove_file_ignore_not_found(&app_sidecar)?;
-                    }
-                }
+        if let Some((ref dir, ref path, ref rel)) = portable {
+            let mut doc = self.read_seed_annotations_locked(
+                &normalized,
+                Some(path),
+                Some(rel),
+                MAX_SIDECAR_BYTES,
+            )?;
+            let before = doc.annotations.len();
+            doc.annotations.retain(|item| item.id != id);
+            if before == doc.annotations.len() {
+                return Ok(false);
             }
-            // Also prune matching id (or drop entire shadow copy if portable was emptied) so notes cannot resurrect.
-            if emptied_portable {
-                remove_file_ignore_not_found(&app_sidecar)?;
-            } else if app_sidecar.exists() {
-                let mut app_doc = self.read_file(&app_sidecar, &normalized)?;
-                let before = app_doc.annotations.len();
-                app_doc.annotations.retain(|item| item.id != id);
-                if app_doc.annotations.len() != before {
-                    deleted = true;
-                    if app_doc.annotations.is_empty() {
-                        remove_file_ignore_not_found(&app_sidecar)?;
-                    } else {
-                        app_doc.version = ANNOTATION_SCHEMA_VERSION;
-                        app_doc.doc_path = normalized;
-                        self.write_file_atomic(&app_sidecar, &app_doc)?;
-                    }
-                }
+            if doc.annotations.is_empty() {
+                remove_file_ignore_not_found(path)?;
+            } else {
+                doc.version = ANNOTATION_SCHEMA_VERSION;
+                doc.doc_path = rel.clone();
+                Self::write_file_atomic_in_portable(dir, path, &doc)?;
             }
-            return Ok(deleted);
+            remove_file_ignore_not_found(&app_sidecar)?;
+            return Ok(true);
         }
 
         if !app_sidecar.exists() {
@@ -1095,9 +1199,15 @@ impl FileAnnotationStore {
                 }
                 (Some((_, old_ps, old_rel)), None) => {
                     if old_ps.exists() {
-                        // Portable sidecar is authoritative over any stale AppData shadow copied above.
+                        // Both stores may contain independent notes.
                         let mut p_doc = self.read_file(&old_ps, &old_rel)?;
                         p_doc.version = ANNOTATION_SCHEMA_VERSION;
+                        if app_exists {
+                            Self::merge_distinct(
+                                &mut p_doc.annotations,
+                                self.read_file(&new_sidecar, &new_norm)?.annotations,
+                            )?;
+                        }
                         p_doc.doc_path = new_norm;
                         Self::sort_annotations(&mut p_doc.annotations);
                         self.write_file_atomic(&new_sidecar, &p_doc)?;
@@ -1131,11 +1241,16 @@ impl FileAnnotationStore {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
             None => None,
         };
-        let mut doc = Self::sanitize_document_annotations(self.read_seed_annotations_locked(
+        self.restore_archived_locked(
             doc_path,
+            &normalized,
+            portable.as_ref().map(|(_, path, _)| path.as_path()),
+        )?;
+        let mut doc = Self::sanitize_document_annotations(self.read_seed_annotations_locked(
             &normalized,
             portable.as_ref().map(|(_, s, _)| s.as_path()),
             portable.as_ref().map(|(_, _, r)| r.as_str()),
+            MAX_SIDECAR_BYTES,
         )?);
 
         let mut index_by_id: HashMap<String, usize> = doc
@@ -1146,6 +1261,9 @@ impl FileAnnotationStore {
             .collect();
         let mut changed_ids: HashSet<String> = HashSet::new();
         let max_incoming = MAX_ANNOTATIONS_PER_DOC * 4;
+        if incoming.len() > max_incoming {
+            return Err(CoreError::Render("导入批注数量超出上限。".into()));
+        }
 
         for raw_ann in incoming.iter().take(max_incoming) {
             let id = raw_ann.id.trim();
@@ -1173,6 +1291,10 @@ impl FileAnnotationStore {
                 index_by_id.insert(id_key.clone(), doc.annotations.len());
                 changed_ids.insert(id_key);
                 doc.annotations.push(clean);
+            } else {
+                return Err(CoreError::Render(
+                    "合并后单篇批注超出上限，已保留原文件。".into(),
+                ));
             }
         }
 
@@ -1208,42 +1330,40 @@ impl FileAnnotationStore {
         let mut results = Vec::new();
         let mut total_bytes = 0usize;
         let max_entries = MAX_BACKUP_DOCUMENTS * 4;
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(Vec::new());
-        };
-        for (scanned, entry_res) in entries.enumerate() {
-            if results.len() >= MAX_BACKUP_DOCUMENTS
-                || scanned >= max_entries
-                || total_bytes >= MAX_BACKUP_BYTES
-            {
-                break;
+        for (scanned, entry) in fs::read_dir(dir)?.enumerate() {
+            if scanned >= max_entries {
+                return Err(CoreError::Render("批注目录条目过多，无法完整扫描。".into()));
             }
-            let Ok(entry) = entry_res else { continue };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_file() {
-                continue;
-            }
-            let is_json = path
+            let path = entry?.path();
+            if !path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-            if !is_json || meta.len() > MAX_SIDECAR_BYTES as u64 {
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
                 continue;
             }
-            let Ok(Some((raw, read_len))) = Self::read_file_bounded(&path) else {
-                continue;
-            };
-            if total_bytes.saturating_add(read_len) > MAX_BACKUP_BYTES {
-                break;
-            }
+            let (raw, read_len) = Self::read_file_bounded(&path, MAX_SIDECAR_BYTES)?
+                .ok_or_else(|| CoreError::NotFound(normalize_display_path(&path)))?;
             total_bytes = total_bytes.saturating_add(read_len);
-            let Ok(parsed) = serde_json::from_str::<DocumentAnnotations>(&raw) else {
-                continue;
-            };
+            if total_bytes > MAX_BACKUP_BYTES || results.len() >= MAX_BACKUP_DOCUMENTS {
+                return Err(CoreError::Render(format!(
+                    "批注超出完整扫描上限（20 MiB 或 {MAX_BACKUP_DOCUMENTS} 篇），请分批导出。"
+                )));
+            }
+            let parsed: DocumentAnnotations = serde_json::from_str(&raw).map_err(|e| {
+                CoreError::Render(format!("无法解析批注文件 {}：{e}", path.display()))
+            })?;
+            let count = parsed.annotations.len();
             let cleaned = Self::sanitize_document_annotations(parsed);
+            if cleaned.version != ANNOTATION_SCHEMA_VERSION
+                || cleaned.doc_path.trim().is_empty()
+                || count != cleaned.annotations.len()
+            {
+                return Err(CoreError::Render(format!(
+                    "批注文件包含无法完整读取的记录：{}",
+                    path.display()
+                )));
+            }
             if !cleaned.annotations.is_empty() {
                 results.push(cleaned);
             }
@@ -1986,6 +2106,136 @@ mod tests {
     }
 
     #[test]
+    fn switching_stores_unites_independent_edits_before_removing_old_copy() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let path = root.join("a.md");
+        fs::write(&path, "# A").unwrap();
+        let store = FileAnnotationStore::new(root.join("app"));
+        let add = |dir, text: &str| {
+            store
+                .create_with_root(
+                    &path,
+                    dir,
+                    sample_anchor(text, 1, None),
+                    HighlightColor::Blue,
+                    text.to_string(),
+                )
+                .unwrap()
+        };
+        let a = add(Some(root), "A");
+        let b = add(None, "B");
+        assert_eq!(store.list_with_root(&path, Some(root)).unwrap().len(), 2);
+        let c = add(Some(root), "C");
+        assert!(store.list(&path).unwrap().is_empty());
+        let reopened = FileAnnotationStore::new(root.join("app"))
+            .list_with_root(&path, Some(root))
+            .unwrap();
+        for item in [a, b, c] {
+            assert!(reopened.contains(&item));
+        }
+    }
+
+    #[test]
+    fn oversized_merge_preserves_last_readable_notes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("a.md");
+        fs::write(&path, "# A").unwrap();
+        let store = FileAnnotationStore::new(tmp.path().join("app"));
+        let old = store
+            .create(
+                &path,
+                sample_anchor("A", 1, None),
+                HighlightColor::Blue,
+                "old".into(),
+            )
+            .unwrap();
+        let incoming: Vec<_> = (0..140)
+            .map(|n| Annotation {
+                id: format!("note-{n}"),
+                note: "记".repeat(MAX_NOTE_CHARS),
+                ..old.clone()
+            })
+            .collect();
+        assert!(matches!(
+            store.merge_annotations_with_root(&path, None, &incoming),
+            Err(CoreError::FileTooLarge { .. })
+        ));
+        assert_eq!(store.list(&path).unwrap(), vec![old]);
+
+        // An oversized file created by an older version remains exportable.
+        let (_, sidecar, relative) = FileAnnotationStore::portable_sidecar_for(&path, tmp.path())
+            .unwrap()
+            .unwrap();
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        let body = serde_json::to_vec(&DocumentAnnotations {
+            version: ANNOTATION_SCHEMA_VERSION,
+            doc_path: relative,
+            annotations: incoming,
+        })
+        .unwrap();
+        assert!(body.len() > MAX_SIDECAR_BYTES);
+        fs::write(&sidecar, &body).unwrap();
+        let notes = store.list_with_root(&path, Some(tmp.path())).unwrap();
+        assert_eq!(notes.len(), 141);
+        assert!(
+            export_annotations_markdown("A", "a.md", &notes).contains(&"记".repeat(MAX_NOTE_CHARS))
+        );
+        assert!(store
+            .delete_with_root(&path, Some(tmp.path()), "note-1")
+            .is_err());
+        assert_eq!(fs::read(sidecar).unwrap(), body);
+    }
+
+    #[test]
+    fn recycling_restores_only_matching_document_and_rolls_back_on_failure() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let path = root.join("a.md");
+        let bin = root.join("simulated-bin");
+        fs::write(&path, "# A").unwrap();
+        let store = FileAnnotationStore::new(root.join("app"));
+        let p = store
+            .create_with_root(
+                &path,
+                Some(root),
+                sample_anchor("p", 1, None),
+                HighlightColor::Blue,
+                "p".into(),
+            )
+            .unwrap();
+        let a = store
+            .create(
+                &path,
+                sample_anchor("a", 2, None),
+                HighlightColor::Yellow,
+                "a".into(),
+            )
+            .unwrap();
+        assert!(store
+            .trash_with_archive(&path, Some(root), |_| Err("cancelled".into()))
+            .is_err());
+        assert_eq!(
+            store.list_with_root(&path, Some(root)).unwrap(),
+            vec![p.clone(), a.clone()]
+        );
+        store
+            .trash_with_archive(&path, Some(root), |f| {
+                fs::rename(f, &bin).map_err(|e| e.to_string())
+            })
+            .unwrap();
+        fs::write(&path, "# B").unwrap();
+        assert!(store.list_with_root(&path, Some(root)).unwrap().is_empty());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&bin, &path).unwrap();
+        let reopened = FileAnnotationStore::new(root.join("app"));
+        assert_eq!(
+            reopened.list_with_root(&path, Some(root)).unwrap(),
+            vec![p, a]
+        );
+    }
+
+    #[test]
     fn portable_annotations_crud_cow_seed_delete_rename_and_merge() {
         let temp = TempDir::new().unwrap();
         let app_dir = temp.path().join("app-ann");
@@ -2122,7 +2372,7 @@ mod tests {
             .unwrap();
         assert!(store.list_with_root(&doc, None).unwrap().is_empty());
 
-        // Manually re-seed a divergent app shadow and delete the last portable annotation.
+        // A later independent AppData note must survive deleting both original notes.
         let app_c = store
             .create_with_root(
                 &doc,
@@ -2134,12 +2384,15 @@ mod tests {
             .unwrap();
         assert!(store.delete_with_root(&doc, Some(&root), &a.id).unwrap());
         assert!(store.delete_with_root(&doc, Some(&root), &b.id).unwrap());
-        assert!(store.list_with_root(&doc, Some(&root)).unwrap().is_empty());
-        assert!(
-            store.list_with_root(&doc, None).unwrap().is_empty(),
-            "app shadow {} must not resurrect after portable sidecar emptied",
-            app_c.id
+        assert_eq!(
+            store.list_with_root(&doc, Some(&root)).unwrap(),
+            vec![app_c.clone()]
         );
+        assert!(store.list_with_root(&doc, None).unwrap().is_empty());
+        assert!(store
+            .delete_with_root(&doc, Some(&root), &app_c.id)
+            .unwrap());
+        assert!(store.list_with_root(&doc, Some(&root)).unwrap().is_empty());
 
         // Export markdown: Markdown heading `pdf-page-intro` must not be mislabeled as PDF page;
         // usize::MAX section_index must saturate instead of panicking.
@@ -2217,8 +2470,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_out_of_portable_root_preserves_authoritative_portable_sidecar_over_stale_app_shadow()
-    {
+    fn moving_out_of_portable_root_preserves_both_stores() {
         let temp = TempDir::new().unwrap();
         let store = FileAnnotationStore::new(temp.path().join("app-ann"));
         let root = temp.path().join("ws");
@@ -2264,8 +2516,8 @@ mod tests {
 
         assert!(!p_path.exists(), "old portable sidecar should be removed");
         let after = store.list_with_root(&moved, None).unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].note, "FRESH_PORTABLE");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|a| a.note == "FRESH_PORTABLE"));
     }
 
     #[test]

@@ -517,7 +517,13 @@ fn collect_reading_progress_from_state(
             } else {
                 0.0
             };
-            map.insert(normalized_progress_key(path), ratio);
+            let overall = match (pos.section_index, pos.section_total) {
+                (Some(idx), Some(total)) if total > 1 && idx < total => {
+                    (idx as f64 + ratio) / total as f64
+                }
+                _ => ratio,
+            };
+            map.insert(normalized_progress_key(path), overall);
         }
     }
     map
@@ -696,6 +702,8 @@ pub struct FileMutationResponse {
     pub position: Option<ReadingPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -873,6 +881,7 @@ fn bootstrap_session_with_stamp(
         last_active_file,
         raw_recent_files,
         favorite_files,
+        mut bootstrap_error,
     ) = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         let s = session.store.state();
@@ -889,6 +898,7 @@ fn bootstrap_session_with_stamp(
             s.last_active_file.clone(),
             s.recent_files.clone(),
             s.favorite_files.clone(),
+            session.store.read_only_reason().map(str::to_owned),
         )
     };
     let target_is_valid = |t: &WorkspaceTarget| -> bool {
@@ -1056,7 +1066,6 @@ fn bootstrap_session_with_stamp(
     let launch_target = pending_launch.map(|p| p.path);
 
     let mut restored_workspaces: Vec<ActiveWorkspace> = Vec::new();
-    let mut bootstrap_error: Option<String> = None;
 
     for target in &opened_targets {
         let p = Path::new(&target.path);
@@ -1494,6 +1503,10 @@ pub async fn pick_workspace_folder(app: AppHandle) -> Result<Option<u64>, String
     let summary =
         run_blocking(move || crate::mobile_io::sync_saf_tree_listing(&app_sync, &listing)).await?;
     let state = app.state::<AppState>();
+    if summary.incomplete {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message("文件夹只完成了部分同步，已保留未列出的离线副本。请检查目录权限、文件数量和容量限制。").title("同步未完成").show(|_| {});
+    }
     Ok(Some(state.authorize_targets(vec![summary.root_path])))
 }
 
@@ -1590,6 +1603,7 @@ pub(crate) fn open_authorized_target_with_stamp(
         for ws in imported.iter().rev() {
             merged = merge_workspace_list(&merged, ws.clone());
         }
+        let preserve_reader = session.active_document_path.is_some();
         let clears_ephemeral = session
             .ephemeral_workspace
             .as_ref()
@@ -1607,13 +1621,18 @@ pub(crate) fn open_authorized_target_with_stamp(
         session
             .store
             .update_and_save(|persisted| {
+                let previous_target = persisted.last_target.clone();
                 for ws in imported.iter().rev() {
                     persisted.add_opened_target(WorkspaceTarget {
                         kind: ws.snapshot.kind,
                         path: ws.snapshot.root_path.clone(),
                     });
                 }
-                persisted.last_target = Some(focused_target.clone());
+                persisted.last_target = if preserve_reader {
+                    previous_target
+                } else {
+                    Some(focused_target.clone())
+                };
             })
             .map_err(|err| err.to_string())?;
 
@@ -1621,15 +1640,18 @@ pub(crate) fn open_authorized_target_with_stamp(
         if clears_ephemeral {
             session.ephemeral_workspace = None;
         }
-        session.active = Some(focused_ws.clone());
-        session.active_format = None;
-        session.active_document_path = None;
-        session.pending_relative_link = None;
+        if !preserve_reader {
+            session.active = Some(focused_ws.clone());
+            session.pending_relative_link = None;
+            session.active_format = None;
+            state.sync_active_scope(Some(ActiveScopeSnapshot {
+                scope: focused_ws.scope.clone(),
+                active_format: None,
+            }));
+        }
+        // A shelf import must not change the primary resource root of the
+        // displayed document, even if its single-file root was just promoted.
         session.last_committed = stamp;
-        state.sync_active_scope(Some(ActiveScopeSnapshot {
-            scope: focused_ws.scope.clone(),
-            active_format: None,
-        }));
         state.prune_secondary_scope(&session.workspaces);
 
         let recent_files = session.store.state().recent_files.clone();
@@ -2309,14 +2331,7 @@ pub(crate) fn save_reading_position_with_seq(
             .update_and_save_relaxed(|persisted| persisted.save_position(&canonical_str, position))
             .map_err(|err| err.to_string())?;
     }
-    if session.last_position_save_seq.len() >= 256
-        && !session.last_position_save_seq.contains_key(&key)
-    {
-        if let Some(evict_key) = session.last_position_save_seq.keys().next().cloned() {
-            session.last_position_save_seq.remove(&evict_key);
-        }
-    }
-    session.last_position_save_seq.insert(key, save_seq);
+    session.record_position_seq(key, save_seq);
     Ok(())
 }
 
@@ -2463,6 +2478,7 @@ pub(crate) fn read_document_section_with_stamp(
         scroll_ratio: 0.0,
         active_heading_id: initial_heading,
         section_index: document.section.as_ref().map(|s| s.index),
+        section_total: document.section.as_ref().map(|s| s.total),
         page_offset_ratio: None,
         updated_at: 0,
     };
@@ -2474,9 +2490,7 @@ pub(crate) fn read_document_section_with_stamp(
             persisted.save_position(&doc_path, next_pos);
         })
         .map_err(|err| err.to_string())?;
-    session
-        .last_position_save_seq
-        .insert(position_seq_key(&doc_path), pos_seq);
+    session.record_position_seq(position_seq_key(&doc_path), pos_seq);
 
     session.active = Some(owning.clone());
     session.active_format = Some(document.format);
@@ -3216,6 +3230,7 @@ pub(crate) fn close_workspace_root_with_stamp(
             document: None,
             position: None,
             renamed_path: None,
+            warning: None,
         });
     }
 
@@ -3270,6 +3285,7 @@ pub(crate) fn close_workspace_root_with_stamp(
             document: None,
             position: None,
             renamed_path: None,
+            warning: None,
         });
     }
 
@@ -3318,6 +3334,7 @@ pub(crate) fn close_workspace_root_with_stamp(
         document: commit_doc,
         position: pos_out,
         renamed_path: None,
+        warning: None,
     })
 }
 

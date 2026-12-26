@@ -8,7 +8,7 @@
 
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
-[![Version](https://img.shields.io/badge/version-v1.7.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
+[![Version](https://img.shields.io/badge/version-v1.8.0-4a6b5d?style=flat-square)](https://github.com/LORdDuk/reed/releases)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -25,7 +25,7 @@
 
 ## 支持格式
 
-覆盖 **10 大格式 / 18 种扩展名**，打开文件、文件夹或直接拖入窗口即可阅读：
+覆盖 **11 大格式 / 19 种扩展名**，打开文件、文件夹或直接拖入窗口即可阅读：
 
 | 格式 | 扩展名 | 说明 |
 | :--- | :--- | :--- |
@@ -39,6 +39,7 @@
 | EPUB 电子书 | `.epub` | EPUB 2 / 3 目录解析、内嵌插图与封面提取 |
 | MOBI / AZW3 | `.mobi` `.azw3` | PalmDOC / HUFF-CDIC / KF8 解析、插图与封面提取 |
 | PDF | `.pdf` | 分片流按需渲染、文本层复制、双页并排、缩略图与页面提取 |
+| CBZ 漫画 | `.cbz` | 纯 Rust ZIP 归档解析、自然页序分页浏览、光栅魔数校验与封面提取 |
 
 ## 核心特性
 
@@ -50,12 +51,12 @@
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.7.0**：
+前往 [GitHub Releases](https://github.com/LORdDuk/reed/releases) 下载最新版本 **v1.8.0**：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| `Reed_1.7.0_x64-setup.exe` | Windows x64 安装包 |
-| `reed-v1.7.0-win-x64-portable.zip` | Windows x64 绿色便携版 |
+| `Reed_1.8.0_x64-setup.exe` | Windows x64 安装包 |
+| `reed-v1.8.0-win-x64-portable.zip` | Windows x64 绿色便携版 |
 | `reed-android-aarch64-apk` | Android `arm64-v8a` APK |
 
 ## 常用快捷键
@@ -78,10 +79,11 @@
 ## 历史版本
 
 <details>
-<summary>展开查看历史版本记录（v0.1.0 – v1.7.0）</summary>
+<summary>展开查看历史版本记录（v0.1.0 – v1.8.0）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
 
+- **v1.8.0**：`backlinks` 新增 `mtime + size` 与文件句柄标识增量缓存（别名与出链解析提速）；将 `src-tauri/src/commands.rs` 按领域拆分为 8 个模块并从 `App.svelte` 提取 `tabSession.ts` / `bookCatalog.ts`；新增零依赖纯 Rust `.cbz` 漫画归档阅读器（11 大格式 / 19 种扩展名），支持自然页序分页、光栅魔数安全校验、书架封面提取与文件关联。
 - **v1.7.0**：PDF 页面原生四色批注高亮层、自动裁白边与原色/暖纸/护眼/反色四档滤镜；新增极简多文档标签栏与 `[[双链]]` 悬停预览浮窗（支持标题/块引用/别名且无副作用）；新增宣纸/墨绿护眼/羊皮纸/夜间纯黑纸感预设与自定义配色，以及 16 周阅读热力图与书籍耗时排行面板；同时拆分 Vite vendor 分包优化构建性能。
 - **v1.6.0**：书架与浏览记录彻底分离并优化欢迎开始界面；新增格式/目录快捷筛选、多选批量打标签/移除与自定义书籍元信息；全文检索支持上下文行预览与零依赖纯 Rust 跨文档 PDF 文本搜索；支持双链 frontmatter `aliases` 别名与 `#^block-id` 块引用跳转，并新增全局批注聚合浏览与 Markdown 导出。
 - **v1.5.3**：精简 GitHub `README` 与简介，将自带示例收敛为单份《留白 · Reed 使用指南》；重构空状态/初装欢迎开始界面；补全书架卡片/文件夹/空白处右键菜单与「清空最近阅读记录 / 清空书架 / 重置阅读进度」，修复独立打开书籍移出书架不生效的问题。

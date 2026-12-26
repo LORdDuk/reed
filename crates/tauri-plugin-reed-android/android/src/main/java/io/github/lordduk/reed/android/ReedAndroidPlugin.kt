@@ -185,7 +185,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
           intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
           @Suppress("DEPRECATION")
-          intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+          intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
         }
         addIfContent(streamUri)
         intent.clipData?.let { clip ->

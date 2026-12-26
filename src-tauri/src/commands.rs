@@ -7,23 +7,23 @@ use reader_core::{
     decode_base64_standard, encode_base64_standard,
     export_all_annotations_markdown as render_all_annotations_markdown,
     export_annotations_markdown as render_annotations_markdown, extract_docx_cover_image,
-    extract_epub_cover_image, extract_mobi_cover_image, extract_pptx_cover_image,
-    inspect_relative_markdown, is_supported_document_file, is_unc_path, load_local_dictionary,
-    normalize_display_path, open_target, path_has_ignored_dir_relative_to, path_is_within,
-    paths_equal, read_document_in_scope_at_section, read_file_bounded,
-    reject_symlink_components_under, resolve_wikilink_target, strip_prefix_components,
-    validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor,
-    AnnotationStorageMode, BacklinksResponse, BookCustomMeta, BookmarkEntry, CloseBehavior,
-    DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
-    GlobalAnnotationDocumentGroup, GlobalAnnotationsResponse, HighlightColor, PageOrientation,
-    PaperSize, PdfExportOptions, PdfRasterPage, PortableBackupBundle, PortableDocumentBackup,
-    RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats, RecentEntry,
-    RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode, WikilinkResolution,
-    WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot,
-    WorkspaceTarget, BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS,
-    MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES,
-    MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR,
-    PORTABLE_REED_DIR,
+    extract_epub_cover_image, extract_markdown_preview_excerpt, extract_markdown_title_hint,
+    extract_mobi_cover_image, extract_pptx_cover_image, inspect_relative_markdown,
+    is_supported_document_file, is_unc_path, load_local_dictionary, normalize_display_path,
+    open_target, path_has_ignored_dir_relative_to, path_is_within, paths_equal,
+    read_document_in_scope_at_section, read_file_bounded, reject_symlink_components_under,
+    resolve_wikilink_target, strip_prefix_components, validate_exported_svg,
+    write_safe_export_file, Annotation, AnnotationAnchor, AnnotationStorageMode, BacklinksResponse,
+    BookCustomMeta, BookmarkEntry, CloseBehavior, DictionaryInfo, DictionaryLookupResponse,
+    DocumentFormat, FavoriteEntry, FileAnnotationStore, GlobalAnnotationDocumentGroup,
+    GlobalAnnotationsResponse, HighlightColor, PageOrientation, PaperSize, PdfExportOptions,
+    PdfRasterPage, PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
+    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
+    SearchOptions, ThemeMode, WikilinkPreview, WikilinkResolution, WorkspaceKind, WorkspaceNode,
+    WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget,
+    BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES,
+    MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES,
+    MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -11753,6 +11753,53 @@ mod tests {
     }
 
     #[test]
+    fn preview_wikilink_resolves_alias_heading_and_block_without_mutating_recent() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_display_path(temp.path());
+        let source = root.join("index.md");
+        let target = root.join("guide.md");
+        fs::write(&source, "# Index\nSee [[指南#^b1]].\n").unwrap();
+        fs::write(
+            &target,
+            "---\ntitle: 使用指南\naliases:\n  - 指南\n---\n\n# 使用指南\n\n## 核心章节\n\n关键内容摘要。 ^b1\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(root.join("state.json"));
+        open_workspace_internal(&root, Some(&normalize_display_path(&source)), &state).unwrap();
+        let recent_before = state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .recent_files
+            .len();
+
+        let preview =
+            preview_wikilink_impl(&normalize_display_path(&source), "指南#^b1", &state).unwrap();
+        assert!(paths_equal(
+            Path::new(&preview.target_path),
+            &canonical_display_path(&target)
+        ));
+        assert_eq!(preview.title, "使用指南");
+        assert_eq!(preview.file_name, "guide.md");
+        assert_eq!(preview.block_id.as_deref(), Some("b1"));
+        assert_eq!(preview.format, "markdown");
+        assert!(preview.excerpt.contains("关键内容摘要。"));
+
+        let recent_after = state
+            .session
+            .lock()
+            .unwrap()
+            .store
+            .state()
+            .recent_files
+            .len();
+        assert_eq!(recent_before, recent_after);
+    }
+
+    #[test]
     fn v150_wikilink_backlinks_extract_and_dictionary_commands() {
         let temp = TempDir::new().unwrap();
         let root = canonical_display_path(temp.path());
@@ -12515,6 +12562,150 @@ pub async fn open_wikilink(
             sync_watcher_from_state(&app, &state, document.path.as_deref());
         }
         Ok(res)
+    })
+    .await
+}
+
+fn preview_wikilink_impl(
+    base_path: &str,
+    wikilink_target: &str,
+    state: &AppState,
+) -> Result<WikilinkPreview, String> {
+    let canonical_base = resolve_scoped_local_path(
+        Path::new(base_path),
+        state,
+        ScopeCheckPolicy {
+            allow_dirs: false,
+            allow_recent: false,
+            allow_favorite: false,
+            require_supported_doc: true,
+            opaque_error: OPAQUE_SCOPE_ERR,
+        },
+    )?;
+    let ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let mut ws_pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = session
+            .workspaces
+            .iter()
+            .map(|w| (w.scope.clone(), w.snapshot.clone()))
+            .collect();
+        if let Some(eph) = &session.ephemeral_workspace {
+            ws_pairs.push((eph.scope.clone(), eph.snapshot.clone()));
+        }
+        ws_pairs
+    };
+    if ws_pairs.is_empty() {
+        return Err("No active workspace is open.".to_string());
+    }
+    let (target_path, fragment, block_id) =
+        match resolve_wikilink_target(&canonical_base, wikilink_target, &ws_pairs)
+            .map_err(|err| err.to_string())?
+        {
+            WikilinkResolution::SameDocument { fragment, block_id } => {
+                (canonical_base, fragment, block_id)
+            }
+            WikilinkResolution::InWorkspace {
+                path,
+                fragment,
+                block_id,
+                ..
+            } => (path, fragment, block_id),
+        };
+
+    let format = DocumentFormat::from_path(&target_path).unwrap_or(DocumentFormat::Markdown);
+    let file_name = target_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let fallback_title = target_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.clone());
+
+    let (title, excerpt) = match format {
+        DocumentFormat::Markdown
+        | DocumentFormat::PlainText
+        | DocumentFormat::Tabular
+        | DocumentFormat::Html => {
+            use std::io::Read;
+            let bytes = fs::File::open(&target_path)
+                .and_then(|mut f| {
+                    let mut buf = Vec::with_capacity(8192);
+                    f.by_ref().take(65_536).read_to_end(&mut buf)?;
+                    Ok(buf)
+                })
+                .map_err(|err| format!("读取双链预览失败：{err}"))?;
+            let text = String::from_utf8_lossy(&bytes);
+            let title_hint = if format == DocumentFormat::Markdown {
+                extract_markdown_title_hint(&text)
+            } else {
+                None
+            };
+            let excerpt = if format == DocumentFormat::Markdown {
+                extract_markdown_preview_excerpt(
+                    &text,
+                    fragment.as_deref(),
+                    block_id.as_deref(),
+                    560,
+                )
+            } else {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            (title_hint.unwrap_or(fallback_title), excerpt)
+        }
+        DocumentFormat::Pdf => (fallback_title, "PDF 文档 · 点击打开查看".to_string()),
+        DocumentFormat::Epub => (fallback_title, "EPUB 电子书 · 点击打开查看".to_string()),
+        DocumentFormat::Mobi => (
+            fallback_title,
+            "MOBI/AZW3 电子书 · 点击打开查看".to_string(),
+        ),
+        DocumentFormat::Docx => (fallback_title, "Word 文档 · 点击打开查看".to_string()),
+        DocumentFormat::Xlsx => (fallback_title, "Excel 表格 · 点击打开查看".to_string()),
+        DocumentFormat::Pptx => (
+            fallback_title,
+            "PowerPoint 演示文稿 · 点击打开查看".to_string(),
+        ),
+    };
+
+    let format_str = match format {
+        DocumentFormat::Markdown => "markdown",
+        DocumentFormat::PlainText => "plain-text",
+        DocumentFormat::Tabular => "tabular",
+        DocumentFormat::Html => "html",
+        DocumentFormat::Docx => "docx",
+        DocumentFormat::Xlsx => "xlsx",
+        DocumentFormat::Pptx => "pptx",
+        DocumentFormat::Epub => "epub",
+        DocumentFormat::Mobi => "mobi",
+        DocumentFormat::Pdf => "pdf",
+    }
+    .to_string();
+
+    Ok(WikilinkPreview {
+        target_path: normalize_display_path(&target_path),
+        title,
+        file_name,
+        excerpt,
+        fragment,
+        block_id,
+        format: format_str,
+    })
+}
+
+#[tauri::command]
+pub async fn preview_wikilink(
+    base_path: String,
+    wikilink_target: String,
+    app: AppHandle,
+) -> Result<WikilinkPreview, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        preview_wikilink_impl(&base_path, &wikilink_target, &state)
     })
     .await
 }

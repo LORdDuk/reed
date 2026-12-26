@@ -516,3 +516,20 @@ export interface PdfExtractPagePayload {
   heightPt: number;
   jpegBase64: string;
 }
+
+export interface WikilinkPreview {
+  targetPath: string;
+  title: string;
+  fileName: string;
+  excerpt: string;
+  fragment?: string | null;
+  blockId?: string | null;
+  format: string;
+}
+
+export interface OpenDocumentTab {
+  path: string;
+  title: string;
+  fileName: string;
+  format?: DocumentFormat | null;
+}

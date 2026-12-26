@@ -22,6 +22,289 @@ pub const MAX_BACKLINK_ITEMS: usize = 200;
 pub const MAX_BACKLINKS_PER_FILE: usize = 3;
 pub const MAX_SNIPPET_CHARS: usize = 140;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WikilinkPreview {
+    pub target_path: String,
+    pub title: String,
+    pub file_name: String,
+    pub excerpt: String,
+    pub fragment: Option<String>,
+    pub block_id: Option<String>,
+    pub format: String,
+}
+
+fn strip_leading_frontmatter(source: &str) -> (Option<String>, &str) {
+    let trimmed = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut lines = trimmed.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (None, trimmed);
+    };
+    if first.trim() != "---" {
+        return (None, trimmed);
+    }
+    let mut offset = first.len();
+    let mut title = None;
+    for line in lines {
+        offset += line.len();
+        let t = line.trim();
+        if t == "---" || t == "..." {
+            return (title, &trimmed[offset..]);
+        }
+        if title.is_none() {
+            if let Some(rest) = t.strip_prefix("title:") {
+                let cleaned = rest.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    title = Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    (None, trimmed)
+}
+
+fn clean_inline_markdown_for_preview(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Image ![alt](url) -> [图片]
+        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if let Some(close_br) = chars[i + 2..].iter().position(|&c| c == ']') {
+                let after_br = i + 2 + close_br + 1;
+                if after_br < chars.len() && chars[after_br] == '(' {
+                    if let Some(close_p) = chars[after_br + 1..].iter().position(|&c| c == ')') {
+                        out.push_str("[图片]");
+                        i = after_br + 1 + close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Wikilink [[target|alias]] or [[target]]
+        if chars[i] == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if let Some(close) = (i + 2..chars.len().saturating_sub(1))
+                .find(|&j| chars[j] == ']' && chars[j + 1] == ']')
+            {
+                let inner: String = chars[i + 2..close].iter().collect();
+                let label = inner
+                    .split_once('|')
+                    .map(|(_, alias)| alias)
+                    .unwrap_or(&inner);
+                out.push_str(label.trim());
+                i = close + 2;
+                continue;
+            }
+        }
+        // Markdown link [label](url) -> label
+        if chars[i] == '[' {
+            if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let after_br = i + 1 + close_br + 1;
+                if after_br < chars.len() && chars[after_br] == '(' {
+                    if let Some(close_p) = chars[after_br + 1..].iter().position(|&c| c == ')') {
+                        let label: String = chars[i + 1..i + 1 + close_br].iter().collect();
+                        out.push_str(&label);
+                        i = after_br + 1 + close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Strip inline backticks and bold markers
+        if chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        if (chars[i] == '*' || chars[i] == '_') && i + 1 < chars.len() && chars[i + 1] == chars[i] {
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+fn normalize_heading_match_key(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn strip_trailing_block_id(line: &str, block_id: &str) -> Option<String> {
+    let trimmed = line.trim_end();
+    let needle = format!("^{block_id}");
+    if !trimmed.ends_with(&needle) {
+        return None;
+    }
+    let before = &trimmed[..trimmed.len() - needle.len()];
+    if before.is_empty() || before.ends_with(char::is_whitespace) {
+        return Some(before.trim_end().to_string());
+    }
+    None
+}
+
+fn parse_md_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = trimmed.get(level..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((level, rest.trim()))
+}
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let end = text
+        .char_indices()
+        .nth(max_chars.saturating_sub(1))
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    format!("{}…", text[..end].trim_end())
+}
+
+pub fn extract_markdown_title_hint(source: &str) -> Option<String> {
+    let (fm_title, body) = strip_leading_frontmatter(source);
+    if fm_title.is_some() {
+        return fm_title;
+    }
+    for line in body.lines() {
+        if let Some((1, text)) = parse_md_heading(line) {
+            let cleaned = clean_inline_markdown_for_preview(text);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_markdown_preview_excerpt(
+    source: &str,
+    fragment: Option<&str>,
+    block_id: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let (_, body) = strip_leading_frontmatter(source);
+    let lines: Vec<&str> = body.lines().collect();
+    let mut collected: Vec<String> = Vec::new();
+
+    if let Some(bid) = block_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hit_idx) = lines
+            .iter()
+            .position(|l| strip_trailing_block_id(l, bid).is_some())
+        {
+            if let Some(stripped) = strip_trailing_block_id(lines[hit_idx], bid) {
+                let cleaned = clean_inline_markdown_for_preview(&stripped);
+                if !cleaned.is_empty() {
+                    collected.push(cleaned);
+                }
+            }
+            let mut extra = 0usize;
+            for line in &lines[hit_idx + 1..] {
+                let t = line.trim();
+                if t.is_empty() || parse_md_heading(t).is_some() {
+                    if extra > 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let cleaned = clean_inline_markdown_for_preview(t);
+                if !cleaned.is_empty() {
+                    collected.push(cleaned);
+                    extra += 1;
+                    if extra >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        if let Some(frag) = fragment.map(str::trim).filter(|s| !s.is_empty()) {
+            let frag_lower = frag.to_lowercase();
+            let frag_slug = normalize_heading_match_key(frag);
+            if let Some((h_idx, (h_level, _))) = lines.iter().enumerate().find_map(|(i, l)| {
+                let (lvl, text) = parse_md_heading(l)?;
+                let text_clean = clean_inline_markdown_for_preview(text);
+                let matched = text_clean.to_lowercase() == frag_lower
+                    || (!frag_slug.is_empty()
+                        && normalize_heading_match_key(&text_clean) == frag_slug);
+                if matched {
+                    Some((i, (lvl, text)))
+                } else {
+                    None
+                }
+            }) {
+                for line in &lines[h_idx + 1..] {
+                    if let Some((lvl, _)) = parse_md_heading(line) {
+                        if lvl <= h_level {
+                            break;
+                        }
+                    }
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with("```") {
+                        continue;
+                    }
+                    let cleaned = clean_inline_markdown_for_preview(t);
+                    if !cleaned.is_empty() {
+                        collected.push(cleaned);
+                    }
+                    if collected.iter().map(|s| s.len()).sum::<usize>()
+                        > max_chars.saturating_mul(2)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        for line in &lines {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("```") {
+                continue;
+            }
+            if let Some((_, text)) = parse_md_heading(t) {
+                if collected.is_empty() {
+                    let cleaned = clean_inline_markdown_for_preview(text);
+                    if !cleaned.is_empty() {
+                        collected.push(cleaned);
+                    }
+                }
+                continue;
+            }
+            let cleaned = clean_inline_markdown_for_preview(t);
+            if !cleaned.is_empty() {
+                collected.push(cleaned);
+            }
+            if collected.iter().map(|s| s.len()).sum::<usize>() > max_chars.saturating_mul(2) {
+                break;
+            }
+        }
+    }
+
+    let joined = collected.join("\n");
+    truncate_chars_with_ellipsis(joined.trim(), max_chars)
+}
+
 /// Read a backlink source through one open handle and make sure that handle still names the
 /// canonical in-scope file after opening. This closes the path-check/open replacement window on
 /// filesystems that expose stable file identities.
@@ -1630,5 +1913,28 @@ mod tests {
             Path::new(&backlinks.items[0].source_path),
             &canonical_display_path(&source)
         ));
+    }
+
+    #[test]
+    fn extract_markdown_preview_excerpt_supports_frontmatter_heading_and_block_id() {
+        let doc = "---\ntitle: 系统设计\naliases:\n  - Arch\n---\n\n# 系统设计\n\n导语包含 **粗体** 和 [[other|别名]]。\n\n## 缓存策略\n\n前缀缓存命中率是核心指标。 ^cache-tip\n后续说明段落。\n\n## 其他章节\n\n不应混入。\n";
+
+        assert_eq!(
+            extract_markdown_title_hint(doc).as_deref(),
+            Some("系统设计")
+        );
+
+        let block_excerpt = extract_markdown_preview_excerpt(doc, None, Some("cache-tip"), 200);
+        assert!(block_excerpt.contains("前缀缓存命中率是核心指标。"));
+        assert!(!block_excerpt.contains("^cache-tip"));
+        assert!(block_excerpt.contains("后续说明段落。"));
+
+        let heading_excerpt = extract_markdown_preview_excerpt(doc, Some("缓存策略"), None, 200);
+        assert!(heading_excerpt.contains("前缀缓存命中率是核心指标。"));
+        assert!(!heading_excerpt.contains("不应混入。"));
+
+        let body_excerpt = extract_markdown_preview_excerpt(doc, None, None, 200);
+        assert!(body_excerpt.contains("导语包含 粗体 和 别名。"));
+        assert!(!body_excerpt.contains("aliases:"));
     }
 }

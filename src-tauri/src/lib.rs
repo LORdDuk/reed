@@ -411,6 +411,7 @@ pub fn run() {
             commands::refresh_active_document,
             commands::refresh_active_workspace,
             commands::open_wikilink,
+            commands::preview_wikilink,
             commands::list_backlinks,
             commands::search_workspace,
             commands::list_annotations,

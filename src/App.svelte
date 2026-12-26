@@ -49,6 +49,7 @@
     openSampleWorkspace,
     openExternalUrl,
     openWikilink,
+    previewWikilink,
     pickDictionaryFile,
     pickPdfExportTarget,
     pickPdfExtractTarget,
@@ -109,12 +110,14 @@
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
   import RenameDialog from './lib/components/RenameDialog.svelte';
   import ShortcutsDialog from './lib/components/ShortcutsDialog.svelte';
+  import TabBar from './lib/components/TabBar.svelte';
   import TagEditorModal from './lib/components/TagEditorModal.svelte';
   import BookMetaModal from './lib/components/BookMetaModal.svelte';
   import TocSidebar from './lib/components/TocSidebar.svelte';
   import Toolbar from './lib/components/Toolbar.svelte';
   import TtsFloatingBar from './lib/components/TtsFloatingBar.svelte';
   import UpdateDialog, { type UpdateDialogPhase } from './lib/components/UpdateDialog.svelte';
+  import WikilinkPreviewPopover from './lib/components/WikilinkPreviewPopover.svelte';
   import WorkspaceSearchModal from './lib/components/WorkspaceSearchModal.svelte';
   import { copyTextToClipboard } from './lib/clipboard';
   import { getFormatBadgeLabel } from './lib/formats';
@@ -176,6 +179,7 @@
     InstallKind,
     LibraryBookItem,
     LightboxMedia,
+    OpenDocumentTab,
     PdfExtractPagePayload,
     PendingRelativePrompt,
     RawHtmlPolicy,
@@ -191,6 +195,7 @@
     UpdateAvailableInfo,
     UpdateProgressEvent,
     ViewStage,
+    WikilinkPreview,
     WindowModePatch,
     WindowModeSnapshot,
     WorkspaceChangedEvent,
@@ -278,6 +283,191 @@
   let shortcutsOpen = $state(false);
   let workspaceSearchOpen = $state(false);
   let globalAnnotationsOpen = $state(false);
+
+  const OPEN_TABS_STORAGE_KEY = 'reed:open-tabs';
+  const MAX_OPEN_TABS = 16;
+
+  function loadInitialOpenTabs(): OpenDocumentTab[] {
+    try {
+      const raw = window.localStorage.getItem(OPEN_TABS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((t): t is OpenDocumentTab => t && typeof t.path === 'string' && t.path.trim().length > 0)
+        .slice(0, MAX_OPEN_TABS);
+    } catch {
+      return [];
+    }
+  }
+
+  function persistOpenTabs(tabs: OpenDocumentTab[]) {
+    try {
+      window.localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(tabs.slice(0, MAX_OPEN_TABS)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  let openTabs = $state<OpenDocumentTab[]>(loadInitialOpenTabs());
+
+  $effect(() => {
+    const doc = activeDocument;
+    if (!doc?.path || isGuidePath(doc.path)) return;
+    const entry: OpenDocumentTab = {
+      path: doc.path,
+      title: doc.title || doc.fileName || doc.path,
+      fileName: doc.fileName || doc.path,
+      format: doc.format,
+    };
+    const existingIdx = openTabs.findIndex((t) => samePathCI(t.path, doc.path));
+    if (existingIdx >= 0) {
+      const prev = openTabs[existingIdx];
+      if (prev.title !== entry.title || prev.fileName !== entry.fileName || prev.format !== entry.format) {
+        const next = openTabs.slice();
+        next[existingIdx] = entry;
+        openTabs = next;
+        persistOpenTabs(next);
+      }
+      return;
+    }
+    const next = [...openTabs, entry].slice(-MAX_OPEN_TABS);
+    openTabs = next;
+    persistOpenTabs(next);
+  });
+
+  async function handleSelectTab(path: string) {
+    if (loading || printingPdf || !path) return;
+    if (activeDocument?.path && samePathCI(activeDocument.path, path)) return;
+    const inFav = favoriteFiles.some((f) => samePathCI(f.path, path));
+    const inRecent = recentFiles.some((r) => samePathCI(r.path, path));
+    await openFromSwitcher(inFav ? 'favorite' : inRecent ? 'recent' : 'workspace', path);
+  }
+
+  function handleCloseTab(path: string) {
+    const idx = openTabs.findIndex((t) => samePathCI(t.path, path));
+    if (idx < 0) return;
+    const wasActive = Boolean(activeDocument?.path && samePathCI(activeDocument.path, path));
+    const next = openTabs.filter((_, i) => i !== idx);
+    openTabs = next;
+    persistOpenTabs(next);
+    if (wasActive && next.length > 0) {
+      const targetTab = next[Math.min(idx, next.length - 1)];
+      void handleSelectTab(targetTab.path);
+    }
+  }
+
+  function handleCloseOtherTabs(keepPath: string) {
+    const kept = openTabs.filter((t) => samePathCI(t.path, keepPath));
+    openTabs = kept;
+    persistOpenTabs(kept);
+  }
+
+  // v1.7.0: Wikilink hover preview popover
+  let wikilinkPreviewOpen = $state(false);
+  let wikilinkPreviewTarget = $state<string | null>(null);
+  let wikilinkPreviewData = $state<WikilinkPreview | null>(null);
+  let wikilinkPreviewLoading = $state(false);
+  let wikilinkPreviewError = $state<string | null>(null);
+  let wikilinkPreviewRect = $state<DOMRect | null>(null);
+  let wikilinkPreviewShowTimer: ReturnType<typeof setTimeout> | null = null;
+  let wikilinkPreviewHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let wikilinkPreviewSeq = 0;
+  const wikilinkPreviewCache = new Map<string, WikilinkPreview>();
+
+  function clearWikilinkPreviewTimers() {
+    if (wikilinkPreviewShowTimer !== null) {
+      clearTimeout(wikilinkPreviewShowTimer);
+      wikilinkPreviewShowTimer = null;
+    }
+    if (wikilinkPreviewHideTimer !== null) {
+      clearTimeout(wikilinkPreviewHideTimer);
+      wikilinkPreviewHideTimer = null;
+    }
+  }
+
+  function closeWikilinkPreview() {
+    clearWikilinkPreviewTimers();
+    wikilinkPreviewSeq += 1;
+    wikilinkPreviewOpen = false;
+    wikilinkPreviewTarget = null;
+    wikilinkPreviewData = null;
+    wikilinkPreviewLoading = false;
+    wikilinkPreviewError = null;
+    wikilinkPreviewRect = null;
+  }
+
+  function handleHoverWikilink(target: string, rect: DOMRect) {
+    if (mobileMode || !activeDocument?.path || !target.trim()) return;
+    if (wikilinkPreviewHideTimer !== null) {
+      clearTimeout(wikilinkPreviewHideTimer);
+      wikilinkPreviewHideTimer = null;
+    }
+    if (wikilinkPreviewShowTimer !== null) {
+      clearTimeout(wikilinkPreviewShowTimer);
+      wikilinkPreviewShowTimer = null;
+    }
+    const basePath = activeDocument.path;
+    const cacheKey = `${basePath.toLowerCase()}||${target.trim()}`;
+    wikilinkPreviewShowTimer = setTimeout(() => {
+      wikilinkPreviewShowTimer = null;
+      wikilinkPreviewTarget = target;
+      wikilinkPreviewRect = rect;
+      wikilinkPreviewOpen = true;
+      const cached = wikilinkPreviewCache.get(cacheKey);
+      if (cached) {
+        wikilinkPreviewData = cached;
+        wikilinkPreviewLoading = false;
+        wikilinkPreviewError = null;
+        return;
+      }
+      wikilinkPreviewData = null;
+      wikilinkPreviewLoading = true;
+      wikilinkPreviewError = null;
+      const seq = ++wikilinkPreviewSeq;
+      void previewWikilink(basePath, target)
+        .then((res) => {
+          if (seq !== wikilinkPreviewSeq) return;
+          wikilinkPreviewCache.set(cacheKey, res);
+          wikilinkPreviewData = res;
+          wikilinkPreviewLoading = false;
+        })
+        .catch((err) => {
+          if (seq !== wikilinkPreviewSeq) return;
+          wikilinkPreviewLoading = false;
+          wikilinkPreviewError = err instanceof Error ? err.message : String(err);
+        });
+    }, 280);
+  }
+
+  function scheduleCloseWikilinkPreview() {
+    if (wikilinkPreviewShowTimer !== null) {
+      clearTimeout(wikilinkPreviewShowTimer);
+      wikilinkPreviewShowTimer = null;
+    }
+    if (wikilinkPreviewHideTimer !== null) {
+      clearTimeout(wikilinkPreviewHideTimer);
+    }
+    wikilinkPreviewHideTimer = setTimeout(() => {
+      closeWikilinkPreview();
+    }, 180);
+  }
+
+  function cancelCloseWikilinkPreview() {
+    if (wikilinkPreviewHideTimer !== null) {
+      clearTimeout(wikilinkPreviewHideTimer);
+      wikilinkPreviewHideTimer = null;
+    }
+  }
+
+  let wikilinkCacheDocRef: RenderedDocument | null = null;
+  $effect(() => {
+    const current = activeDocument;
+    if (current === wikilinkCacheDocRef) return;
+    wikilinkCacheDocRef = current;
+    wikilinkPreviewCache.clear();
+    closeWikilinkPreview();
+  });
   let workspaceSearchInitialQuery = $state('');
   let workspaceSearchRootFilter = $state<string | null>(null);
   let rightTab = $state<RightSidebarTab>('toc');
@@ -6078,6 +6268,17 @@
   />
   {/if}
 
+  {#if !mobileMode && !windowMode.borderless && !focusMode && openTabs.length >= 2}
+    <TabBar
+      tabs={openTabs}
+      activePath={activeDocument?.path ?? null}
+      disabled={loading || printingPdf}
+      onSelectTab={(path) => void handleSelectTab(path)}
+      onCloseTab={handleCloseTab}
+      onCloseOtherTabs={handleCloseOtherTabs}
+    />
+  {/if}
+
   <div class="workspace-body">
     {#if !mobileMode && !windowMode.borderless && showFiles && filesOverlayMode}
       <button
@@ -6386,7 +6587,12 @@
                 onOpenFile={handleOpenFile}
                 onOpenFolder={handleOpenFolder}
                 onOpenRelativeFile={handleOpenRelativeFile}
-                onOpenWikilink={(target) => void handleOpenWikilink(target)}
+                onOpenWikilink={(target) => {
+                  closeWikilinkPreview();
+                  void handleOpenWikilink(target);
+                }}
+                onHoverWikilink={handleHoverWikilink}
+                onLeaveWikilink={scheduleCloseWikilinkPreview}
                 onLookupDictionary={(term, rect, anchor) =>
                   void openDictionaryLookup(term, rect, anchor ?? null)}
                 onRequestExternalUrl={handleRequestExternalUrl}
@@ -7201,6 +7407,22 @@
   y={contextMenu?.y ?? 0}
   items={contextMenu?.items ?? []}
   onClose={() => (contextMenu = null)}
+/>
+
+<WikilinkPreviewPopover
+  open={wikilinkPreviewOpen}
+  preview={wikilinkPreviewData}
+  loading={wikilinkPreviewLoading}
+  error={wikilinkPreviewError}
+  anchorRect={wikilinkPreviewRect}
+  onOpenTarget={() => {
+    const target = wikilinkPreviewTarget;
+    closeWikilinkPreview();
+    if (target) void handleOpenWikilink(target);
+  }}
+  onPointerEnter={cancelCloseWikilinkPreview}
+  onPointerLeave={scheduleCloseWikilinkPreview}
+  onClose={closeWikilinkPreview}
 />
 
 {#if windowLockBanner}

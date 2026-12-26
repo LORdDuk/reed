@@ -73,6 +73,8 @@
     onOpenFolder: () => void;
     onOpenRelativeFile?: (relativeHref: string) => void;
     onOpenWikilink?: (target: string) => void;
+    onHoverWikilink?: (target: string, rect: DOMRect) => void;
+    onLeaveWikilink?: () => void;
     onLookupDictionary?: (term: string, rect: DOMRect, anchor?: AnnotationAnchor | null) => void;
     onRequestExternalUrl?: (url: string) => void;
     onOpenExternalUrl: (url: string) => Promise<void>;
@@ -137,6 +139,8 @@
     onOpenFolder,
     onOpenRelativeFile,
     onOpenWikilink,
+    onHoverWikilink,
+    onLeaveWikilink,
     onLookupDictionary,
     onRequestExternalUrl,
     onOpenExternalUrl,
@@ -2053,6 +2057,33 @@
 
   const safeDocHtml = $derived(doc ? sanitizeRenderedHtml(doc.html) : '');
 
+  let hoveredWikilinkEl: HTMLAnchorElement | null = null;
+
+  function clearHoveredWikilink() {
+    if (hoveredWikilinkEl) {
+      hoveredWikilinkEl = null;
+      onLeaveWikilink?.();
+    }
+  }
+
+  function handleArticleMouseOver(event: MouseEvent) {
+    if (isSecondary || !onHoverWikilink) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest<HTMLAnchorElement>('a[data-wikilink="true"]');
+    if (!anchor || !articleEl?.contains(anchor)) return;
+    const href = anchor.getAttribute('href')?.trim();
+    if (!href || anchor === hoveredWikilinkEl) return;
+    hoveredWikilinkEl = anchor;
+    onHoverWikilink(href, anchor.getBoundingClientRect());
+  }
+
+  function handleArticleMouseOut(event: MouseEvent) {
+    if (!hoveredWikilinkEl) return;
+    const related = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (related && hoveredWikilinkEl.contains(related)) return;
+    clearHoveredWikilink();
+  }
+
   function handleArticleClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest('a') as HTMLAnchorElement | null;
@@ -2433,6 +2464,7 @@
             {#key chineseVariant}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <!-- svelte-ignore a11y_mouse_events_have_key_events -->
             <article
               class="md-prose"
               class:is-txt={doc.format === 'plain-text' && !isLogFileName(doc.fileName)}
@@ -2447,6 +2479,8 @@
               bind:this={articleEl}
               onclick={handleArticleClick}
               onauxclick={handleArticleAuxClick}
+              onmouseover={handleArticleMouseOver}
+              onmouseout={handleArticleMouseOut}
             >
               {@html safeDocHtml}
             </article>

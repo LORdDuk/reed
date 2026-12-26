@@ -40,6 +40,7 @@ import type {
   ThemeMode,
   ToggleFavoriteResponse,
   UpdateCheckResponse,
+  WikilinkPreview,
   WindowModePatch,
   WindowModeSnapshot,
   WorkspaceSearchResponse,
@@ -677,4 +678,14 @@ export function clearDictionary(): Promise<void> {
 
 export function lookupDictionary(term: string): Promise<DictionaryLookupResponse> {
   return invoke<DictionaryLookupResponse>('lookup_dictionary', { term });
+}
+
+export function previewWikilink(
+  basePath: string,
+  wikilinkTarget: string,
+): Promise<WikilinkPreview> {
+  return invoke<WikilinkPreview>('preview_wikilink', {
+    basePath,
+    wikilinkTarget,
+  });
 }

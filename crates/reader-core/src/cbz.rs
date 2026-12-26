@@ -471,7 +471,7 @@ pub fn extract_cbz_cover_image(
 mod tests {
     use super::*;
     use crate::epub::read_scoped_book_asset_with_limit;
-    use crate::workspace::{open_target, WorkspaceScope};
+    use crate::workspace::{canonical_display_path, open_target, WorkspaceScope};
     use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
@@ -520,6 +520,7 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_slice()))
             .collect();
         write_cbz(&cbz, &borrowed);
+        let cbz = canonical_display_path(&cbz);
 
         let snap = open_target(temp.path()).unwrap();
         let scope = WorkspaceScope::from_snapshot(&snap).unwrap();
@@ -554,6 +555,7 @@ mod tests {
             &cbz,
             &[("01.png", &valid_png), ("02_fake.png", fake_png.as_slice())],
         );
+        let cbz = canonical_display_path(&cbz);
 
         let snap = open_target(temp.path()).unwrap();
         let scope = WorkspaceScope::from_snapshot(&snap).unwrap();
@@ -586,6 +588,7 @@ mod tests {
                 ("03_ok.png", &valid_cover),
             ],
         );
+        let cbz = canonical_display_path(&cbz);
 
         let cover = extract_cbz_cover_image(&cbz, 128)
             .unwrap()

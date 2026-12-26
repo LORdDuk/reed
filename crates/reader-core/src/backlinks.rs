@@ -1,8 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -305,10 +307,219 @@ pub fn extract_markdown_preview_excerpt(
     truncate_chars_with_ellipsis(joined.trim(), max_chars)
 }
 
+const MAX_ALIAS_CACHE_ENTRIES: usize = 4_000;
+const MAX_LINKS_CACHE_ENTRIES: usize = 2_000;
+const MAX_LINKS_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+enum BacklinkFileIdentity {
+    Unix {
+        dev: u64,
+        ino: u64,
+        ctime: i64,
+        ctime_nsec: i64,
+    },
+    Windows {
+        volume_serial: u32,
+        file_index: u64,
+    },
+    Fallback {
+        created: Option<SystemTime>,
+    },
+}
+
+fn backlink_file_identity(file: &fs::File) -> Option<BacklinkFileIdentity> {
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some(BacklinkFileIdentity::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok != 0 {
+            return Some(BacklinkFileIdentity::Windows {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+            });
+        }
+    }
+    Some(BacklinkFileIdentity::Fallback {
+        created: meta.created().ok(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AliasCacheKey {
+    path_key: String,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LinksCacheKey {
+    path_key: String,
+    size: u64,
+    modified: Option<SystemTime>,
+    identity: BacklinkFileIdentity,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLinkLine {
+    line: usize,
+    snippet: String,
+    wikilink_paths: Vec<String>,
+    relative_dests: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMarkdownLinks {
+    byte_len: u64,
+    valid_utf8: bool,
+    title: String,
+    lines: Vec<CachedLinkLine>,
+    approx_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct BacklinksCache {
+    aliases: HashMap<AliasCacheKey, Vec<String>>,
+    alias_order: VecDeque<AliasCacheKey>,
+    links: HashMap<LinksCacheKey, Arc<CachedMarkdownLinks>>,
+    links_order: VecDeque<LinksCacheKey>,
+    links_bytes: usize,
+}
+
+impl BacklinksCache {
+    fn get_aliases(&mut self, key: &AliasCacheKey) -> Option<Vec<String>> {
+        let found = self.aliases.get(key)?.clone();
+        if let Some(pos) = self.alias_order.iter().position(|k| k == key) {
+            self.alias_order.remove(pos);
+        }
+        self.alias_order.push_back(key.clone());
+        Some(found)
+    }
+
+    fn insert_aliases(&mut self, key: AliasCacheKey, aliases: Vec<String>) {
+        if self.aliases.contains_key(&key) {
+            if let Some(pos) = self.alias_order.iter().position(|k| k == &key) {
+                self.alias_order.remove(pos);
+            }
+        }
+        while self.aliases.len() >= MAX_ALIAS_CACHE_ENTRIES && !self.alias_order.is_empty() {
+            if let Some(oldest) = self.alias_order.pop_front() {
+                self.aliases.remove(&oldest);
+            }
+        }
+        self.alias_order.push_back(key.clone());
+        self.aliases.insert(key, aliases);
+    }
+
+    fn get_links(&mut self, key: &LinksCacheKey) -> Option<Arc<CachedMarkdownLinks>> {
+        let found = self.links.get(key).cloned()?;
+        if let Some(pos) = self.links_order.iter().position(|k| k == key) {
+            self.links_order.remove(pos);
+        }
+        self.links_order.push_back(key.clone());
+        Some(found)
+    }
+
+    fn insert_links(&mut self, key: LinksCacheKey, entry: Arc<CachedMarkdownLinks>) {
+        if entry.approx_bytes > MAX_LINKS_CACHE_BYTES / 4 {
+            return;
+        }
+        if let Some(prev) = self.links.remove(&key) {
+            self.links_bytes = self.links_bytes.saturating_sub(prev.approx_bytes);
+            if let Some(pos) = self.links_order.iter().position(|k| k == &key) {
+                self.links_order.remove(pos);
+            }
+        }
+        while (self.links.len() >= MAX_LINKS_CACHE_ENTRIES
+            || self.links_bytes.saturating_add(entry.approx_bytes) > MAX_LINKS_CACHE_BYTES)
+            && !self.links_order.is_empty()
+        {
+            if let Some(oldest) = self.links_order.pop_front() {
+                if let Some(evicted) = self.links.remove(&oldest) {
+                    self.links_bytes = self.links_bytes.saturating_sub(evicted.approx_bytes);
+                }
+            }
+        }
+        self.links_bytes = self.links_bytes.saturating_add(entry.approx_bytes);
+        self.links_order.push_back(key.clone());
+        self.links.insert(key, entry);
+    }
+}
+
+static BACKLINKS_CACHE: OnceLock<Mutex<BacklinksCache>> = OnceLock::new();
+
+fn backlinks_cache() -> &'static Mutex<BacklinksCache> {
+    BACKLINKS_CACHE.get_or_init(|| Mutex::new(BacklinksCache::default()))
+}
+
+/// Clear the process-wide incremental backlinks and alias cache.
+pub fn clear_backlinks_cache() {
+    if let Ok(mut guard) = backlinks_cache().lock() {
+        guard.aliases.clear();
+        guard.alias_order.clear();
+        guard.links.clear();
+        guard.links_order.clear();
+        guard.links_bytes = 0;
+    }
+}
+
+/// Return `(alias_entries, link_entries)` currently held in the backlinks incremental cache.
+pub fn backlinks_cache_stats() -> (usize, usize) {
+    match backlinks_cache().lock() {
+        Ok(guard) => (guard.aliases.len(), guard.links.len()),
+        Err(_) => (0, 0),
+    }
+}
+
+/// Probe a canonical file and build a verified cache key without reading its body.
+fn probe_backlink_file_key(path: &Path, max_bytes: u64) -> Option<(LinksCacheKey, u64)> {
+    let canonical_before = canonicalize_local_path(path).ok()?;
+    if !paths_equal(&canonical_before, path) {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > max_bytes {
+        return None;
+    }
+    let canonical_after = canonicalize_local_path(path).ok()?;
+    if !paths_equal(&canonical_after, path) {
+        return None;
+    }
+    let path_file_after = fs::File::open(path).ok()?;
+    if !same_file_identity(&file, &path_file_after) {
+        return None;
+    }
+    let identity = backlink_file_identity(&file)?;
+    let key = LinksCacheKey {
+        path_key: path_compare_key(&normalize_display_path(&canonical_after)),
+        size: opened.len(),
+        modified: opened.modified().ok(),
+        identity,
+    };
+    Some((key, opened.len()))
+}
+
 /// Read a backlink source through one open handle and make sure that handle still names the
 /// canonical in-scope file after opening. This closes the path-check/open replacement window on
 /// filesystems that expose stable file identities.
-fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<(Vec<u8>, LinksCacheKey)> {
     let canonical_before = canonicalize_local_path(path).ok()?;
     if !paths_equal(&canonical_before, path) {
         return None;
@@ -347,7 +558,14 @@ fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     {
         return None;
     }
-    Some(bytes)
+    let identity = backlink_file_identity(&file)?;
+    let key = LinksCacheKey {
+        path_key: path_compare_key(&normalize_display_path(&canonical_after_read)),
+        size: opened.len(),
+        modified: opened.modified().ok(),
+        identity,
+    };
+    Some((bytes, key))
 }
 
 #[cfg(unix)]
@@ -453,6 +671,23 @@ struct IndexedDoc {
 const MAX_ALIAS_HEAD_BYTES: u64 = 4096;
 
 fn read_doc_aliases_lower(path: &Path) -> Vec<String> {
+    let cache_key = fs::metadata(path).ok().and_then(|meta| {
+        if !meta.is_file() {
+            return None;
+        }
+        Some(AliasCacheKey {
+            path_key: path_compare_key(&normalize_display_path(path)),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    });
+    if let Some(ref key) = cache_key {
+        if let Ok(mut guard) = backlinks_cache().lock() {
+            if let Some(hit) = guard.get_aliases(key) {
+                return hit;
+            }
+        }
+    }
     let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
@@ -465,10 +700,16 @@ fn read_doc_aliases_lower(path: &Path) -> Vec<String> {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&buf);
-    extract_frontmatter_aliases(&text)
+    let aliases: Vec<String> = extract_frontmatter_aliases(&text)
         .into_iter()
         .map(|a| a.to_lowercase())
-        .collect()
+        .collect();
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = backlinks_cache().lock() {
+            guard.insert_aliases(key, aliases.clone());
+        }
+    }
+    aliases
 }
 
 fn is_valid_block_id(id: &str) -> bool {
@@ -1172,6 +1413,103 @@ fn relative_link_matches_target(
 
 const CANCELLATION_CHECK_INTERVAL_LINES: usize = 64;
 
+fn extract_cached_markdown_links(
+    bytes: Vec<u8>,
+    fallback_title: &str,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<CachedMarkdownLinks> {
+    let byte_len = bytes.len() as u64;
+    let Ok(raw_text) = String::from_utf8(bytes) else {
+        return Some(CachedMarkdownLinks {
+            byte_len,
+            valid_utf8: false,
+            title: fallback_title.to_string(),
+            lines: Vec::new(),
+            approx_bytes: 64,
+        });
+    };
+    let text = strip_leading_bom(&raw_text);
+    let mut cached_lines: Vec<CachedLinkLine> = Vec::new();
+    let mut approx_bytes = 64usize;
+    let mut in_frontmatter = false;
+    let mut first_line = true;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        if idx % CANCELLATION_CHECK_INTERVAL_LINES == 0 && is_cancelled() {
+            return None;
+        }
+        let trimmed = raw_line.trim();
+        if first_line {
+            first_line = false;
+            if trimmed == "---" {
+                in_frontmatter = true;
+                continue;
+            }
+        } else if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
+        if let Some((fc, flen)) = in_fence {
+            if fence_close_matches(raw_line, fc, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some((fc, flen)) = fence_open_marker(raw_line) {
+            in_fence = Some((fc, flen));
+            continue;
+        }
+        if !raw_line.contains('[') {
+            continue;
+        }
+        let cleaned_line = strip_inline_code_spans(raw_line);
+        let cleaned_line = cleaned_line.as_ref();
+
+        let mut wikilink_paths: Vec<String> = Vec::new();
+        for raw_wiki in extract_wikilinks_from_line(cleaned_line) {
+            if let Ok((clean_path, _frag, _block_id)) = split_wikilink_raw(raw_wiki) {
+                if !clean_path.is_empty() {
+                    wikilink_paths.push(clean_path);
+                }
+            }
+        }
+        let relative_dests = extract_markdown_link_dests_from_line(cleaned_line);
+        if wikilink_paths.is_empty() && relative_dests.is_empty() {
+            continue;
+        }
+        let snippet = truncate_snippet(raw_line);
+        approx_bytes = approx_bytes
+            .saturating_add(snippet.len())
+            .saturating_add(wikilink_paths.iter().map(String::len).sum::<usize>())
+            .saturating_add(relative_dests.iter().map(String::len).sum::<usize>())
+            .saturating_add(64);
+        cached_lines.push(CachedLinkLine {
+            line: idx + 1,
+            snippet,
+            wikilink_paths,
+            relative_dests,
+        });
+    }
+
+    let title = if cached_lines.is_empty() {
+        String::new()
+    } else {
+        extract_title_from_markdown(text, fallback_title)
+    };
+    approx_bytes = approx_bytes.saturating_add(title.len());
+
+    Some(CachedMarkdownLinks {
+        byte_len,
+        valid_utf8: true,
+        title,
+        lines: cached_lines,
+        approx_bytes,
+    })
+}
+
 /// Find all Markdown/MDX documents across open workspaces that link to `target_path`
 /// via standard relative links or `[[wikilinks]]`.
 ///
@@ -1246,40 +1584,60 @@ pub fn find_backlinks_cancellable(
         // bytes are not valid UTF-8, must still consume the scan budget. Otherwise a
         // workspace full of undecodable `.md` files bypasses both caps completely.
         searched_files += 1;
-        let Some(bytes) = read_backlink_file_checked(&doc.path, MAX_DOCUMENT_BYTES) else {
-            // No bytes were returned; charge the on-disk size so repeated failing reads are
-            // not free either.
-            if let Ok(meta) = fs::metadata(&doc.path) {
-                scanned_bytes = scanned_bytes.saturating_add(meta.len());
-            }
-            if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
-                truncated = true;
-            }
-            continue;
-        };
-        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
-        if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
-            truncated = true;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        let text = strip_leading_bom(&text);
 
         let fallback_title = doc
             .path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| doc.relative_posix.clone());
-        let mut source_title: Option<String> = None;
+
+        let cached_entry =
+            probe_backlink_file_key(&doc.path, MAX_DOCUMENT_BYTES).and_then(|(probe_key, _)| {
+                backlinks_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.get_links(&probe_key))
+            });
+
+        let doc_links = match cached_entry {
+            Some(hit) => hit,
+            None => {
+                let Some((bytes, key)) = read_backlink_file_checked(&doc.path, MAX_DOCUMENT_BYTES)
+                else {
+                    // No bytes were returned; charge the on-disk size so repeated failing reads are
+                    // not free either.
+                    if let Ok(meta) = fs::metadata(&doc.path) {
+                        scanned_bytes = scanned_bytes.saturating_add(meta.len());
+                    }
+                    if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
+                        truncated = true;
+                    }
+                    continue;
+                };
+                let Some(parsed) =
+                    extract_cached_markdown_links(bytes, &fallback_title, is_cancelled)
+                else {
+                    return Ok(None);
+                };
+                let arc = Arc::new(parsed);
+                if let Ok(mut guard) = backlinks_cache().lock() {
+                    guard.insert_links(key, Arc::clone(&arc));
+                }
+                arc
+            }
+        };
+
+        scanned_bytes = scanned_bytes.saturating_add(doc_links.byte_len);
+        if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
+            truncated = true;
+        }
+        if !doc_links.valid_utf8 {
+            continue;
+        }
+
         let mut hits_in_file = 0usize;
-
-        let mut in_frontmatter = false;
-        let mut first_line = true;
-        let mut in_fence: Option<(char, usize)> = None;
-
-        for (idx, raw_line) in text.lines().enumerate() {
-            if idx % CANCELLATION_CHECK_INTERVAL_LINES == 0 && is_cancelled() {
+        for (line_idx, cached_line) in doc_links.lines.iter().enumerate() {
+            if line_idx % CANCELLATION_CHECK_INTERVAL_LINES == 0 && is_cancelled() {
                 return Ok(None);
             }
             if hits_in_file >= MAX_BACKLINKS_PER_FILE || items.len() >= MAX_BACKLINK_ITEMS {
@@ -1288,58 +1646,24 @@ pub fn find_backlinks_cancellable(
                 }
                 break;
             }
-            let trimmed = raw_line.trim();
-            if first_line {
-                first_line = false;
-                if trimmed == "---" {
-                    in_frontmatter = true;
-                    continue;
-                }
-            } else if in_frontmatter {
-                if trimmed == "---" || trimmed == "..." {
-                    in_frontmatter = false;
-                }
-                continue;
-            }
-            if let Some((fc, flen)) = in_fence {
-                if fence_close_matches(raw_line, fc, flen) {
-                    in_fence = None;
-                }
-                continue;
-            }
-            if let Some((fc, flen)) = fence_open_marker(raw_line) {
-                in_fence = Some((fc, flen));
-                continue;
-            }
-
-            if !raw_line.contains('[') {
-                continue;
-            }
-
-            let cleaned_line = strip_inline_code_spans(raw_line);
-            let cleaned_line = cleaned_line.as_ref();
             let mut matched_kind: Option<BacklinkKind> = None;
 
-            for raw_wiki in extract_wikilinks_from_line(cleaned_line) {
-                if let Ok((clean_path, _frag, _block_id)) = split_wikilink_raw(raw_wiki) {
-                    if !clean_path.is_empty() {
-                        if let Some(resolved_doc) =
-                            pick_best_doc_match(&doc.path, Some(doc.ws_index), &clean_path, &docs)
-                        {
-                            if resolved_doc.path_key == target_key
-                                || resolved_doc.lookup_key == target_lookup_key
-                            {
-                                matched_kind = Some(BacklinkKind::Wikilink);
-                                break;
-                            }
-                        }
+            for clean_path in &cached_line.wikilink_paths {
+                if let Some(resolved_doc) =
+                    pick_best_doc_match(&doc.path, Some(doc.ws_index), clean_path, &docs)
+                {
+                    if resolved_doc.path_key == target_key
+                        || resolved_doc.lookup_key == target_lookup_key
+                    {
+                        matched_kind = Some(BacklinkKind::Wikilink);
+                        break;
                     }
                 }
             }
 
             if matched_kind.is_none() {
-                for dest in extract_markdown_link_dests_from_line(cleaned_line) {
-                    if relative_link_matches_target(&doc.path, &dest, &target_lookup_key) {
+                for dest in &cached_line.relative_dests {
+                    if relative_link_matches_target(&doc.path, dest, &target_lookup_key) {
                         matched_kind = Some(BacklinkKind::RelativeLink);
                         break;
                     }
@@ -1347,9 +1671,11 @@ pub fn find_backlinks_cancellable(
             }
 
             if let Some(kind) = matched_kind {
-                let title = source_title
-                    .get_or_insert_with(|| extract_title_from_markdown(text, &fallback_title))
-                    .clone();
+                let source_title = if doc_links.title.is_empty() {
+                    fallback_title.clone()
+                } else {
+                    doc_links.title.clone()
+                };
                 let source_file_name = doc
                     .path
                     .file_name()
@@ -1357,13 +1683,13 @@ pub fn find_backlinks_cancellable(
                     .unwrap_or_default();
                 items.push(BacklinkEntry {
                     source_path: normalize_display_path(&doc.path),
-                    source_title: title,
+                    source_title,
                     source_file_name,
                     workspace_root: normalize_display_path(&doc.workspace_root),
                     workspace_name: doc.workspace_name.clone(),
                     relative_path: doc.relative_posix.clone(),
-                    line: idx + 1,
-                    snippet: truncate_snippet(raw_line),
+                    line: cached_line.line,
+                    snippet: cached_line.snippet.clone(),
                     link_kind: kind,
                 });
                 hits_in_file += 1;
@@ -1936,5 +2262,73 @@ mod tests {
         let body_excerpt = extract_markdown_preview_excerpt(doc, None, None, 200);
         assert!(body_excerpt.contains("导语包含 粗体 和 别名。"));
         assert!(!body_excerpt.contains("aliases:"));
+    }
+
+    #[test]
+    fn backlinks_cache_populates_and_invalidates_on_file_update() {
+        clear_backlinks_cache();
+        let temp = TempDir::new().unwrap();
+        let target_a = temp.path().join("alpha.md");
+        let target_b = temp.path().join("beta.md");
+        let source = temp.path().join("index.md");
+        fs::write(
+            &target_a,
+            "---\ntitle: Alpha\naliases:\n  - OldAlias\n---\n# Alpha\n",
+        )
+        .unwrap();
+        fs::write(&target_b, "# Beta\n").unwrap();
+        fs::write(&source, "# Index\nSee [[OldAlias]].\n").unwrap();
+
+        let ws = make_workspace(temp.path());
+        match resolve_wikilink_target(&source, "OldAlias", &ws).unwrap() {
+            WikilinkResolution::InWorkspace { path, .. } => {
+                assert!(paths_equal(&path, &canonical_display_path(&target_a)));
+            }
+            other => panic!("expected OldAlias -> alpha.md, got {other:?}"),
+        }
+
+        let first = find_backlinks(&target_a, &ws).unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert!(paths_equal(
+            Path::new(&first.items[0].source_path),
+            &canonical_display_path(&source)
+        ));
+        let (alias_entries, link_entries) = backlinks_cache_stats();
+        assert!(alias_entries >= 3);
+        assert!(link_entries >= 2);
+
+        // Repeat query hits cache cleanly with identical output.
+        let second = find_backlinks(&target_a, &ws).unwrap();
+        assert_eq!(first, second);
+
+        // Overwrite with different lengths so size + mtime invalidate cached entries immediately.
+        fs::write(
+            &target_a,
+            "---\ntitle: Alpha Updated\naliases:\n  - NewExpandedAlias\n---\n# Alpha Updated\n",
+        )
+        .unwrap();
+        fs::write(
+            &source,
+            "# Index Updated\nNow linking to [[beta]] instead of the old target note.\n",
+        )
+        .unwrap();
+
+        assert!(resolve_wikilink_target(&source, "OldAlias", &ws).is_err());
+        match resolve_wikilink_target(&source, "NewExpandedAlias", &ws).unwrap() {
+            WikilinkResolution::InWorkspace { path, .. } => {
+                assert!(paths_equal(&path, &canonical_display_path(&target_a)));
+            }
+            other => panic!("expected NewExpandedAlias -> alpha.md, got {other:?}"),
+        }
+
+        let alpha_after = find_backlinks(&target_a, &ws).unwrap();
+        assert!(alpha_after.items.is_empty());
+        let beta_after = find_backlinks(&target_b, &ws).unwrap();
+        assert_eq!(beta_after.items.len(), 1);
+        assert_eq!(beta_after.items[0].source_title, "Index Updated");
+        assert!(paths_equal(
+            Path::new(&beta_after.items[0].source_path),
+            &canonical_display_path(&source)
+        ));
     }
 }

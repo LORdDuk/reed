@@ -28,10 +28,10 @@ pub use annotations::{
     PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 pub use backlinks::{
-    extract_markdown_preview_excerpt, extract_markdown_title_hint, find_backlinks,
-    resolve_wikilink_target, BacklinkEntry, BacklinkKind, BacklinksResponse, WikilinkPreview,
-    WikilinkResolution, MAX_BACKLINKS_PER_FILE, MAX_BACKLINK_ITEMS, MAX_BACKLINK_SCAN_BYTES,
-    MAX_BACKLINK_SCAN_FILES,
+    backlinks_cache_stats, clear_backlinks_cache, extract_markdown_preview_excerpt,
+    extract_markdown_title_hint, find_backlinks, resolve_wikilink_target, BacklinkEntry,
+    BacklinkKind, BacklinksResponse, WikilinkPreview, WikilinkResolution, MAX_BACKLINKS_PER_FILE,
+    MAX_BACKLINK_ITEMS, MAX_BACKLINK_SCAN_BYTES, MAX_BACKLINK_SCAN_FILES,
 };
 pub use dialect::{DialectInfo, MarkdownDialect, RawHtmlPolicy, DIALECT_ID, DIALECT_NAME};
 pub use dictionary::{

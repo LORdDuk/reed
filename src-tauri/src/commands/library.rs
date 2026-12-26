@@ -1540,9 +1540,9 @@ pub(crate) fn rename_scoped_file_with_stamp(
                 Err(err) => {
                     // Roll back rename when changing extensions makes the active document unreadable.
                     if old_name != valid_name {
-                        if let Err(rollback_err) = fs::rename(&dest, &canonical) {
+                        if let Err(rollback_err) = rename_no_replace(&dest, &canonical) {
                             return Err(format!(
-                                "重命名后无法读取该文档，且自动恢复原文件名失败（原错误：{err}；回滚错误：{rollback_err}）"
+                                "重命名后无法读取该文档，且自动恢复原文件名失败（目标路径已存在或被占用；原错误：{err}；回滚错误：{rollback_err}）"
                             ));
                         }
                     }

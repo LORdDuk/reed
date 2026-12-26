@@ -66,12 +66,29 @@
     if (!preview?.format) return '';
     return getFormatBadgeLabel(preview.format as DocumentFormat);
   });
+
+  $effect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+    };
+  });
 </script>
 
 {#if open && anchorRect}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="wl-preview"
+    data-popover-layer="wikilink-preview"
     role="dialog"
     aria-label="双链预览"
     tabindex="-1"

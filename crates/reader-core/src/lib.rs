@@ -86,8 +86,8 @@ pub use pdf::{
     MAX_PDF_FULL_GET_BYTES, MAX_PDF_RANGE_BYTES, PDF_PROTOCOL_SCHEME,
 };
 pub use pdf_text::{
-    extract_pdf_pages_text, extract_pdf_pages_text_from_bytes, MAX_PDF_SEARCH_BYTES,
-    MAX_PDF_SEARCH_PAGES,
+    extract_pdf_pages_text, extract_pdf_pages_text_from_bytes,
+    extract_pdf_pages_text_from_bytes_cancellable, MAX_PDF_SEARCH_BYTES, MAX_PDF_SEARCH_PAGES,
 };
 pub use plaintext::{
     decode_text_bytes, parse_plain_text_bytes, MAX_TXT_BYTES, TXT_FALLBACK_CHUNK_BYTES,

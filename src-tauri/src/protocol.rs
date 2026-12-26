@@ -6,11 +6,29 @@ use reader_core::{
 use tauri::http::{header, Method, Response, StatusCode};
 
 /// Serve strictly scoped local image assets for the `mdasset` custom protocol.
+#[cfg(test)]
 pub fn handle_mdasset_request(
     scope: Option<WorkspaceScope>,
     method: &Method,
     uri_path: &str,
 ) -> Response<Vec<u8>> {
+    handle_mdasset_request_checked(scope, method, uri_path, None)
+}
+
+/// Serve strictly scoped local image assets for `mdasset` with Origin validation.
+pub fn handle_mdasset_request_checked(
+    scope: Option<WorkspaceScope>,
+    method: &Method,
+    uri_path: &str,
+    origin_header: Option<Result<&str, ()>>,
+) -> Response<Vec<u8>> {
+    let allow_origin = match origin_header {
+        None => None,
+        Some(Ok(origin)) if is_allowed_app_origin(origin) => Some(origin),
+        Some(Ok(_)) | Some(Err(())) => {
+            return plain_error_response(StatusCode::FORBIDDEN, "Origin Not Allowed");
+        }
+    };
     if method != Method::GET {
         return plain_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
     }
@@ -20,15 +38,33 @@ pub fn handle_mdasset_request(
     };
 
     let rel_path = uri_path.trim_start_matches('/');
-    build_asset_response(read_scoped_asset_in_scope(&scope, rel_path))
+    build_asset_response_with_origin(read_scoped_asset_in_scope(&scope, rel_path), allow_origin)
 }
 
-/// Serve strictly scoped embedded images from within container books (EPUB / DOCX / PPTX / MOBI / AZW3) for `bookasset`.
+/// Serve strictly scoped embedded images from within container books for `bookasset`.
+#[cfg(test)]
 pub fn handle_bookasset_request(
     scope: Option<WorkspaceScope>,
     method: &Method,
     uri_path: &str,
 ) -> Response<Vec<u8>> {
+    handle_bookasset_request_checked(scope, method, uri_path, None)
+}
+
+/// Serve strictly scoped embedded container book images for `bookasset` with Origin validation.
+pub fn handle_bookasset_request_checked(
+    scope: Option<WorkspaceScope>,
+    method: &Method,
+    uri_path: &str,
+    origin_header: Option<Result<&str, ()>>,
+) -> Response<Vec<u8>> {
+    let allow_origin = match origin_header {
+        None => None,
+        Some(Ok(origin)) if is_allowed_app_origin(origin) => Some(origin),
+        Some(Ok(_)) | Some(Err(())) => {
+            return plain_error_response(StatusCode::FORBIDDEN, "Origin Not Allowed");
+        }
+    };
     if method != Method::GET {
         return plain_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
     }
@@ -38,7 +74,7 @@ pub fn handle_bookasset_request(
     };
 
     let rel_path = uri_path.trim_start_matches('/');
-    build_asset_response(read_scoped_book_asset(&scope, rel_path))
+    build_asset_response_with_origin(read_scoped_book_asset(&scope, rel_path), allow_origin)
 }
 
 /// Serve strictly scoped PDF byte slices with HTTP `Range`, `HEAD`, and CORS support (`pdfdoc://`).
@@ -69,7 +105,7 @@ pub fn handle_pdfdoc_request_checked(
 ) -> Response<Vec<u8>> {
     let allow_origin = match origin_header {
         None => None,
-        Some(Ok(origin)) if is_allowed_pdf_origin(origin) => Some(origin),
+        Some(Ok(origin)) if is_allowed_app_origin(origin) => Some(origin),
         Some(Ok(_)) | Some(Err(())) => {
             return pdf_error_response(StatusCode::FORBIDDEN, "Origin Not Allowed", None);
         }
@@ -182,7 +218,7 @@ pub fn handle_pdfdoc_request_checked(
     }
 }
 
-fn is_allowed_pdf_origin(origin: &str) -> bool {
+fn is_allowed_app_origin(origin: &str) -> bool {
     if matches!(
         origin,
         "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
@@ -229,14 +265,22 @@ fn pdf_error_response(
     .expect("static pdf error response")
 }
 
-fn build_asset_response(result: Result<ScopedAsset, CoreError>) -> Response<Vec<u8>> {
+fn build_asset_response_with_origin(
+    result: Result<ScopedAsset, CoreError>,
+    allow_origin: Option<&str>,
+) -> Response<Vec<u8>> {
     match result {
         Ok(asset) => {
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, asset.mime_type)
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .header(header::CACHE_CONTROL, "no-store");
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::VARY, "Origin");
+
+            if let Some(origin) = allow_origin {
+                builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            }
 
             if asset.mime_type == "image/svg+xml" {
                 builder = builder.header(
@@ -810,5 +854,47 @@ mod tests {
         let _ = fs::remove_dir(&docs);
         #[cfg(unix)]
         let _ = fs::remove_file(&docs);
+    }
+
+    #[test]
+    fn mdasset_and_bookasset_reject_disallowed_origins() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("pic.png"), b"\x89PNG\r\n").unwrap();
+        let scope = WorkspaceScope::Folder {
+            root: canonical_display_path(&docs),
+        };
+
+        let bad_md = handle_mdasset_request_checked(
+            Some(scope.clone()),
+            &Method::GET,
+            "/pic.png",
+            Some(Ok("https://evil.example")),
+        );
+        assert_eq!(bad_md.status(), StatusCode::FORBIDDEN);
+
+        let good_md = handle_mdasset_request_checked(
+            Some(scope.clone()),
+            &Method::GET,
+            "/pic.png",
+            Some(Ok("http://tauri.localhost")),
+        );
+        assert_eq!(good_md.status(), StatusCode::OK);
+        assert_eq!(
+            good_md
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+
+        let bad_book = handle_bookasset_request_checked(
+            Some(scope),
+            &Method::GET,
+            "/missing",
+            Some(Ok("https://evil.example")),
+        );
+        assert_eq!(bad_book.status(), StatusCode::FORBIDDEN);
     }
 }

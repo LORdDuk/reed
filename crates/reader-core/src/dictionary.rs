@@ -330,17 +330,7 @@ impl LoadedDictionary {
     }
 }
 
-#[cfg(windows)]
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
+use crate::workspace::is_reparse_or_symlink;
 
 /// Validate that `path` is local (non-UNC/device), contains no `..` traversal, and that every
 /// ancestor component and the leaf itself is a plain filesystem entry (no symlink, and on Windows

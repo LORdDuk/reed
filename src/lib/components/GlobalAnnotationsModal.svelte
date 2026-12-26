@@ -21,7 +21,9 @@
 
   let { open, onClose, onJumpToAnnotation, onCopied, onExported }: Props = $props();
 
+  let dialogEl = $state<HTMLDivElement | null>(null);
   let searchEl = $state<HTMLInputElement | null>(null);
+  let previouslyFocused: HTMLElement | null = null;
   let query = $state('');
   let colorFilter = $state<HighlightColor | null>(null);
   let loading = $state(false);
@@ -62,8 +64,9 @@
 
   $effect(() => {
     if (!open) return;
+    previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     collapsedDocs = new Set();
-    void refresh(colorFilter, query);
     void tick().then(() => {
       if (open) searchEl?.focus();
     });
@@ -74,24 +77,54 @@
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab' && dialogEl) {
+        const focusables = Array.from(
+          dialogEl.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialogEl.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialogEl.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+      previouslyFocused = null;
     };
+  });
+
+  $effect(() => {
+    if (!open) return;
+    void refresh(colorFilter, query);
   });
 
   function selectColor(color: HighlightColor | null) {
     if (colorFilter === color) return;
     colorFilter = color;
-    void refresh(color, query);
   }
 
   function handleQueryInput(event: Event) {
-    const val = (event.currentTarget as HTMLInputElement).value;
-    query = val;
-    void refresh(colorFilter, val);
+    query = (event.currentTarget as HTMLInputElement).value;
   }
 
   function toggleCollapse(docPath: string) {
@@ -165,6 +198,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="ga-backdrop" data-modal-layer="global-annotations-modal" onclick={onClose}>
     <div
+      bind:this={dialogEl}
       class="ga-modal"
       role="dialog"
       aria-modal="true"

@@ -323,6 +323,7 @@ enum BacklinkFileIdentity {
     Windows {
         volume_serial: u32,
         file_index: u64,
+        change_time: i64,
     },
     Fallback {
         created: Option<SystemTime>,
@@ -345,14 +346,26 @@ fn backlink_file_identity(file: &fs::File) -> Option<BacklinkFileIdentity> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
         };
         let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         if ok != 0 {
+            let mut basic = unsafe { std::mem::zeroed::<FILE_BASIC_INFO>() };
+            let basic_ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            let change_time = if basic_ok != 0 { basic.ChangeTime } else { 0 };
             return Some(BacklinkFileIdentity::Windows {
                 volume_serial: info.dwVolumeSerialNumber,
                 file_index: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+                change_time,
             });
         }
     }
@@ -366,6 +379,7 @@ struct AliasCacheKey {
     path_key: String,
     size: u64,
     modified: Option<SystemTime>,
+    identity: BacklinkFileIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -470,27 +484,36 @@ fn backlinks_cache() -> &'static Mutex<BacklinksCache> {
 
 /// Clear the process-wide incremental backlinks and alias cache.
 pub fn clear_backlinks_cache() {
-    if let Ok(mut guard) = backlinks_cache().lock() {
-        guard.aliases.clear();
-        guard.alias_order.clear();
-        guard.links.clear();
-        guard.links_order.clear();
-        guard.links_bytes = 0;
-    }
+    let mut guard = backlinks_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.aliases.clear();
+    guard.alias_order.clear();
+    guard.links.clear();
+    guard.links_order.clear();
+    guard.links_bytes = 0;
 }
 
 /// Return `(alias_entries, link_entries)` currently held in the backlinks incremental cache.
 pub fn backlinks_cache_stats() -> (usize, usize) {
-    match backlinks_cache().lock() {
-        Ok(guard) => (guard.aliases.len(), guard.links.len()),
-        Err(_) => (0, 0),
-    }
+    let guard = backlinks_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    (guard.aliases.len(), guard.links.len())
 }
 
-/// Probe a canonical file and build a verified cache key without reading its body.
-fn probe_backlink_file_key(path: &Path, max_bytes: u64) -> Option<(LinksCacheKey, u64)> {
+/// Open and verify a canonical file handle ONCE, returning its cache key and open handle
+/// so cache misses reuse the exact same verified handle without re-canonicalizing/re-opening.
+fn open_verified_backlink_handle(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<(fs::File, fs::Metadata, PathBuf, LinksCacheKey)> {
     let canonical_before = canonicalize_local_path(path).ok()?;
     if !paths_equal(&canonical_before, path) {
+        return None;
+    }
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    if crate::workspace::is_reparse_or_symlink(&sym_meta) || !sym_meta.is_file() {
         return None;
     }
     let file = fs::File::open(path).ok()?;
@@ -513,32 +536,15 @@ fn probe_backlink_file_key(path: &Path, max_bytes: u64) -> Option<(LinksCacheKey
         modified: opened.modified().ok(),
         identity,
     };
-    Some((key, opened.len()))
+    Some((file, opened, canonical_after, key))
 }
 
-/// Read a backlink source through one open handle and make sure that handle still names the
-/// canonical in-scope file after opening. This closes the path-check/open replacement window on
-/// filesystems that expose stable file identities.
-fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<(Vec<u8>, LinksCacheKey)> {
-    let canonical_before = canonicalize_local_path(path).ok()?;
-    if !paths_equal(&canonical_before, path) {
-        return None;
-    }
-    let mut file = fs::File::open(path).ok()?;
-    let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() > max_bytes {
-        return None;
-    }
-
-    let canonical_after_open = canonicalize_local_path(path).ok()?;
-    if !paths_equal(&canonical_after_open, path) {
-        return None;
-    }
-    let path_file_after_open = fs::File::open(path).ok()?;
-    if !same_file_identity(&file, &path_file_after_open) {
-        return None;
-    }
-
+fn read_verified_backlink_bytes(
+    mut file: fs::File,
+    opened: fs::Metadata,
+    path: &Path,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(opened.len().min(1024 * 1024) as usize);
     (&mut file)
         .take(max_bytes.saturating_add(1))
@@ -547,7 +553,6 @@ fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<(Vec<u8>, L
     if bytes.len() as u64 > max_bytes {
         return None;
     }
-
     let after_read = file.metadata().ok()?;
     let canonical_after_read = canonicalize_local_path(path).ok()?;
     let path_file_after_read = fs::File::open(path).ok()?;
@@ -558,14 +563,7 @@ fn read_backlink_file_checked(path: &Path, max_bytes: u64) -> Option<(Vec<u8>, L
     {
         return None;
     }
-    let identity = backlink_file_identity(&file)?;
-    let key = LinksCacheKey {
-        path_key: path_compare_key(&normalize_display_path(&canonical_after_read)),
-        size: opened.len(),
-        modified: opened.modified().ok(),
-        identity,
-    };
-    Some((bytes, key))
+    Some(bytes)
 }
 
 #[cfg(unix)]
@@ -671,26 +669,41 @@ struct IndexedDoc {
 const MAX_ALIAS_HEAD_BYTES: u64 = 4096;
 
 fn read_doc_aliases_lower(path: &Path) -> Vec<String> {
-    let cache_key = fs::metadata(path).ok().and_then(|meta| {
-        if !meta.is_file() {
-            return None;
-        }
-        Some(AliasCacheKey {
-            path_key: path_compare_key(&normalize_display_path(path)),
-            size: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    });
-    if let Some(ref key) = cache_key {
-        if let Ok(mut guard) = backlinks_cache().lock() {
-            if let Some(hit) = guard.get_aliases(key) {
-                return hit;
-            }
-        }
+    if is_unc_path(path) {
+        return Vec::new();
     }
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
         return Vec::new();
     };
+    if crate::workspace::is_reparse_or_symlink(&sym_meta) || !sym_meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(canonical) = canonicalize_local_path(path) else {
+        return Vec::new();
+    };
+    let Ok(file) = fs::File::open(&canonical) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let cache_key = backlink_file_identity(&file).map(|identity| AliasCacheKey {
+        path_key: path_compare_key(&normalize_display_path(&canonical)),
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        identity,
+    });
+    if let Some(ref key) = cache_key {
+        let mut guard = backlinks_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(hit) = guard.get_aliases(key) {
+            return hit;
+        }
+    }
     let mut buf = Vec::with_capacity(1024);
     if file
         .take(MAX_ALIAS_HEAD_BYTES)
@@ -705,9 +718,10 @@ fn read_doc_aliases_lower(path: &Path) -> Vec<String> {
         .map(|a| a.to_lowercase())
         .collect();
     if let Some(key) = cache_key {
-        if let Ok(mut guard) = backlinks_cache().lock() {
-            guard.insert_aliases(key, aliases.clone());
-        }
+        let mut guard = backlinks_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.insert_aliases(key, aliases.clone());
     }
     aliases
 }
@@ -722,13 +736,19 @@ fn is_valid_block_id(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn collect_workspace_docs(workspaces: &[(WorkspaceScope, WorkspaceSnapshot)]) -> Vec<IndexedDoc> {
+fn collect_workspace_docs(
+    workspaces: &[(WorkspaceScope, WorkspaceSnapshot)],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<IndexedDoc>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (ws_index, (_scope, snap)) in workspaces.iter().enumerate() {
         let ws_root = PathBuf::from(&snap.root_path);
         let mut stack: Vec<&WorkspaceNode> = snap.tree.iter().collect();
         while let Some(node) = stack.pop() {
+            if is_cancelled() {
+                return None;
+            }
             if node.is_dir {
                 for child in &node.children {
                     stack.push(child);
@@ -786,7 +806,7 @@ fn collect_workspace_docs(workspaces: &[(WorkspaceScope, WorkspaceSnapshot)]) ->
             });
         }
     }
-    out
+    Some(out)
 }
 
 fn is_windows_drive_like(s: &str) -> bool {
@@ -1007,7 +1027,7 @@ pub fn resolve_wikilink_target(
         };
     }
 
-    let docs = collect_workspace_docs(workspaces);
+    let docs = collect_workspace_docs(workspaces, &|| false).ok_or(CoreError::Cancelled)?;
     let base_display = normalize_display_path(base_file);
     let base_key = path_compare_key(&base_display);
     let base_lookup_key = path_lookup_key(&base_display);
@@ -1482,10 +1502,20 @@ fn extract_cached_markdown_links(
         }
         let snippet = truncate_snippet(raw_line);
         approx_bytes = approx_bytes
-            .saturating_add(snippet.len())
-            .saturating_add(wikilink_paths.iter().map(String::len).sum::<usize>())
-            .saturating_add(relative_dests.iter().map(String::len).sum::<usize>())
-            .saturating_add(64);
+            .saturating_add(std::mem::size_of::<CachedLinkLine>())
+            .saturating_add(snippet.capacity())
+            .saturating_add(
+                wikilink_paths
+                    .iter()
+                    .map(|s| std::mem::size_of::<String>() + s.capacity())
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                relative_dests
+                    .iter()
+                    .map(|s| std::mem::size_of::<String>() + s.capacity())
+                    .sum::<usize>(),
+            );
         cached_lines.push(CachedLinkLine {
             line: idx + 1,
             snippet,
@@ -1536,7 +1566,9 @@ pub fn find_backlinks_cancellable(
     if is_cancelled() {
         return Ok(None);
     }
-    let docs = collect_workspace_docs(workspaces);
+    let Some(docs) = collect_workspace_docs(workspaces, is_cancelled) else {
+        return Ok(None);
+    };
 
     let mut items = Vec::new();
     let mut searched_files = 0usize;
@@ -1591,39 +1623,57 @@ pub fn find_backlinks_cancellable(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| doc.relative_posix.clone());
 
-        let cached_entry =
-            probe_backlink_file_key(&doc.path, MAX_DOCUMENT_BYTES).and_then(|(probe_key, _)| {
-                backlinks_cache()
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| guard.get_links(&probe_key))
-            });
-
-        let doc_links = match cached_entry {
-            Some(hit) => hit,
+        let doc_links = match open_verified_backlink_handle(&doc.path, MAX_DOCUMENT_BYTES) {
             None => {
-                let Some((bytes, key)) = read_backlink_file_checked(&doc.path, MAX_DOCUMENT_BYTES)
-                else {
-                    // No bytes were returned; charge the on-disk size so repeated failing reads are
-                    // not free either.
-                    if let Ok(meta) = fs::metadata(&doc.path) {
-                        scanned_bytes = scanned_bytes.saturating_add(meta.len());
-                    }
-                    if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
-                        truncated = true;
-                    }
-                    continue;
-                };
-                let Some(parsed) =
-                    extract_cached_markdown_links(bytes, &fallback_title, is_cancelled)
-                else {
-                    return Ok(None);
-                };
-                let arc = Arc::new(parsed);
-                if let Ok(mut guard) = backlinks_cache().lock() {
-                    guard.insert_links(key, Arc::clone(&arc));
+                // No bytes were returned; charge the on-disk size so repeated failing reads are
+                // not free either.
+                if let Ok(meta) = fs::metadata(&doc.path) {
+                    scanned_bytes = scanned_bytes.saturating_add(meta.len());
                 }
-                arc
+                if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
+                    truncated = true;
+                }
+                continue;
+            }
+            Some((file, opened, canon_path, key)) => {
+                let cached_hit = {
+                    let mut guard = backlinks_cache()
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    guard.get_links(&key)
+                };
+                match cached_hit {
+                    Some(hit) => hit,
+                    None => {
+                        let Some(bytes) = read_verified_backlink_bytes(
+                            file,
+                            opened,
+                            &canon_path,
+                            MAX_DOCUMENT_BYTES,
+                        ) else {
+                            if let Ok(meta) = fs::metadata(&doc.path) {
+                                scanned_bytes = scanned_bytes.saturating_add(meta.len());
+                            }
+                            if scanned_bytes > MAX_BACKLINK_SCAN_BYTES {
+                                truncated = true;
+                            }
+                            continue;
+                        };
+                        let Some(parsed) =
+                            extract_cached_markdown_links(bytes, &fallback_title, is_cancelled)
+                        else {
+                            return Ok(None);
+                        };
+                        let arc = Arc::new(parsed);
+                        {
+                            let mut guard = backlinks_cache()
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner());
+                            guard.insert_links(key, Arc::clone(&arc));
+                        }
+                        arc
+                    }
+                }
             }
         };
 

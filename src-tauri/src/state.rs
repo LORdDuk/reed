@@ -163,6 +163,37 @@ pub enum CloseIntent {
 struct SecondaryScopeState {
     generation: u64,
     snapshot: Option<ActiveScopeSnapshot>,
+    token: String,
+}
+
+fn generate_secondary_token(generation: u64) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h1 = RandomState::new().build_hasher();
+    let mut h2 = RandomState::new().build_hasher();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    h1.write_u64(generation);
+    h1.write_u128(now_ns);
+    h1.write_u32(pid);
+    h2.write_u32(pid);
+    h2.write_u64(generation.rotate_left(17));
+    h2.write_u128(now_ns.rotate_right(29));
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Shared application state managed by Tauri.
@@ -912,6 +943,11 @@ impl AppState {
             .write()
             .unwrap_or_else(|err| err.into_inner());
         guard.generation = guard.generation.saturating_add(1);
+        guard.token = if snapshot.is_some() {
+            generate_secondary_token(guard.generation)
+        } else {
+            String::new()
+        };
         guard.snapshot = snapshot;
     }
 
@@ -919,16 +955,18 @@ impl AppState {
         &self,
         expected_gen: u64,
         snapshot: ActiveScopeSnapshot,
-    ) -> bool {
+    ) -> Option<String> {
         let mut guard = self
             .secondary_scope
             .write()
             .unwrap_or_else(|err| err.into_inner());
         if guard.generation != expected_gen {
-            return false;
+            return None;
         }
+        let token = generate_secondary_token(guard.generation);
+        guard.token = token.clone();
         guard.snapshot = Some(snapshot);
-        true
+        Some(token)
     }
 
     pub(crate) fn clear_secondary_scope(&self) {
@@ -937,6 +975,7 @@ impl AppState {
             .write()
             .unwrap_or_else(|err| err.into_inner());
         guard.generation = guard.generation.saturating_add(1);
+        guard.token.clear();
         guard.snapshot = None;
     }
 
@@ -959,6 +998,7 @@ impl AppState {
         if matches {
             if replacement.is_none() {
                 guard.generation = guard.generation.saturating_add(1);
+                guard.token.clear();
             }
             guard.snapshot = replacement;
         }
@@ -988,10 +1028,12 @@ impl AppState {
         });
         if !still_covered {
             guard.generation = guard.generation.saturating_add(1);
+            guard.token.clear();
             guard.snapshot = None;
         }
     }
 
+    #[cfg(test)]
     pub fn get_secondary_scope(&self) -> Option<WorkspaceScope> {
         let guard = self
             .secondary_scope
@@ -1003,11 +1045,47 @@ impl AppState {
             .map(|snapshot| snapshot.scope.clone())
     }
 
+    pub fn get_secondary_scope_for_token(&self, token: &str) -> Option<WorkspaceScope> {
+        if token.is_empty() {
+            return None;
+        }
+        let guard = self
+            .secondary_scope
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.token.is_empty()
+            || !constant_time_eq_bytes(guard.token.as_bytes(), token.as_bytes())
+        {
+            return None;
+        }
+        guard
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.scope.clone())
+    }
+
+    #[cfg(test)]
     pub fn get_secondary_mdasset_scope(&self) -> Option<WorkspaceScope> {
         let guard = self
             .secondary_scope
             .read()
             .unwrap_or_else(|err| err.into_inner());
+        Self::mdasset_scope_from_snapshot(guard.snapshot.as_ref()?)
+    }
+
+    pub fn get_secondary_mdasset_scope_for_token(&self, token: &str) -> Option<WorkspaceScope> {
+        if token.is_empty() {
+            return None;
+        }
+        let guard = self
+            .secondary_scope
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.token.is_empty()
+            || !constant_time_eq_bytes(guard.token.as_bytes(), token.as_bytes())
+        {
+            return None;
+        }
         Self::mdasset_scope_from_snapshot(guard.snapshot.as_ref()?)
     }
 

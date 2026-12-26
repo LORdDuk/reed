@@ -891,6 +891,10 @@
       clearTimeout(blockFlashTimer);
       blockFlashTimer = null;
     }
+    if (flashTimer !== null) {
+      clearTimeout(flashTimer);
+      flashTimer = null;
+    }
   }
 
   function resolveHeadingElement(id: string): HTMLElement | null {
@@ -2156,7 +2160,7 @@
       return;
     }
 
-    const href = anchor.getAttribute('href');
+    const href = anchor.getAttribute('href') ?? anchor.getAttribute('xlink:href');
     if (href === null) return;
     event.preventDefault();
     handleLinkNavigation(href, anchor.getAttribute('data-wikilink') === 'true');
@@ -2166,7 +2170,7 @@
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest('a') as HTMLAnchorElement | null;
     if (!anchor) return;
-    const href = anchor.getAttribute('href');
+    const href = anchor.getAttribute('href') ?? anchor.getAttribute('xlink:href');
     if (href === null) return;
     event.preventDefault();
     if (event.button === 1) {

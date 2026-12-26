@@ -10,8 +10,10 @@ use crate::error::CoreError;
 pub const MAX_PDF_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PDF_SEARCH_PAGES: usize = 500;
 const MAX_PDF_STREAM_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PDF_TOTAL_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_OBJECTS: usize = 65_536;
+const MAX_CMAP_ENTRIES: usize = 65_536;
 const MAX_PDF_TREE_DEPTH: usize = 32;
 
 /// Extract 1-based `(page_number, normalized_text)` pairs from a PDF file on disk.
@@ -43,12 +45,27 @@ pub fn extract_pdf_pages_text(path: &Path) -> Result<Vec<(usize, String)>, CoreE
 
 /// Extract 1-based `(page_number, normalized_text)` pairs from raw PDF bytes.
 pub fn extract_pdf_pages_text_from_bytes(bytes: &[u8]) -> Result<Vec<(usize, String)>, CoreError> {
+    extract_pdf_pages_text_from_bytes_cancellable(bytes, &|| false)
+}
+
+/// Extract 1-based `(page_number, normalized_text)` pairs from raw PDF bytes with cancellation
+/// and a shared cumulative decompression budget across all object/CMap/content streams.
+pub fn extract_pdf_pages_text_from_bytes_cancellable<F: Fn() -> bool>(
+    bytes: &[u8],
+    is_cancelled: &F,
+) -> Result<Vec<(usize, String)>, CoreError> {
+    if is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
     let header_limit = bytes.len().min(1024);
     if find_subslice(&bytes[..header_limit], b"%PDF-").is_none() {
         return Err(CoreError::Render("Invalid PDF header".to_string()));
     }
 
     let objects = parse_top_level_objects(bytes)?;
+    if is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
     if objects.is_empty() {
         return Err(CoreError::Render("No PDF objects found".to_string()));
     }
@@ -59,6 +76,8 @@ pub fn extract_pdf_pages_text_from_bytes(bytes: &[u8]) -> Result<Vec<(usize, Str
         ));
     }
 
+    let mut remaining_decompress = MAX_PDF_TOTAL_DECOMPRESSED_BYTES;
+
     // Expand PDF 1.5+ compressed object streams (`/Type /ObjStm`).
     let mut all_objects = objects;
     let objstm_ids: Vec<u32> = all_objects
@@ -67,11 +86,14 @@ pub fn extract_pdf_pages_text_from_bytes(bytes: &[u8]) -> Result<Vec<(usize, Str
         .map(|(id, _)| *id)
         .collect();
     for id in objstm_ids {
-        if all_objects.len() >= MAX_PDF_OBJECTS {
+        if is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if all_objects.len() >= MAX_PDF_OBJECTS || remaining_decompress == 0 {
             break;
         }
         if let Some(obj) = all_objects.get(&id).cloned() {
-            let expanded = expand_object_stream(&obj);
+            let expanded = expand_object_stream(&obj, &mut remaining_decompress);
             for (inner_id, inner_dict) in expanded {
                 if all_objects.len() >= MAX_PDF_OBJECTS {
                     break;
@@ -95,12 +117,24 @@ pub fn extract_pdf_pages_text_from_bytes(bytes: &[u8]) -> Result<Vec<(usize, Str
         .take(MAX_PDF_SEARCH_PAGES)
         .enumerate()
     {
-        if total_text_bytes >= MAX_PDF_TOTAL_TEXT_BYTES {
+        if is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if total_text_bytes >= MAX_PDF_TOTAL_TEXT_BYTES || remaining_decompress == 0 {
             break;
         }
         let page_num = idx + 1;
-        let font_maps = resolve_page_fonts(&page_entry.resources, &all_objects, &mut cmap_cache);
-        let content_streams = collect_page_contents(&page_entry.obj.dict, &all_objects);
+        let font_maps = resolve_page_fonts(
+            &page_entry.resources,
+            &all_objects,
+            &mut cmap_cache,
+            &mut remaining_decompress,
+        );
+        let content_streams = collect_page_contents(
+            &page_entry.obj.dict,
+            &all_objects,
+            &mut remaining_decompress,
+        );
         if content_streams.is_empty() {
             continue;
         }
@@ -616,15 +650,20 @@ fn dict_ref_array(dict: &[u8], key: &[u8]) -> Vec<u32> {
     refs
 }
 
-fn decompress_flate(raw: &[u8]) -> Option<Vec<u8>> {
-    let limit = (MAX_PDF_STREAM_DECOMPRESSED_BYTES + 1) as u64;
+fn decompress_flate(raw: &[u8], remaining_budget: &mut usize) -> Option<Vec<u8>> {
+    let cap = MAX_PDF_STREAM_DECOMPRESSED_BYTES.min(*remaining_budget);
+    if cap == 0 {
+        return None;
+    }
+    let limit = (cap + 1) as u64;
     let mut out = Vec::new();
     if ZlibDecoder::new(raw)
         .take(limit)
         .read_to_end(&mut out)
         .is_ok()
-        && out.len() <= MAX_PDF_STREAM_DECOMPRESSED_BYTES
+        && out.len() <= cap
     {
+        *remaining_budget = remaining_budget.saturating_sub(out.len());
         return Some(out);
     }
     out.clear();
@@ -632,32 +671,35 @@ fn decompress_flate(raw: &[u8]) -> Option<Vec<u8>> {
         .take(limit)
         .read_to_end(&mut out)
         .is_ok()
-        && out.len() <= MAX_PDF_STREAM_DECOMPRESSED_BYTES
+        && out.len() <= cap
     {
+        *remaining_budget = remaining_budget.saturating_sub(out.len());
         return Some(out);
     }
+    *remaining_budget = 0;
     None
 }
 
-fn decode_object_stream(obj: &PdfObject) -> Option<Vec<u8>> {
+fn decode_object_stream(obj: &PdfObject, remaining_budget: &mut usize) -> Option<Vec<u8>> {
     let raw = obj.stream.as_deref()?;
     if obj.is_flate {
-        decompress_flate(raw)
-    } else if raw.len() <= MAX_PDF_STREAM_DECOMPRESSED_BYTES {
+        decompress_flate(raw, remaining_budget)
+    } else if raw.len() <= MAX_PDF_STREAM_DECOMPRESSED_BYTES && raw.len() <= *remaining_budget {
+        *remaining_budget = remaining_budget.saturating_sub(raw.len());
         Some(raw.to_vec())
     } else {
         None
     }
 }
 
-fn expand_object_stream(obj: &PdfObject) -> Vec<(u32, Vec<u8>)> {
+fn expand_object_stream(obj: &PdfObject, remaining_budget: &mut usize) -> Vec<(u32, Vec<u8>)> {
     let Some(count) = dict_int_value(&obj.dict, b"N") else {
         return Vec::new();
     };
     let Some(first) = dict_int_value(&obj.dict, b"First") else {
         return Vec::new();
     };
-    let Some(data) = decode_object_stream(obj) else {
+    let Some(data) = decode_object_stream(obj, remaining_budget) else {
         return Vec::new();
     };
     let first = first as usize;
@@ -792,6 +834,7 @@ fn resolve_page_fonts(
     resources: &[u8],
     objects: &HashMap<u32, PdfObject>,
     cmap_cache: &mut HashMap<u32, ToUnicodeMap>,
+    remaining_decompress: &mut usize,
 ) -> HashMap<Vec<u8>, ToUnicodeMap> {
     let mut fonts = HashMap::new();
     let font_dict = dict_subdict_or_ref(resources, b"Font", objects);
@@ -832,7 +875,7 @@ fn resolve_page_fonts(
                             let map = cmap_cache.entry(cmap_id).or_insert_with(|| {
                                 objects
                                     .get(&cmap_id)
-                                    .and_then(decode_object_stream)
+                                    .and_then(|o| decode_object_stream(o, remaining_decompress))
                                     .map(|bytes| parse_to_unicode_cmap(&bytes))
                                     .unwrap_or_default()
                             });
@@ -868,7 +911,7 @@ fn parse_to_unicode_cmap(data: &[u8]) -> ToUnicodeMap {
         let block = &after[..end];
         let hex_tokens = collect_hex_tokens(block);
         let mut idx = 0;
-        while idx + 1 < hex_tokens.len() {
+        while idx + 1 < hex_tokens.len() && map.codes.len() < MAX_CMAP_ENTRIES {
             let src = &hex_tokens[idx];
             let dst = &hex_tokens[idx + 1];
             if let Some((code, is_two)) = parse_cmap_code(src) {
@@ -919,7 +962,7 @@ fn parse_to_unicode_cmap(data: &[u8]) -> ToUnicodeMap {
             if block.get(p3) == Some(&b'[') {
                 let mut arr_i = p3 + 1;
                 let mut offset = 0u32;
-                while arr_i < block.len() && offset <= span {
+                while arr_i < block.len() && offset <= span && map.codes.len() < MAX_CMAP_ENTRIES {
                     arr_i = skip_ws_and_comments(block, arr_i);
                     if block.get(arr_i) == Some(&b']') {
                         arr_i += 1;
@@ -945,6 +988,9 @@ fn parse_to_unicode_cmap(data: &[u8]) -> ToUnicodeMap {
                 if dst_hex.len() == 2 {
                     let base = u16::from_be_bytes([dst_hex[0], dst_hex[1]]);
                     for off in 0..=span {
+                        if map.codes.len() >= MAX_CMAP_ENTRIES {
+                            break;
+                        }
                         if let Some(u) = base.checked_add(off as u16) {
                             if let Some(ch) = char::from_u32(u32::from(u)) {
                                 map.codes.insert(start_code + off, ch.to_string());
@@ -1053,18 +1099,28 @@ fn decode_utf16be_hex(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-fn collect_page_contents(page_dict: &[u8], objects: &HashMap<u32, PdfObject>) -> Vec<Vec<u8>> {
+fn collect_page_contents(
+    page_dict: &[u8],
+    objects: &HashMap<u32, PdfObject>,
+    remaining_decompress: &mut usize,
+) -> Vec<Vec<u8>> {
     let Some(pos) = dict_find_value_start(page_dict, b"Contents") else {
         return Vec::new();
     };
     let mut streams = Vec::new();
     if let Some((id, _)) = parse_ref(page_dict, pos) {
         if let Some(obj) = objects.get(&id) {
-            if let Some(data) = decode_object_stream(obj) {
+            if let Some(data) = decode_object_stream(obj, remaining_decompress) {
                 streams.push(data);
             } else if obj.dict.starts_with(b"[") {
                 for sub_id in parse_ref_list(&obj.dict) {
-                    if let Some(sub) = objects.get(&sub_id).and_then(decode_object_stream) {
+                    if *remaining_decompress == 0 {
+                        break;
+                    }
+                    if let Some(sub) = objects
+                        .get(&sub_id)
+                        .and_then(|o| decode_object_stream(o, remaining_decompress))
+                    {
                         streams.push(sub);
                     }
                 }
@@ -1072,7 +1128,13 @@ fn collect_page_contents(page_dict: &[u8], objects: &HashMap<u32, PdfObject>) ->
         }
     } else if page_dict.get(pos) == Some(&b'[') {
         for sub_id in parse_ref_list(&page_dict[pos..]) {
-            if let Some(sub) = objects.get(&sub_id).and_then(decode_object_stream) {
+            if *remaining_decompress == 0 {
+                break;
+            }
+            if let Some(sub) = objects
+                .get(&sub_id)
+                .and_then(|o| decode_object_stream(o, remaining_decompress))
+            {
                 streams.push(sub);
             }
         }
@@ -1654,5 +1716,20 @@ mod tests {
         );
         let pages = extract_pdf_pages_text_from_bytes(&blank_pdf).unwrap();
         assert!(pages.is_empty());
+    }
+
+    #[test]
+    fn pdf_text_cancellable_stops_immediately() {
+        let pdf = build_pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (3, b"<< /Type /Page /Parent 2 0 R >>".to_vec()),
+            ],
+            1,
+            "",
+        );
+        let err = extract_pdf_pages_text_from_bytes_cancellable(&pdf, &|| true).unwrap_err();
+        assert!(matches!(err, CoreError::Cancelled));
     }
 }

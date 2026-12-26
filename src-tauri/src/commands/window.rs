@@ -453,6 +453,9 @@ fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
         || (segs[0] & 0xfe00) == 0xfc00
         || (segs[0] & 0xffc0) == 0xfe80
         || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || segs[0] == 0x2002
 }
 
 fn is_local_or_private_domain(clean_host: &str) -> bool {

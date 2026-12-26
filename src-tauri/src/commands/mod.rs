@@ -3850,7 +3850,7 @@ pub async fn save_exported_media(
     .await
 }
 
-fn append_secondary_query_to_internal_src(html: &str) -> String {
+fn append_secondary_query_to_internal_src(html: &str, token: Option<&str>) -> String {
     const PREFIXES: &[&str] = &[
         "http://mdasset.localhost/",
         "https://mdasset.localhost/",
@@ -3859,15 +3859,34 @@ fn append_secondary_query_to_internal_src(html: &str) -> String {
         "https://bookasset.localhost/",
         "bookasset://localhost/",
     ];
+    let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 64);
-    let mut rest = html;
-    while let Some(idx) = rest.find("src=\"") {
-        let after_key = idx + 5;
-        out.push_str(&rest[..after_key]);
-        let val_rest = &rest[after_key..];
-        let Some(end_quote) = val_rest.find('"') else {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rest = &html[pos..];
+        let next_dq = rest.find("src=\"");
+        let next_sq = rest.find("src='");
+        let (rel_idx, quote_char) = match (next_dq, next_sq) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, '"')
+                } else {
+                    (b, '\'')
+                }
+            }
+            (Some(a), None) => (a, '"'),
+            (None, Some(b)) => (b, '\''),
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        let after_key = pos + rel_idx + 5;
+        out.push_str(&html[pos..after_key]);
+        let val_rest = &html[after_key..];
+        let Some(end_quote) = val_rest.find(quote_char) else {
             out.push_str(val_rest);
-            return out;
+            break;
         };
         let url = &val_rest[..end_quote];
         let is_internal = PREFIXES.iter().any(|p| {
@@ -3881,20 +3900,31 @@ fn append_secondary_query_to_internal_src(html: &str) -> String {
             let base = without_hash.split('?').next().unwrap_or(without_hash);
             out.push_str(base);
             out.push_str("?pane=secondary");
+            if let Some(tok) = token.filter(|t| !t.is_empty()) {
+                out.push_str("&token=");
+                out.push_str(tok);
+            }
             out.push_str(hash_part);
         } else {
             out.push_str(url);
         }
-        out.push('"');
-        rest = &val_rest[end_quote + 1..];
+        out.push(quote_char);
+        pos = after_key + end_quote + 1;
     }
-    out.push_str(rest);
     out
 }
 
+#[cfg(test)]
 pub(crate) fn tag_secondary_document_urls(doc: &mut RenderedDocument) {
+    tag_secondary_document_urls_with_token(doc, None);
+}
+
+pub(crate) fn tag_secondary_document_urls_with_token(
+    doc: &mut RenderedDocument,
+    token: Option<&str>,
+) {
     if !doc.html.is_empty() {
-        doc.html = append_secondary_query_to_internal_src(&doc.html);
+        doc.html = append_secondary_query_to_internal_src(&doc.html, token);
     }
     if let Some(url) = doc.resource_url.as_mut() {
         let lower = url.to_ascii_lowercase();
@@ -3907,7 +3937,10 @@ pub(crate) fn tag_secondary_document_urls(doc: &mut RenderedDocument) {
                 None => (url.as_str(), ""),
             };
             let base = without_hash.split('?').next().unwrap_or(without_hash);
-            *url = format!("{base}?pane=secondary{hash_part}");
+            *url = match token.filter(|t| !t.is_empty()) {
+                Some(tok) => format!("{base}?pane=secondary&token={tok}{hash_part}"),
+                None => format!("{base}?pane=secondary{hash_part}"),
+            };
         }
     }
 }
@@ -3977,17 +4010,17 @@ pub(crate) fn read_secondary_document_impl(
         if !still_open {
             return Err("目标文档所在工作区已关闭。".to_string());
         }
-        if !state.commit_secondary_scope_if_gen(
+        let Some(sec_token) = state.commit_secondary_scope_if_gen(
             sec_gen,
             ActiveScopeSnapshot {
                 scope: owning.scope,
                 active_format: Some(doc.format),
             },
-        ) {
+        ) else {
             return Err(STALE_REQUEST_ERR.to_string());
-        }
+        };
+        tag_secondary_document_urls_with_token(&mut doc, Some(&sec_token));
     }
-    tag_secondary_document_urls(&mut doc);
     Ok(doc)
 }
 

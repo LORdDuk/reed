@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
     buildReadingHeatmap,
     computeReadingStreak,
@@ -51,19 +52,56 @@
     return parts[parts.length - 1] || docPath;
   }
 
+  let dialogEl = $state<HTMLDivElement | null>(null);
+  let closeBtnEl = $state<HTMLButtonElement | null>(null);
+  let previouslyFocused: HTMLElement | null = null;
+
   $effect(() => {
     if (!open) return;
+    previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    void tick().then(() => {
+      if (open) (closeBtnEl ?? dialogEl)?.focus();
+    });
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab' && dialogEl) {
+        const focusables = Array.from(
+          dialogEl.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialogEl.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialogEl.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+      previouslyFocused = null;
     };
   });
 </script>
@@ -73,6 +111,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="rs-backdrop" data-modal-layer="reading-stats-modal" onclick={onClose}>
     <div
+      bind:this={dialogEl}
       class="rs-modal"
       role="dialog"
       aria-modal="true"
@@ -85,7 +124,7 @@
           <h2>阅读统计</h2>
           <p class="rs-sub">近 16 周阅读活跃度与书籍耗时排行（仅保存在本地）</p>
         </div>
-        <button type="button" class="rs-close" aria-label="关闭阅读统计" onclick={onClose}>
+        <button bind:this={closeBtnEl} type="button" class="rs-close" aria-label="关闭阅读统计" onclick={onClose}>
           ×
         </button>
       </div>

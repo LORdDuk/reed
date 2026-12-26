@@ -26,7 +26,7 @@ const UNSAFE_SRC_SCHEME_RE = /^(?:javascript|vbscript|data|blob|file):/i;
 const SAFE_RASTER_DATA_IMAGE_RE =
   /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=]+$/i;
 const UNSAFE_STYLE_VALUE_RE =
-  /(@import|expression\s*\(|behavior\s*:|-moz-binding|javascript\s*:|vbscript\s*:|url\s*\(|\bposition\s*:\s*(?:fixed|sticky)\b)/i;
+  /(@import|expression\s*\(|behavior\s*:|-moz-binding|javascript\s*:|vbscript\s*:|url\s*\(|image-set\s*\(|var\s*\(|\bposition\s*:\s*(?:fixed|sticky)\b)/i;
 
 function compactUrlForSchemeCheck(raw: string): string {
   return raw.replace(/[\u0000-\u0020\u007f]+/g, '');
@@ -96,7 +96,13 @@ export function sanitizeRenderedHtml(rawHtml: string): string {
       }
 
       if (name === 'style') {
-        if (attr.value.includes('\\') || UNSAFE_STYLE_VALUE_RE.test(attr.value)) {
+        const cleanedStyle = attr.value.replace(/\/\*[\s\S]*?\*\//g, '');
+        if (
+          attr.value.includes('\\') ||
+          attr.value.includes('/*') ||
+          cleanedStyle.includes('--') ||
+          UNSAFE_STYLE_VALUE_RE.test(cleanedStyle)
+        ) {
           el.removeAttribute(attr.name);
         }
       }

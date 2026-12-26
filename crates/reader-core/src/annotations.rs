@@ -271,6 +271,14 @@ impl FileAnnotationStore {
     }
 
     fn read_file_bounded(sidecar_path: &Path) -> Result<Option<(String, usize)>, CoreError> {
+        let meta = match fs::symlink_metadata(sidecar_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::Io(err)),
+        };
+        if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err(CoreError::OutOfScope(normalize_display_path(sidecar_path)));
+        }
         let file = match fs::File::open(sidecar_path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -382,7 +390,7 @@ impl FileAnnotationStore {
             }
             match fs::symlink_metadata(&prefix) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if crate::workspace::is_reparse_or_symlink(&meta) {
                         return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
                     }
                 }
@@ -403,7 +411,7 @@ impl FileAnnotationStore {
         let safe_dest = canon_parent.join(file_name);
         match fs::symlink_metadata(&safe_dest) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.is_dir() {
+                if crate::workspace::is_reparse_or_symlink(&meta) || meta.is_dir() {
                     return Err(CoreError::InvalidPath(
                         "Refusing to overwrite a symbolic link or directory".to_string(),
                     ));
@@ -421,7 +429,7 @@ impl FileAnnotationStore {
         // Final check right before atomic replace to narrow TOCTOU window.
         match fs::symlink_metadata(&safe_dest) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.is_dir() {
+                if crate::workspace::is_reparse_or_symlink(&meta) || meta.is_dir() {
                     return Err(CoreError::InvalidPath(
                         "Refusing to overwrite a symbolic link or directory".to_string(),
                     ));
@@ -456,7 +464,7 @@ impl FileAnnotationStore {
         for step in [&reed_dir.to_path_buf(), &ann_dir.to_path_buf()] {
             match fs::symlink_metadata(step) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_dir() {
                         return Err(CoreError::OutOfScope(normalize_display_path(step)));
                     }
                 }
@@ -467,7 +475,7 @@ impl FileAnnotationStore {
                         Err(e) => return Err(CoreError::Io(e)),
                     }
                     let meta = fs::symlink_metadata(step)?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_dir() {
                         return Err(CoreError::OutOfScope(normalize_display_path(step)));
                     }
                 }
@@ -516,7 +524,7 @@ impl FileAnnotationStore {
         tmp.as_file().sync_all()?;
         match fs::symlink_metadata(sidecar_path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.is_dir() {
+                if crate::workspace::is_reparse_or_symlink(&meta) || meta.is_dir() {
                     return Err(CoreError::OutOfScope(normalize_display_path(sidecar_path)));
                 }
             }
@@ -530,24 +538,39 @@ impl FileAnnotationStore {
 
     fn validate_portable_annotations_dir(canonical_root: &Path) -> Result<PathBuf, CoreError> {
         let reed_dir = canonical_root.join(PORTABLE_REED_DIR);
+        let mut reed_exists = false;
         match fs::symlink_metadata(&reed_dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_dir() {
                     return Err(CoreError::OutOfScope(normalize_display_path(&reed_dir)));
                 }
+                reed_exists = true;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(CoreError::Io(err)),
         }
         let ann_dir = reed_dir.join(PORTABLE_ANNOTATIONS_SUBDIR);
+        let mut ann_exists = false;
         match fs::symlink_metadata(&ann_dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_dir() {
                     return Err(CoreError::OutOfScope(normalize_display_path(&ann_dir)));
                 }
+                ann_exists = true;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(CoreError::Io(err)),
+        }
+        if reed_exists && ann_exists {
+            let canon_ann = canonicalize_local_path(&ann_dir)?;
+            let expected = canonical_root
+                .join(PORTABLE_REED_DIR)
+                .join(PORTABLE_ANNOTATIONS_SUBDIR);
+            if path_compare_key(&normalize_display_path(&canon_ann))
+                != path_compare_key(&normalize_display_path(&expected))
+            {
+                return Err(CoreError::OutOfScope(normalize_display_path(&canon_ann)));
+            }
         }
         Ok(ann_dir)
     }
@@ -1175,7 +1198,7 @@ impl FileAnnotationStore {
     fn read_sidecars_from_dir(dir: &Path) -> Result<Vec<DocumentAnnotations>, CoreError> {
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_dir() {
                     return Err(CoreError::OutOfScope(normalize_display_path(dir)));
                 }
             }
@@ -1200,7 +1223,7 @@ impl FileAnnotationStore {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if crate::workspace::is_reparse_or_symlink(&meta) || !meta.is_file() {
                 continue;
             }
             let is_json = path

@@ -420,15 +420,21 @@ pub(crate) fn read_cbz_archive_asset_with_limit(
             "CBZ archive exceeds entry limit: {display_path}"
         )));
     }
-    let matched_raw = archive.file_names().find_map(|raw_name| {
-        let norm = normalize_safe_cbz_entry_path(raw_name)?;
-        if norm == safe_entry || norm.eq_ignore_ascii_case(&safe_entry) {
-            Some(raw_name.to_string())
-        } else {
-            None
+    let mut ci_match: Option<String> = None;
+    let mut exact_match: Option<String> = None;
+    for raw_name in archive.file_names() {
+        let Some(norm) = normalize_safe_cbz_entry_path(raw_name) else {
+            continue;
+        };
+        if norm == safe_entry {
+            exact_match = Some(raw_name.to_string());
+            break;
         }
-    });
-    let Some(raw_name) = matched_raw else {
+        if ci_match.is_none() && norm.eq_ignore_ascii_case(&safe_entry) {
+            ci_match = Some(raw_name.to_string());
+        }
+    }
+    let Some(raw_name) = exact_match.or(ci_match) else {
         return Err(CoreError::NotFound(format!("{display_path}:{safe_entry}")));
     };
     let effective_limit = max_bytes.min(MAX_CBZ_PAGE_IMAGE_BYTES);

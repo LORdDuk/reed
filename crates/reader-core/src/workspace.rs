@@ -334,7 +334,7 @@ pub(crate) fn open_verified_canonical_file(path: &Path) -> Result<fs::File, Core
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
     let before = fs::symlink_metadata(path)?;
-    if before.file_type().is_symlink() || !before.is_file() {
+    if is_reparse_or_symlink(&before) || !before.is_file() {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
 
@@ -342,7 +342,7 @@ pub(crate) fn open_verified_canonical_file(path: &Path) -> Result<fs::File, Core
     let after = fs::symlink_metadata(path)?;
     let resolved_after = canonicalize_local_path(path)?;
     let path_file = fs::File::open(&resolved_after)?;
-    if after.file_type().is_symlink()
+    if is_reparse_or_symlink(&after)
         || !after.is_file()
         || !paths_equal(&resolved_after, &expected)
         || !same_file_handle(&file, &path_file)
@@ -415,7 +415,7 @@ pub fn open_target_with_limits(
         }
         Err(err) => return Err(CoreError::Io(err)),
     };
-    if sym_meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&sym_meta) {
         return Err(CoreError::OutOfScope(format!(
             "Symlinks are not allowed as workspace targets: {}",
             normalize_display_path(path)
@@ -539,7 +539,7 @@ fn read_document_in_scope_internal(
         }
         Err(err) => return Err(CoreError::Io(err)),
     };
-    if sym_meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&sym_meta) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
 
@@ -651,7 +651,7 @@ pub fn read_document(
         }
         Err(err) => return Err(CoreError::Io(err)),
     };
-    if sym_meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&sym_meta) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
     }
     let scope = WorkspaceScope::from_single_file(path)?;
@@ -745,7 +745,7 @@ pub fn inspect_relative_markdown(
     if is_unc_path(base_file) {
         return Err(CoreError::OutOfScope(decoded_rel));
     }
-    if fs::symlink_metadata(base_file).is_ok_and(|m| m.file_type().is_symlink()) {
+    if fs::symlink_metadata(base_file).is_ok_and(|m| is_reparse_or_symlink(&m)) {
         return Err(CoreError::OutOfScope(normalize_display_path(base_file)));
     }
     let canonical_base = fs::canonicalize(base_file)
@@ -770,7 +770,7 @@ pub fn inspect_relative_markdown(
             Component::CurDir => {}
             Component::Normal(part) => {
                 candidate.push(part);
-                if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+                if fs::symlink_metadata(&candidate).is_ok_and(|m| is_reparse_or_symlink(&m)) {
                     return Err(CoreError::OutOfScope(decoded_rel));
                 }
             }
@@ -794,7 +794,7 @@ pub fn inspect_relative_markdown(
         }
         Err(err) => return Err(CoreError::Io(err)),
     };
-    if cand_meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&cand_meta) {
         return Err(CoreError::OutOfScope(decoded_rel));
     }
 
@@ -915,7 +915,7 @@ pub fn rewrite_relative_image(doc_path: &Path, raw_url: &str, asset_root: &Path)
             Component::Normal(part) => {
                 lexical_target.push(part);
                 if fs::symlink_metadata(&lexical_target)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                    .is_ok_and(|meta| is_reparse_or_symlink(&meta))
                 {
                     return ImageRewrite::Blocked;
                 }
@@ -1238,6 +1238,25 @@ fn preprocess_whatwg_url(value: &str) -> String {
         .collect()
 }
 
+#[cfg(windows)]
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn dir_entry_is_reparse_or_symlink(entry: &fs::DirEntry) -> bool {
+    match fs::symlink_metadata(entry.path()) {
+        Ok(meta) => is_reparse_or_symlink(&meta),
+        Err(_) => true,
+    }
+}
+
 pub fn reject_symlink_components_under(
     canonical_root: &Path,
     rel_path: &Path,
@@ -1250,7 +1269,7 @@ pub fn reject_symlink_components_under(
                 cur.push(part);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        if meta.file_type().is_symlink() {
+                        if is_reparse_or_symlink(&meta) {
                             return Err(CoreError::OutOfScope(normalize_display_path(&cur)));
                         }
                     }
@@ -1536,7 +1555,7 @@ fn scan_directory_with_limits(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || dir_entry_is_reparse_or_symlink(&entry) {
             continue;
         }
 
@@ -1841,7 +1860,7 @@ pub fn write_safe_export_file(
         }
         match fs::symlink_metadata(&prefix) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_reparse_or_symlink(&meta) {
                     return Err(CoreError::OutOfScope(normalize_display_path(&prefix)));
                 }
             }
@@ -1862,7 +1881,7 @@ pub fn write_safe_export_file(
     let safe_dest = canon_parent.join(file_name);
     match fs::symlink_metadata(&safe_dest) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || meta.is_dir() {
+            if is_reparse_or_symlink(&meta) || meta.is_dir() {
                 return Err(CoreError::InvalidPath(
                     "Refusing to overwrite a symbolic link or directory".to_string(),
                 ));
@@ -1879,7 +1898,7 @@ pub fn write_safe_export_file(
 
     match fs::symlink_metadata(&safe_dest) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || meta.is_dir() {
+            if is_reparse_or_symlink(&meta) || meta.is_dir() {
                 return Err(CoreError::InvalidPath(
                     "Refusing to overwrite a symbolic link or directory".to_string(),
                 ));
@@ -1915,7 +1934,7 @@ fn has_unscanned_content(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || dir_entry_is_reparse_or_symlink(&entry) {
             continue;
         }
 

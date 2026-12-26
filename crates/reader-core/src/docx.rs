@@ -872,6 +872,11 @@ pub fn sniff_zip_book_extension(path: &Path) -> &'static str {
     let Ok(file) = fs::File::open(path) else {
         return "epub";
     };
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > crate::cbz::MAX_CBZ_BYTES {
+            return "epub";
+        }
+    }
     let Ok(archive) = ZipArchive::new(file) else {
         return "epub";
     };

@@ -392,6 +392,7 @@
       wikilinkPreviewTarget = target;
       wikilinkPreviewRect = rect;
       wikilinkPreviewOpen = true;
+      const seq = ++wikilinkPreviewSeq;
       const cached = wikilinkPreviewCache.get(cacheKey);
       if (cached) {
         wikilinkPreviewData = cached;
@@ -402,7 +403,6 @@
       wikilinkPreviewData = null;
       wikilinkPreviewLoading = true;
       wikilinkPreviewError = null;
-      const seq = ++wikilinkPreviewSeq;
       void previewWikilink(basePath, target)
         .then((res) => {
           if (seq !== wikilinkPreviewSeq) return;
@@ -490,6 +490,7 @@
   let annotationExportBusy = $state(false);
   let annotationDocSeq = 0;
   let loadedAnnotationKey: string | null = null;
+  let annotationsLoadedKey = $state<string | null>(null);
   let annotationOpChain: Promise<void> = Promise.resolve();
   let pdfCurrentPage = $state(1);
   let splitOpen = $state(false);
@@ -1686,6 +1687,7 @@
       return;
     }
     loadedAnnotationKey = nextKey;
+    annotationsLoadedKey = null;
     const myDocSeq = ++annotationDocSeq;
     documentAnnotations = [];
     activeAnnotationId = null;
@@ -1703,6 +1705,13 @@
       } catch {
         if (myDocSeq !== annotationDocSeq) return;
         documentAnnotations = [];
+      } finally {
+        if (myDocSeq === annotationDocSeq) {
+          annotationsLoadedKey = nextKey;
+          if (pendingAnnotationJump) {
+            applyPendingAnnotationJumpIfReady();
+          }
+        }
       }
     });
   });
@@ -2519,6 +2528,7 @@
       return;
     }
     if (!markdownView) return;
+    if (annotationsLoadedKey !== loadedAnnotationKey) return;
     pendingAnnotationJump = null;
     activeAnnotationId = pending.id;
     const found = markdownView.jumpToAnnotation(pending.id);
@@ -3084,6 +3094,9 @@
     if (loading) return;
     const epochAtStart = sessionEpoch;
     const navSeqAtStart = requestSeq;
+    if (ev.treeChanged || ev.activeDocumentChanged) {
+      wikilinkPreviewCache.clear();
+    }
     if (ev.treeChanged && workspaces.length > 0) {
       const myTreeSeq = ++treeRefreshSeq;
       try {
@@ -4162,6 +4175,7 @@
 
   async function handleReloadActiveDocument() {
     if (loading || renameBusy || printingPdf || !activeDocument?.path) return;
+    wikilinkPreviewCache.clear();
     errorMessage = null;
     const curPath = activeDocument.path;
     const curSection = activeDocument.section?.index ?? null;
@@ -5536,11 +5550,11 @@
         recentFiles = primaryRes.recentFiles;
       }
       const nextSecondary = await readSecondaryDocument(oldPrimaryPath, oldPrimarySection, sessionEpoch);
-      if (secSeq !== splitRequestSeq || !splitOpen) return;
+      if (seq !== requestSeq || secSeq !== splitRequestSeq || !splitOpen) return;
       secondaryInitialPosition = null;
       secondaryDocument = nextSecondary;
     } catch (err) {
-      if (seq === requestSeq || secSeq === splitRequestSeq) {
+      if (seq === requestSeq && secSeq === splitRequestSeq) {
         errorMessage = `交换分屏失败：${err instanceof Error ? err.message : String(err)}`;
       }
     } finally {

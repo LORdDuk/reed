@@ -13,7 +13,7 @@ use crate::extensions::{SearchEngine, SearchHit};
 use crate::format::DocumentFormat;
 use crate::html::{extract_html_searchable_text, MAX_HTML_BYTES};
 use crate::mobi::{extract_mobi_searchable_sections_from_file, MAX_MOBI_SEARCH_BYTES};
-use crate::pdf_text::{extract_pdf_pages_text_from_bytes, MAX_PDF_SEARCH_BYTES};
+use crate::pdf_text::{extract_pdf_pages_text_from_bytes_cancellable, MAX_PDF_SEARCH_BYTES};
 use crate::plaintext::extract_txt_searchable_sections;
 use crate::pptx::{extract_pptx_searchable_sections_from_file, MAX_PPTX_SEARCH_BYTES};
 use crate::tabular::{extract_tabular_searchable_sections, MAX_TABULAR_BYTES};
@@ -132,6 +132,7 @@ enum SearchFileIdentity {
     Windows {
         volume_serial: u32,
         file_index: u64,
+        change_time: i64,
     },
     Fallback {
         created: Option<SystemTime>,
@@ -154,14 +155,26 @@ fn search_file_identity(file: &File) -> Option<SearchFileIdentity> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
         };
         let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         if ok != 0 {
+            let mut basic = unsafe { std::mem::zeroed::<FILE_BASIC_INFO>() };
+            let basic_ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            let change_time = if basic_ok != 0 { basic.ChangeTime } else { 0 };
             return Some(SearchFileIdentity::Windows {
                 volume_serial: info.dwVolumeSerialNumber,
                 file_index: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+                change_time,
             });
         }
     }
@@ -582,8 +595,8 @@ fn empty_response(query: &str, start_time: Instant) -> WorkspaceSearchResponse {
 
 impl SearchEngine for WorkspaceSearchEngine {
     fn index_workspace(&self, root: &Path) -> Result<(), CoreError> {
-        let canonical = canonicalize_local_path(root)?;
-        let snapshot = open_target(&canonical)?;
+        let snapshot = open_target(root)?;
+        let canonical = canonicalize_local_path(Path::new(&snapshot.root_path))?;
         let scope = WorkspaceScope::from_snapshot(&snapshot)?;
 
         let mut file_nodes = Vec::new();
@@ -976,9 +989,15 @@ where
             ))
         }
         DocumentFormat::Pdf => {
+            if is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let bytes = read_file_bounded_from_file(file, canonical, max_bytes)?;
+            if is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let raw_bytes = bytes.len() as u64;
-            let pages = extract_pdf_pages_text_from_bytes(&bytes)?;
+            let pages = extract_pdf_pages_text_from_bytes_cancellable(&bytes, is_cancelled)?;
             let title = canonical
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -1066,55 +1085,71 @@ fn search_indexed_document<F>(
 where
     F: Fn() -> bool,
 {
-    let mut hits = Vec::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
     let mut total_matches = 0usize;
     let mut matched_lines = 0usize;
     let mut lines_scanned = 0usize;
 
     for section in &doc.sections {
-        let lines: Vec<&str> = section.text.split('\n').collect();
-        for (rel_idx, line) in lines.iter().enumerate() {
+        let mut prev_non_empty: VecDeque<String> = VecDeque::with_capacity(CONTEXT_LINES_COUNT);
+        let mut pending_after: Vec<(usize, usize)> = Vec::new(); // (hit_index, remaining_needed)
+
+        for (rel_idx, line) in section.text.split('\n').enumerate() {
             lines_scanned += 1;
             if lines_scanned.is_multiple_of(CANCEL_CHECK_LINE_INTERVAL) && is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            if line.is_empty() {
-                continue;
-            }
-            let line_no = section.start_line.saturating_add(rel_idx);
-            let (match_count, first_span) =
-                find_match_count_and_first(line, query, folded_query, case_sensitive);
-            if match_count == 0 {
-                continue;
-            }
-            total_matches = total_matches.saturating_add(match_count);
-            matched_lines = matched_lines.saturating_add(1);
-
-            if hits.len() < hit_budget {
-                let Some((m_start, m_end)) = first_span else {
-                    continue;
-                };
-                let (snippet_before, snippet_match, snippet_after) =
-                    build_snippet_parts(line, m_start, m_end);
-                let snippet = format!("{snippet_before}{snippet_match}{snippet_after}");
-                let context_before = collect_context_lines(&lines, rel_idx, false);
-                let context_after = collect_context_lines(&lines, rel_idx, true);
-                hits.push(SearchHit {
-                    path: path.to_string(),
-                    file_name: file_name.to_string(),
-                    title: doc.title.clone(),
-                    format,
-                    line: line_no,
-                    section_index: section.section_index,
-                    section_title: section.section_title.clone(),
-                    page: section.page,
-                    context_before,
-                    context_after,
-                    snippet,
-                    snippet_before,
-                    snippet_match,
-                    snippet_after,
+            let trimmed_non_empty = !line.trim().is_empty();
+            if trimmed_non_empty && !pending_after.is_empty() {
+                let ctx_line = truncate_context_line(line);
+                pending_after.retain_mut(|(hit_idx, rem)| {
+                    hits[*hit_idx].context_after.push(ctx_line.clone());
+                    *rem -= 1;
+                    *rem > 0
                 });
+            }
+            if !line.is_empty() {
+                let line_no = section.start_line.saturating_add(rel_idx);
+                let (match_count, first_span) =
+                    find_match_count_and_first(line, query, folded_query, case_sensitive);
+                if match_count > 0 {
+                    total_matches = total_matches.saturating_add(match_count);
+                    matched_lines = matched_lines.saturating_add(1);
+
+                    if hits.len() < hit_budget {
+                        if let Some((m_start, m_end)) = first_span {
+                            let (snippet_before, snippet_match, snippet_after) =
+                                build_snippet_parts(line, m_start, m_end);
+                            let snippet = format!("{snippet_before}{snippet_match}{snippet_after}");
+                            let context_before: Vec<String> =
+                                prev_non_empty.iter().cloned().collect();
+                            let hit_idx = hits.len();
+                            hits.push(SearchHit {
+                                path: path.to_string(),
+                                file_name: file_name.to_string(),
+                                title: doc.title.clone(),
+                                format,
+                                line: line_no,
+                                section_index: section.section_index,
+                                section_title: section.section_title.clone(),
+                                page: section.page,
+                                context_before,
+                                context_after: Vec::with_capacity(CONTEXT_LINES_COUNT),
+                                snippet,
+                                snippet_before,
+                                snippet_match,
+                                snippet_after,
+                            });
+                            pending_after.push((hit_idx, CONTEXT_LINES_COUNT));
+                        }
+                    }
+                }
+            }
+            if trimmed_non_empty {
+                if prev_non_empty.len() == CONTEXT_LINES_COUNT {
+                    prev_non_empty.pop_front();
+                }
+                prev_non_empty.push_back(truncate_context_line(line));
             }
         }
     }
@@ -1133,31 +1168,6 @@ fn truncate_context_line(raw: &str) -> String {
     }
     out.push('…');
     out
-}
-
-fn collect_context_lines(lines: &[&str], current_idx: usize, forward: bool) -> Vec<String> {
-    let mut collected = Vec::with_capacity(CONTEXT_LINES_COUNT);
-    if forward {
-        for line in lines.iter().skip(current_idx + 1) {
-            if !line.trim().is_empty() {
-                collected.push(truncate_context_line(line));
-                if collected.len() >= CONTEXT_LINES_COUNT {
-                    break;
-                }
-            }
-        }
-    } else {
-        for line in lines[..current_idx].iter().rev() {
-            if !line.trim().is_empty() {
-                collected.push(truncate_context_line(line));
-                if collected.len() >= CONTEXT_LINES_COUNT {
-                    break;
-                }
-            }
-        }
-        collected.reverse();
-    }
-    collected
 }
 
 fn fold_char_for_search(ch: char) -> impl Iterator<Item = char> {

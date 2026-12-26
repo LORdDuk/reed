@@ -46,14 +46,20 @@ fn resolve_app_data_dir<E: std::fmt::Display>(
     Ok(dir)
 }
 
-fn resolve_pane_route(query: Option<&str>) -> Result<bool, ()> {
+enum PaneRoute {
+    Primary,
+    Secondary { token: String },
+}
+
+fn resolve_pane_route(query: Option<&str>) -> Result<PaneRoute, ()> {
     let Some(q) = query else {
-        return Ok(false);
+        return Ok(PaneRoute::Primary);
     };
     if q.is_empty() {
-        return Ok(false);
+        return Ok(PaneRoute::Primary);
     }
-    let mut pane_secondary: Option<bool> = None;
+    let mut pane_secondary = false;
+    let mut token: Option<String> = None;
     for pair in q.split('&') {
         if pair.is_empty() {
             continue;
@@ -61,19 +67,28 @@ fn resolve_pane_route(query: Option<&str>) -> Result<bool, ()> {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "pane" {
                 if v == "secondary" {
-                    if pane_secondary == Some(false) {
-                        return Err(());
-                    }
-                    pane_secondary = Some(true);
+                    pane_secondary = true;
                 } else {
                     return Err(());
                 }
+            } else if k == "token" {
+                if v.is_empty() || token.is_some() {
+                    return Err(());
+                }
+                token = Some(v.to_string());
             }
-        } else if pair == "pane" {
+        } else if pair == "pane" || pair == "token" {
             return Err(());
         }
     }
-    Ok(pane_secondary.unwrap_or(false))
+    if pane_secondary {
+        let tok = token.ok_or(())?;
+        Ok(PaneRoute::Secondary { token: tok })
+    } else if token.is_some() {
+        Err(())
+    } else {
+        Ok(PaneRoute::Primary)
+    }
 }
 
 fn forbidden_pane_response() -> tauri::http::Response<Vec<u8>> {
@@ -116,7 +131,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(
             reader_core::ASSET_PROTOCOL_SCHEME,
             |ctx, request, responder| {
-                let is_secondary = match resolve_pane_route(request.uri().query()) {
+                let route = match resolve_pane_route(request.uri().query()) {
                     Ok(v) => v,
                     Err(()) => {
                         responder.respond(forbidden_pane_response());
@@ -126,17 +141,25 @@ pub fn run() {
                 let scope = ctx
                     .app_handle()
                     .try_state::<AppState>()
-                    .and_then(|app_state| {
-                        if is_secondary {
-                            app_state.get_secondary_mdasset_scope()
-                        } else {
-                            app_state.get_active_mdasset_scope()
+                    .and_then(|app_state| match &route {
+                        PaneRoute::Secondary { token } => {
+                            app_state.get_secondary_mdasset_scope_for_token(token)
                         }
+                        PaneRoute::Primary => app_state.get_active_mdasset_scope(),
                     });
                 let method = request.method().clone();
                 let uri_path = request.uri().path().to_string();
+                let origin_hdr = request
+                    .headers()
+                    .get(tauri::http::header::ORIGIN)
+                    .map(|v| v.to_str().map(str::to_string).map_err(|_| ()));
                 tauri::async_runtime::spawn_blocking(move || {
-                    let response = protocol::handle_mdasset_request(scope, &method, &uri_path);
+                    let origin_ref = origin_hdr
+                        .as_ref()
+                        .map(|res| res.as_deref().map_err(|_| ()));
+                    let response = protocol::handle_mdasset_request_checked(
+                        scope, &method, &uri_path, origin_ref,
+                    );
                     responder.respond(response);
                 });
             },
@@ -144,7 +167,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(
             reader_core::BOOK_ASSET_PROTOCOL_SCHEME,
             |ctx, request, responder| {
-                let is_secondary = match resolve_pane_route(request.uri().query()) {
+                let route = match resolve_pane_route(request.uri().query()) {
                     Ok(v) => v,
                     Err(()) => {
                         responder.respond(forbidden_pane_response());
@@ -154,17 +177,25 @@ pub fn run() {
                 let scope = ctx
                     .app_handle()
                     .try_state::<AppState>()
-                    .and_then(|app_state| {
-                        if is_secondary {
-                            app_state.get_secondary_scope()
-                        } else {
-                            app_state.get_active_scope()
+                    .and_then(|app_state| match &route {
+                        PaneRoute::Secondary { token } => {
+                            app_state.get_secondary_scope_for_token(token)
                         }
+                        PaneRoute::Primary => app_state.get_active_scope(),
                     });
                 let method = request.method().clone();
                 let uri_path = request.uri().path().to_string();
+                let origin_hdr = request
+                    .headers()
+                    .get(tauri::http::header::ORIGIN)
+                    .map(|v| v.to_str().map(str::to_string).map_err(|_| ()));
                 tauri::async_runtime::spawn_blocking(move || {
-                    let response = protocol::handle_bookasset_request(scope, &method, &uri_path);
+                    let origin_ref = origin_hdr
+                        .as_ref()
+                        .map(|res| res.as_deref().map_err(|_| ()));
+                    let response = protocol::handle_bookasset_request_checked(
+                        scope, &method, &uri_path, origin_ref,
+                    );
                     responder.respond(response);
                 });
             },
@@ -172,7 +203,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(
             reader_core::PDF_PROTOCOL_SCHEME,
             |ctx, request, responder| {
-                let is_secondary = match resolve_pane_route(request.uri().query()) {
+                let route = match resolve_pane_route(request.uri().query()) {
                     Ok(v) => v,
                     Err(()) => {
                         responder.respond(forbidden_pane_response());
@@ -182,12 +213,11 @@ pub fn run() {
                 let scope = ctx
                     .app_handle()
                     .try_state::<AppState>()
-                    .and_then(|app_state| {
-                        if is_secondary {
-                            app_state.get_secondary_scope()
-                        } else {
-                            app_state.get_active_scope()
+                    .and_then(|app_state| match &route {
+                        PaneRoute::Secondary { token } => {
+                            app_state.get_secondary_scope_for_token(token)
                         }
+                        PaneRoute::Primary => app_state.get_active_scope(),
                     });
                 let method = request.method().clone();
                 let uri_path = request.uri().path().to_string();
@@ -671,5 +701,22 @@ mod tests {
             resolve_app_data_dir::<&str>(Ok(dir.path().to_path_buf())).unwrap(),
             dir.path().to_path_buf()
         );
+    }
+
+    #[test]
+    fn resolve_pane_route_requires_token_for_secondary() {
+        assert!(matches!(resolve_pane_route(None), Ok(PaneRoute::Primary)));
+        assert!(matches!(
+            resolve_pane_route(Some("")),
+            Ok(PaneRoute::Primary)
+        ));
+        assert!(resolve_pane_route(Some("pane=secondary")).is_err());
+        assert!(resolve_pane_route(Some("pane=secondary&token=")).is_err());
+        assert!(resolve_pane_route(Some("token=abc")).is_err());
+        assert!(resolve_pane_route(Some("pane=primary")).is_err());
+        assert!(matches!(
+            resolve_pane_route(Some("pane=secondary&token=deadbeef")),
+            Ok(PaneRoute::Secondary { ref token }) if token == "deadbeef"
+        ));
     }
 }

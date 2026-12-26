@@ -1980,6 +1980,8 @@ pub struct StateStore {
     read_only_reason: Option<String>,
 }
 
+const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 impl StateStore {
     /// Load persisted state from `state_file`, falling back to defaults if missing or invalid.
     pub fn load(state_file: PathBuf) -> Self {
@@ -1991,47 +1993,59 @@ impl StateStore {
         F: FnOnce(&Path, &[u8]) -> Result<PathBuf, std::io::Error>,
     {
         let mut read_only_reason = None;
-        let mut state = match fs::read_to_string(&state_file) {
-            Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
-                Ok(parsed) => parsed,
+        let oversize_err = match fs::metadata(&state_file) {
+            Ok(meta) if meta.len() > MAX_STATE_FILE_BYTES => Some(meta.len()),
+            _ => None,
+        };
+        let mut state = if let Some(size_bytes) = oversize_err {
+            read_only_reason = Some(format!(
+                "State file {} exceeds size limit ({size_bytes} > {MAX_STATE_FILE_BYTES} bytes); refusing to overwrite.",
+                state_file.display()
+            ));
+            PersistedState::default()
+        } else {
+            match fs::read_to_string(&state_file) {
+                Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        eprintln!(
+                            "Failed to parse state file {}: {err}; backing up corrupt copy.",
+                            state_file.display()
+                        );
+                        match backup_fn(&state_file, raw.as_bytes()) {
+                            Ok(backup_path) => {
+                                eprintln!(
+                                    "Backed up corrupt state file {} to {}.",
+                                    state_file.display(),
+                                    backup_path.display()
+                                );
+                            }
+                            Err(backup_err) => {
+                                eprintln!(
+                                    "Failed to back up corrupt state file {}: {backup_err}",
+                                    state_file.display()
+                                );
+                                read_only_reason = Some(format!(
+                                    "Failed to back up corrupt state file {} ({backup_err}); refusing to overwrite.",
+                                    state_file.display()
+                                ));
+                            }
+                        }
+                        PersistedState::default()
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
                 Err(err) => {
                     eprintln!(
-                        "Failed to parse state file {}: {err}; backing up corrupt copy.",
+                        "Failed to read state file {}: {err}; refusing to overwrite existing state.",
                         state_file.display()
                     );
-                    match backup_fn(&state_file, raw.as_bytes()) {
-                        Ok(backup_path) => {
-                            eprintln!(
-                                "Backed up corrupt state file {} to {}.",
-                                state_file.display(),
-                                backup_path.display()
-                            );
-                        }
-                        Err(backup_err) => {
-                            eprintln!(
-                                "Failed to back up corrupt state file {}: {backup_err}",
-                                state_file.display()
-                            );
-                            read_only_reason = Some(format!(
-                                "Failed to back up corrupt state file {} ({backup_err}); refusing to overwrite.",
-                                state_file.display()
-                            ));
-                        }
-                    }
+                    read_only_reason = Some(format!(
+                        "Failed to read state file {} ({err}); refusing to overwrite existing state.",
+                        state_file.display()
+                    ));
                     PersistedState::default()
                 }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
-            Err(err) => {
-                eprintln!(
-                    "Failed to read state file {}: {err}; refusing to overwrite existing state.",
-                    state_file.display()
-                );
-                read_only_reason = Some(format!(
-                    "Failed to read state file {} ({err}); refusing to overwrite existing state.",
-                    state_file.display()
-                ));
-                PersistedState::default()
             }
         };
         state.migrate_and_deduplicate();
@@ -3978,5 +3992,17 @@ mod tests {
             prefs.custom_theme_colors.text_accent.as_deref(),
             Some("#2b5998")
         );
+    }
+
+    #[test]
+    fn oversized_state_file_marks_store_read_only_without_loading() {
+        let temp = TempDir::new().unwrap();
+        let state_file = temp.path().join("reader-state.json");
+        let file = fs::File::create(&state_file).unwrap();
+        file.set_len(MAX_STATE_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let store = StateStore::load(state_file);
+        assert!(store.read_only_reason().is_some());
     }
 }

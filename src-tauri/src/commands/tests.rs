@@ -2618,6 +2618,7 @@ fn v0120_split_view_portable_annotations_and_sync_backup() {
     // Secondary URL tagging isolates custom protocol hosts.
     let tagged = append_secondary_query_to_internal_src(
         r#"<img src="http://mdasset.localhost/a.png"><img src="https://bookasset.localhost/c.jpg"><img src="https://example.com/x.png">"#,
+        None,
     );
     assert!(tagged.contains("http://mdasset.localhost/a.png?pane=secondary"));
     assert!(tagged.contains("https://bookasset.localhost/c.jpg?pane=secondary"));
@@ -3151,7 +3152,7 @@ fn batch2_single_file_escalation_secondary_gen_and_opaque_scope_errors() {
             active_format: Some(DocumentFormat::PlainText),
         },
     );
-    assert!(!committed);
+    assert!(committed.is_none());
     assert!(state.get_secondary_scope().is_none());
 
     // Out-of-scope errors are identical for existing vs nonexistent files (no existence oracle).

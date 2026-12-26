@@ -596,6 +596,7 @@ fn apply_block_ids(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 64);
     let mut stack: Vec<(&'static str, usize)> = Vec::new();
+    let mut attr_insertions: Vec<(usize, String)> = Vec::new();
     let mut skip_depth = 0usize;
     let mut i = 0usize;
 
@@ -652,7 +653,7 @@ fn apply_block_ids(html: &str) -> String {
                             };
                             out.truncate(space);
                             let insert_at = open_pos + 1 + block.len();
-                            out.insert_str(insert_at, &format!(" data-block-id=\"{id}\""));
+                            attr_insertions.push((insert_at, format!(" data-block-id=\"{id}\"")));
                             out.push_str(" <span class=\"reed-block-id\" aria-hidden=\"true\">^");
                             out.push_str(&id);
                             out.push_str("</span>");
@@ -693,7 +694,25 @@ fn apply_block_ids(html: &str) -> String {
         i = tag_end;
     }
 
-    out
+    if attr_insertions.is_empty() {
+        return out;
+    }
+    // Single O(n) pass to inject recorded `data-block-id` attributes without shifting buffer tail.
+    attr_insertions.sort_by_key(|(pos, _)| *pos);
+    let extra_len: usize = attr_insertions.iter().map(|(_, s)| s.len()).sum();
+    let mut final_out = String::with_capacity(out.len() + extra_len);
+    let mut cursor = 0usize;
+    for (pos, attr) in attr_insertions {
+        let clamped = pos.min(out.len());
+        if clamped < cursor {
+            continue;
+        }
+        final_out.push_str(&out[cursor..clamped]);
+        final_out.push_str(&attr);
+        cursor = clamped;
+    }
+    final_out.push_str(&out[cursor..]);
+    final_out
 }
 
 fn extract_toc<'a>(root: &'a AstNode<'a>, header_id_prefix: &str) -> Vec<TocItem> {
@@ -1839,5 +1858,22 @@ custom_key: hello world\n\
         assert!(html.contains("class=\"reed-block-id\""));
         assert!(html.contains("aria-hidden=\"true\""));
         assert!(!html.contains("bad id"));
+    }
+
+    #[test]
+    fn apply_block_ids_handles_many_blocks_linearly_and_preserves_nesting() {
+        let mut raw = String::new();
+        for i in 0..2_000 {
+            raw.push_str(&format!("<p>Paragraph {i} ^p-{i}</p>\n"));
+        }
+        let started = std::time::Instant::now();
+        let out = apply_block_ids(&raw);
+        assert!(out.contains("<p data-block-id=\"p-0\">Paragraph 0 <span class=\"reed-block-id\" aria-hidden=\"true\">^p-0</span></p>"));
+        assert!(out.contains("<p data-block-id=\"p-1999\">Paragraph 1999 <span class=\"reed-block-id\" aria-hidden=\"true\">^p-1999</span></p>"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let nested = "<blockquote><p>Inner ^in-1</p></blockquote>";
+        let nested_out = apply_block_ids(nested);
+        assert!(nested_out.contains("<p data-block-id=\"in-1\">Inner"));
     }
 }

@@ -1651,9 +1651,12 @@
     const target = annotations.find((ann) => ann.id === annotationId);
     if (!target) return false;
     const pageNum = getPdfAnnotationPage(target);
+    const epochAtStart = loadEpoch;
     pendingAnnotationHighlightId = annotationId;
-    jumpToPage(pageNum);
-    void tick().then(() => {
+    void jumpToPageAsync(pageNum).then(async () => {
+      if (epochAtStart !== loadEpoch) return;
+      await tick();
+      if (epochAtStart !== loadEpoch) return;
       renderPageAnnotationHighlights(pageNum);
       tryScrollToPendingAnnotationHighlight(pageNum);
     });

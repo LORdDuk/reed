@@ -62,10 +62,13 @@ jobs:
           }
 
           $pkgVersion = (Get-Content -Raw -Path 'package.json' | ConvertFrom-Json).version
-          $lockJson = Get-Content -Raw -Path 'package-lock.json' | ConvertFrom-Json
-          $lockVersion = $lockJson.version
-          $lockRootProp = $lockJson.packages.PSObject.Properties['']
-          $lockRootPkgVersion = if ($lockRootProp) { $lockRootProp.Value.version } else { $null }
+          $lockJson = Get-Content -Raw -Path 'package-lock.json' | ConvertFrom-Json -AsHashtable
+          $lockVersion = $lockJson['version']
+          $lockRootPkgVersion = if ($lockJson.ContainsKey('packages') -and $lockJson['packages'].ContainsKey('')) {
+            $lockJson['packages']['']['version']
+          } else {
+            $null
+          }
           $tauriVersion = (Get-Content -Raw -Path 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
           $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
           if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {

@@ -2,6 +2,8 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import BookCoverCard from '../src/lib/components/BookCoverCard.svelte';
 import LibraryHome from '../src/lib/components/LibraryHome.svelte';
+import * as api from '../src/lib/api';
+import ReadingStatsModal from '../src/lib/components/ReadingStatsModal.svelte';
 import MobileKnowledgePanel from '../src/lib/components/MobileKnowledgePanel.svelte';
 import type { LibraryBookItem, ReadingStats, WorkspaceSnapshot } from '../src/lib/types';
 
@@ -27,7 +29,10 @@ function makeBook(overrides: Partial<LibraryBookItem> = {}): LibraryBookItem {
 }
 
 describe('MobileKnowledgePanel.svelte', () => {
-  it('renders 12-week heatmap matching aria-label and triggers tile actions', async () => {
+  it('keeps the full heatmap in reading stats and opens both search tools', async () => {
+    vi.spyOn(api, 'listAllAnnotations').mockResolvedValue({
+      groups: [], totalDocuments: 0, totalAnnotations: 0,
+    });
     const todayKey = makeLocalDateKey(new Date());
     const stats: ReadingStats = {
       dailySeconds: { [todayKey]: 1200 },
@@ -45,21 +50,25 @@ describe('MobileKnowledgePanel.svelte', () => {
         onOpenWorkspaceSearch,
         onOpenGlobalAnnotations,
         onOpenReadingStats,
+        onJumpToAnnotation: vi.fn(),
+        onSelectHit: vi.fn(),
+        onMessage: vi.fn(),
       },
     });
 
-    const heatmapBtn = screen.getByRole('button', { name: '12 周阅读热力图' });
-    expect(heatmapBtn.textContent).toContain('连续 1 天');
-    expect(container.querySelectorAll('.mk-cell').length).toBe(84);
-
-    await fireEvent.click(heatmapBtn);
+    expect(screen.getByText(/今日阅读.*20 分钟/)).toBeTruthy();
+    expect(container.querySelector('[role="img"]')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: '阅读统计与热力图' }));
     expect(onOpenReadingStats).toHaveBeenCalledTimes(1);
-
-    await fireEvent.click(screen.getByRole('button', { name: '跨文档全文检索' }));
-    expect(onOpenWorkspaceSearch).toHaveBeenCalledTimes(1);
-
-    await fireEvent.click(screen.getByRole('button', { name: '全局批注汇总' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^全部批注/ }));
     expect(onOpenGlobalAnnotations).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByRole('button', { name: '正文' }));
+    await fireEvent.click(screen.getByRole('button', { name: /高级检索/ }));
+    expect(onOpenWorkspaceSearch).toHaveBeenCalledWith('');
+
+    render(ReadingStatsModal, { props: { open: true, readingStats: stats, onClose: vi.fn() } });
+    const heatmap = screen.getByRole('img', { name: '近 16 周每日阅读热力图' });
+    expect(heatmap.querySelectorAll('.rs-cell')).toHaveLength(112);
   });
 });
 

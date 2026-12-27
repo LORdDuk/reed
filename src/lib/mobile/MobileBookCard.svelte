@@ -348,7 +348,7 @@
     position: relative;
     aspect-ratio: 3 / 4.05;
     width: 100%;
-    border-radius: 11px;
+    border-radius: 4px 8px 8px 4px;
     overflow: hidden;
     background: var(--bg-paper);
     border: 1px solid var(--border-hairline);
@@ -515,8 +515,12 @@
     min-height: 32px;
     padding-left: 2px;
     margin-top: 2px;
-    margin-right: -10px;
     min-width: 0;
+  }
+
+  .mb-grid-foot .mb-more-btn {
+    justify-content: flex-end;
+    padding-right: 1px;
   }
 
   .mb-foot-copy {

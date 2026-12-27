@@ -4,13 +4,11 @@
     DocumentFormat,
     LibrarySortMode,
     LibraryStatusFilter,
-    LibraryViewMode,
   } from '../types';
   import { formatFilterLabel, type MobileFolderEntry } from './mobileLibraryModel';
 
   interface Props {
     open: boolean;
-    viewMode: LibraryViewMode;
     sortMode: LibrarySortMode;
     statusFilter: LibraryStatusFilter;
     formatFilter: DocumentFormat | 'all';
@@ -21,7 +19,6 @@
     allTags: string[];
     showFolderFilter?: boolean;
     showBatchEntry?: boolean;
-    onChangeViewMode: (mode: LibraryViewMode) => void;
     onChangeSortMode: (mode: LibrarySortMode) => void;
     onChangeStatusFilter: (status: LibraryStatusFilter) => void;
     onChangeFormatFilter: (fmt: DocumentFormat | 'all') => void;
@@ -34,7 +31,6 @@
 
   let {
     open,
-    viewMode,
     sortMode,
     statusFilter,
     formatFilter,
@@ -45,7 +41,6 @@
     allTags,
     showFolderFilter = false,
     showBatchEntry = false,
-    onChangeViewMode,
     onChangeSortMode,
     onChangeStatusFilter,
     onChangeFormatFilter,
@@ -200,30 +195,6 @@
     </div>
 
     <div class="mfs-body">
-      <section class="mfs-group">
-        <div class="mfs-label">视图模式</div>
-        <div class="mfs-seg">
-          <button
-            type="button"
-            class="mfs-seg-btn"
-            class:active={viewMode === 'grid'}
-            aria-pressed={viewMode === 'grid'}
-            onclick={() => onChangeViewMode('grid')}
-          >
-            封面网格
-          </button>
-          <button
-            type="button"
-            class="mfs-seg-btn"
-            class:active={viewMode === 'list'}
-            aria-pressed={viewMode === 'list'}
-            onclick={() => onChangeViewMode('list')}
-          >
-            精致列表
-          </button>
-        </div>
-      </section>
-
       <section class="mfs-group">
         <div class="mfs-label">排序方式</div>
         <div class="mfs-sort-grid">
@@ -476,32 +447,6 @@
     font-size: calc(12px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-muted);
-  }
-
-  .mfs-seg {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 4px;
-    padding: 4px;
-    border-radius: 999px;
-    background: var(--bg-elevated);
-  }
-
-  .mfs-seg-btn {
-    min-height: 44px;
-    border: none;
-    border-radius: 999px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: calc(13px * var(--ui-font-scale, 1));
-    font-weight: 500;
-  }
-
-  .mfs-seg-btn.active {
-    background: var(--bg-seg-active);
-    color: var(--text-primary);
-    font-weight: 600;
-    box-shadow: var(--shadow-sm);
   }
 
   .mfs-sort-grid {

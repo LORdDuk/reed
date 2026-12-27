@@ -73,6 +73,41 @@ export function normalizePathKey(p: string): string {
   return p.replace(/\\/g, '/').toLowerCase();
 }
 
+// This device-only override must never replace the reader's actual scroll or page position.
+const FINISHED_KEY = 'reed.mobileFinished.v1';
+
+export function loadMobileFinished(): ReadonlySet<string> {
+  try {
+    const paths: unknown = JSON.parse(localStorage.getItem(FINISHED_KEY) ?? '[]');
+    if (Array.isArray(paths)) {
+      return new Set(paths.filter((p) => typeof p === 'string' && p).map(normalizePathKey));
+    }
+  } catch {
+    // A WebView may have storage disabled or a malformed preference.
+  }
+  return new Set();
+}
+
+export function saveMobileFinished(paths: ReadonlySet<string>): boolean {
+  try {
+    if (paths.size) localStorage.setItem(FINISHED_KEY, JSON.stringify([...paths]));
+    else localStorage.removeItem(FINISHED_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function mobileShelfProgress(
+  positions: Record<string, number>,
+  finished: ReadonlySet<string>,
+): Record<string, number> {
+  if (!finished.size) return positions;
+  const result = { ...positions };
+  for (const path of finished) result[path] = 1;
+  return result;
+}
+
 export function isBundledGuidePath(p: string): boolean {
   return normalizePathKey(p).endsWith('/samples/welcome.md');
 }
@@ -84,7 +119,8 @@ export function stripExtension(fileName: string): string {
 
 export function progressPercent(value: number | null | undefined): number {
   const safe = typeof value === 'number' && Number.isFinite(value) ? value : 0;
-  return Math.round(Math.min(1, Math.max(0, safe)) * 100);
+  // Do not label an unfinished book as complete just because its percentage rounds up.
+  return safe >= 1 ? 100 : safe <= 0 ? 0 : Math.max(1, Math.min(99, Math.round(safe * 100)));
 }
 
 export function formatLastOpened(raw?: number | null): string {
@@ -367,7 +403,7 @@ export function deriveMobileLibraryCatalog(input: MobileLibraryCatalogInput): Mo
   );
   for (const book of sortedShelf) {
     const p = book.progress || 0;
-    if (p > 0 && p < 0.95) {
+    if (p > 0 && p < 1) {
       continueBook = book;
       break;
     }
@@ -375,14 +411,14 @@ export function deriveMobileLibraryCatalog(input: MobileLibraryCatalogInput): Mo
   if (!continueBook) {
     for (const book of historyBooks) {
       const p = book.progress || 0;
-      if (p > 0 && p < 0.95) {
+      if (p > 0 && p < 1) {
         continueBook = book;
         break;
       }
     }
   }
   if (!continueBook) {
-    continueBook = historyBooks.find((b) => (b.progress || 0) < 0.95) ?? null;
+    continueBook = historyBooks.find((b) => (b.progress || 0) < 1) ?? null;
   }
 
   const fmtSet = new Set<DocumentFormat>();
@@ -417,9 +453,9 @@ export function filterAndSortMobileBooks<T extends MobileLibraryBookEntry>(
   if (statusFilter === 'unread') {
     list = list.filter((b) => (b.progress ?? 0) <= 0);
   } else if (statusFilter === 'reading') {
-    list = list.filter((b) => (b.progress ?? 0) > 0 && (b.progress ?? 0) < 0.95);
+    list = list.filter((b) => (b.progress ?? 0) > 0 && (b.progress ?? 0) < 1);
   } else if (statusFilter === 'finished') {
-    list = list.filter((b) => (b.progress ?? 0) >= 0.95);
+    list = list.filter((b) => (b.progress ?? 0) >= 1);
   }
 
   if (formatFilter !== 'all') {

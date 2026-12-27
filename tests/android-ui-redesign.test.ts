@@ -9,6 +9,10 @@ import {
   classifyRecentTimeGroup,
   deriveMobileLibraryCatalog,
   filterAndSortMobileBooks,
+  loadMobileFinished,
+  mobileShelfProgress,
+  progressPercent,
+  saveMobileFinished,
   scheduleMobileCoverFetch,
 } from '../src/lib/mobile/mobileLibraryModel';
 import MobileLibraryView from '../src/lib/mobile/MobileLibraryView.svelte';
@@ -113,6 +117,43 @@ describe('mobileLibraryModel', () => {
     expect(byProgress[0].title).toBe('Rust 异步指南');
   });
 
+  it('keeps books in progress until the final position, including rounded 99.9%', () => {
+    for (const progress of [0.94, 0.95, 0.99, 0.999, 1]) {
+      const catalog = deriveMobileLibraryCatalog({
+        workspaces: [makeWorkspace()], recentFiles: [], favoriteFiles: [],
+        readingProgress: { '/books/async-rust.md': progress },
+      });
+      const filter = (statusFilter: 'reading' | 'finished') =>
+        filterAndSortMobileBooks(catalog.shelfBooks, {
+          searchQuery: '', statusFilter, formatFilter: 'all', folderFilter: 'all',
+          selectedTag: null, sortMode: 'recent-desc',
+        });
+      expect(catalog.continueBook?.path).toBe(progress < 1 ? '/books/async-rust.md' : undefined);
+      expect(progressPercent(progress)).toBe(progress === 1 ? 100 : Math.min(99, Math.round(progress * 100)));
+      expect(filter('reading')).toHaveLength(progress < 1 ? 1 : 0);
+      expect(filter('finished')).toHaveLength(progress === 1 ? 1 : 0);
+    }
+  });
+
+  it('persists manual completion separately and reveals the original position on undo', () => {
+    const key = '/books/async-rust.md';
+    const positions = { [key]: 0.975 };
+    try {
+      expect(saveMobileFinished(new Set([key]))).toBe(true);
+      const projected = mobileShelfProgress(positions, loadMobileFinished());
+      expect(projected[key]).toBe(1);
+      const catalog = deriveMobileLibraryCatalog({
+        workspaces: [makeWorkspace()], recentFiles: [], favoriteFiles: [], readingProgress: projected,
+      });
+      expect(catalog.continueBook).toBeNull();
+      expect(positions[key]).toBe(0.975);
+      expect(saveMobileFinished(new Set())).toBe(true);
+      expect(mobileShelfProgress(positions, loadMobileFinished())[key]).toBe(0.975);
+    } finally {
+      saveMobileFinished(new Set());
+    }
+  });
+
   it('classifies recent entries into today, yesterday, and earlier buckets', () => {
     const now = new Date(2026, 11, 26, 15, 0, 0).getTime();
     const todaySec = Math.floor(new Date(2026, 11, 26, 9, 0, 0).getTime() / 1000);
@@ -186,6 +227,57 @@ describe('MobileLibraryView.svelte', () => {
     expect(container.textContent).not.toContain('Ctrl+O');
     expect(container.textContent).not.toContain('Ctrl+Shift+O');
     expect(container.textContent).not.toContain('拖拽');
+  });
+
+  it('promotes the continuation once and keeps it available in search and batch mode', async () => {
+    const onOpenBook = vi.fn();
+    const { container } = render(MobileLibraryView, {
+      props: {
+        mode: 'shelf', workspaces: [makeWorkspace()], recentFiles: [], favoriteFiles: [], samplesAvailable: false,
+        readingProgress: { '/books/async-rust.md': 0.99 },
+        currentLocation: { path: '/books/async-rust.md', label: '第八章' },
+        onOpenFile: vi.fn(), onOpenFolder: vi.fn(), onOpenSamples: vi.fn(), onOpenBook,
+      },
+    });
+    const hero = screen.getByRole('button', { name: /继续阅读.*async-rust/ });
+    expect(hero.textContent).toContain('第八章');
+    expect(hero.textContent).toContain('99%');
+    await fireEvent.click(hero);
+    expect(onOpenBook).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll('.mb-grid-item')).toHaveLength(1);
+    await fireEvent.click(screen.getByRole('button', { name: '切换为列表' }));
+    expect(container.querySelectorAll('.mb-list-card')).toHaveLength(1);
+    expect(container.querySelector('.ml-filter-badge')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: '筛选与排序' }));
+    await fireEvent.click(screen.getByRole('button', { name: '重置' }));
+    await fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    expect(container.querySelectorAll('.mb-list-card')).toHaveLength(1);
+    await fireEvent.click(screen.getByRole('button', { name: '搜索书架' }));
+    expect(container.querySelectorAll('.mb-list-card')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: /继续阅读.*async-rust/ })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: '筛选与排序' }));
+    await fireEvent.click(screen.getByRole('button', { name: '进入批量管理模式' }));
+    expect(screen.getByRole('button', { name: /选择 async-rust/ })).toBeTruthy();
+  });
+
+  it('offers import instead of an empty shelf warning when the only book is promoted', async () => {
+    const workspace = makeWorkspace();
+    workspace.tree = workspace.tree.slice(0, 1);
+    workspace.fileCount = 1;
+    const onBookActionSheet = vi.fn();
+    const onOpenBook = vi.fn();
+    render(MobileLibraryView, {
+      props: {
+        mode: 'shelf', workspaces: [workspace], recentFiles: [], favoriteFiles: [],
+        samplesAvailable: false, readingProgress: { '/books/async-rust.md': 0.3 },
+        onOpenFile: vi.fn(), onOpenFolder: vi.fn(), onOpenSamples: vi.fn(),
+        onOpenBook, onBookActionSheet,
+      },
+    });
+    expect(screen.getByText('添加更多书籍')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /更多操作 async-rust/ }));
+    expect(onBookActionSheet).toHaveBeenCalledWith(expect.objectContaining({ path: '/books/async-rust.md' }), false);
+    expect(onOpenBook).not.toHaveBeenCalled();
   });
 
   it('opens filter sheet, filters live, and enters batch selection mode', async () => {
@@ -373,7 +465,7 @@ describe('Android audit regression tests', () => {
       favoriteFiles: [],
       readingProgress: {
         '/books/async-rust.md': 1.0,
-        '/books/design-notes.pdf': 0.96,
+        '/books/design-notes.pdf': 1.0,
       },
       bookTags: {},
       bookMetadata: {},
@@ -496,7 +588,7 @@ describe('Android audit regression tests', () => {
       ],
     });
     await fireEvent.click(screen.getByRole('tab', { name: '全部' }));
-    expect(screen.getByRole('button', { name: '打开 async-rust' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /继续阅读.*async-rust/ })).toBeTruthy();
   });
 
   it('auto-recovers MobileBookCard suppressNextClick after 600ms', async () => {

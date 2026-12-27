@@ -24,9 +24,6 @@
       <svg viewBox="0 0 20 20" aria-hidden="true">
         <path d="M3.5 3.5h4.2v13H3.5zM7.7 3.5h3.8v13H7.7zM11.5 5l4.1-1 1.6 11.4-4.1 1z" />
       </svg>
-      {#if shelfCount > 0}
-        <span class="nav-badge" aria-hidden="true">{shelfCount > 99 ? '99+' : shelfCount}</span>
-      {/if}
     </span>
     <span>书架</span>
   </button>
@@ -44,9 +41,6 @@
         <circle cx="10" cy="10" r="6.8" />
         <path d="M10 6.2v4.1l2.8 1.6" />
       </svg>
-      {#if recentCount > 0}
-        <span class="nav-badge" aria-hidden="true">{recentCount > 99 ? '99+' : recentCount}</span>
-      {/if}
     </span>
     <span>最近</span>
   </button>
@@ -90,26 +84,20 @@
 <style>
   .mobile-home-nav {
     position: fixed;
-    left: max(14px, env(safe-area-inset-left, 0px));
-    right: max(14px, env(safe-area-inset-right, 0px));
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+    inset: auto 0 0;
     z-index: 80;
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    min-height: 60px;
-    padding: 6px;
-    border-radius: 999px;
-    background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 88%, transparent));
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-floating);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    padding: 5px max(6px, env(safe-area-inset-right, 0px))
+      calc(env(safe-area-inset-bottom, 0px) + 8px) max(6px, env(safe-area-inset-left, 0px));
+    background: var(--bg-app);
+    border-top: 1px solid var(--border-hairline);
   }
 
   .home-nav-btn {
     border: none;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     min-height: 48px;
     padding: 4px 2px;
     border-radius: 999px;
@@ -129,25 +117,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 20px;
-  }
-
-  .nav-badge {
-    position: absolute;
-    top: -5px;
-    right: -13px;
-    min-width: 16px;
-    height: 16px;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: var(--brand-dot, #c86a3b);
-    color: #ffffff;
-    font-size: 10px;
-    font-weight: 700;
-    line-height: 16px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
+    width: 52px;
+    height: 28px;
+    border-radius: 20px;
   }
 
   .home-nav-btn svg {
@@ -162,7 +134,10 @@
 
   .home-nav-btn.active {
     color: var(--text-accent);
-    background: var(--bg-active);
     font-weight: 600;
+  }
+
+  .home-nav-btn.active .nav-icon-wrap {
+    background: var(--bg-active);
   }
 </style>

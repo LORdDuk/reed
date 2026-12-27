@@ -1,7 +1,9 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { Snippet } from 'svelte';
-  import type { ReadingLayout } from '../types';
+  import type { DocumentSectionInfo, ReadingLayout } from '../types';
+  import { progressPercent as percent } from '../mobile/mobileLibraryModel';
+  import type { MobilePdfAction, MobilePdfControls } from './PdfView.svelte';
 
   export type MobileSheetKind = 'library' | 'toc' | 'annotations' | 'appearance' | 'more' | null;
 
@@ -11,6 +13,12 @@
     isFavorite?: boolean;
     isDarkTheme?: boolean;
     progress: number;
+    section?: DocumentSectionInfo | null;
+    pdf?: { page: number; total: number; controls?: MobilePdfControls } | null;
+    onPdfAction?: (action: MobilePdfAction) => void;
+    onPdfPage?: (page: number) => void;
+    backLabel?: string;
+    bottomHeight?: number;
     annotationCount?: number;
     readingLayout?: ReadingLayout;
     visible: boolean;
@@ -44,6 +52,12 @@
     isFavorite = false,
     isDarkTheme = false,
     progress,
+    section = null,
+    pdf = null,
+    onPdfAction,
+    onPdfPage,
+    backLabel = '返回书架',
+    bottomHeight = $bindable(0),
     annotationCount = 0,
     readingLayout = 'scroll',
     visible,
@@ -71,8 +85,23 @@
     appearanceSheet,
   }: Props = $props();
 
-  const progressPercent = $derived(Math.round(Math.min(1, Math.max(0, progress)) * 100));
+  const progressPercent = $derived(percent(progress));
+  const chapter = $derived(!pdf && section && section.total > 1 ? section : null);
+  const overall = $derived(chapter
+    ? percent((chapter.index + Math.min(1, Math.max(0, progress))) / chapter.total)
+    : progressPercent);
+  const pdfTools: { action: MobilePdfAction; title: string }[] = [
+    { action: 'out', title: '缩小' },
+    { action: 'in', title: '放大' },
+    { action: 'width', title: '适合宽度' },
+    { action: 'rotate', title: '顺时针旋转' },
+    { action: 'crop', title: '切换裁白边' },
+    { action: 'filter', title: '切换护眼滤镜' },
+    { action: 'dual', title: '切换双页' },
+  ];
+
   const isPaged = $derived(readingLayout !== 'scroll');
+  let pdfSheetTab = $state<'pdf' | 'settings'>('pdf');
   let sheetEl = $state<HTMLDivElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
@@ -80,6 +109,12 @@
   let sheetDragOffsetY = $state(0);
 
   const isSheetOpen = $derived(activeSheet !== null);
+
+  $effect(() => {
+    if (activeSheet !== 'appearance') {
+      pdfSheetTab = 'pdf';
+    }
+  });
 
   $effect(() => {
     if (!isSheetOpen) {
@@ -178,7 +213,9 @@
       case 'annotations':
         return annotationCount > 0 ? `批注笔记（${annotationCount}）` : '批注笔记';
       case 'appearance':
-        return '阅读设置';
+        if (!pdf) return '阅读设置';
+        if (pdfSheetTab === 'settings' && appearanceSheet) return '阅读设置';
+        return pdf.controls ? `缩放与页面 · ${pdf.controls.zoom}%` : '缩放与页面';
       case 'more':
         return '阅读操作';
       default:
@@ -194,8 +231,8 @@
         type="button"
         class="mob-icon-btn mob-back-btn"
         onclick={onBackToLibrary}
-        aria-label="返回书架"
-        title="返回书架"
+        aria-label={backLabel}
+        title={backLabel}
       >
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <path d="M10.2 3.2L5.4 8l4.8 4.8" />
@@ -219,7 +256,9 @@
       <span class="mob-title" {title}>{title || '留白 · Reed'}</span>
       {#if busyLabel}
         <span class="mob-sub" role="status">{busyLabel}</span>
-      {:else if hasDocument}
+      {:else if backLabel === '返回知识'}
+        <span class="mob-sub">{backLabel}</span>
+      {:else if hasDocument && !onSeekProgress && !pdf}
         <span class="mob-sub">{progressPercent}%</span>
       {/if}
     </div>
@@ -279,46 +318,47 @@
     </div>
   </header>
 
-  <nav class="mobile-bottom-bar" aria-label="移动端阅读底栏">
-    {#if hasDocument && onSeekProgress && canSeekProgress}
+  <nav class="mobile-bottom-bar" aria-label="移动端阅读底栏" bind:clientHeight={bottomHeight}>
+    {#if hasDocument && canSeekProgress && (pdf ? onPdfPage : onSeekProgress)}
+      <div class="mob-progress-meta">
+        {#if pdf}
+          <span>{pdf.total ? `第 ${pdf.page} / ${pdf.total} 页` : '正在读取页数…'}</span>
+          <strong>整份文档</strong>
+        {:else if chapter}
+          <span>第 {chapter.index + 1} / {chapter.total} 章 · 本章 {progressPercent}%</span>
+          <strong>全书 {overall}%</strong>
+        {:else}
+          <span>全文 {progressPercent}%</span>
+        {/if}
+      </div>
       <div class="mob-progress-strip">
         {#if onPrevSection}
-          <button
-            type="button"
-            class="mob-chapter-btn"
-            disabled={!canPrevSection}
-            onclick={onPrevSection}
-          >
-            上一章
+          <button type="button" class="mob-chapter-btn" disabled={!canPrevSection} onclick={onPrevSection}>
+            {pdf ? '上一页' : '上一章'}
           </button>
         {/if}
         <input
           type="range"
-          min="0"
-          max="100"
+          min={pdf ? 1 : 0}
+          max={pdf ? Math.max(1, pdf.total) : 100}
           step="1"
-          value={progressPercent}
-          aria-label="阅读进度"
+          disabled={!!pdf && pdf.total <= 1}
+          value={pdf ? pdf.page : progressPercent}
+          aria-label={pdf ? 'PDF 页码' : chapter ? '本章进度' : '阅读进度'}
+          aria-valuetext={pdf ? `第 ${pdf.page} 页` : `${progressPercent}%`}
           class="mob-progress-slider reed-mobile-slider"
-          style={`--slider-pct: ${progressPercent}%`}
+          style={`--slider-pct: ${pdf ? Math.min(100, Math.max(0, ((pdf.page - 1) * 100) / Math.max(1, pdf.total - 1))) : progressPercent}%`}
           oninput={(e) => {
-            const pct = Number((e.currentTarget as HTMLInputElement).value);
-            if (Number.isFinite(pct)) {
-              onSeekProgress(Math.min(1, Math.max(0, pct / 100)));
-            }
+            const value = e.currentTarget.valueAsNumber;
+            if (!Number.isFinite(value)) return;
+            if (pdf) onPdfPage?.(value);
+            else onSeekProgress?.(value / 100);
           }}
         />
         {#if onNextSection}
-          <button
-            type="button"
-            class="mob-chapter-btn"
-            disabled={!canNextSection}
-            onclick={onNextSection}
-          >
-            下一章
+          <button type="button" class="mob-chapter-btn" disabled={!canNextSection} onclick={onNextSection}>
+            {pdf ? '下一页' : '下一章'}
           </button>
-        {:else}
-          <span class="mob-progress-label">{progressPercent}%</span>
         {/if}
       </div>
     {/if}
@@ -361,21 +401,22 @@
           <path d="M2.5 11.8L5.6 4.2l3.1 7.6M3.5 9.5h4.2" />
           <path d="M10.4 7.5a2.1 2.1 0 0 1 3.1 1.4v2.9" />
         </svg>
-        <span>排版</span>
+        <span>{pdf ? '缩放' : '排版'}</span>
       </button>
 
       <button
         type="button"
         class="mob-nav-btn"
-        class:active={isPaged}
-        disabled={!hasDocument}
-        onclick={onToggleReadingLayout}
+        class:active={pdf ? pdf.controls?.active.thumbs : isPaged}
+        aria-pressed={pdf?.controls?.active.thumbs}
+        disabled={!hasDocument || (!!pdf && !pdf.total)}
+        onclick={() => pdf ? onPdfAction?.('thumbs') : onToggleReadingLayout()}
       >
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6" />
           <line x1="8" y1="2.8" x2="8" y2="13.2" />
         </svg>
-        <span>{isPaged ? '翻页' : '滚动'}</span>
+        <span>{pdf ? '缩略图' : isPaged ? '翻页' : '滚动'}</span>
       </button>
     </div>
   </nav>
@@ -392,6 +433,7 @@
   <div
     bind:this={sheetEl}
     class="mobile-sheet"
+    class:with-preview={activeSheet === 'appearance' && !pdf}
     role="dialog"
     aria-modal="true"
     aria-label={sheetTitle}
@@ -431,6 +473,90 @@
         {@render tocSheet()}
       {:else if activeSheet === 'annotations' && annotationsSheet}
         {@render annotationsSheet()}
+      {:else if activeSheet === 'appearance' && pdf}
+        {#if appearanceSheet}
+          <div class="mob-pdf-tabs" role="tablist" aria-label="PDF 面板切换">
+            <button
+              id="mob-pdf-tab-tools"
+              type="button"
+              role="tab"
+              class="mob-pdf-tab-btn"
+              class:active={pdfSheetTab === 'pdf'}
+              aria-selected={pdfSheetTab === 'pdf'}
+              aria-controls="mob-pdf-panel-tools"
+              onclick={() => (pdfSheetTab = 'pdf')}
+            >
+              缩放与页面
+            </button>
+            <button
+              id="mob-pdf-tab-settings"
+              type="button"
+              role="tab"
+              class="mob-pdf-tab-btn"
+              class:active={pdfSheetTab === 'settings'}
+              aria-selected={pdfSheetTab === 'settings'}
+              aria-controls="mob-pdf-panel-settings"
+              onclick={() => (pdfSheetTab = 'settings')}
+            >
+              阅读设置
+            </button>
+          </div>
+        {/if}
+        {#if pdfSheetTab === 'settings' && appearanceSheet}
+          <div
+            id="mob-pdf-panel-settings"
+            role="tabpanel"
+            aria-labelledby="mob-pdf-tab-settings"
+          >
+            {@render appearanceSheet()}
+          </div>
+        {:else}
+          <div
+            id="mob-pdf-panel-tools"
+            class="pdf-tools"
+            role="tabpanel"
+            aria-labelledby={appearanceSheet ? 'mob-pdf-tab-tools' : undefined}
+          >
+            <form onsubmit={(event) => {
+              event.preventDefault();
+              const page = Number(new FormData(event.currentTarget).get('page'));
+              if (pdf && Number.isInteger(page) && page >= 1 && page <= pdf.total) {
+                onPdfPage?.(page);
+                onOpenSheet(null);
+              }
+            }}>
+              <input
+                type="number"
+                name="page"
+                aria-label="目标页码"
+                required
+                min="1"
+                max={Math.max(1, pdf.total)}
+                disabled={!pdf.total}
+                value={pdf.page}
+              />
+              <span>/ {pdf.total} 页</span>
+              <button disabled={!pdf.total} type="submit">跳转</button>
+            </form>
+            {#each pdfTools as tool (tool.action)}
+              {#if tool.action !== 'dual' || pdf.controls?.canDual}
+                <button
+                  type="button"
+                  disabled={!pdf.total}
+                  aria-pressed={pdf.controls?.active[tool.action]}
+                  onclick={() => {
+                    onPdfAction?.(tool.action);
+                    if (tool.action === 'width' || tool.action === 'dual') {
+                      onOpenSheet(null);
+                    }
+                  }}
+                >
+                  {tool.action === 'filter' && pdf.controls ? `滤镜 · ${pdf.controls.filter}` : tool.title}
+                </button>
+              {/if}
+            {/each}
+          </div>
+        {/if}
       {:else if activeSheet === 'appearance' && appearanceSheet}
         {@render appearanceSheet()}
       {:else if activeSheet === 'more'}
@@ -592,21 +718,84 @@
 
   .mobile-bottom-bar {
     position: fixed;
-    left: max(12px, env(safe-area-inset-left, 0px));
-    right: max(12px, env(safe-area-inset-right, 0px));
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+    inset: auto 0 0;
     z-index: 70;
     display: flex;
     flex-direction: column;
-    padding: 6px 8px 6px;
-    border-radius: 22px;
-    background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 90%, transparent));
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-floating);
+    padding: 10px max(14px, env(safe-area-inset-right, 0px))
+      calc(8px + env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+    background: var(--bg-paper);
+    border-top: 1px solid var(--border-hairline);
     animation: mob-bar-in-bottom 0.18s ease-out;
   }
+
+  .mob-pdf-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    margin: 12px 18px 0;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+  }
+
+  .mob-pdf-tab-btn {
+    min-height: 44px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    font-weight: 500;
+  }
+
+  .mob-pdf-tab-btn.active {
+    background: var(--text-accent);
+    color: var(--bg-paper);
+    box-shadow: var(--shadow-sm);
+    font-weight: 600;
+  }
+
+  .pdf-tools {
+    padding: 14px 18px 24px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .pdf-tools form {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    grid-column: 1 / -1;
+  }
+
+  .pdf-tools button, .pdf-tools input {
+    background: var(--bg-active);
+    color: var(--text-accent);
+    border: none;
+    min-height: 48px;
+    border-radius: 12px;
+    padding: 8px 14px;
+  }
+
+  .pdf-tools button[aria-pressed='true'] {
+    background: var(--text-accent);
+    color: var(--bg-paper);
+  }
+
+  .pdf-tools input { flex: 1; min-width: 0; }
+  .mob-progress-meta {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 3px 10px;
+    padding: 0 6px;
+    color: var(--text-secondary);
+    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-variant-numeric: tabular-nums;
+  }
+  .mob-progress-meta strong { color: var(--text-accent); }
 
   @media (prefers-reduced-motion: reduce) {
     .mobile-top-bar,
@@ -642,14 +831,6 @@
 
   .mob-chapter-btn:disabled {
     opacity: 0.35;
-  }
-
-  .mob-progress-label {
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-    min-width: 38px;
-    text-align: right;
   }
 
   .mob-nav-row {
@@ -717,7 +898,7 @@
     border: none;
     padding: 0;
     margin: 0;
-    background: rgba(15, 23, 42, 0.38);
+    background: rgba(12, 31, 25, 0.22);
   }
 
   .mobile-sheet {
@@ -726,7 +907,7 @@
     right: 0;
     bottom: 0;
     z-index: 130;
-    max-height: 82vh;
+    max-height: min(76vh, 650px);
     display: flex;
     flex-direction: column;
     background: var(--bg-paper);
@@ -736,6 +917,10 @@
     box-shadow: var(--shadow-floating);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     transition: transform 0.18s ease-out;
+  }
+
+  .mobile-sheet.with-preview {
+    max-height: min(63vh, 620px);
   }
 
   .sheet-drag-zone {

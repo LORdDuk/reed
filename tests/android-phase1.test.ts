@@ -73,7 +73,7 @@ describe('resolveAndroidSystemBarStyle', () => {
 });
 
 describe('MobileBottomNav.svelte', () => {
-  it('renders 4 tabs with counts and switches active tab', async () => {
+  it('keeps counts accessible without visible tab badges and switches active tab', async () => {
     const onSelectTab = vi.fn();
     render(MobileBottomNav, {
       props: {
@@ -85,9 +85,9 @@ describe('MobileBottomNav.svelte', () => {
     });
     const shelfBtn = screen.getByRole('button', { name: '书架（12）' });
     expect(shelfBtn.getAttribute('aria-current')).toBe('page');
-    expect(shelfBtn.textContent).toContain('12');
+    expect(shelfBtn.textContent).not.toContain('12');
     const recentBtn = screen.getByRole('button', { name: '最近（3）' });
-    expect(recentBtn.textContent).toContain('3');
+    expect(recentBtn.textContent).not.toContain('3');
     await fireEvent.click(screen.getByRole('button', { name: '知识' }));
     expect(onSelectTab).toHaveBeenCalledWith('knowledge');
     await fireEvent.click(screen.getByRole('button', { name: '设置' }));
@@ -176,11 +176,12 @@ describe('MobileReaderSettingsSheet.svelte', () => {
 });
 
 describe('sync-android-project.mjs helpers', () => {
-  it('computes strictly monotonic versionCode and reads independent Android version 1.1.0', () => {
-    expect(readAndroidVersion(process.cwd())).toBe('1.1.0');
+  it('computes strictly monotonic versionCode and reads independent Android version 1.2.0', () => {
+    expect(readAndroidVersion(process.cwd())).toBe('1.2.0');
     expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
     expect(computeAndroidVersionCode('1.0.0')).toBe(100000);
     expect(computeAndroidVersionCode('1.1.0')).toBe(101000);
+    expect(computeAndroidVersionCode('1.2.0')).toBe(102000);
     expect(computeAndroidVersionCode('1.9.0')).toBe(109000);
     expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
     expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);

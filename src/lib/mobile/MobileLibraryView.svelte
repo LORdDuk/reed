@@ -39,6 +39,7 @@
     recentFiles: RecentEntry[];
     favoriteFiles: FavoriteEntry[];
     readingProgress: Record<string, number>;
+    currentLocation?: { path: string; label: string } | null;
     bookTags?: Record<string, string[]>;
     bookMetadata?: Record<string, BookCustomMeta>;
     samplesAvailable: boolean;
@@ -68,6 +69,7 @@
     recentFiles,
     favoriteFiles,
     readingProgress,
+    currentLocation = null,
     bookTags = {},
     bookMetadata = {},
     samplesAvailable,
@@ -302,8 +304,7 @@
       (formatFilter !== 'all' ? 1 : 0) +
       (effectiveFolderFilter !== 'all' ? 1 : 0) +
       (selectedTag !== null ? 1 : 0) +
-      (sortMode !== 'recent-desc' ? 1 : 0) +
-      (viewMode !== 'grid' ? 1 : 0),
+      (sortMode !== 'recent-desc' ? 1 : 0),
   );
 
   const hasContentFilters = $derived(
@@ -408,7 +409,6 @@
   }
 
   function resetFilters() {
-    setViewMode('grid');
     setSortMode('recent-desc');
     statusFilter = 'all';
     formatFilter = 'all';
@@ -476,12 +476,7 @@
 
   // Bounded lazy cover loading
   $effect(() => {
-    const candidates =
-      mode === 'recent'
-        ? catalog.historyBooks
-        : catalog.continueBook
-          ? [...visibleBooks, catalog.continueBook]
-          : visibleBooks;
+    const candidates = mode === 'recent' ? catalog.historyBooks : displayedBooks;
     const targets = candidates.filter(
       (b) =>
         b.format === 'epub' ||
@@ -555,11 +550,19 @@
     mode === 'shelf' &&
       !showWelcome &&
       shelfSegment === 'all' &&
+      sortMode === 'recent-desc' &&
       !searchOpen &&
       !hasContentFilters &&
       !selectionMode &&
       catalog.continueBook !== null,
   );
+  // Only the default view promotes a book. Selection, sorting and filtering use the full pool.
+  const displayedBooks = $derived.by(() => {
+    const resume = catalog.continueBook;
+    if (!showContinueCard || !resume) return visibleBooks;
+    const key = normalizePathKey(resume.path);
+    return visibleBooks.filter((book) => normalizePathKey(book.path) !== key);
+  });
   const showBatchBar = $derived(mode === 'shelf' && selectionMode);
 </script>
 
@@ -837,34 +840,77 @@
       {#if showContinueCard && catalog.continueBook}
         {@const cb = catalog.continueBook}
         {@const cbPct = progressPercent(cb.progress)}
-        {@const cbBadge = getFormatBadge(cb.format, cb.fileName)}
-        {@const cbCover = covers[normalizeCoverKey(cb.path, cb.modifiedAt)] ?? null}
-        <div class="ml-continue-card" role="region" aria-label="继续阅读">
-          <div class="ml-continue-cover" aria-hidden="true">
-            {#if cbCover}
-              <img src={cbCover} alt="" />
-            {:else}
-              <span>{cbBadge?.label ?? 'DOC'}</span>
-            {/if}
-          </div>
-          <div class="ml-continue-body">
-            <span class="ml-continue-eyebrow">继续阅读</span>
-            <div class="ml-continue-title">{cb.title}</div>
-            <div class="ml-continue-progress">
-              <div class="ml-continue-track">
-                <div class="ml-continue-fill" style={`width: ${cbPct}%`}></div>
-              </div>
-              <span class="ml-continue-pct">{cbPct}%</span>
-            </div>
-          </div>
-          <button
-            type="button"
-            class="ml-continue-btn"
-            {disabled}
-            onclick={() => onOpenBook(cb)}
-          >
-            继续
+        {@const location = currentLocation && normalizePathKey(currentLocation.path) === normalizePathKey(cb.path)
+          ? currentLocation.label : ''}
+        <div class="ml-continue-card">
+          <svg class="ml-resume-art" viewBox="0 0 350 146" aria-hidden="true">
+            <defs>
+              <linearGradient id="ml-reed-water" x2="0" y2="1">
+                <stop stop-color="#b9d4c3" />
+                <stop offset="1" stop-color="#88b8aa" />
+              </linearGradient>
+              <g id="ml-reed-stalk">
+                <path d="M0 0Q1-43-10-77Q3-43 2 0M1 0Q-3-34-24-44Q-4-31 1 0M1-3Q3-39 20-53Q7-35 1-3" />
+                <path d="M-9-74Q-17-80-16-94Q-9-86-9-74" />
+              </g>
+            </defs>
+            <circle class="sun" fill="#dc8156" cx="248" cy="44" r="24" />
+            <path
+              class="birds"
+              d="M186 38q4-1 7 3 2-6 8-6m5-9q3-2 5 1 2-4 6-4m-12 21q3-1 5 1 1-3 5-3"
+              fill="none"
+              stroke="#275447"
+              stroke-width="1.3"
+            />
+            <g class="shore">
+              <path fill="#b4cbbd" d="M0 84Q90 59 168 77T276 73L297 68 325 51 350 45V122H0Z" />
+              <path fill="#85aa9a" d="M0 90L110 82Q134 72 172 81T230 86L252 94 285 79 307 80 350 57V122H0Z" />
+              <path fill="#598979" d="M0 118V90L170 87 189 93 211 103 282 90 312 83 350 72V118Z" />
+              <path fill="url(#ml-reed-water)" d="M0 97H279L322 105 256 116 350 146H0Z" />
+              <path fill="none" stroke="#e7e8c9" d="M209 102h39m7 0h3m-30 3h12m-24 4h16m-42 5h30m9 9h24m-8 4h22m-41 4h9" />
+              <path fill="#173f38" d="M225 117l34-1-7 5h-21zm15-2 1-12 6 12z" />
+              <path fill="#326554" d="M239 146q48-12 111-29v29" />
+            </g>
+            <g class="foreground" fill="#285c4e">
+              <use href="#ml-reed-stalk" transform="translate(286 154) scale(.74)" />
+              <use href="#ml-reed-stalk" transform="translate(304 153) scale(-.9 .96)" />
+              <use href="#ml-reed-stalk" transform="translate(333 156) scale(1.2 1.28)" />
+              <use href="#ml-reed-stalk" transform="translate(348 153) scale(-1.1 1.15)" />
+            </g>
+            <g class="foreground-deep" fill="#143e38">
+              <use href="#ml-reed-stalk" transform="translate(274 151) rotate(-11) scale(.66)" />
+              <use href="#ml-reed-stalk" transform="translate(304 153) rotate(-9) scale(.85)" />
+              <use href="#ml-reed-stalk" transform="translate(318 152) rotate(19) scale(.89)" />
+              <use href="#ml-reed-stalk" transform="translate(338 150) rotate(-18)" />
+            </g>
+          </svg>
+          <button type="button" class="ml-resume" {disabled} onclick={() => onOpenBook(cb)}>
+            <span class="ml-continue-eyebrow">
+              <svg viewBox="0 0 14 18" width="12" height="15" aria-hidden="true">
+                <path fill="currentColor" d="M1 0h12v18l-6-4-6 4z" />
+              </svg>
+              继续阅读
+            </span>
+            <strong class="ml-continue-title">{cb.title}</strong>
+            <span class="ml-continue-progress">
+              {#if location}<span>{location}</span>{/if}
+              <span>全书 {cbPct}%</span>
+            </span>
+            <span class="ml-continue-btn">接着读 <span aria-hidden="true">→</span></span>
           </button>
+          {#if onBookActionSheet}
+            <button
+              type="button"
+              class="ml-icon-btn ml-resume-more"
+              aria-label={`更多操作 ${cb.title}`}
+              {disabled}
+              onclick={() => onBookActionSheet?.(cb, recentKeySet.has(normalizePathKey(cb.path)))}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3.5" />
+              </svg>
+            </button>
+          {/if}
         </div>
       {/if}
 
@@ -912,6 +958,22 @@
           </button>
         </div>
 
+        {#if shelfSegment !== 'folders' || activeFolder}
+          <button
+            type="button"
+            class="ml-icon-btn ml-layout"
+            aria-label={viewMode === 'grid' ? '切换为列表' : '切换为网格'}
+            onclick={() => setViewMode(viewMode === 'grid' ? 'list' : 'grid')}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              {#if viewMode === 'grid'}
+                <path d="M4 5h1M9 5h11M4 12h1M9 12h11M4 19h1M9 19h11" />
+              {:else}
+                <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" />
+              {/if}
+            </svg>
+          </button>
+        {/if}
         <button
           type="button"
           class="ml-filter-btn"
@@ -922,7 +984,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 6h16M7 12h10M10 18h4" />
           </svg>
-          <span>筛选</span>
+
           {#if activeFilterCount > 0}
             <span class="ml-filter-badge">{activeFilterCount}</span>
           {/if}
@@ -981,6 +1043,10 @@
             {/each}
           </div>
         {/if}
+      {:else if showContinueCard && displayedBooks.length === 0}
+        <button type="button" class="ml-empty-btn" {disabled} onclick={() => (importSheetOpen = true)}>
+          添加更多书籍
+        </button>
       {:else if visibleBooks.length === 0}
         <div class="ml-empty-block">
           {#if hasContentFilters}
@@ -997,7 +1063,7 @@
         </div>
       {:else if viewMode === 'grid'}
         <div class="ml-grid">
-          {#each visibleBooks as item (item.path)}
+          {#each displayedBooks as item (item.path)}
             <MobileBookCard
               {item}
               viewMode="grid"
@@ -1015,7 +1081,7 @@
         </div>
       {:else}
         <div class="ml-list">
-          {#each visibleBooks as item (item.path)}
+          {#each displayedBooks as item (item.path)}
             <MobileBookCard
               {item}
               viewMode="list"
@@ -1091,7 +1157,6 @@
 
 <MobileLibraryFilterSheet
   open={filterSheetOpen}
-  {viewMode}
   {sortMode}
   {statusFilter}
   {formatFilter}
@@ -1102,7 +1167,6 @@
   allTags={catalog.allTags}
   showFolderFilter={shelfSegment === 'all'}
   showBatchEntry={!selectionMode && shelfSegment !== 'folders' && visibleBooks.length > 0}
-  onChangeViewMode={setViewMode}
   onChangeSortMode={setSortMode}
   onChangeStatusFilter={(st) => (statusFilter = st)}
   onChangeFormatFilter={(fmt) => (formatFilter = fmt)}
@@ -1484,168 +1548,183 @@
   }
 
   .ml-continue-card {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px;
+    position: relative;
+    color: #173f35;
+    color-scheme: light;
+    background: #e3eddf;
     border-radius: 18px;
-    background: var(--bg-paper);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-card);
-  }
-
-  .ml-continue-cover {
-    width: 48px;
-    height: 64px;
-    border-radius: 8px;
     overflow: hidden;
     flex-shrink: 0;
-    background: linear-gradient(155deg, #233e38, #3b645a);
-    color: #fcfbf7;
-    display: flex;
-    align-items: flex-end;
-    padding: 5px;
-    font-size: calc(10px * var(--ui-font-scale, 1));
-    font-weight: 700;
   }
 
-  .ml-continue-cover img {
-    width: 100%;
+  .ml-resume-art {
+    position: absolute;
+    top: 0;
+    right: 0;
     height: 100%;
-    object-fit: cover;
-    display: block;
-    margin: -5px;
+    width: auto;
+    pointer-events: none;
+    z-index: 0;
   }
 
-  .ml-continue-body {
-    flex: 1;
-    min-width: 0;
+  .ml-resume {
+    position: relative;
+    z-index: 1;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 16px 18px;
+    width: 100%;
+    min-height: 148px;
+    color: inherit;
+    border: 0;
+    text-align: left;
+    background: linear-gradient(90deg, #e3eddf 25%, #e3eddfef 43%, #e3eddf00 72%);
   }
 
-  .ml-continue-eyebrow {
+  .ml-resume-more {
+    position: absolute;
+    right: 0;
+    top: 0;
+    z-index: 2;
+    color: inherit;
+  }
+
+  .ml-continue-eyebrow, .ml-continue-progress, .ml-continue-btn {
+    display: flex;
+    align-items: center;
     font-size: calc(12px * var(--ui-font-scale, 1));
-    font-weight: 600;
-    color: var(--brand-dot, #c86a3b);
+    gap: 7px;
   }
 
+  .ml-continue-eyebrow { font-weight: 600; letter-spacing: 0.08em; }
+  .ml-continue-eyebrow svg { color: #ac4726; }
   .ml-continue-title {
-    font-family: var(--display-font-family, inherit);
-    font-size: calc(15px * var(--ui-font-scale, 1));
-    font-weight: 700;
-    color: var(--text-primary);
+    font: 700 calc(24px * var(--ui-font-scale, 1))/1.4 var(--display-font-family);
+    max-width: 69%;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow-wrap: anywhere;
+  }
+
+  .ml-continue-progress { max-width: 69%; }
+  .ml-continue-progress span:first-child {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-
-  .ml-continue-progress {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 2px;
-  }
-
-  .ml-continue-track {
-    flex: 1;
-    height: 4px;
-    border-radius: 999px;
-    background: var(--bg-elevated);
-    overflow: hidden;
-  }
-
-  .ml-continue-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--text-accent);
-  }
-
-  .ml-continue-pct {
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
+  .ml-continue-progress span:last-child { flex-shrink: 0; }
   .ml-continue-btn {
-    min-height: 44px;
-    padding: 0 16px;
-    border: none;
-    border-radius: 999px;
-    background: var(--text-accent);
-    color: var(--bg-paper);
+    margin-top: 6px;
     font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 600;
-    flex-shrink: 0;
+    background: #175342;
+    border-radius: 24px;
+    padding: 8px 16px;
+    color: white;
+  }
+
+  :global(.mobile-dark) .ml-continue-card {
+    color: #edf5ec;
+    color-scheme: dark;
+    background: #1c352e;
+  }
+
+  :global(.mobile-dark) .ml-resume-art .sun {
+    fill: #efc591;
+  }
+
+  :global(.mobile-dark) .ml-resume-art .birds {
+    stroke: #98b9aa;
+  }
+
+  :global(.mobile-dark) .ml-resume-art .shore {
+    opacity: 0.32;
+  }
+
+  :global(.mobile-dark) .ml-resume-art .foreground {
+    fill: #112e29;
+  }
+
+  :global(.mobile-dark) .ml-resume-art .foreground-deep {
+    fill: #0d2622;
+  }
+
+  :global(.mobile-dark) .ml-resume {
+    background: linear-gradient(90deg, #1c352e 24%, #1c352eeb 43%, transparent 80%);
+  }
+
+  :global(.mobile-dark) .ml-continue-eyebrow svg { color: #f1ab83; }
+
+  :global(.mobile-dark) .ml-continue-btn {
+    background: #badac7;
+    color: #103d30;
   }
 
   .ml-sub-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 0;
+    margin: -6px -8px -6px -5px;
   }
-
-  .ml-seg {
-    display: inline-flex;
-    padding: 3px;
-    border-radius: 999px;
-    background: var(--bg-elevated);
-  }
-
+  .ml-seg { display: flex; margin-right: auto; min-width: 0; overflow-x: auto; }
   .ml-seg-btn {
-    min-height: 40px;
-    padding: 0 14px;
+    position: relative;
+    min-height: 48px;
+    min-width: 48px;
+    padding: 0 9px;
     border: none;
-    border-radius: 999px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: calc(13px * var(--ui-font-scale, 1));
-    font-weight: 500;
+    font-size: calc(14px * var(--ui-font-scale, 1));
     white-space: nowrap;
   }
-
-  .ml-seg-btn.active {
-    background: var(--bg-seg-active);
-    color: var(--text-primary);
-    font-weight: 600;
-    box-shadow: var(--shadow-sm);
+  .ml-seg-btn.active { color: var(--text-accent); font-weight: 700; }
+  .ml-seg-btn.active::after {
+    content: '';
+    position: absolute;
+    bottom: 3px;
+    left: calc(50% - 10px);
+    background: currentColor;
+    height: 3px;
+    width: 20px;
+    border-radius: 3px;
   }
-
+  .ml-layout { flex-shrink: 0; }
   .ml-filter-btn {
-    min-height: 44px;
-    padding: 0 14px;
-    border: 1px solid var(--border-hairline);
-    border-radius: 999px;
-    background: var(--bg-paper);
-    color: var(--text-primary);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: calc(13px * var(--ui-font-scale, 1));
-    font-weight: 500;
-    white-space: nowrap;
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
     flex-shrink: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
   }
 
-  .ml-filter-btn.has-filters {
-    background: var(--bg-active);
-    border-color: var(--text-accent);
-    color: var(--text-accent);
-    font-weight: 600;
-  }
-
+  .ml-filter-btn.has-filters { color: var(--text-accent); }
   .ml-filter-btn svg {
-    width: 15px;
-    height: 15px;
+    width: 21px;
+    height: 21px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 2;
+    stroke-width: 1.8;
     stroke-linecap: round;
   }
 
+  @media (max-height: 740px) {
+    .ml-resume { min-height: 120px; padding-block: 10px; gap: 2px; }
+  }
+
   .ml-filter-badge {
+    position: absolute;
+    top: 0;
+    right: 0;
     min-width: 18px;
     height: 18px;
     padding: 0 5px;
@@ -1661,8 +1740,8 @@
 
   .ml-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px 10px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(90px * var(--ui-font-scale, 1))), 1fr));
+    gap: 16px 14px;
   }
 
   @media (min-width: 385px) {

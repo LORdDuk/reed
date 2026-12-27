@@ -8,6 +8,7 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
+  import type { MobilePdfAction, MobilePdfControls } from './lib/components/PdfView.svelte';
   import { buildReadingStatsBookTitles } from './lib/bookCatalog';
   import {
     keepOnlyOpenTab,
@@ -122,6 +123,7 @@
   import MobileKnowledgePanel from './lib/components/MobileKnowledgePanel.svelte';
   import MobileReaderSettingsSheet from './lib/components/MobileReaderSettingsSheet.svelte';
   import MobileLibraryView from './lib/mobile/MobileLibraryView.svelte';
+  import { loadMobileFinished, mobileShelfProgress, saveMobileFinished } from './lib/mobile/mobileLibraryModel';
   import MobileSettingsView from './lib/mobile/MobileSettingsView.svelte';
   import PdfExtractDialog from './lib/components/PdfExtractDialog.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
@@ -305,10 +307,15 @@
   let installKind = $state<InstallKind>('dev');
   let hostIsMobile = $state(false);
   let mobileChromeVisible = $state(true);
+  let mobileBottomHeight = $state(0);
   let mobileSheet = $state<MobileSheetKind>(null);
   let mobileHomeTab = $state<MobileHomeTab>('shelf');
+  let knowledgeQuery = $state('');
+  let knowledgeScope = $state<'notes' | 'text'>('notes');
   let mobilePrefs = $state<MobileReaderPrefs>(loadMobileReaderPrefs());
   let mobileActionTarget = $state<{ item: LibraryBookItem; inRecent: boolean } | null>(null);
+  let mobileFinished = $state.raw(loadMobileFinished());
+  const mobileProgress = $derived(mobileShelfProgress(readingProgress, mobileFinished));
   let mobileLibraryViewRef = $state<MobileLibraryView | null>(null);
   let mobileBatchSelecting = $state(false);
   let lastAndroidBackPressAt = 0;
@@ -649,6 +656,8 @@
     captureCurrentPosition: () => ReadingPosition | null;
     getCurrentPage: () => number;
     getTotalPages: () => number;
+    getMobileControls: () => MobilePdfControls;
+    runMobileAction: (action: MobilePdfAction) => void;
     stepPage?: (delta: 1 | -1) => void;
     extractSelectionPageAnchor: () => AnnotationAnchor | null;
     jumpToPage: (pageNumber: number) => void;
@@ -803,12 +812,18 @@
     saveMobileReaderPrefs(next);
   }
 
+  let prefersDark = $state(false);
+  $effect(() => {
+    if (!mobileMode || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => { prefersDark = media.matches; };
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  });
+
   $effect(() => {
     if (!hostIsMobile) return;
-    const prefersDark =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-color-scheme: dark)').matches;
     const immersive =
       !isLibraryStage &&
       mobilePrefs.immersiveReading &&
@@ -2489,6 +2504,7 @@
         await flushCurrentPosition();
       }
       const res = await batchRemoveLibraryItems(paths, active, sessionEpoch, seq);
+      clearMobileFinishedPaths(paths);
       for (const p of paths) navHistory.removePath(p);
       syncHistoryFlags();
       const tagTarget = tagEditorTarget;
@@ -2785,11 +2801,11 @@
         enterReaderStage(viewStage === 'library');
         return;
       }
-      if (hit.sectionIndex != null) {
+      if (viewStage === 'reader' && hit.sectionIndex != null && hit.format !== 'pdf') {
         pendingSearchJump = targetJump;
         await handleSelectSection(hit.sectionIndex, null, false, true);
         if (filesOverlayMode) showFiles = false;
-        enterReaderStage(viewStage === 'library');
+        enterReaderStage();
         return;
       }
     }
@@ -3030,9 +3046,10 @@
     globalAnnotationsOpen = false;
     if (loading || !docPath) return;
 
-    if (activeDocument?.path && samePathCI(activeDocument.path, docPath)) {
+    // On the home screen the last document may still be active but its view is unmounted.
+    // Use the normal open + pending anchor path until the reader is ready.
+    if (viewStage === 'reader' && activeDocument?.path && samePathCI(activeDocument.path, docPath)) {
       if (filesOverlayMode) showFiles = false;
-      enterReaderStage(viewStage === 'library');
       await handleJumpToAnnotation(ann);
       return;
     }
@@ -3899,19 +3916,25 @@
     }
   }
 
-  const mobileIsDarkTheme = $derived.by(() => {
-    const prefersDark =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-color-scheme: dark)').matches;
-    return !resolveAndroidSystemBarStyle(
+  const mobileIsDarkTheme = $derived(
+    !resolveAndroidSystemBarStyle(
       theme,
       preferences.paperPreset,
       preferences.customThemeColors,
       false,
       prefersDark,
-    ).darkIcons;
-  });
+    ).darkIcons,
+  );
+
+  const mobilePdf = $derived(
+    mobileMode && activeDocument?.format === 'pdf'
+      ? { page: pdfCurrentPage, total: pdfView?.getTotalPages() ?? 0, controls: pdfView?.getMobileControls() }
+      : null,
+  );
+
+  const mobileHasSections = $derived(
+    activeDocument?.format === 'pdf' || (activeDocument?.section?.total ?? 0) > 1,
+  );
 
   const mobileCanPrevSection = $derived(
     activeDocument?.format === 'pdf'
@@ -3921,8 +3944,7 @@
 
   const mobileCanNextSection = $derived(
     activeDocument?.format === 'pdf'
-      ? pdfCurrentPage <
-          Math.max(1, pdfExtractContext.totalPages || (pdfView?.getTotalPages() ?? 0) || pdfCurrentPage)
+      ? pdfCurrentPage < (mobilePdf?.total ?? 0)
       : Boolean(
           activeDocument?.section &&
             activeDocument.section.index + 1 < activeDocument.section.total,
@@ -3965,16 +3987,32 @@
   function handleMobileSeekProgress(ratio: number) {
     if (!activeDocument) return;
     const safe = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
-    if (activeDocument.format === 'pdf') {
-      const total = Math.max(pdfExtractContext.totalPages || 0, pdfView?.getTotalPages() ?? 0);
-      if (total <= 1 || !pdfView) return;
-      progress = safe;
-      const targetPage = Math.max(1, Math.min(total, Math.round(safe * (total - 1)) + 1));
-      pdfView.jumpToPage(targetPage);
-    } else {
-      progress = safe;
-      markdownView?.seekToProgress(safe);
+    progress = safe;
+    markdownView?.seekToProgress(safe);
+  }
+
+  function updateMobileFinished(key: string, finished: boolean, renamedTo?: string) {
+    if (mobileFinished.has(key) === finished) return;
+    const next = new Set(mobileFinished);
+    if (finished) next.add(key);
+    else next.delete(key);
+    if (renamedTo) next.add(renamedTo);
+    mobileFinished = next;
+    if (!saveMobileFinished(next)) showToast('无法保存读完标记，本次使用期间有效');
+  }
+
+  function clearMobileFinishedPaths(paths: string[]) {
+    let next: Set<string> | null = null;
+    for (const path of paths) {
+      const key = normalizeProgressKey(path);
+      if (mobileFinished.has(key)) {
+        next ??= new Set(mobileFinished);
+        next.delete(key);
+      }
     }
+    if (!next) return;
+    mobileFinished = next;
+    if (!saveMobileFinished(next)) showToast('无法保存读完标记，本次使用期间有效');
   }
 
   const mobileActionSheetItems = $derived.by((): MobileActionSheetItem[] => {
@@ -4013,7 +4051,16 @@
         onSelect: () => void handleAddToShelf(item.path),
       });
     }
-    if (item.progress > 0) {
+    const key = normalizeProgressKey(item.path);
+    const marked = mobileFinished.has(key);
+    if (marked || item.progress < 1) {
+      items.splice(2, 0, {
+        id: 'mob-finished',
+        label: marked ? '取消读完标记' : '标记为已读完',
+        onSelect: () => updateMobileFinished(key, !marked),
+      });
+    }
+    if ((readingProgress[key] ?? 0) > 0) {
       items.push({
         id: 'mob-reset-progress',
         label: '重置阅读进度',
@@ -4474,6 +4521,7 @@
     try {
       await resetReadingPosition(path);
       const key = normalizeProgressKey(path);
+      updateMobileFinished(key, false);
       if (key in readingProgress) {
         const nextMap = { ...readingProgress };
         delete nextMap[key];
@@ -4535,6 +4583,7 @@
       if (nextPath) {
         const oldKey = normalizeProgressKey(target.path);
         const newKey = normalizeProgressKey(nextPath);
+        if (oldKey !== newKey) updateMobileFinished(oldKey, false, newKey);
         if (oldKey !== newKey && oldKey in readingProgress) {
           const nextMap = { ...readingProgress };
           nextMap[newKey] = nextMap[oldKey];
@@ -4619,6 +4668,7 @@
       openTabs = openTabs.filter((tab) => !samePathCI(tab.path, path));
       persistOpenTabs(openTabs);
       const trashedKey = normalizeProgressKey(path);
+      updateMobileFinished(trashedKey, false);
       if (trashedKey in readingProgress) {
         const nextMap = { ...readingProgress };
         delete nextMap[trashedKey];
@@ -6370,7 +6420,13 @@
     const section = samePathCI(activeDocument?.path, path)
       ? (activeDocument?.section ?? null)
       : null;
+    const key = normalizeProgressKey(path);
+    const prev = readingProgress[key] ?? 0;
     updateReadingProgress(path, position.scrollRatio, section);
+    const updated = readingProgress[key] ?? 0;
+    if (mobileFinished.has(key) && updated < 0.95 && updated < prev - 0.02) {
+      updateMobileFinished(key, false);
+    }
     void saveReadingPosition(path, position).catch(() => {
       // Background scroll persistence should not disrupt reading
     });
@@ -6630,6 +6686,7 @@
   class:maximized={isMaximized || mobileMode}
   class:borderless={!mobileMode && windowMode.borderless}
   class:mobile-shell={mobileMode}
+  class:mobile-dark={mobileMode && mobileIsDarkTheme}
   class:is-resizing-sidebar={resizingSidebar || resizingSplit}
 >
   {#if dragActive}
@@ -6647,7 +6704,12 @@
         {readingStats}
         shelfCount={mobileShelfCount}
         disabled={loading || printingPdf}
-        onOpenWorkspaceSearch={() => handleOpenWorkspaceSearch()}
+        bind:query={knowledgeQuery}
+        bind:scope={knowledgeScope}
+        onSelectHit={(hit, query) => void handleSelectSearchHit(hit, query, false)}
+        onJumpToAnnotation={(path, note) => void handleJumpToGlobalAnnotation(path, note)}
+        onMessage={showToast}
+        onOpenWorkspaceSearch={(query) => handleOpenWorkspaceSearch(query)}
         onOpenGlobalAnnotations={() => (globalAnnotationsOpen = true)}
         onOpenReadingStats={() => (readingStatsOpen = true)}
       />
@@ -6684,11 +6746,19 @@
     {:else if mobileMode}
       <MobileLibraryView
         bind:this={mobileLibraryViewRef}
+        currentLocation={activeDocument?.path && (activeDocument.section || mobilePdf)
+          ? {
+              path: activeDocument.path,
+              label: mobilePdf
+                ? `第 ${pdfCurrentPage} 页`
+                : activeDocument.section?.title || `第 ${(activeDocument.section?.index ?? 0) + 1} 章`,
+            }
+          : null}
         mode={mobileHomeTab === 'recent' ? 'recent' : 'shelf'}
         {workspaces}
         {recentFiles}
         {favoriteFiles}
-        {readingProgress}
+        readingProgress={mobileProgress}
         {bookTags}
         {bookMetadata}
         {samplesAvailable}
@@ -6967,6 +7037,7 @@
       class:no-left-rail={mobileMode || windowMode.borderless || !showFiles || filesOverlayMode}
       class:focus-mode={focusMode}
       class:mobile-mode={mobileMode}
+      style:--mobile-bottom-height={mobileMode && mobileBottomHeight ? `${mobileBottomHeight}px` : undefined}
       class:mobile-chrome-visible={mobileMode && (mobileChromeVisible || !activeDocument)}
     >
       {#if activeDocument}
@@ -7458,6 +7529,12 @@
       hasDocument={activeDocument !== null}
       isFavorite={activeIsFavorite}
       isDarkTheme={mobileIsDarkTheme}
+      bind:bottomHeight={mobileBottomHeight}
+      backLabel={mobileHomeTab === 'knowledge' ? '返回知识' : mobileHomeTab === 'recent' ? '返回最近阅读' : '返回书架'}
+      section={activeDocument?.section}
+      pdf={mobilePdf}
+      onPdfAction={(action) => pdfView?.runMobileAction(action)}
+      onPdfPage={(page) => pdfView?.jumpToPage(page)}
       {progress}
       annotationCount={documentAnnotations.length}
       readingLayout={preferences.readingLayout ?? 'scroll'}
@@ -7466,12 +7543,8 @@
       {busyLabel}
       canPrevSection={mobileCanPrevSection}
       canNextSection={mobileCanNextSection}
-      onPrevSection={activeDocument?.format === 'pdf' || activeDocument?.section
-        ? () => handleMobileStepSection(-1)
-        : undefined}
-      onNextSection={activeDocument?.format === 'pdf' || activeDocument?.section
-        ? () => handleMobileStepSection(1)
-        : undefined}
+      onPrevSection={mobileHasSections ? () => handleMobileStepSection(-1) : undefined}
+      onNextSection={mobileHasSections ? () => handleMobileStepSection(1) : undefined}
       onToggleDayNight={handleMobileToggleDayNight}
       onAddBookmark={activeDocument?.path ? () => void handleAddBookmark() : undefined}
       onBackToLibrary={() => {

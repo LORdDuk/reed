@@ -2010,8 +2010,18 @@ impl StateStore {
             // Some older versions wrote pretty-printed files above the normal
             // cap. Recover a bounded, read-only snapshot without rewriting them.
             let recovered = if size_bytes <= MAX_LEGACY_STATE_BYTES {
-                crate::workspace::read_file_bounded(&state_file, MAX_LEGACY_STATE_BYTES)
+                fs::symlink_metadata(&state_file)
                     .ok()
+                    .filter(|meta| !crate::workspace::is_reparse_or_symlink(meta) && meta.is_file())
+                    .and_then(|_| fs::File::open(&state_file).ok())
+                    .and_then(|file| {
+                        crate::workspace::read_file_bounded_from_file(
+                            file,
+                            &state_file,
+                            MAX_LEGACY_STATE_BYTES,
+                        )
+                        .ok()
+                    })
                     .and_then(|raw| serde_json::from_slice::<PersistedState>(&raw).ok())
             } else {
                 None

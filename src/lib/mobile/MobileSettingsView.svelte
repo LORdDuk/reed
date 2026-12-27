@@ -81,6 +81,10 @@
     onOpenSamples,
   }: Props = $props();
 
+  const currentPaper = $derived(
+    PAPER_THEME_PRESETS.find((preset) => preset.id === (preferences.paperPreset ?? 'default')),
+  );
+
   const themeOptions: Array<{ value: ThemeMode; label: string }> = [
     { value: 'system', label: '自动' },
     { value: 'light', label: '浅色' },
@@ -151,8 +155,11 @@
         </div>
       </div>
 
-      <div class="msv-block">
-        <div class="msv-row-title">纸感配色预设</div>
+      <details class="msv-paper">
+        <summary class="msv-row">
+          <span class="msv-row-title">纸感配色预设</span>
+          <span class="msv-row-hint">{currentPaper?.label ?? '默认'}</span>
+        </summary>
         <div class="msv-preset-grid">
           {#each PAPER_THEME_PRESETS as preset (preset.id)}
             {@const active = (preferences.paperPreset ?? 'default') === preset.id}
@@ -228,7 +235,7 @@
             </label>
           </div>
         {/if}
-      </div>
+      </details>
 
       <div class="msv-row">
         <div class="msv-row-copy">
@@ -529,9 +536,36 @@
     box-shadow: var(--shadow-sm);
   }
 
+  .msv-paper summary {
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .msv-paper summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .msv-paper summary .msv-row-hint {
+    margin-left: auto;
+  }
+
+  .msv-paper summary::after {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border: solid var(--text-muted);
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+  }
+
+  .msv-paper[open] summary::after {
+    transform: rotate(225deg);
+  }
+
   .msv-preset-grid {
+    padding: 0 14px 14px;
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(calc(88px * var(--ui-font-scale, 1)), 1fr));
     gap: 8px;
   }
 
@@ -566,6 +600,7 @@
   }
 
   .msv-color-grid {
+    padding: 0 14px 14px;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     gap: 8px;

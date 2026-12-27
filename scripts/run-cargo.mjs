@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,8 +18,60 @@ function hasCargoInPath(env) {
   return probe.status === 0;
 }
 
+function isInsideDir(targetPath, baseDir) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isDirWritable(dir) {
+  if (!dir) return false;
+  const probe = path.join(
+    dir,
+    `.reed-tmp-probe-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  try {
+    const fd = fs.openSync(probe, 'wx+', 0o600);
+    fs.closeSync(fd);
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    try {
+      fs.unlinkSync(probe);
+    } catch {
+      // ignore cleanup errors on unwritable directories
+    }
+    return false;
+  }
+}
+
+function ensureWritableTempEnv(env) {
+  if (env.REED_USE_SYSTEM_TEMP === '1') {
+    return;
+  }
+  const tempKeys = ['TEMP', 'TMP', 'TMPDIR'];
+  const existingKey = Object.keys(env).find((k) => tempKeys.includes(k.toUpperCase()));
+  const currentDir = (existingKey ? env[existingKey] : '') || os.tmpdir();
+  // On Windows, sandboxed runners and Defender rules can allow basic Node writes
+  // in AppData\Local\Temp while denying Cargo/MinGW/tempfile exclusive creates
+  // outside the repository. Keep Cargo temp files inside target/.tmp.
+  if (isDirWritable(currentDir) && (!isWin || isInsideDir(currentDir, repoRoot))) {
+    return;
+  }
+  const fallback = path.join(repoRoot, 'target', '.tmp');
+  fs.mkdirSync(fallback, { recursive: true });
+  for (const k of Object.keys(env)) {
+    if (tempKeys.includes(k.toUpperCase())) {
+      delete env[k];
+    }
+  }
+  env.TEMP = fallback;
+  env.TMP = fallback;
+  env.TMPDIR = fallback;
+}
+
 function resolveCargoEnv() {
   const env = { ...process.env };
+  ensureWritableTempEnv(env);
   if (hasCargoInPath(env)) {
     return { cmd: 'cargo', env };
   }

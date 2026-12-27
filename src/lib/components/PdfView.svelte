@@ -1,6 +1,15 @@
 <script module lang="ts">
   import type { PdfExtractPagePayload as PdfExtractPayload } from '../types';
 
+  export type MobilePdfAction = 'in' | 'out' | 'width' | 'rotate' | 'thumbs' | 'crop' | 'filter' | 'dual';
+
+  export interface MobilePdfControls {
+    zoom: number;
+    filter: string;
+    canDual: boolean;
+    active: Partial<Record<MobilePdfAction, boolean>>;
+  }
+
   export interface ParsedPdfDestination {
     mode: string | null;
     named: string | null;
@@ -898,6 +907,34 @@
     return totalPages;
   }
 
+  export function getMobileControls(): MobilePdfControls {
+    return {
+      zoom: displayZoomPercent,
+      filter: currentFilterOption.label,
+      canDual: canShowDual,
+      active: {
+        width: zoomMode === 'fit-width',
+        thumbs: showThumbs,
+        crop: cropMargins,
+        dual: effectiveDual,
+      },
+    };
+  }
+
+  export function runMobileAction(action: MobilePdfAction) {
+    if (!mobileMode || pdfLoading || !totalPages) return;
+    switch (action) {
+      case 'in': return zoomIn();
+      case 'out': return zoomOut();
+      case 'width': return setFitWidth();
+      case 'rotate': return rotateClockwise();
+      case 'dual': return toggleDualPage();
+      case 'thumbs': showThumbs = !showThumbs; break;
+      case 'crop': cropMargins = !cropMargins; break;
+      case 'filter': colorFilter = nextPdfColorFilter(colorFilter); break;
+    }
+  }
+
   export function stepPage(delta: 1 | -1): void {
     if (totalPages === 0) return;
     const next = Math.min(totalPages, Math.max(1, currentPage + delta));
@@ -1070,7 +1107,8 @@
     }
   }
 
-  const effectiveDual = $derived(dualPage && viewportWidth >= 900 && totalPages >= 2);
+  const canShowDual = $derived(viewportWidth >= 900 && totalPages >= 2);
+  const effectiveDual = $derived(dualPage && canShowDual);
 
   let pdfDoc: PDFDocumentProxy | null = null;
   let loadingTask: PDFDocumentLoadingTask | null = null;
@@ -2849,6 +2887,7 @@
 </script>
 
 <main class="pdf-pane" class:focus-mode={focusMode} aria-busy={busy || pdfLoading}>
+  {#if !mobileMode}
   <div class="pdf-controls">
     <div class="control-group">
       <button
@@ -3012,9 +3051,24 @@
     </div>
   </div>
 
+  {/if}
+
   <div class="pdf-stage">
     {#if showThumbs && !pdfLoading && totalPages > 0}
       <aside class="pdf-thumb-drawer" aria-label="页面缩略图">
+        {#if mobileMode}
+          <div class="pdf-thumb-header">
+            <span>缩略图</span>
+            <button
+              type="button"
+              class="pdf-thumb-close"
+              aria-label="关闭缩略图"
+              onclick={() => (showThumbs = false)}
+            >
+              ×
+            </button>
+          </div>
+        {/if}
         <div class="pdf-thumb-scroll" bind:this={thumbScrollEl}>
           {#each pageMetas as _, idx (idx)}
             {@const pNum = idx + 1}
@@ -3306,6 +3360,34 @@
     min-height: 0;
   }
 
+  .pdf-thumb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 4px 4px 10px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .pdf-thumb-close {
+    width: 44px;
+    height: 44px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 20px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    flex-shrink: 0;
+  }
+
   .pdf-thumb-scroll {
     flex: 1;
     overflow-y: auto;
@@ -3364,6 +3446,10 @@
   }
 
   @media (max-width: 640px) {
+    .pdf-thumb-drawer {
+      width: 112px;
+    }
+
     .pdf-controls {
       overflow-x: auto;
       flex-wrap: nowrap;

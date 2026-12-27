@@ -1,122 +1,198 @@
 <script lang="ts">
-  import {
-    buildReadingHeatmap,
-    computeReadingStreak,
-    formatReadingDuration,
-    getTodayReadingSeconds,
-  } from '../readingStats';
-  import type { ReadingStats } from '../types';
+  import { listAllAnnotations, saveAllAnnotationsMarkdown, searchWorkspace } from '../api';
+  import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
+  import type { Annotation, ReadingStats, SearchHit } from '../types';
 
   interface Props {
     readingStats?: ReadingStats | null;
     shelfCount: number;
     disabled?: boolean;
-    onOpenWorkspaceSearch: () => void;
+    query?: string;
+    scope?: 'notes' | 'text';
+    onOpenWorkspaceSearch: (query: string) => void;
     onOpenGlobalAnnotations: () => void;
     onOpenReadingStats: () => void;
+    onJumpToAnnotation: (path: string, annotation: Annotation) => void;
+    onSelectHit: (hit: SearchHit, query: string) => void;
+    onMessage: (text: string) => void;
   }
 
   let {
     readingStats = null,
     shelfCount,
     disabled = false,
+    query = $bindable(''),
+    scope = $bindable('notes'),
     onOpenWorkspaceSearch,
     onOpenGlobalAnnotations,
     onOpenReadingStats,
+    onJumpToAnnotation,
+    onSelectHit,
+    onMessage,
   }: Props = $props();
 
-  const todayLabel = $derived(formatReadingDuration(getTodayReadingSeconds(readingStats)));
-  const totalLabel = $derived(formatReadingDuration(readingStats?.totalSeconds ?? 0));
-  const streak = $derived(computeReadingStreak(readingStats));
-  const heatmapCells = $derived(buildReadingHeatmap(readingStats, 12));
+  type Excerpt = { path: string; title: string; annotation: Annotation };
+  const today = $derived(formatReadingDuration(getTodayReadingSeconds(readingStats)));
+  const term = $derived(query.trim());
+  let excerpts = $state.raw<Excerpt[]>([]);
+  let hits = $state.raw<SearchHit[]>([]);
+  let pending = $state(false);
+  let exporting = $state(false);
+  let error = $state('');
+  let composing = $state(false);
+  let retry = $state(0);
+  let lastLoadedScope: 'notes' | 'text' | null = null;
+
+  function when(timestamp: number) {
+    return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp)
+      .toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  }
+
+  // A late response must not replace another query, or a newly selected scope.
+  $effect(() => {
+    const q = term;
+    const searchText = scope === 'text';
+    const scopeChanged = lastLoadedScope !== null && lastLoadedScope !== scope;
+    lastLoadedScope = scope;
+    void retry;
+    let cancelled = false;
+    error = '';
+    if (scopeChanged || (searchText && (!q || !shelfCount))) {
+      hits = [];
+      excerpts = [];
+    }
+    pending = false;
+    if (composing || (searchText && (!q || !shelfCount))) return;
+
+    async function load() {
+      pending = true;
+      try {
+        if (searchText) {
+          const result = await searchWorkspace({ query: q, limit: 20 });
+          if (!cancelled) hits = result.groups.flatMap((group) => group.hits);
+        } else {
+          const { groups } = await listAllAnnotations(null, q || null);
+          if (cancelled) return;
+          // The command orders both groups and their annotations by last edit.
+          const limit = q ? 20 : 2;
+          excerpts = groups.slice(0, limit).flatMap((group) =>
+            group.annotations.slice(0, limit).map((annotation) => ({
+              path: group.docPath, title: group.docTitle || group.fileName, annotation,
+            })),
+          ).sort((a, b) => b.annotation.updatedAt - a.annotation.updatedAt).slice(0, limit);
+        }
+      } catch (err) {
+        if (!cancelled) error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (!cancelled) pending = false;
+      }
+    }
+
+    const delay = q ? 250 : 0;
+    if (delay === 0) {
+      void load();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = setTimeout(() => void load(), delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
+
+  async function exportNotes() {
+    if (exporting) return;
+    exporting = true;
+    try {
+      const file = await saveAllAnnotationsMarkdown(null, null);
+      if (file) onMessage('已导出全部批注');
+    } catch (err) {
+      onMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      exporting = false;
+    }
+  }
 </script>
 
 <section class="mobile-knowledge" aria-label="知识库与阅读统计">
-  <header class="mk-header">
+  <header>
     <h1>知识</h1>
-    <p>全文检索、全局批注与阅读轨迹</p>
+    <button type="button" {disabled} aria-label="阅读统计与热力图" onclick={onOpenReadingStats}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V4M19 20v-7" /></svg>
+    </button>
+    <button type="button" disabled={disabled || exporting} aria-label="导出全部批注为 Markdown" onclick={exportNotes}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13m-5-5 5 5 5-5M4 16v4h16v-4" /></svg>
+    </button>
   </header>
-
-  <div class="mk-stats-row">
-    <div class="mk-stat-card">
-      <span class="mk-stat-label">今日阅读</span>
-      <strong class="mk-stat-val">{todayLabel}</strong>
-    </div>
-    <div class="mk-stat-card">
-      <span class="mk-stat-label">累计阅读</span>
-      <strong class="mk-stat-val">{totalLabel}</strong>
-    </div>
-    <div class="mk-stat-card">
-      <span class="mk-stat-label">书架文档</span>
-      <strong class="mk-stat-val">{shelfCount}</strong>
-    </div>
+  <div class="search">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M16 16l5 5"/></svg>
+    <input
+      type="search"
+      aria-label="搜索批注或正文"
+      placeholder={scope === 'notes' ? '搜索摘录、书名或笔记' : '搜索书架正文'}
+      bind:value={query}
+      oncompositionstart={() => (composing = true)}
+      oncompositionend={() => (composing = false)}
+    />
+  </div>
+  <div class="tools">
+    <button type="button" aria-pressed={scope === 'notes'} onclick={() => (scope = 'notes')}>批注</button>
+    <button type="button" aria-pressed={scope === 'text'} onclick={() => (scope = 'text')}>正文</button>
+    {#if scope === 'notes'}
+      <button type="button" class="more" {disabled} onclick={onOpenGlobalAnnotations}>全部批注 ›</button>
+    {:else}
+      <button type="button" class="more" disabled={disabled || !shelfCount} onclick={() => onOpenWorkspaceSearch(term)}>高级检索 ›</button>
+    {/if}
   </div>
 
-  <button
-    type="button"
-    class="mk-heatmap-card"
-    {disabled}
-    aria-label="12 周阅读热力图"
-    onclick={onOpenReadingStats}
-  >
-    <div class="mk-heatmap-head">
-      <span class="mk-heatmap-title">阅读热力图</span>
-      <span class="mk-heatmap-streak">
-        {streak.current > 0 ? `连续 ${streak.current} 天` : '查看详情 ›'}
-      </span>
-    </div>
-    <div class="mk-heatmap-grid" aria-hidden="true">
-      {#each heatmapCells as cell (cell.dateKey)}
-        <span class={`mk-cell lvl-${cell.level}`}></span>
-      {/each}
-    </div>
-    <div class="mk-heatmap-legend" aria-hidden="true">
-      <span>少</span>
-      <span class="mk-legend-cell lvl-0"></span>
-      <span class="mk-legend-cell lvl-1"></span>
-      <span class="mk-legend-cell lvl-2"></span>
-      <span class="mk-legend-cell lvl-3"></span>
-      <span class="mk-legend-cell lvl-4"></span>
-      <span>多</span>
-    </div>
+  <h2>{scope === 'text' ? '正文检索' : term ? '匹配的批注' : '最近批注'}</h2>
+  {#if error}
+    <p role="alert">{error}</p>
+    <button type="button" onclick={() => retry++}>重新加载</button>
+  {:else if pending && (scope === 'text' ? hits.length === 0 : excerpts.length === 0)}
+    <p role="status">正在查找…</p>
+  {:else if scope === 'text'}
+    {#each hits as hit, idx (`${hit.path}:${hit.line}:${hit.sectionIndex ?? ''}:${idx}`)}
+      <button type="button" class="excerpt" {disabled} onclick={() => onSelectHit(hit, term)}>
+        <strong>{hit.title || hit.fileName}</strong>
+        <span class="quote">
+          {#if hit.snippetMatch}
+            {hit.snippetBefore}<mark>{hit.snippetMatch}</mark>{hit.snippetAfter}
+          {:else}
+            {hit.snippet}
+          {/if}
+        </span>
+        <span class="jump">回到原文 →</span>
+      </button>
+    {:else}
+      <p>{!shelfCount ? '请先把文档加入书架。' : term ? '没有找到匹配的正文。' : '输入关键词，从书架文档中查找原句。'}</p>
+    {/each}
+  {:else}
+    {#each excerpts as entry (JSON.stringify([entry.path, entry.annotation.id]))}
+      {@const ann = entry.annotation}
+      <button type="button" class="excerpt" {disabled} onclick={() => onJumpToAnnotation(entry.path, ann)}>
+        <span class="source">
+          <strong>{entry.title}</strong>
+          {#if entry.path.toLowerCase().endsWith('.pdf')}
+            <small>第 {ann.anchor.sourceLine || (ann.anchor.sectionIndex ?? 0) + 1} 页</small>
+          {:else if ann.anchor.sectionIndex != null}
+            <small>第 {ann.anchor.sectionIndex + 1} 章</small>
+          {/if}
+          <small>{when(ann.updatedAt)}</small>
+        </span>
+        {#if ann.anchor.exact}<span class="quote" data-ink={ann.color}>{ann.anchor.exact}</span>{/if}
+        {#if ann.note}<span class="thought">{ann.note}</span>{/if}
+        <span class="jump">回到原文 →</span>
+      </button>
+    {:else}
+      <p>{term ? '没有找到匹配的批注。' : '阅读时选中文字并添加批注，就可以在这里回看。'}</p>
+    {/each}
+  {/if}
+  <button class="stats" type="button" {disabled} onclick={onOpenReadingStats}>
+    <span>今日阅读　{today}</span><span>阅读热力图 ›</span>
   </button>
-
-  <div class="mk-bento-grid">
-    <button
-      type="button"
-      class="mk-bento-tile"
-      disabled={disabled || shelfCount === 0}
-      aria-label="跨文档全文检索"
-      onclick={onOpenWorkspaceSearch}
-    >
-      <div class="mk-entry-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24">
-          <path d="M4 6h12M4 11h8M4 16h6" />
-          <circle cx="16.5" cy="15.5" r="3.5" />
-          <path d="M19.2 18.2L21 20" />
-        </svg>
-      </div>
-      <span class="mk-entry-title">跨文档检索</span>
-      <span class="mk-entry-desc">检索书架全部格式正文</span>
-    </button>
-
-    <button
-      type="button"
-      class="mk-bento-tile"
-      {disabled}
-      aria-label="全局批注汇总"
-      onclick={onOpenGlobalAnnotations}
-    >
-      <div class="mk-entry-icon is-dot" aria-hidden="true">
-        <svg viewBox="0 0 24 24">
-          <path d="M5 17.5l10.5-10.5 2.5 2.5L7.5 20H5v-2.5z" />
-          <path d="M4 21h16" />
-        </svg>
-      </div>
-      <span class="mk-entry-title">全局批注</span>
-      <span class="mk-entry-desc">汇总高亮并导出 MD</span>
-    </button>
-  </div>
 </section>
 
 <style>
@@ -124,200 +200,63 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 18px calc(100px + env(safe-area-inset-bottom, 0px));
     background: var(--bg-app);
-    padding: calc(env(safe-area-inset-top, 0px) + 18px) 16px
-      calc(env(safe-area-inset-bottom, 0px) + 96px);
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  .mk-header h1 {
-    margin: 0;
-    font-family: var(--display-font-family, inherit);
-    font-size: calc(24px * var(--ui-font-scale, 1));
-    font-weight: 700;
     color: var(--text-primary);
-  }
-
-  .mk-header p {
-    margin: 4px 0 0;
-    font-size: calc(13px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-  }
-
-  .mk-stats-row {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
-  }
-
-  .mk-stat-card {
-    background: var(--bg-paper);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-sm);
-    border-radius: 16px;
-    padding: 12px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .mk-stat-label {
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-  }
-
-  .mk-stat-val {
-    font-size: calc(15px * var(--ui-font-scale, 1));
-    font-weight: 700;
-    color: var(--text-primary);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .mk-heatmap-card {
-    width: 100%;
-    border: 1px solid var(--border-hairline);
-    border-radius: 18px;
-    background: var(--bg-paper);
-    box-shadow: var(--shadow-card);
-    padding: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    text-align: left;
-    color: var(--text-primary);
-  }
-
-  .mk-heatmap-card:disabled {
-    opacity: 0.48;
-  }
-
-  .mk-heatmap-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .mk-heatmap-title {
-    font-size: calc(13.5px * var(--ui-font-scale, 1));
-    font-weight: 600;
-  }
-
-  .mk-heatmap-streak {
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .mk-heatmap-grid {
-    display: grid;
-    grid-template-rows: repeat(7, 1fr);
-    grid-auto-flow: column;
-    gap: 4px;
-  }
-
-  .mk-cell {
-    aspect-ratio: 1 / 1;
-    border-radius: 3px;
-    background: var(--bg-elevated);
-  }
-
-  .mk-heatmap-legend {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 4px;
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-  }
-
-  .mk-legend-cell {
-    width: 10px;
-    height: 10px;
-    border-radius: 2px;
-    background: var(--bg-elevated);
-  }
-
-  .mk-cell.lvl-1,
-  .mk-legend-cell.lvl-1 {
-    background: color-mix(in srgb, var(--text-accent) 26%, var(--bg-elevated));
-  }
-
-  .mk-cell.lvl-2,
-  .mk-legend-cell.lvl-2 {
-    background: color-mix(in srgb, var(--text-accent) 48%, var(--bg-elevated));
-  }
-
-  .mk-cell.lvl-3,
-  .mk-legend-cell.lvl-3 {
-    background: color-mix(in srgb, var(--text-accent) 72%, var(--bg-elevated));
-  }
-
-  .mk-cell.lvl-4,
-  .mk-legend-cell.lvl-4 {
-    background: var(--text-accent);
-  }
-
-  .mk-bento-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px;
-  }
-
-  .mk-bento-tile {
-    border: 1px solid var(--border-hairline);
-    border-radius: 18px;
-    background: var(--bg-paper);
-    box-shadow: var(--shadow-card);
-    color: var(--text-primary);
-    padding: 15px 14px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-    text-align: left;
-  }
-
-  .mk-bento-tile:disabled {
-    opacity: 0.48;
-  }
-
-  .mk-entry-icon {
-    width: 38px;
-    height: 38px;
-    border-radius: 12px;
-    background: var(--bg-active);
-    color: var(--text-accent);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin-bottom: 4px;
-  }
-
-  .mk-entry-icon.is-dot {
-    background: color-mix(in srgb, var(--brand-dot, #c86a3b) 14%, transparent);
-    color: var(--brand-dot, #c86a3b);
-  }
-
-  .mk-entry-icon svg {
-    width: 19px;
-    height: 19px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.8;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
-
-  .mk-entry-title {
     font-size: calc(14px * var(--ui-font-scale, 1));
-    font-weight: 600;
   }
-
-  .mk-entry-desc {
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    color: var(--text-muted);
-    line-height: 1.4;
+  header, .search, .tools, .source, .stats {
+    display: flex;
+    align-items: center;
   }
+  header { margin: 0 -10px 10px 0; }
+  h1 { margin: 0 auto 0 0; font: 700 1.82em var(--display-font-family); }
+  h2 { margin: 12px 0; font-size: 1.16em; }
+  button {
+    min-height: 48px;
+    min-width: 48px;
+    background: transparent;
+    border: none;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+  }
+  button:disabled { opacity: .5; }
+  svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+  .search { background: var(--bg-pill); padding: 0 14px; gap: 10px; border-radius: 14px; }
+  .search input { height: 48px; min-width: 0; flex: 1; font: inherit; background: transparent; border: none; color: inherit; }
+  .tools { gap: 8px; border-bottom: 1px solid var(--border-hairline); }
+  .tools button[aria-pressed='true'] { color: var(--text-accent); font-weight: 700; border-bottom: 3px solid; }
+  .more, .jump { color: var(--text-accent); font-size: .94em; font-weight: 600; }
+  .more { margin-left: auto; }
+  .excerpt {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+    margin: 0 0 12px;
+    background: var(--bg-paper);
+    padding: 16px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 16px;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .source { gap: 8px; flex-wrap: wrap; }
+  small:last-child { margin-left: auto; }
+  .quote, .thought {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    line-height: 1.75;
+  }
+  .quote { font-family: var(--display-font-family); font-size: 1.14em; border-left: 3px solid #db9457; padding-left: 12px; }
+  .quote[data-ink="blue"] { border-color: #6499d9; }
+  .quote[data-ink="green"] { border-color: #6da486; }
+  .quote[data-ink="pink"] { border-color: #de8496; }
+  small, .thought, p, .stats { color: var(--text-secondary); }
+  p { line-height: 1.8; overflow-wrap: anywhere; }
+  .stats { width: 100%; justify-content: space-between; flex-wrap: wrap; font-size: .94em; }
 </style>

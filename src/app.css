@@ -1759,6 +1759,16 @@ a:focus-visible {
   border: none !important;
 }
 
+/* Keep custom paper, dark mode and desktop surfaces independent of the Android home. */
+:root:is(:not([data-paper-preset]), [data-paper-preset='default']):not([data-theme='sepia'])
+  .app-shell.mobile-shell:not(.mobile-dark) {
+  --bg-app: #faf9f4;
+  --bg-active: #e0ece2;
+  --text-accent: #175644;
+  --text-muted: #646e66;
+  --shadow-card: 0 3px 8px rgb(45 36 24 / 6%);
+}
+
 .reading-canvas.mobile-mode {
   margin: 0 !important;
   border: none !important;
@@ -1771,7 +1781,7 @@ a:focus-visible {
 
 .reading-canvas.mobile-mode.mobile-chrome-visible {
   padding-top: calc(env(safe-area-inset-top, 0px) + 60px);
-  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 124px);
+  padding-bottom: var(--mobile-bottom-height, calc(env(safe-area-inset-bottom, 0px) + 136px));
 }
 
 .reading-canvas.mobile-mode .find-bar {
@@ -1782,7 +1792,7 @@ a:focus-visible {
 }
 
 .app-shell.mobile-shell ~ .toast-notice {
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 124px) !important;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 152px) !important;
 }
 
 .reed-mobile-slider {

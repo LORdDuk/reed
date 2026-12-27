@@ -142,7 +142,7 @@
   {#if activeTab === 'typo'}
     <div id="ms-panel-typo" class="ms-tabpanel" role="tabpanel" aria-labelledby="ms-tab-typo">
     <section class="ms-group">
-      <div class="ms-label">主题与纸感预设</div>
+      <div class="ms-label">纸色与主题</div>
       <div class="ms-seg ms-seg-4">
         {#each themeOptions as opt (opt.value)}
           <button
@@ -157,6 +157,99 @@
         {/each}
       </div>
 
+    </section>
+
+    <section class="ms-group">
+      <div class="ms-row-head">
+        <span class="ms-label">字号</span>
+        <span class="ms-val">{preferences.fontSize}px</span>
+      </div>
+      <div class="ms-stepper">
+        <button
+          type="button"
+          class="ms-step-btn"
+          {disabled}
+          aria-label="减小字号"
+          onclick={() => updatePref('fontSize', Math.max(13, preferences.fontSize - 1))}
+        >
+          A-
+        </button>
+        <input
+          type="range"
+          min="13"
+          max="24"
+          step="1"
+          value={preferences.fontSize}
+          aria-label="字号滑块"
+          class="reed-mobile-slider"
+          style={sliderPct(preferences.fontSize, 13, 24)}
+          {disabled}
+          oninput={(e) =>
+            updatePref('fontSize', Number((e.currentTarget as HTMLInputElement).value))}
+        />
+        <button
+          type="button"
+          class="ms-step-btn"
+          {disabled}
+          aria-label="增大字号"
+          onclick={() => updatePref('fontSize', Math.min(24, preferences.fontSize + 1))}
+        >
+          A+
+        </button>
+      </div>
+
+      <div class="ms-row-head">
+        <span class="ms-label">行距</span>
+        <span class="ms-val">{preferences.lineHeight.toFixed(2)}</span>
+      </div>
+      <input
+        type="range"
+        min="1.4"
+        max="2.4"
+        step="0.05"
+        value={preferences.lineHeight}
+        aria-label="行距滑块"
+        class="reed-mobile-slider"
+        style={sliderPct(preferences.lineHeight, 1.4, 2.4)}
+        {disabled}
+        oninput={(e) =>
+          updatePref('lineHeight', Number((e.currentTarget as HTMLInputElement).value))}
+      />
+
+      <div class="ms-label">正文字体</div>
+      <div class="ms-seg ms-seg-4">
+        {#each fontPresets as f (f.value)}
+          <button
+            type="button"
+            class="ms-seg-btn"
+            class:active={(preferences.fontFamily ?? 'system') === f.value}
+            {disabled}
+            onclick={() => updatePref('fontFamily', f.value)}
+          >
+            {f.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="ms-row-head">
+        <span class="ms-label">段距</span>
+        <span class="ms-val">{(preferences.paragraphSpacing ?? 1.05).toFixed(2)}em</span>
+      </div>
+      <input
+        type="range"
+        min="0.5"
+        max="2.0"
+        step="0.05"
+        value={preferences.paragraphSpacing ?? 1.05}
+        aria-label="段距滑块"
+        class="reed-mobile-slider"
+        style={sliderPct(preferences.paragraphSpacing ?? 1.05, 0.5, 2.0)}
+        {disabled}
+        oninput={(e) =>
+          updatePref('paragraphSpacing', Number((e.currentTarget as HTMLInputElement).value))}
+      />
+
+      <div class="ms-label">更多纸感与自定义配色</div>
       <div class="ms-preset-grid">
         {#each PAPER_THEME_PRESETS as preset (preset.id)}
           {@const active = (preferences.paperPreset ?? 'default') === preset.id}
@@ -226,97 +319,6 @@
           </label>
         </div>
       {/if}
-    </section>
-
-    <section class="ms-group">
-      <div class="ms-row-head">
-        <span class="ms-label">字号</span>
-        <span class="ms-val">{preferences.fontSize}px</span>
-      </div>
-      <div class="ms-stepper">
-        <button
-          type="button"
-          class="ms-step-btn"
-          {disabled}
-          aria-label="减小字号"
-          onclick={() => updatePref('fontSize', Math.max(13, preferences.fontSize - 1))}
-        >
-          A-
-        </button>
-        <input
-          type="range"
-          min="13"
-          max="24"
-          step="1"
-          value={preferences.fontSize}
-          aria-label="字号滑块"
-          class="reed-mobile-slider"
-          style={sliderPct(preferences.fontSize, 13, 24)}
-          {disabled}
-          oninput={(e) =>
-            updatePref('fontSize', Number((e.currentTarget as HTMLInputElement).value))}
-        />
-        <button
-          type="button"
-          class="ms-step-btn"
-          {disabled}
-          aria-label="增大字号"
-          onclick={() => updatePref('fontSize', Math.min(24, preferences.fontSize + 1))}
-        >
-          A+
-        </button>
-      </div>
-
-      <div class="ms-row-head">
-        <span class="ms-label">行距</span>
-        <span class="ms-val">{preferences.lineHeight.toFixed(2)}</span>
-      </div>
-      <input
-        type="range"
-        min="1.4"
-        max="2.4"
-        step="0.05"
-        value={preferences.lineHeight}
-        aria-label="行距滑块"
-        class="reed-mobile-slider"
-        style={sliderPct(preferences.lineHeight, 1.4, 2.4)}
-        {disabled}
-        oninput={(e) =>
-          updatePref('lineHeight', Number((e.currentTarget as HTMLInputElement).value))}
-      />
-
-      <div class="ms-row-head">
-        <span class="ms-label">段距</span>
-        <span class="ms-val">{(preferences.paragraphSpacing ?? 1.05).toFixed(2)}em</span>
-      </div>
-      <input
-        type="range"
-        min="0.5"
-        max="2.0"
-        step="0.05"
-        value={preferences.paragraphSpacing ?? 1.05}
-        aria-label="段距滑块"
-        class="reed-mobile-slider"
-        style={sliderPct(preferences.paragraphSpacing ?? 1.05, 0.5, 2.0)}
-        {disabled}
-        oninput={(e) =>
-          updatePref('paragraphSpacing', Number((e.currentTarget as HTMLInputElement).value))}
-      />
-
-      <div class="ms-label">正文字体</div>
-      <div class="ms-seg ms-seg-4">
-        {#each fontPresets as f (f.value)}
-          <button
-            type="button"
-            class="ms-seg-btn"
-            class:active={(preferences.fontFamily ?? 'system') === f.value}
-            {disabled}
-            onclick={() => updatePref('fontFamily', f.value)}
-          >
-            {f.label}
-          </button>
-        {/each}
-      </div>
     </section>
     </div>
   {:else}
@@ -607,8 +609,8 @@
   }
 
   .ms-tab-btn.active {
-    background: var(--bg-seg-active);
-    color: var(--text-primary);
+    background: var(--text-accent);
+    color: var(--bg-paper);
     box-shadow: var(--shadow-sm);
     font-weight: 600;
   }
@@ -668,8 +670,8 @@
   }
 
   .ms-seg-btn.active {
-    background: var(--bg-seg-active);
-    color: var(--text-primary);
+    background: var(--text-accent);
+    color: var(--bg-paper);
     box-shadow: var(--shadow-sm);
     font-weight: 600;
   }

@@ -1,9 +1,9 @@
 {
-  "version": "1.1.0",
-  "tag": "android-v1.1.0",
-  "pub_date": "2026-12-26T09:43:36Z",
-  "notes": "- feat(android): redesign mobile UI shell, resolve audit findings, bump Android to v1.1.0 (`f0ee27f`)\n- fix: resolve 14 audit issues across annotations, sync, state, and stats (`642b593`)\n- docs(release): add direct Android download links to README and PC release notes (`1d2c8c7`)\n- fix(ci): parse package-lock.json with ConvertFrom-Json -AsHashtable (`657e037`)",
-  "apk_name": "reed-android-v1.1.0-arm64.apk",
-  "sha256": "3c67ddb5c0dfcf5f046c257c619ce91b63b45b3635a205bbb0a0e282ededb9c3",
-  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.1.0"
+  "version": "1.2.0",
+  "tag": "android-v1.2.0",
+  "pub_date": "2026-12-27T02:36:38Z",
+  "notes": "- feat(android): polish mobile reader/knowledge/shelf UX, fix state recovery, release Android v1.2.0 (`edf0efe`)",
+  "apk_name": "reed-android-v1.2.0-arm64.apk",
+  "sha256": "799a52d6039905769281b74ea913ccb6797ef43efc9bfcb23b91aec6c1334410",
+  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.2.0"
 }

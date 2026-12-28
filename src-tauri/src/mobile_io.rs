@@ -1416,7 +1416,7 @@ mod tests {
     #[test]
     fn repeated_import_reuses_only_unchanged_source_and_rollback_keeps_it() {
         let temp = TempDir::new().unwrap();
-        let dir = temp.path().join("library");
+        let dir = reader_core::canonical_display_path(temp.path()).join("library");
         let uri = "content://first/document/book.md";
         let original = stage_stream_into_library(&b"# A"[..], &dir, uri).unwrap();
         let reused = stage_document(&b"# A"[..], &dir, uri).unwrap();

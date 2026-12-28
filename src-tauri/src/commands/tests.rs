@@ -1005,13 +1005,14 @@ fn save_reading_position_ignores_out_of_order_older_sequence() {
 #[test]
 fn save_reading_position_handles_deleted_in_scope_doc_without_blocking_and_rejects_outside() {
     let temp = TempDir::new().unwrap();
-    let vault = temp.path().join("vault");
-    let outside = temp.path().join("outside");
+    let root = canonical_display_path(temp.path());
+    let vault = root.join("vault");
+    let outside = root.join("outside");
     fs::create_dir_all(&vault).unwrap();
     fs::create_dir_all(&outside).unwrap();
     let doc = vault.join("a.md");
     fs::write(&doc, "# A").unwrap();
-    let state = AppState::new(temp.path().join("state.json"));
+    let state = AppState::new(root.join("state.json"));
     open_workspace_internal(&vault, None, &state).unwrap();
 
     fs::remove_file(&doc).unwrap();
@@ -3225,15 +3226,16 @@ fn get_book_cover_enforces_scope_and_returns_data_url_for_epub_and_mobi() {
 #[test]
 fn bootstrap_retains_offline_shelf_items_but_prunes_invalid_targets_and_missing_recents() {
     let temp = TempDir::new().unwrap();
-    let existing_dir = temp.path().join("alive");
-    let missing_dir = temp.path().join("gone");
-    let replaced_with_dir = temp.path().join("was_file.md");
+    let root = canonical_display_path(temp.path());
+    let existing_dir = root.join("alive");
+    let missing_dir = root.join("gone");
+    let replaced_with_dir = root.join("was_file.md");
     fs::create_dir_all(&existing_dir).unwrap();
     fs::create_dir_all(&replaced_with_dir).unwrap();
     let alive_doc = existing_dir.join("keep.md");
     fs::write(&alive_doc, "# Keep").unwrap();
     let gone_doc = missing_dir.join("deleted.md");
-    let state_file = temp.path().join("state.json");
+    let state_file = root.join("state.json");
 
     {
         let state = AppState::new(state_file.clone());

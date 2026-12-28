@@ -3437,15 +3437,15 @@ mod tests {
         let mut persisted = PersistedState::default();
         persisted.opened_targets.push(WorkspaceTarget {
             kind: WorkspaceKind::Folder,
-            path: normalize_display_path(&folder),
+            path: normalize_display_path(&canonical_display_path(&folder)),
         });
         persisted.opened_targets.push(WorkspaceTarget {
             kind: WorkspaceKind::SingleFile,
-            path: normalize_display_path(&secret_md),
+            path: normalize_display_path(&canonical_display_path(&secret_md)),
         });
         persisted.opened_targets.push(WorkspaceTarget {
             kind: WorkspaceKind::SingleFile,
-            path: normalize_display_path(&normal_md),
+            path: normalize_display_path(&canonical_display_path(&normal_md)),
         });
         persisted.window_preferences.full_opacity = 5;
         persisted.migrate_and_deduplicate();

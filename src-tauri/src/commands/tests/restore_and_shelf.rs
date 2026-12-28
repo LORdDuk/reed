@@ -238,9 +238,10 @@ fn a_hundred_books_and_portable_folders_survive_restart_and_watcher_limits() {
     assert_eq!(boot.workspaces.len(), 101);
     assert_eq!(boot.active_position.unwrap().scroll_ratio, 0.63);
     let workspaces = fresh.get_workspaces();
-    let monitored = live_roots(&workspaces, Some(&paths[0]));
+    let first_canon = canonical_display_path(&paths[0]);
+    let monitored = live_roots(&workspaces, Some(&first_canon));
     assert_eq!(monitored.len(), 20);
-    assert!(monitored[0].scope.allows_document(&paths[0]));
+    assert!(monitored[0].scope.allows_document(&first_canon));
     assert!(monitored
         .iter()
         .any(|ws| ws.snapshot.kind == WorkspaceKind::Folder));
@@ -468,7 +469,7 @@ fn reimport_and_refresh_restore_progress_without_restarting() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("return.md");
     fs::write(&path, "# A\n\nHello").unwrap();
-    let name = path.to_string_lossy().into_owned();
+    let name = normalize_display_path(&canonical_display_path(&path));
     let key = path_compare_key_local(&name);
     let file = tmp.path().join("state.json");
     let initial = AppState::new(file.clone());
@@ -528,6 +529,7 @@ fn promotion_then_refresh_preserves_active_document_and_resource_root() {
     fs::write(nested.join("p.png"), b"image data").unwrap();
     let path = nested.join("visible.md");
     fs::write(&path, "# Hello\n\n![test](p.png)").unwrap();
+    let path = canonical_display_path(&path);
     let opened = open_workspace_internal(&path, None, &state).unwrap();
     assert!(opened.document.is_some());
     assert!(state.get_active_mdasset_scope().is_some());
@@ -589,10 +591,11 @@ fn truncated_folder_never_hides_explicit_book_or_counts_it_as_covered() {
         let boot = bootstrap_session_with_samples(None, &fresh).unwrap();
         assert_eq!(boot.workspaces.len(), 2);
         assert!(boot.workspaces.iter().any(|ws| ws.truncated));
+        let file_canon = normalize_display_path(&canonical_display_path(&file));
         assert!(boot
             .workspaces
             .iter()
-            .any(|ws| contains_file(ws, &file.to_string_lossy())));
+            .any(|ws| contains_file(ws, &file_canon)));
         assert!(boot.unavailable_targets.is_empty());
         assert_eq!(
             import(&fresh, vec![file.clone()])

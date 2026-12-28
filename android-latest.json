@@ -1,9 +1,9 @@
 {
-  "version": "1.2.0",
-  "tag": "android-v1.2.0",
-  "pub_date": "2026-12-27T02:36:38Z",
-  "notes": "- feat(android): polish mobile reader/knowledge/shelf UX, fix state recovery, release Android v1.2.0 (`edf0efe`)",
-  "apk_name": "reed-android-v1.2.0-arm64.apk",
-  "sha256": "799a52d6039905769281b74ea913ccb6797ef43efc9bfcb23b91aec6c1334410",
-  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.2.0"
+  "version": "1.2.1",
+  "tag": "android-v1.2.1",
+  "pub_date": "2026-12-28T01:40:51Z",
+  "notes": "- fix: harden shelf/backup/SAF reliability, virtualize large shelves, release v1.9.1 & Android v1.2.1 (`e89abc9`)",
+  "apk_name": "reed-android-v1.2.1-arm64.apk",
+  "sha256": "c5f88418f42c45f1de9a8f1ff8a5b30d8d6474051f304153cc0788ffca1ff739",
+  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.2.1"
 }

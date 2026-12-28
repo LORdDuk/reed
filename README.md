@@ -8,8 +8,8 @@
 
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
-[![Windows](https://img.shields.io/badge/Windows-v1.9.0-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases/latest)
-[![Android](https://img.shields.io/badge/Android-v1.2.0-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v1.2.0)
+[![Windows](https://img.shields.io/badge/Windows-v1.9.1-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases/latest)
+[![Android](https://img.shields.io/badge/Android-v1.2.1-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v1.2.1)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -52,13 +52,13 @@
 
 ## 下载与使用
 
-前往 [Windows 最新版 (v1.9.0)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v1.2.0)](https://github.com/LORdDuk/reed/releases/tag/android-v1.2.0) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
+前往 [Windows 最新版 (v1.9.1)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v1.2.1)](https://github.com/LORdDuk/reed/releases/tag/android-v1.2.1) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| [`Reed_1.9.0_x64-setup.exe`](https://github.com/LORdDuk/reed/releases/download/v1.9.0/Reed_1.9.0_x64-setup.exe) | Windows x64 安装包 |
-| [`reed-v1.9.0-win-x64-portable.zip`](https://github.com/LORdDuk/reed/releases/download/v1.9.0/reed-v1.9.0-win-x64-portable.zip) | Windows x64 绿色便携版 |
-| [`reed-android-v1.2.0-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v1.2.0/reed-android-v1.2.0-arm64.apk) | Android `arm64-v8a` APK（独立版本号 `v1.2.0`） |
+| [`Reed_1.9.1_x64-setup.exe`](https://github.com/LORdDuk/reed/releases/download/v1.9.1/Reed_1.9.1_x64-setup.exe) | Windows x64 安装包 |
+| [`reed-v1.9.1-win-x64-portable.zip`](https://github.com/LORdDuk/reed/releases/download/v1.9.1/reed-v1.9.1-win-x64-portable.zip) | Windows x64 绿色便携版 |
+| [`reed-android-v1.2.1-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v1.2.1/reed-android-v1.2.1-arm64.apk) | Android `arm64-v8a` APK（独立版本号 `v1.2.1`） |
 
 ## 常用快捷键
 
@@ -80,9 +80,11 @@
 ## 历史版本
 
 <details>
-<summary>展开查看历史版本记录（v0.1.0 – v1.9.0）</summary>
+<summary>展开查看历史版本记录（v0.1.0 – v1.9.1）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
+
+- **v1.9.1 / Android v1.2.1**：全面加固书架、备份、同步与检索可靠性（A01–A12）——书签/标签/自定义书目提交前校验容量拒绝超限写入且保留既有记录；分离文件夹与独立文件容量上限（20 文件夹 / 1,000 独立文件），两端书架支持虚拟滚动窗口与滚动锚点记忆并统一路径大小写比较规则；离线目录保留目录条目且支持重连核对与单条移出，活动文档断连后进度写入应用状态并提供失败重试入口；备份引入可选 `contentSha256` 摘要核对、重定位与旧备份确认对话框、全批预检及冲突双版本保留；两端统一漏搜原因提示（解析失败 / 不支持格式 / 无文本 PDF / 过大文件 / 扫描上限）；Android 端 SAF 升级为区分未知长度与零字节的两阶段可恢复清单同步，冷启动直达书架并修复外部 Intent 优先级与连续分享顺序队列。
 
 - **Android v1.2.0**：升级移动端阅读、知识与书架体验——PDF 支持逐页拖动、`缩放与页面 / 阅读设置` 双 Tab 面板（连续调整不关窗、移动端缩略图抽屉可关闭）；知识页内嵌批注/正文实时检索与一键导出（防抖无闪空）；书架外置网格/列表切换并采用内联芦苇湖继续阅读卡片（暗色严格随 App `.mobile-dark` 同步）；新增手动「标记为已读完」及重读/移出自动重置，修复首页跨章/批注跳回定位、阅读底栏动态留白与 Toast 偏移；同时修复 Windows 8.3 短路径下旧版大状态文件只读恢复失败及 `run-cargo.mjs` 本地临时目录自动兜底。
 

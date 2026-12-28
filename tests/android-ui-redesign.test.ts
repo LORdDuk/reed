@@ -9,8 +9,11 @@ import {
   classifyRecentTimeGroup,
   deriveMobileLibraryCatalog,
   filterAndSortMobileBooks,
+  isManagedMobileCopy,
   loadMobileFinished,
   mobileShelfProgress,
+  normalizeCoverKey,
+  normalizePathKey,
   progressPercent,
   saveMobileFinished,
   scheduleMobileCoverFetch,
@@ -65,6 +68,34 @@ function makeBook(overrides: Partial<LibraryBookItem> = {}): LibraryBookItem {
 }
 
 describe('mobileLibraryModel', () => {
+  it('keeps case-distinct Android paths separate in the shelf, metadata and cover cache', () => {
+    const ws = makeWorkspace();
+    ws.tree = ['Book.md', 'book.md'].map((name) => ({
+      ...ws.tree[0], name, path: '/books/' + name,
+    }));
+    const catalog = deriveMobileLibraryCatalog({
+      workspaces: [ws], recentFiles: [], favoriteFiles: [],
+      readingProgress: { '/books/Book.md': 0.1, '/books/book.md': 0.9 },
+      bookMetadata: { '/books/Book.md': { title: '甲' }, '/books/book.md': { title: '乙' } },
+      bookTags: { '/books/Book.md': ['笔记'] },
+    });
+    expect(catalog.shelfBooks.map(({ title, progress, tags }) => [title, progress, tags]))
+      .toEqual([['甲', 0.1, ['笔记']], ['乙', 0.9, []]]);
+    expect(normalizeCoverKey('/books/Book.md')).not.toBe(normalizeCoverKey('/books/book.md'));
+    expect(normalizePathKey('C:\\Books\\Ä.MD')).toBe(normalizePathKey('c:/books/ä.md'));
+  });
+
+  it('offers local copy removal only to independent imports in the actual library', () => {
+    const root = '/app/library';
+    const book = makeBook({ path: root + '/Book.md', workspaceKind: 'single-file' });
+    expect(isManagedMobileCopy(book, root)).toBe(true);
+    expect(isManagedMobileCopy(book, undefined)).toBe(false);
+    expect(isManagedMobileCopy({ ...book, workspaceKind: 'folder' }, root)).toBe(false);
+    for (const path of ['/app/synced/vault/Book.md', '/app/library2/Book.md', '/app/Library/Book.md']) {
+      expect(isManagedMobileCopy({ ...book, path }, root)).toBe(false);
+    }
+  });
+
   it('separates shelf books from unimported recent records and supports filtering/sorting', () => {
     const recentOnly: RecentEntry = {
       path: '/downloads/stray.txt',
@@ -132,6 +163,29 @@ describe('mobileLibraryModel', () => {
       expect(progressPercent(progress)).toBe(progress === 1 ? 100 : Math.min(99, Math.round(progress * 100)));
       expect(filter('reading')).toHaveLength(progress < 1 ? 1 : 0);
       expect(filter('finished')).toHaveLength(progress === 1 ? 1 : 0);
+    }
+  });
+
+  it('migrates old completion marks only once and never guesses between case twins', () => {
+    const legacy = 'reed.mobileFinished.v1';
+    const current = 'reed.mobileFinished.v2';
+    localStorage.removeItem(current);
+    localStorage.setItem(legacy, JSON.stringify(['/books/solo.md', '/books/a.md', '/books/away.md']));
+    const catalog = (names: string[]) => ({
+      workspaces: [{
+        ...makeWorkspace(),
+        tree: names.map((name) => ({ ...makeWorkspace().tree[0], name, path: '/books/' + name })),
+      }],
+      recentFiles: [], favoriteFiles: [],
+    });
+    try {
+      expect([...loadMobileFinished(catalog(['Solo.md', 'A.md', 'a.md']))]).toEqual(['/books/Solo.md']);
+      saveMobileFinished(new Set());
+      expect([...loadMobileFinished(catalog(['Solo.md', 'a.md', 'Away.md']))]).toEqual(['/books/Away.md']);
+      expect(localStorage.getItem(legacy)).toContain('solo.md');
+    } finally {
+      localStorage.removeItem(legacy);
+      localStorage.removeItem(current);
     }
   });
 

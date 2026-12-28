@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { normalizePathKey } from '../pathKey';
   import { tick } from 'svelte';
   import { getFormatBadgeLabel } from '../formats';
   import type {
@@ -18,10 +19,6 @@
     format: DocumentFormat | null;
     source: 'workspace' | 'favorite' | 'recent';
     isFavorite?: boolean;
-  }
-
-  function normalizePathKey(p: string): string {
-    return p.replace(/\\/g, '/').toLowerCase();
   }
 
   interface Props {

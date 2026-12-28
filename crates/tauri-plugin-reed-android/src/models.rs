@@ -73,7 +73,8 @@ pub struct TtsSpeakRequest {
 pub struct SafTreeEntry {
     pub uri: String,
     pub relative_path: String,
-    pub size: u64,
+    #[serde(default)]
+    pub size: Option<u64>,
     pub last_modified: i64,
 }
 

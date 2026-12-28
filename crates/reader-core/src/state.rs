@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,45 @@ const STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_RECENT_FILES: usize = 15;
 pub const MAX_FAVORITE_FILES: usize = 50;
 const MAX_SAVED_POSITIONS: usize = 1_000;
+/// Only folder roots require recursive scans. Independent documents have
+/// exact-file scopes and a separate budget aligned with saved positions.
 pub const MAX_OPENED_WORKSPACES: usize = 20;
+pub const MAX_SHELF_FILES: usize = MAX_SAVED_POSITIONS;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ShelfUsage {
+    pub files: usize,
+    pub folders: usize,
+}
+
+impl ShelfUsage {
+    pub fn from_kinds(kinds: impl IntoIterator<Item = WorkspaceKind>) -> Self {
+        let mut usage = Self::default();
+        for kind in kinds {
+            match kind {
+                WorkspaceKind::Folder => usage.folders += 1,
+                WorkspaceKind::SingleFile => usage.files += 1,
+            }
+        }
+        usage
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        if self.folders > MAX_OPENED_WORKSPACES {
+            return Err(format!(
+                "文件夹数量为 {}，上限为 {MAX_OPENED_WORKSPACES} 个。请先移出部分文件夹，独立文件不占文件夹名额。",
+                self.folders
+            ));
+        }
+        if self.files > MAX_SHELF_FILES {
+            return Err(format!(
+                "独立文件数量为 {}，上限为 {MAX_SHELF_FILES} 个。可改为导入文件夹或先移出部分独立文件。",
+                self.files
+            ));
+        }
+        Ok(())
+    }
+}
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1280;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 820;
 const MIN_SAVED_WINDOW_WIDTH: u32 = 840;
@@ -551,6 +589,8 @@ pub struct PersistedState {
     pub remember_window_bounds: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_window_bounds: Option<SavedWindowBounds>,
+    /// Durable shelf catalog, including temporarily unavailable local items.
+    /// Preserve the v1 wire name. Entries are not live authorization scopes.
     #[serde(default)]
     pub opened_targets: Vec<WorkspaceTarget>,
     pub last_target: Option<WorkspaceTarget>,
@@ -647,6 +687,10 @@ impl PersistedState {
         self.add_opened_target(target);
     }
 
+    pub fn shelf_usage(&self) -> ShelfUsage {
+        ShelfUsage::from_kinds(self.opened_targets.iter().map(|target| target.kind))
+    }
+
     pub fn add_opened_target(&mut self, mut target: WorkspaceTarget) {
         target.path = normalize_persisted_path(&target.path);
         let target_key = path_compare_key(&target.path);
@@ -659,18 +703,14 @@ impl PersistedState {
                     .iter()
                     .filter(|existing| existing.kind == WorkspaceKind::Folder)
                     .filter_map(|existing| {
-                        let norm_root = normalize_persisted_path(&existing.path);
-                        let root_path = Path::new(&norm_root);
+                        let root_path = Path::new(&existing.path);
                         if path_is_within(target_path, root_path)
                             && !path_has_ignored_dir_relative_to(target_path, root_path)
+                            && scanned_folder(root_path).is_some_and(|snapshot| {
+                                crate::contains_file(&snapshot, &target.path)
+                            })
                         {
-                            Some((
-                                root_path.components().count(),
-                                WorkspaceTarget {
-                                    kind: WorkspaceKind::Folder,
-                                    path: norm_root,
-                                },
-                            ))
+                            Some((root_path.components().count(), existing.clone()))
                         } else {
                             None
                         }
@@ -684,7 +724,7 @@ impl PersistedState {
                 self.last_target = Some(target.clone());
                 if !self.opened_targets.iter().any(|existing| {
                     existing.kind == WorkspaceKind::SingleFile
-                        && persisted_path_compare_key(&existing.path) == target_key
+                        && path_compare_key(&existing.path) == target_key
                 }) {
                     self.opened_targets.push(target);
                 }
@@ -692,43 +732,24 @@ impl PersistedState {
             WorkspaceKind::Folder => {
                 self.last_target = Some(target.clone());
                 let folder_path = Path::new(&target.path);
-                self.opened_targets.retain(|existing| {
-                    if existing.kind == WorkspaceKind::SingleFile {
-                        let norm_file = normalize_persisted_path(&existing.path);
-                        let file_path = Path::new(&norm_file);
-                        !(path_is_within(file_path, folder_path)
-                            && !path_has_ignored_dir_relative_to(file_path, folder_path))
-                    } else {
-                        true
-                    }
-                });
+                if let Some(snapshot) = scanned_folder(folder_path) {
+                    let visible = snapshot.visible_file_keys();
+                    self.opened_targets.retain(|existing| {
+                        existing.kind != WorkspaceKind::SingleFile
+                            || !visible.contains(&path_compare_key(&existing.path))
+                    });
+                }
                 if !self.opened_targets.iter().any(|existing| {
                     existing.kind == WorkspaceKind::Folder
-                        && persisted_path_compare_key(&existing.path) == target_key
+                        && path_compare_key(&existing.path) == target_key
                 }) {
                     self.opened_targets.push(target);
                 }
             }
         }
 
-        while self.opened_targets.len() > MAX_OPENED_WORKSPACES {
-            // Prefer evicting non-existent/stale targets first, and never evict the newly added target.
-            let dead_idx = self.opened_targets.iter().position(|t| {
-                let key = path_compare_key(&t.path);
-                let p = Path::new(&t.path);
-                key != target_key && !is_unc_path(p) && !p.exists()
-            });
-            let evict_idx = dead_idx.or_else(|| {
-                self.opened_targets
-                    .iter()
-                    .position(|t| path_compare_key(&t.path) != target_key)
-            });
-            if let Some(idx) = evict_idx {
-                self.opened_targets.remove(idx);
-            } else {
-                break;
-            }
-        }
+        // Keep the complete candidate until the transaction is validated.
+        // A folder later in the same batch can absorb single-file roots.
     }
 
     pub fn remove_opened_target(&mut self, root_path: &str) -> bool {
@@ -804,12 +825,25 @@ impl PersistedState {
     /// `favorite_files`, `positions`, `bookmarks`, `book_tags`) are intentionally
     /// preserved so removing a shelf import never erases reading history.
     pub fn remove_single_file_library_item(&mut self, path: &str) {
-        let canonical_key = persisted_path_compare_key(path);
-        let raw_key = path_compare_key(path);
+        self.remove_single_file_library_items([path]);
+    }
+
+    /// Traverse the catalog only once when removing a large selection.
+    pub fn remove_single_file_library_items<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut keys = HashSet::new();
+        for path in paths {
+            keys.insert(path_compare_key(path));
+            keys.insert(persisted_path_compare_key(path));
+        }
+        if keys.is_empty() {
+            return;
+        }
         let matches = |candidate: &str| {
-            let ck = persisted_path_compare_key(candidate);
-            let rk = path_compare_key(candidate);
-            ck == canonical_key || rk == raw_key || ck == raw_key || rk == canonical_key
+            keys.contains(&path_compare_key(candidate))
+                || keys.contains(&persisted_path_compare_key(candidate))
         };
 
         self.opened_targets
@@ -1310,7 +1344,6 @@ impl PersistedState {
         list.push(sanitized);
         let bounded = dedup_and_bound_bookmarks(list);
         self.bookmarks.insert(key, bounded.clone());
-        self.prune_bookmarks();
         bounded
     }
 
@@ -1331,25 +1364,6 @@ impl PersistedState {
         bounded
     }
 
-    fn prune_bookmarks(&mut self) {
-        if self.bookmarks.len() <= MAX_BOOKMARK_DOCS {
-            return;
-        }
-        let mut docs_by_age: Vec<(u64, String)> = self
-            .bookmarks
-            .iter()
-            .map(|(k, entries)| {
-                let newest = entries.iter().map(|e| e.created_at).max().unwrap_or(0);
-                (newest, k.clone())
-            })
-            .collect();
-        docs_by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let excess = self.bookmarks.len() - MAX_BOOKMARK_DOCS;
-        for (_, key) in docs_by_age.into_iter().take(excess) {
-            self.bookmarks.remove(&key);
-        }
-    }
-
     pub fn set_book_tags(&mut self, path: &str, tags: &[String]) -> Vec<String> {
         let key = persisted_path_compare_key(path);
         let raw_key = path_compare_key(path);
@@ -1362,7 +1376,6 @@ impl PersistedState {
             return Vec::new();
         }
         self.book_tags.insert(key, cleaned.clone());
-        self.prune_book_tags();
         cleaned
     }
 
@@ -1426,32 +1439,38 @@ impl PersistedState {
             return None;
         }
         self.book_metadata.insert(key, cleaned.clone());
-        self.prune_book_metadata();
         Some(cleaned)
     }
 
-    fn prune_book_tags(&mut self) {
-        if self.book_tags.len() <= MAX_TAGGED_BOOKS {
-            return;
+    // Validate the final batch. Older states above a limit can still be edited or reduced.
+    fn validate_library_growth(&self, previous: &Self) -> Result<(), CoreError> {
+        for (label, used, before, limit) in [
+            (
+                "书签",
+                self.bookmarks.len(),
+                previous.bookmarks.len(),
+                MAX_BOOKMARK_DOCS,
+            ),
+            (
+                "标签",
+                self.book_tags.len(),
+                previous.book_tags.len(),
+                MAX_TAGGED_BOOKS,
+            ),
+            (
+                "自定义书目信息",
+                self.book_metadata.len(),
+                previous.book_metadata.len(),
+                MAX_CUSTOM_META_BOOKS,
+            ),
+        ] {
+            if used > limit && used > before {
+                return Err(CoreError::Render(format!(
+                    "{label}最多可保存 {limit} 本书。本次更改未保存，请先清理不需要的记录。"
+                )));
+            }
         }
-        let mut keys: Vec<String> = self.book_tags.keys().cloned().collect();
-        keys.sort();
-        let excess = self.book_tags.len() - MAX_TAGGED_BOOKS;
-        for key in keys.into_iter().take(excess) {
-            self.book_tags.remove(&key);
-        }
-    }
-
-    fn prune_book_metadata(&mut self) {
-        if self.book_metadata.len() <= MAX_CUSTOM_META_BOOKS {
-            return;
-        }
-        let mut keys: Vec<String> = self.book_metadata.keys().cloned().collect();
-        keys.sort();
-        let excess = self.book_metadata.len() - MAX_CUSTOM_META_BOOKS;
-        for key in keys.into_iter().take(excess) {
-            self.book_metadata.remove(&key);
-        }
+        Ok(())
     }
 
     pub fn record_reading_time(&mut self, path: &str, date_key: &str, delta_seconds: u64) {
@@ -1514,14 +1533,16 @@ impl PersistedState {
         self.dictionary_path = sanitize_dictionary_path(self.dictionary_path.take());
 
         if let Some(target) = self.last_target.as_mut() {
-            target.path = normalize_persisted_path(&target.path);
+            target.path = normalize_display_path(Path::new(&target.path));
         }
         if let Some(active) = self.last_active_file.as_mut() {
             *active = normalize_persisted_path(active);
         }
 
         for target in &mut self.opened_targets {
-            target.path = normalize_persisted_path(&target.path);
+            // Keep the authorized name. Re-resolving a changed parent here could
+            // silently point a previously offline entry at a different root.
+            target.path = normalize_display_path(Path::new(&target.path));
         }
         if self.opened_targets.is_empty() {
             if let Some(last) = self.last_target.clone() {
@@ -1530,33 +1551,34 @@ impl PersistedState {
         }
         let mut deduped_targets: Vec<WorkspaceTarget> =
             Vec::with_capacity(self.opened_targets.len());
+        let mut seen_targets = HashSet::new();
         for target in self.opened_targets.drain(..) {
-            let key = path_compare_key(&target.path);
-            if !deduped_targets.iter().any(|existing| {
-                existing.kind == target.kind && path_compare_key(&existing.path) == key
-            }) {
+            if seen_targets.insert((
+                target.kind == WorkspaceKind::Folder,
+                path_compare_key(&target.path),
+            )) {
                 deduped_targets.push(target);
             }
         }
-        let folder_roots: Vec<PathBuf> = deduped_targets
+        // Old catalogs may contain both a folder and an explicit child.
+        // Scan each overlapping root at most once, retaining unseen children.
+        let mut visible = HashSet::new();
+        for folder in deduped_targets
             .iter()
             .filter(|t| t.kind == WorkspaceKind::Folder)
-            .map(|t| PathBuf::from(&t.path))
-            .collect();
-        deduped_targets.retain(|t| {
-            if t.kind == WorkspaceKind::SingleFile {
-                let fp = Path::new(&t.path);
-                !folder_roots
-                    .iter()
-                    .any(|fr| path_is_within(fp, fr) && !path_has_ignored_dir_relative_to(fp, fr))
-            } else {
-                true
+        {
+            let root = Path::new(&folder.path);
+            if deduped_targets.iter().any(|t| {
+                t.kind == WorkspaceKind::SingleFile && path_is_within(Path::new(&t.path), root)
+            }) {
+                if let Some(snapshot) = scanned_folder(root) {
+                    visible.extend(snapshot.visible_file_keys());
+                }
             }
-        });
-        if deduped_targets.len() > MAX_OPENED_WORKSPACES {
-            let start = deduped_targets.len() - MAX_OPENED_WORKSPACES;
-            deduped_targets.drain(0..start);
         }
+        deduped_targets.retain(|t| {
+            t.kind != WorkspaceKind::SingleFile || !visible.contains(&path_compare_key(&t.path))
+        });
         self.opened_targets = deduped_targets;
 
         let mut merged_recent: Vec<RecentEntry> = Vec::with_capacity(self.recent_files.len());
@@ -1673,7 +1695,6 @@ impl PersistedState {
                 (!cleaned.is_empty()).then_some((k, cleaned))
             })
             .collect();
-        self.prune_bookmarks();
 
         let mut merged_tags: HashMap<String, Vec<String>> =
             HashMap::with_capacity(self.book_tags.len());
@@ -1689,7 +1710,6 @@ impl PersistedState {
                 (!cleaned.is_empty()).then_some((k, cleaned))
             })
             .collect();
-        self.prune_book_tags();
 
         let mut merged_meta: HashMap<String, BookCustomMeta> =
             HashMap::with_capacity(self.book_metadata.len());
@@ -1707,7 +1727,6 @@ impl PersistedState {
             }
         }
         self.book_metadata = merged_meta;
-        self.prune_book_metadata();
 
         let mut merged_daily: BTreeMap<String, u64> = BTreeMap::new();
         for (day, secs) in std::mem::take(&mut self.reading_stats.daily_seconds) {
@@ -1927,6 +1946,26 @@ fn sanitize_reading_position(mut position: ReadingPosition) -> ReadingPosition {
     position
 }
 
+// An unavailable or redirected parent cannot prove that a child is on the shelf.
+fn scanned_folder(root: &Path) -> Option<crate::WorkspaceSnapshot> {
+    if !root.is_absolute()
+        || is_unc_path(root)
+        || root
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    for ancestor in root.ancestors() {
+        if crate::workspace::is_reparse_or_symlink(&fs::symlink_metadata(ancestor).ok()?) {
+            return None;
+        }
+    }
+    crate::open_target(root)
+        .ok()
+        .filter(|ws| ws.kind == WorkspaceKind::Folder)
+}
+
 fn normalize_persisted_path(raw: &str) -> String {
     let stripped = normalize_display_path(Path::new(raw));
     let candidate = Path::new(&stripped);
@@ -2081,6 +2120,24 @@ impl StateStore {
                 }
             }
         };
+        // Refuse to silently rewrite an oversized catalog. Bound work before
+        // migration so an invalid file cannot trigger unbounded folder scans.
+        if let Err(reason) = state.shelf_usage().validate() {
+            read_only_reason.get_or_insert_with(|| {
+                format!("书架超出当前版本的容量，已保留原状态文件并以只读方式载入。{reason}")
+            });
+            let mut usage = ShelfUsage::default();
+            state.opened_targets.retain(|t| match t.kind {
+                WorkspaceKind::Folder => {
+                    usage.folders += 1;
+                    usage.folders <= MAX_OPENED_WORKSPACES
+                }
+                WorkspaceKind::SingleFile => {
+                    usage.files += 1;
+                    usage.files <= MAX_SHELF_FILES
+                }
+            });
+        }
         state.migrate_and_deduplicate();
 
         Self {
@@ -2220,12 +2277,7 @@ impl StateStore {
     where
         F: FnOnce(&mut PersistedState),
     {
-        self.ensure_writable()?;
-        let mut candidate = self.state.clone();
-        mutate(&mut candidate);
-        Self::write_state_file(&self.state_file, &candidate, true)?;
-        self.state = candidate;
-        Ok(())
+        self.commit_update(mutate, true)
     }
 
     /// Transactionally mutate a cloned state snapshot and replace the state file atomically without forcing `sync_all`.
@@ -2233,10 +2285,19 @@ impl StateStore {
     where
         F: FnOnce(&mut PersistedState),
     {
+        self.commit_update(mutate, false)
+    }
+
+    fn commit_update(
+        &mut self,
+        mutate: impl FnOnce(&mut PersistedState),
+        sync_disk: bool,
+    ) -> Result<(), CoreError> {
         self.ensure_writable()?;
         let mut candidate = self.state.clone();
         mutate(&mut candidate);
-        Self::write_state_file(&self.state_file, &candidate, false)?;
+        candidate.validate_library_growth(&self.state)?;
+        Self::write_state_file(&self.state_file, &candidate, sync_disk)?;
         self.state = candidate;
         Ok(())
     }
@@ -2252,6 +2313,7 @@ impl StateStore {
         state: &PersistedState,
         sync_disk: bool,
     ) -> Result<(), CoreError> {
+        state.shelf_usage().validate().map_err(CoreError::Render)?;
         let parent = state_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

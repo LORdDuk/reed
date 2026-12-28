@@ -1,3 +1,4 @@
+import { normalizePathKey } from './pathKey';
 import type { ReadingPosition } from './types';
 
 export interface HistoryCheckpoint {
@@ -17,15 +18,11 @@ export interface HistorySnapshot {
 const MAX_HISTORY_ENTRIES = 50;
 const SCROLL_TOLERANCE_PX = 24;
 
-function normalizePathKey(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
 function isUnderRoot(path: string, rootPath: string): boolean {
   const p = normalizePathKey(path);
   const r = normalizePathKey(rootPath);
   if (!r) return false;
-  return p === r || p.startsWith(`${r}/`);
+  return p === r || p.startsWith(r.endsWith('/') ? r : r + '/');
 }
 
 function isSameCheckpoint(a: HistoryCheckpoint, b: HistoryCheckpoint): boolean {

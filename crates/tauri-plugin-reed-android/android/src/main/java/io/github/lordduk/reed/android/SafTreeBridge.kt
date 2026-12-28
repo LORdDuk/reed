@@ -117,7 +117,11 @@ object SafTreeBridge {
           entries.put(JSObject().apply {
             put("uri", child.toString())
             put("relativePath", rel)
-            put("size", if (sizeColumn >= 0 && !rows.isNull(sizeColumn)) rows.getLong(sizeColumn).coerceAtLeast(0L) else 0L)
+            // Unknown length and a genuinely empty file are distinct.
+            if (sizeColumn >= 0 && !rows.isNull(sizeColumn)) {
+              val size = rows.getLong(sizeColumn)
+              if (size >= 0L) put("size", size)
+            }
             put("lastModified", if (modifiedColumn >= 0 && !rows.isNull(modifiedColumn)) rows.getLong(modifiedColumn).coerceAtLeast(0L) else 0L)
           })
           count += 1

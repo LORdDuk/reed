@@ -78,7 +78,7 @@ pub async fn pick_pdf_export_target(
     #[cfg(not(windows))]
     {
         let _ = (doc_title, window, app);
-        return Err("当前平台暂不支持原生 PDF 导出。".to_string());
+        Err("当前平台暂不支持原生 PDF 导出。".to_string())
     }
 
     #[cfg(windows)]
@@ -226,7 +226,7 @@ pub async fn pick_pdf_extract_target(
     #[cfg(not(desktop))]
     {
         let _ = (doc_title, range_label, window, app);
-        return Err("当前平台暂不支持 PDF 页面提取导出。".to_string());
+        Err("当前平台暂不支持 PDF 页面提取导出。".to_string())
     }
 
     #[cfg(desktop)]

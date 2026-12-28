@@ -1,5 +1,13 @@
-import { getBookCover } from '../api';
+export {
+  clearCoverCache as clearMobileCoverCache, getCachedCover as getCachedMobileCover,
+  getCoverCacheEpoch, normalizeCoverKey, scheduleCoverFetch as scheduleMobileCoverFetch,
+} from '../bookCovers';
+import { normalizePathKey } from '../pathKey';
+export { normalizePathKey } from '../pathKey';
+import { readingStatus, selectContinueBook } from '../bookCatalog';
+export { progressPercent } from '../bookCatalog';
 import type {
+  BootstrapPayload,
   BookCustomMeta,
   DocumentFormat,
   FavoriteEntry,
@@ -69,29 +77,83 @@ export function formatFilterLabel(fmt: DocumentFormat): string {
   return FORMAT_FILTER_LABELS[fmt] ?? fmt;
 }
 
-export function normalizePathKey(p: string): string {
-  return p.replace(/\\/g, '/').toLowerCase();
+export function isManagedMobileCopy(item: LibraryBookItem, libraryRoot?: string): boolean {
+  if (!libraryRoot || item.source !== 'workspace' || item.workspaceKind !== 'single-file') return false;
+  const path = normalizePathKey(item.path);
+  return path.slice(0, path.lastIndexOf('/')) === normalizePathKey(libraryRoot);
 }
 
 // This device-only override must never replace the reader's actual scroll or page position.
-const FINISHED_KEY = 'reed.mobileFinished.v1';
+const FINISHED_KEY = 'reed.mobileFinished.v2';
+const LEGACY_FINISHED_KEY = 'reed.mobileFinished.v1';
 
-export function loadMobileFinished(): ReadonlySet<string> {
-  try {
-    const paths: unknown = JSON.parse(localStorage.getItem(FINISHED_KEY) ?? '[]');
-    if (Array.isArray(paths)) {
-      return new Set(paths.filter((p) => typeof p === 'string' && p).map(normalizePathKey));
-    }
-  } catch {
-    // A WebView may have storage disabled or a malformed preference.
-  }
-  return new Set();
+function pathSet(value: unknown): Set<string> {
+  return new Set(Array.isArray(value)
+    ? value.filter((path) => typeof path === 'string' && path).map(normalizePathKey)
+    : []);
 }
 
-export function saveMobileFinished(paths: ReadonlySet<string>): boolean {
+function readFinished() {
   try {
-    if (paths.size) localStorage.setItem(FINISHED_KEY, JSON.stringify([...paths]));
-    else localStorage.removeItem(FINISHED_KEY);
+    const saved = localStorage.getItem(FINISHED_KEY);
+    if (saved !== null) {
+      const record = JSON.parse(saved);
+      return { paths: pathSet(record?.paths), pending: pathSet(record?.pending) };
+    }
+    return {
+      paths: new Set<string>(),
+      pending: pathSet(JSON.parse(localStorage.getItem(LEGACY_FINISHED_KEY) ?? '[]')),
+    };
+  } catch {
+    // An invalid preference should not prevent saving new marks.
+    return { paths: new Set<string>(), pending: new Set<string>() };
+  }
+}
+
+type KnownBooks = Pick<BootstrapPayload, 'workspaces' | 'recentFiles' | 'favoriteFiles' | 'unavailableTargets'>;
+
+export function loadMobileFinished(catalog?: KnownBooks): ReadonlySet<string> {
+  const { paths, pending } = readFinished();
+  if (!catalog || !pending.size) return paths;
+  // v1 folded every path. Recover only unique matches, including history.
+  // Keep unseen paths pending for offline folders. Never guess between twins.
+  const matches = new Map<string, string | null>();
+  function consider(path: string) {
+    const exact = normalizePathKey(path);
+    const old = exact.toLowerCase();
+    if (!pending.has(old)) return;
+    matches.set(old, matches.has(old) && matches.get(old) !== exact ? null : exact);
+  }
+  function visit(nodes: WorkspaceNode[]) {
+    for (const node of nodes) {
+      if (node.isDir) visit(node.children);
+      else consider(node.path);
+    }
+  }
+  for (const ws of catalog.workspaces) {
+    if (ws.kind === 'single-file') consider(ws.rootPath);
+    else visit(ws.tree);
+  }
+  for (const entry of [...catalog.recentFiles, ...catalog.favoriteFiles]) consider(entry.path);
+  for (const target of catalog.unavailableTargets ?? []) {
+    if (target.kind === 'single-file') consider(target.path);
+  }
+  for (const [old, exact] of matches) {
+    if (exact) paths.add(exact);
+    pending.delete(old);
+  }
+  if (matches.size) saveMobileFinished(paths, pending);
+  return paths;
+}
+
+export function saveMobileFinished(paths: ReadonlySet<string>, unresolved?: ReadonlySet<string>): boolean {
+  try {
+    const pending = new Set(unresolved ?? readFinished().pending);
+    if (pending.size) {
+      for (const path of paths) pending.delete(path.toLowerCase());
+    }
+    // Persist an empty record too, so undo cannot resurrect a v1 mark.
+    localStorage.setItem(FINISHED_KEY, JSON.stringify({ paths: [...paths], pending: [...pending] }));
     return true;
   } catch {
     return false;
@@ -115,12 +177,6 @@ export function isBundledGuidePath(p: string): boolean {
 export function stripExtension(fileName: string): string {
   const idx = fileName.lastIndexOf('.');
   return idx > 0 ? fileName.slice(0, idx) : fileName;
-}
-
-export function progressPercent(value: number | null | undefined): number {
-  const safe = typeof value === 'number' && Number.isFinite(value) ? value : 0;
-  // Do not label an unfinished book as complete just because its percentage rounds up.
-  return safe >= 1 ? 100 : safe <= 0 ? 0 : Math.max(1, Math.min(99, Math.round(safe * 100)));
 }
 
 export function formatLastOpened(raw?: number | null): string {
@@ -232,16 +288,6 @@ export function deriveMobileLibraryCatalog(input: MobileLibraryCatalogInput): Mo
     }
   }
 
-  const mountedFolderRoots = workspaces
-    .filter((ws) => ws.kind === 'folder')
-    .map((ws) => normalizePathKey(ws.rootPath).replace(/\/+$/, ''))
-    .filter((root) => root.length > 0);
-
-  const isCoveredByMountedFolder = (path: string): boolean => {
-    const key = normalizePathKey(path);
-    return mountedFolderRoots.some((root) => key === root || key.startsWith(`${root}/`));
-  };
-
   const shelfMap = new Map<string, LibraryBookItem>();
   const folderEntries: MobileFolderEntry[] = [];
 
@@ -311,7 +357,7 @@ export function deriveMobileLibraryCatalog(input: MobileLibraryCatalogInput): Mo
   const shelfBooks = Array.from(shelfMap.values());
   const shelfKeySet = new Set(shelfBooks.map((b) => normalizePathKey(b.path)));
   const isInShelfPath = (path: string) =>
-    shelfKeySet.has(normalizePathKey(path)) || isCoveredByMountedFolder(path);
+    shelfKeySet.has(normalizePathKey(path));
 
   const historyBooks: MobileLibraryBookEntry[] = [];
   for (const r of recentByKey.values()) {
@@ -397,29 +443,7 @@ export function deriveMobileLibraryCatalog(input: MobileLibraryCatalogInput): Mo
   const hasNonGuideHistory = historyBooks.some((b) => !isBundledGuidePath(b.path));
   const isEmptyWelcome = shelfIsEmpty && !hasNonGuideHistory && favoriteBooks.length === 0;
 
-  let continueBook: LibraryBookItem | null = null;
-  const sortedShelf = [...shelfBooks].sort(
-    (a, b) => (b.lastOpenedAt ?? b.modifiedAt ?? 0) - (a.lastOpenedAt ?? a.modifiedAt ?? 0),
-  );
-  for (const book of sortedShelf) {
-    const p = book.progress || 0;
-    if (p > 0 && p < 1) {
-      continueBook = book;
-      break;
-    }
-  }
-  if (!continueBook) {
-    for (const book of historyBooks) {
-      const p = book.progress || 0;
-      if (p > 0 && p < 1) {
-        continueBook = book;
-        break;
-      }
-    }
-  }
-  if (!continueBook) {
-    continueBook = historyBooks.find((b) => (b.progress || 0) < 1) ?? null;
-  }
+  const continueBook = selectContinueBook(shelfBooks, historyBooks);
 
   const fmtSet = new Set<DocumentFormat>();
   const tagSet = new Set<string>();
@@ -450,13 +474,7 @@ export function filterAndSortMobileBooks<T extends MobileLibraryBookEntry>(
   const { searchQuery, statusFilter, formatFilter, folderFilter, selectedTag, sortMode } = options;
   let list = pool;
 
-  if (statusFilter === 'unread') {
-    list = list.filter((b) => (b.progress ?? 0) <= 0);
-  } else if (statusFilter === 'reading') {
-    list = list.filter((b) => (b.progress ?? 0) > 0 && (b.progress ?? 0) < 1);
-  } else if (statusFilter === 'finished') {
-    list = list.filter((b) => (b.progress ?? 0) >= 1);
-  }
+  if (statusFilter !== 'all') list = list.filter((b) => readingStatus(b.progress) === statusFilter);
 
   if (formatFilter !== 'all') {
     list = list.filter((b) => b.format === formatFilter);
@@ -509,131 +527,4 @@ export function filterAndSortMobileBooks<T extends MobileLibraryBookEntry>(
   });
 
   return sorted;
-}
-
-// Bounded LRU cover cache + concurrency-capped queue
-const MAX_COVER_CACHE_ENTRIES = 100;
-const MAX_COVER_CONCURRENCY = 4;
-const coverCache = new Map<string, string | null>();
-const inFlightCovers = new Map<string, Promise<string | null>>();
-const inFlightTasks = new Map<string, QueuedCoverTask>();
-let coverCacheEpoch = 0;
-let activeCoverFetches = 0;
-
-interface QueuedCoverTask {
-  key: string;
-  inFlightKey: string;
-  path: string;
-  epoch: number;
-  subscribers: Set<() => boolean>;
-  resolve: (url: string | null) => void;
-  reject: (err: unknown) => void;
-  fetcher: (path: string) => Promise<{ dataUrl: string | null } | null | undefined>;
-}
-
-const pendingCoverQueue: QueuedCoverTask[] = [];
-
-export function normalizeCoverKey(path: string, modifiedAt?: number | null): string {
-  return `${normalizePathKey(path)}|${modifiedAt ?? ''}`;
-}
-
-export function getCachedMobileCover(key: string): string | null | undefined {
-  if (!coverCache.has(key)) return undefined;
-  const val = coverCache.get(key) ?? null;
-  coverCache.delete(key);
-  coverCache.set(key, val);
-  return val;
-}
-
-function setCachedMobileCover(key: string, value: string | null) {
-  if (coverCache.has(key)) {
-    coverCache.delete(key);
-  }
-  coverCache.set(key, value);
-  while (coverCache.size > MAX_COVER_CACHE_ENTRIES) {
-    const oldest = coverCache.keys().next().value;
-    if (oldest === undefined) break;
-    coverCache.delete(oldest);
-  }
-}
-
-function pumpCoverQueue() {
-  while (activeCoverFetches < MAX_COVER_CONCURRENCY && pendingCoverQueue.length > 0) {
-    const task = pendingCoverQueue.shift()!;
-    const allCancelled = Array.from(task.subscribers).every((fn) => fn());
-    if (task.epoch !== coverCacheEpoch || allCancelled) {
-      inFlightCovers.delete(task.inFlightKey);
-      inFlightTasks.delete(task.inFlightKey);
-      task.resolve(null);
-      continue;
-    }
-    activeCoverFetches += 1;
-    void task
-      .fetcher(task.path)
-      .then((resp) => {
-        const resolved = resp?.dataUrl ?? null;
-        if (task.epoch === coverCacheEpoch) {
-          setCachedMobileCover(task.key, resolved);
-        }
-        task.resolve(resolved);
-      })
-      .catch((err) => {
-        task.reject(err);
-      })
-      .finally(() => {
-        activeCoverFetches -= 1;
-        if (task.epoch === coverCacheEpoch) {
-          inFlightCovers.delete(task.inFlightKey);
-          inFlightTasks.delete(task.inFlightKey);
-        }
-        pumpCoverQueue();
-      });
-  }
-}
-
-export function scheduleMobileCoverFetch(
-  key: string,
-  path: string,
-  isCancelled: () => boolean,
-  fetcher: QueuedCoverTask['fetcher'] = getBookCover,
-): Promise<string | null> {
-  const epoch = coverCacheEpoch;
-  const inFlightKey = `${epoch}|${key}`;
-  const existing = inFlightCovers.get(inFlightKey);
-  const existingTask = inFlightTasks.get(inFlightKey);
-  if (existing && existingTask) {
-    existingTask.subscribers.add(isCancelled);
-    return existing;
-  }
-  let task!: QueuedCoverTask;
-  const promise = new Promise<string | null>((resolve, reject) => {
-    task = {
-      key,
-      inFlightKey,
-      path,
-      epoch,
-      subscribers: new Set([isCancelled]),
-      resolve,
-      reject,
-      fetcher,
-    };
-    pendingCoverQueue.push(task);
-  });
-  inFlightCovers.set(inFlightKey, promise);
-  inFlightTasks.set(inFlightKey, task);
-  pumpCoverQueue();
-  return promise;
-}
-
-export function clearMobileCoverCache() {
-  coverCacheEpoch += 1;
-  coverCache.clear();
-  inFlightCovers.clear();
-  while (pendingCoverQueue.length > 0) {
-    pendingCoverQueue.shift()!.resolve(null);
-  }
-}
-
-export function getCoverCacheEpoch(): number {
-  return coverCacheEpoch;
 }

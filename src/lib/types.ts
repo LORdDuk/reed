@@ -16,6 +16,11 @@ export interface WindowModeSnapshot {
 
 export type WindowModePatch = Partial<Omit<WindowModeSnapshot, 'globalHotkeyActive'>>;
 export type WorkspaceKind = 'single-file' | 'folder';
+
+export interface ShelfTarget {
+  kind: WorkspaceKind;
+  path: string;
+}
 export type DocumentFormat =
   | 'markdown'
   | 'plain-text'
@@ -36,6 +41,7 @@ export interface BackupExportSummary {
   path: string;
   documentCount: number;
   annotationCount: number;
+  unavailableFolders?: number;
 }
 
 export interface BackupImportSummary {
@@ -43,6 +49,8 @@ export interface BackupImportSummary {
   preferences: ReaderPreferences;
   restoredDocuments: number;
   mergedAnnotations: number;
+  conflictCopies: number;
+  skippedAnnotations: number;
   unmatchedDocuments: number;
 }
 
@@ -319,6 +327,7 @@ export interface BootstrapPayload {
   installKind: InstallKind;
   platform?: string;
   isMobile?: boolean;
+  mobileLibraryRoot?: string;
   trayAvailable: boolean;
   recentFiles: RecentEntry[];
   favoriteFiles: FavoriteEntry[];
@@ -329,6 +338,7 @@ export interface BootstrapPayload {
   activeBookmarks?: BookmarkEntry[];
   workspace: WorkspaceSnapshot | null;
   workspaces: WorkspaceSnapshot[];
+  unavailableTargets?: ShelfTarget[];
   activeDocument: RenderedDocument | null;
   activePosition: ReadingPosition | null;
   samplesAvailable: boolean;
@@ -345,6 +355,14 @@ export interface OpenTargetResponse {
   position: ReadingPosition | null;
   recentFiles: RecentEntry[];
   openedFileExplicitly?: boolean;
+  shelfImport?: {
+    requested: number;
+    added: number;
+    covered: number;
+    failed: number;
+    unavailableTargets?: ShelfTarget[];
+    readingProgress?: Record<string, number>;
+  };
 }
 
 export interface ReadFileResponse {
@@ -357,6 +375,8 @@ export interface ReadFileResponse {
 export interface RefreshWorkspacesResponse {
   workspace: WorkspaceSnapshot | null;
   workspaces: WorkspaceSnapshot[];
+  unavailableTargets?: ShelfTarget[];
+  readingProgress?: Record<string, number>;
 }
 
 export interface FileMutationResponse {
@@ -440,7 +460,10 @@ export interface WorkspaceSearchResponse {
   searchedFiles: number;
   skippedPdfFiles: number;
   skippedLargeFiles: number;
+  skippedUnreadableFiles?: number;
+  skippedUnsupportedFiles?: number;
   truncated: boolean;
+  truncationReasons?: ('fileLimit' | 'byteLimit' | 'hitLimit')[];
   elapsedMs: number;
 }
 

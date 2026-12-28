@@ -324,7 +324,7 @@
     <div class="msv-card">
       <div class="msv-block">
         <div class="msv-row-hint">
-          批注与书签仅存储在设备本地，可随时导出备份文件或跨设备导入。
+          备份包含主题、排版偏好和批注，不含书签、阅读进度与原文。便携批注仅覆盖已打开的文件夹。
         </div>
         <div class="msv-backup-grid">
           <button

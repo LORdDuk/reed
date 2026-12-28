@@ -98,6 +98,12 @@ pub(crate) fn add_bookmark_impl(
         created_at: now_secs,
     };
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if session.store.get_bookmarks(&canonical_str).len() >= reader_core::MAX_BOOKMARKS_PER_DOC {
+        return Err(format!(
+            "每本书最多可保存 {} 个书签。请先删除不需要的书签。",
+            reader_core::MAX_BOOKMARKS_PER_DOC
+        ));
+    }
     let mut out = Vec::new();
     session
         .store
@@ -628,8 +634,7 @@ pub(crate) fn add_to_shelf_with_stamp(
     let already_present = session.workspaces.iter().any(|ws| {
         (ws.snapshot.kind == WorkspaceKind::SingleFile
             && paths_equal(Path::new(&ws.snapshot.root_path), canonical_path))
-            || (ws.snapshot.kind == WorkspaceKind::Folder
-                && ws.scope.allows_document(canonical_path))
+            || folder_lists(ws, canonical_path)
     });
     if already_present {
         session.last_committed = stamp;
@@ -650,15 +655,26 @@ pub(crate) fn add_to_shelf_with_stamp(
         });
     }
 
+    let mut usage = session.store.state().shelf_usage();
+    if !session.store.state().opened_targets.iter().any(|entry| {
+        entry.kind == WorkspaceKind::SingleFile
+            && paths_equal(Path::new(&entry.path), canonical_path)
+    }) {
+        usage.files += 1;
+    }
+    usage.validate()?;
     let snapshot = open_target(&canonical).map_err(|e| e.to_string())?;
     let active_ws = ActiveWorkspace {
         scope: WorkspaceScope::from_snapshot(&snapshot).map_err(|e| e.to_string())?,
         snapshot,
     };
+    let merged = merge_workspace_list(&session.workspaces, active_ws);
+    let catalog = merged_catalog(&session, &merged);
     session
         .store
         .update_and_save(|persisted| {
-            persisted.add_opened_target(WorkspaceTarget {
+            persisted.opened_targets = catalog;
+            persisted.last_target = Some(WorkspaceTarget {
                 kind: WorkspaceKind::SingleFile,
                 path: display_path,
             });
@@ -671,7 +687,7 @@ pub(crate) fn add_to_shelf_with_stamp(
             || (ws.snapshot.kind == WorkspaceKind::Folder
                 && ws.scope.allows_document(canonical_path))
     });
-    session.workspaces = merge_workspace_list(&session.workspaces, active_ws);
+    session.workspaces = merged;
     if ephemeral_matches {
         session.ephemeral_workspace = None;
     }
@@ -910,7 +926,7 @@ pub(crate) fn batch_remove_library_items_with_stamp(
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
-    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut targets = HashSet::new();
     for path in paths {
         if path.trim().is_empty() {
             continue;
@@ -920,16 +936,20 @@ pub(crate) fn batch_remove_library_items_with_stamp(
             return Err("不支持操作网络路径或设备路径。".to_string());
         }
         let target_canon = canonical_display_path(raw_path);
-        if !targets.iter().any(|t| paths_equal(t, &target_canon)) {
-            targets.push(target_canon);
-        }
+        targets.insert(normalize_display_path(&target_canon));
     }
     let active_canon = active_path
         .filter(|s| !s.is_empty())
         .map(Path::new)
         .filter(|p| !is_unc_path(p))
         .map(canonical_display_path);
-    let matches_target = |candidate: &Path| targets.iter().any(|t| paths_equal(candidate, t));
+    let keys: HashSet<_> = targets
+        .iter()
+        .map(|path| path_compare_key_local(path))
+        .collect();
+    let matches_target = |candidate: &Path| {
+        keys.contains(&path_compare_key_local(&normalize_display_path(candidate)))
+    };
 
     let (remaining, removed_active, recent_files, favorite_files) = {
         let mut session = state.session.lock().map_err(|e| e.to_string())?;
@@ -968,9 +988,7 @@ pub(crate) fn batch_remove_library_items_with_stamp(
         session
             .store
             .update_and_save(|persisted| {
-                for target in &targets {
-                    persisted.remove_single_file_library_item(&normalize_display_path(target));
-                }
+                persisted.remove_single_file_library_items(targets.iter().map(String::as_str));
                 if removed_active {
                     persisted.last_active_file = None;
                 }
@@ -2458,6 +2476,7 @@ pub(crate) fn open_favorite_file_with_stamp(
                 position,
                 recent_files,
                 opened_file_explicitly: true,
+                shelf_import: None,
             });
         }
     }

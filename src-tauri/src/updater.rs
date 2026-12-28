@@ -133,7 +133,7 @@ pub enum InstallKind {
 pub fn detect_install_kind() -> InstallKind {
     #[cfg(mobile)]
     {
-        return InstallKind::Mobile;
+        InstallKind::Mobile
     }
     #[cfg(desktop)]
     {
@@ -372,8 +372,8 @@ pub(crate) fn parse_android_version_manifest(raw: &str) -> Option<String> {
 pub fn current_app_version() -> String {
     #[cfg(mobile)]
     {
-        return parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON)
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON)
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
     }
     #[cfg(desktop)]
     {
@@ -874,7 +874,7 @@ mod tests {
         }"#;
         assert_eq!(
             parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON).as_deref(),
-            Some("1.2.0")
+            Some("1.2.1")
         );
         let res = parse_mobile_latest_manifest(json, "1.0.0").unwrap();
         match res {

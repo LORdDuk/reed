@@ -9,7 +9,7 @@ use notify::event::{ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use reader_core::{
     is_supported_document_file, path_is_within, paths_equal, should_ignore_dir,
-    strip_prefix_components, WorkspaceKind, MAX_OPENED_WORKSPACES,
+    strip_prefix_components, WorkspaceKind,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -94,12 +94,11 @@ impl WorkspaceWatcherState {
     pub fn sync_targets(
         &self,
         app: &AppHandle,
-        mut roots: Vec<WatchRoot>,
+        roots: Vec<WatchRoot>,
         active_file: Option<PathBuf>,
     ) {
         let mut guard = lock_unpoisoned(&self.inner);
 
-        roots.truncate(MAX_OPENED_WORKSPACES);
         if roots.is_empty() {
             *guard = None;
             return;

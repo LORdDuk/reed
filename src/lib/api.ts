@@ -46,8 +46,8 @@ import type {
   WorkspaceSearchResponse,
 } from './types';
 
-export function pickWorkspaceFile(): Promise<number | null> {
-  return invoke<number | null>('pick_workspace_file');
+export function pickWorkspaceFile(mode: OpenTargetMode = 'browse'): Promise<number | null> {
+  return invoke<number | null>('pick_workspace_file', { mode });
 }
 
 export function pickWorkspaceFolder(): Promise<number | null> {
@@ -167,10 +167,12 @@ export function listBacklinks(
 export function refreshActiveWorkspace(
   sessionEpoch?: number,
   requestSeq?: number,
+  fromWatcher = false,
 ): Promise<RefreshWorkspacesResponse> {
   return invoke<RefreshWorkspacesResponse>('refresh_active_workspace', {
     sessionEpoch,
     requestSeq,
+    fromWatcher,
   });
 }
 

@@ -85,7 +85,8 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     private const val EVENT_INTENT_RECEIVED = "intent-received"
     private const val EVENT_VOLUME_KEY = "volume-key"
     private const val EVENT_TTS = "tts-event"
-    private const val MAX_INTENT_URIS = 32
+    // Keep the overflow entry so Rust rejects the entire oversized selection.
+    private const val MAX_INTENT_URIS = 101
     private const val ALLOWED_MANIFEST_URL =
       "https://raw.githubusercontent.com/LORdDuk/reed/release-metadata/android-latest.json"
     private const val MAX_MANIFEST_BYTES = 256 * 1024

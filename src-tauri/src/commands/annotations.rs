@@ -603,6 +603,7 @@ pub struct BackupExportSummary {
     pub path: String,
     pub document_count: usize,
     pub annotation_count: usize,
+    pub unavailable_folders: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -612,6 +613,8 @@ pub struct BackupImportSummary {
     pub preferences: ReaderPreferences,
     pub restored_documents: usize,
     pub merged_annotations: usize,
+    pub conflict_copies: usize,
+    pub skipped_annotations: usize,
     pub unmatched_documents: usize,
 }
 
@@ -686,6 +689,17 @@ pub(super) fn collect_workspace_file_index(
     out
 }
 
+// Hash only whole, authorized documents. If unavailable or over budget, require
+// explicit confirmation on restore instead of trusting a partial content sample.
+const BACKUP_ID_BUDGET: u64 = 64 * 1024 * 1024;
+const MAX_ID_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
+
+fn backup_content_id(canonical: &Path, remaining: &mut u64) -> Option<String> {
+    let bytes = read_file_bounded(canonical, (*remaining).min(MAX_ID_DOCUMENT_BYTES)).ok()?;
+    *remaining = remaining.saturating_sub(bytes.len() as u64);
+    Some(PortableDocumentBackup::content_id(&bytes))
+}
+
 pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBackupBundle, String> {
     let (theme, preferences, annotation_storage) = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
@@ -718,6 +732,7 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
                 file_name,
                 relative_hint: rel_hint,
                 doc_path: doc_path_str,
+                content_sha256: None,
                 annotations: Vec::new(),
             });
             FileAnnotationStore::merge_distinct(&mut entry.annotations, anns)
@@ -782,6 +797,16 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
         }
     }
 
+    let mut remaining = BACKUP_ID_BUDGET;
+    for doc in merged.values_mut() {
+        if remaining == 0 {
+            break;
+        }
+        if let Ok(canonical) = validate_scoped_annotation_doc(&doc.doc_path, state) {
+            doc.content_sha256 = backup_content_id(&canonical, &mut remaining);
+        }
+    }
+
     let exported_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -797,116 +822,206 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
     })
 }
 
-pub(crate) fn apply_sync_backup_bundle(
+/// A v1 path is a hint, never an authorization. Ask before using a relocated
+/// path, and reject collisions across the whole bundle before any writes.
+pub(super) fn apply_sync_backup_with_confirmation(
     bundle: PortableBackupBundle,
     state: &AppState,
-) -> Result<BackupImportSummary, String> {
+    confirm: impl Fn(&str) -> bool,
+) -> Result<Option<BackupImportSummary>, String> {
     if bundle.version != BACKUP_SCHEMA_VERSION {
         return Err(format!("不支持的备份文件版本：{}", bundle.version));
     }
     if bundle.documents.len() > MAX_BACKUP_DOCUMENTS {
         return Err(format!(
-            "备份文件中的文档数量超过上限（最多 {} 篇）。",
-            MAX_BACKUP_DOCUMENTS
+            "备份文件中的文档数量超过上限（最多 {MAX_BACKUP_DOCUMENTS} 篇）。"
         ));
     }
-    let clean_prefs = bundle.preferences.sanitized();
     let file_index = collect_workspace_file_index(state);
-    let mut restored_documents = 0usize;
-    let mut merged_annotations = 0usize;
-    let mut unmatched_documents = 0usize;
-
-    for doc_backup in &bundle.documents {
-        if doc_backup.annotations.is_empty() {
-            continue;
-        }
-        let abs_key =
-            path_compare_key_local(&normalize_display_path(Path::new(&doc_backup.doc_path)));
-        let relative = doc_backup.relative_hint.trim().replace('\\', "/");
-        let rel_key =
-            path_compare_key_local(relative.trim_start_matches("./").trim_start_matches('/'));
-        let name_key = path_compare_key_local(doc_backup.file_name.trim());
-
-        let target_path = file_index
-            .iter()
-            .find(|(_, c_key, _, _)| !abs_key.is_empty() && *c_key == abs_key)
-            .or_else(|| {
-                if rel_key.is_empty() {
-                    return None;
-                }
-                let matches: Vec<_> = file_index
-                    .iter()
-                    .filter(|(_, _, r_key, _)| {
-                        *r_key == rel_key || r_key.ends_with(&format!("/{rel_key}"))
-                    })
-                    .collect();
-                if matches.len() == 1 {
-                    Some(matches[0])
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                // Only fall back to bare file name when no relative path hint was supplied.
-                if !rel_key.is_empty() || name_key.is_empty() {
-                    return None;
-                }
-                let matches: Vec<_> = file_index
-                    .iter()
-                    .filter(|(_, _, _, n_key)| *n_key == name_key)
-                    .collect();
-                if matches.len() == 1 {
-                    Some(matches[0])
-                } else {
-                    None
-                }
-            })
-            .map(|(path, _, _, _)| path.clone());
-
-        let Some(matched_path) = target_path else {
-            unmatched_documents += 1;
-            continue;
-        };
-
-        let Ok(canonical) = validate_scoped_annotation_doc(&matched_path.to_string_lossy(), state)
-        else {
-            unmatched_documents += 1;
-            continue;
-        };
-        let portable_root = resolve_portable_root_for_doc(&canonical, state, false);
-        let merged = state
-            .annotations
-            .merge_annotations_with_root(
-                &canonical,
-                portable_root.as_deref(),
-                &doc_backup.annotations,
-            )
-            .map_err(|err| err.to_string())?;
-        if merged > 0 {
-            restored_documents += 1;
-            merged_annotations += merged;
-        }
-    }
-
+    let mut matches = Vec::new();
+    let mut counts = HashMap::new();
+    let mut unmatched_documents = 0;
+    for doc in bundle
+        .documents
+        .iter()
+        .filter(|d| !d.annotations.is_empty())
     {
-        let mut session = state.session.lock().map_err(|e| e.to_string())?;
-        session
-            .store
-            .update_and_save(|persisted| {
-                // Intentionally keep local `raw_html_policy` & `close_behavior` untouched.
-                persisted.set_theme(bundle.theme);
-                persisted.set_preferences(clean_prefs.clone());
-            })
-            .map_err(|err| err.to_string())?;
+        let absolute = path_compare_key_local(&normalize_display_path(Path::new(&doc.doc_path)));
+        let rel_norm = doc.relative_hint.trim().replace('\\', "/");
+        let relative =
+            path_compare_key_local(rel_norm.trim_start_matches("./").trim_start_matches('/'));
+        let name = path_compare_key_local(doc.file_name.trim());
+        let suffix = format!("/{relative}");
+        let exact = file_index
+            .iter()
+            .find(|(_, key, _, _)| !absolute.is_empty() && *key == absolute);
+        let target = exact.or_else(|| {
+            let mut candidates = file_index.iter().filter(|(_, _, rel, file)| {
+                if relative.is_empty() {
+                    !name.is_empty() && *file == name
+                } else {
+                    *rel == relative || rel.ends_with(&suffix)
+                }
+            });
+            let first = candidates.next()?;
+            candidates.next().is_none().then_some(first)
+        });
+        let Some((path, key, _, _)) = target else {
+            unmatched_documents += 1;
+            continue;
+        };
+        *counts.entry(key).or_insert(0usize) += 1;
+        matches.push((doc, path, key, exact.is_none()));
+    }
+    matches.retain(|(_, _, key, _)| {
+        let unique = counts[key] == 1;
+        if !unique {
+            unmatched_documents += 1;
+        }
+        unique
+    });
+
+    // Resolve candidates before prompting. An identical path alone cannot
+    // distinguish a previous edition from a different book saved under that name.
+    let mut remaining = BACKUP_ID_BUDGET;
+    let mut checks = Vec::new();
+    let mut verified = Vec::new();
+    for (doc, path, _, relocated) in matches {
+        let Ok(canonical) = validate_scoped_annotation_doc(&path.to_string_lossy(), state) else {
+            unmatched_documents += 1;
+            continue;
+        };
+        if !paths_equal(&canonical, path) {
+            return Err("导入期间文档路径发生变化，请重新核对备份。".into());
+        }
+        let actual = backup_content_id(&canonical, &mut remaining);
+        let reason = match (&doc.content_sha256, &actual) {
+            (Some(saved), Some(now)) if saved != now => Some("内容已变化"),
+            (Some(_), Some(_)) if !relocated => None,
+            (Some(_), Some(_)) => Some("位置已变化"),
+            _ => Some("无法自动核对内容"),
+        };
+        if let Some(reason) = reason {
+            let source = if doc.doc_path.is_empty() {
+                &doc.file_name
+            } else {
+                &doc.doc_path
+            };
+            let preview = |text: &str, limit: usize| {
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(limit)
+                    .collect::<String>()
+            };
+            checks.push(format!(
+                "【{reason}】{} → {}\n备份原文「{}」",
+                preview(source, 320),
+                canonical.display(),
+                preview(&doc.annotations[0].anchor.exact, 64)
+            ));
+        }
+        let stamp = fs::metadata(&canonical)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        verified.push((doc, canonical, actual, stamp));
     }
 
-    Ok(BackupImportSummary {
+    // No session or annotation locks across a native dialog. Cancel the entire
+    // import before writing anything, even when a later group is rejected.
+    for group in checks.chunks(4) {
+        let prompt = format!(
+            "请核对以下批注是否属于目标文档。同一位置的文件可能已被替换。\n\n{}\n\n确认全部对应关系后才会写入。取消将退出本次导入。",
+            group.join("\n\n"),
+        );
+        if !confirm(&prompt) {
+            return Ok(None);
+        }
+    }
+
+    let mut imports = Vec::with_capacity(verified.len());
+    let mut recheck_budget = BACKUP_ID_BUDGET;
+    for (doc, path, actual, stamp) in verified {
+        let canonical = validate_scoped_annotation_doc(&path.to_string_lossy(), state)?;
+        let current_stamp = fs::metadata(&canonical)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        if !paths_equal(&canonical, &path)
+            || stamp != current_stamp
+            || (!checks.is_empty()
+                && actual.is_some()
+                && backup_content_id(&canonical, &mut recheck_budget) != actual)
+        {
+            return Err("核对期间文档发生变化，请重新导入备份。".into());
+        }
+        imports.push(reader_core::annotations::AnnotationImport {
+            portable_root: resolve_portable_root_for_doc(&canonical, state, false),
+            path: canonical,
+            incoming: &doc.annotations,
+        });
+    }
+    let stats = state
+        .annotations
+        .merge_backup_batch(&imports)
+        .map_err(|e| e.to_string())?;
+    let clean_prefs = bundle.preferences.sanitized();
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    session
+        .store
+        .update_and_save(|persisted| {
+            // Keep local HTML policy, storage strategy and close behavior untouched.
+            persisted.set_theme(bundle.theme);
+            persisted.set_preferences(clean_prefs.clone());
+        })
+        .map_err(|err| {
+            format!(
+                "已恢复 {} 篇文档的批注，保存偏好失败。可重新导入同一备份。{err}",
+                stats.restored_documents
+            )
+        })?;
+
+    Ok(Some(BackupImportSummary {
         theme: bundle.theme,
         preferences: clean_prefs,
-        restored_documents,
-        merged_annotations,
+        restored_documents: stats.restored_documents,
+        merged_annotations: stats.added + stats.conflicts,
+        conflict_copies: stats.conflicts,
+        skipped_annotations: stats.skipped,
         unmatched_documents,
+    }))
+}
+
+fn restore_picked_backup(
+    bytes: Vec<u8>,
+    app: &AppHandle,
+    #[allow(unused_variables)] window: &tauri::Window,
+) -> Result<Option<BackupImportSummary>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let raw =
+        String::from_utf8(bytes).map_err(|_| "备份文件不是有效的 UTF-8 编码。".to_string())?;
+    let bundle: PortableBackupBundle =
+        serde_json::from_str(&raw).map_err(|err| format!("备份文件格式无效：{err}"))?;
+    apply_sync_backup_with_confirmation(bundle, &app.state::<AppState>(), |prompt| {
+        let dialog = app
+            .dialog()
+            .message(prompt.to_owned())
+            .title("核对批注与目标文档")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "确认对应".into(),
+                "取消导入".into(),
+            ));
+        #[cfg(any(windows, target_os = "macos"))]
+        let dialog = dialog.parent(window);
+        dialog.blocking_show()
     })
+}
+
+#[cfg(test)]
+pub(crate) fn apply_sync_backup_bundle(
+    bundle: PortableBackupBundle,
+    state: &AppState,
+) -> Result<BackupImportSummary, String> {
+    apply_sync_backup_with_confirmation(bundle, state, |_| true)?.ok_or_else(|| "已取消导入".into())
 }
 
 #[tauri::command]
@@ -916,11 +1031,18 @@ pub async fn export_sync_backup(
 ) -> Result<Option<BackupExportSummary>, String> {
     use tauri_plugin_dialog::{DialogExt, FilePath};
 
-    let bundle = {
+    let (bundle, unavailable_folders) = {
         let app_clone = app.clone();
         run_blocking(move || {
             let state = app_clone.state::<AppState>();
-            build_sync_backup_bundle(&state)
+            let unavailable = {
+                let session = state.session.lock().map_err(|e| e.to_string())?;
+                unavailable_shelf_targets(&session)
+                    .iter()
+                    .filter(|target| target.kind == WorkspaceKind::Folder)
+                    .count()
+            };
+            Ok((build_sync_backup_bundle(&state)?, unavailable))
         })
         .await?
     };
@@ -961,6 +1083,7 @@ pub async fn export_sync_backup(
                     path: saved_label,
                     document_count,
                     annotation_count,
+                    unavailable_folders,
                 }))
             })
             .await;
@@ -980,6 +1103,7 @@ pub async fn export_sync_backup(
             path: normalize_display_path(&dest),
             document_count,
             annotation_count,
+            unavailable_folders,
         }))
     })
     .await
@@ -1018,13 +1142,7 @@ pub async fn import_sync_backup(
                     other,
                     MAX_BACKUP_BYTES,
                 )?;
-                let raw = String::from_utf8(bytes)
-                    .map_err(|_| "备份文件不是有效的 UTF-8 编码。".to_string())?;
-                let bundle: PortableBackupBundle =
-                    serde_json::from_str(&raw).map_err(|err| format!("备份文件格式无效：{err}"))?;
-                let state = app_clone.state::<AppState>();
-                let summary = apply_sync_backup_bundle(bundle, &state)?;
-                Ok(Some(summary))
+                restore_picked_backup(bytes, &app_clone, &window)
             })
             .await;
         }
@@ -1063,13 +1181,7 @@ pub async fn import_sync_backup(
         }
         let buf = read_file_bounded(&canonical_source, MAX_BACKUP_BYTES as u64)
             .map_err(|err| format!("读取备份文件失败：{err}"))?;
-        let raw =
-            String::from_utf8(buf).map_err(|_| "备份文件不是有效的 UTF-8 编码。".to_string())?;
-        let bundle: PortableBackupBundle =
-            serde_json::from_str(&raw).map_err(|err| format!("备份文件格式无效：{err}"))?;
-        let state = app.state::<AppState>();
-        let summary = apply_sync_backup_bundle(bundle, &state)?;
-        Ok(Some(summary))
+        restore_picked_backup(buf, &app, &window)
     })
     .await
 }

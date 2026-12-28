@@ -67,17 +67,18 @@ pub fn android_exit_app(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn import_incoming_content_uris(
     uris: Vec<String>,
+    mode: Option<super::OpenTargetMode>,
     app: AppHandle,
 ) -> Result<Option<u64>, String> {
     #[cfg(mobile)]
     {
-        let filtered = crate::mobile_io::filter_incoming_content_uris(&uris);
-        if filtered.is_empty() {
-            return Ok(None);
-        }
         let app_clone = app.clone();
         let paths = run_blocking(move || {
-            crate::mobile_io::import_content_uri_strings(&app_clone, filtered)
+            crate::mobile_io::import_content_uri_strings(
+                &app_clone,
+                uris,
+                mode != Some(super::OpenTargetMode::Browse),
+            )
         })
         .await?;
         if paths.is_empty() {
@@ -88,7 +89,7 @@ pub async fn import_incoming_content_uris(
     }
     #[cfg(desktop)]
     {
-        let _ = (uris, app);
+        let _ = (uris, mode, app);
         Ok(None)
     }
 }

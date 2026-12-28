@@ -366,13 +366,14 @@ describe('LibraryHome.svelte v1.4.0 features', () => {
       kind: 'folder',
       rootPath: 'C:\\vault',
       displayName: 'vault',
-      fileCount: 3,
+      fileCount: 4,
       truncated: false,
       initialFile: 'C:\\vault\\alpha.md',
       tree: [
         { name: 'alpha.md', path: 'C:\\vault\\alpha.md', isDir: false, format: 'markdown', children: [] },
         { name: 'beta.docx', path: 'C:\\vault\\beta.docx', isDir: false, format: 'docx', children: [] },
         { name: 'gamma.txt', path: 'C:\\vault\\gamma.txt', isDir: false, format: 'plain-text', children: [] },
+        { name: 'delta.txt', path: 'C:\\vault\\delta.txt', isDir: false, format: 'plain-text', children: [] },
       ],
     };
 
@@ -386,6 +387,7 @@ describe('LibraryHome.svelte v1.4.0 features', () => {
           'c:/vault/alpha.md': 0,
           'c:/vault/beta.docx': 0.5,
           'c:/vault/gamma.txt': 0.98,
+          'c:/vault/delta.txt': 1,
         },
         bookTags: {
           'c:/vault/beta.docx': ['技术'],
@@ -419,10 +421,12 @@ describe('LibraryHome.svelte v1.4.0 features', () => {
     await fireEvent.click(screen.getByRole('button', { name: '在读' }));
     expect(screen.getByRole('button', { name: '打开 beta' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '打开 alpha' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '打开 gamma' })).toBeNull();
+    expect(screen.getByRole('button', { name: '打开 gamma' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开 delta' })).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: '已读' }));
-    expect(screen.getByRole('button', { name: '打开 gamma' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开 gamma' })).toBeNull();
+    expect(screen.getByRole('button', { name: '打开 delta' })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: '全部状态' }));
     await fireEvent.click(screen.getByRole('button', { name: '#技术' }));

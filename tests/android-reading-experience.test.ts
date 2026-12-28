@@ -197,5 +197,21 @@ describe('Mobile knowledge', () => {
     expect(screen.queryByText('最新摘录')).toBeNull();
     await fireEvent.click(screen.getByText(/高级检索/));
     expect(props.onOpenWorkspaceSearch).toHaveBeenCalledWith('雨');
+
+    search.mockResolvedValueOnce({
+      query: '雪', totalHits: 0, matchedFiles: 0, searchedFiles: 12, skippedPdfFiles: 2,
+      skippedLargeFiles: 3, truncated: true, truncationReasons: ['byteLimit'], elapsedMs: 20,
+      groups: [],
+    });
+    await fireEvent.input(screen.getByLabelText('搜索批注或正文'), { target: { value: '雪' } });
+    expect(screen.queryByText('雨')).toBeNull();
+    expect(screen.getByRole('status').textContent).toContain('正在查找');
+    await screen.findByText(/已扫描 12 个文件/);
+    const summary = screen.getByRole('status').textContent;
+    expect(summary).toContain('读取量上限');
+    expect(summary).toContain('跳过 2 个无法提取文本的 PDF');
+    expect(summary).toContain('跳过 3 个过大文件');
+    expect(summary).not.toContain('结果上限');
+    expect(props.onSelectHit).toHaveBeenCalledTimes(1);
   });
 });

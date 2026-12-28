@@ -9,7 +9,9 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import type { MobilePdfAction, MobilePdfControls } from './lib/components/PdfView.svelte';
+  import { normalizePathKey as normalizeProgressKey, sameDocumentPath as samePathCI } from './lib/pathKey';
   import { buildReadingStatsBookTitles } from './lib/bookCatalog';
+  import type { ShelfScrollPositions } from './lib/shelfWindow.svelte';
   import {
     keepOnlyOpenTab,
     loadInitialOpenTabs,
@@ -111,6 +113,7 @@
   import FindBar from './lib/components/FindBar.svelte';
   import GlobalAnnotationsModal from './lib/components/GlobalAnnotationsModal.svelte';
   import LibraryHome from './lib/components/LibraryHome.svelte';
+  import OfflineShelfNotice from './lib/components/OfflineShelfNotice.svelte';
   import LockedDragHandle from './lib/components/LockedDragHandle.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
   import MobileActionSheet, {
@@ -123,7 +126,7 @@
   import MobileKnowledgePanel from './lib/components/MobileKnowledgePanel.svelte';
   import MobileReaderSettingsSheet from './lib/components/MobileReaderSettingsSheet.svelte';
   import MobileLibraryView from './lib/mobile/MobileLibraryView.svelte';
-  import { loadMobileFinished, mobileShelfProgress, saveMobileFinished } from './lib/mobile/mobileLibraryModel';
+  import { isManagedMobileCopy, loadMobileFinished, mobileShelfProgress, saveMobileFinished } from './lib/mobile/mobileLibraryModel';
   import MobileSettingsView from './lib/mobile/MobileSettingsView.svelte';
   import PdfExtractDialog from './lib/components/PdfExtractDialog.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
@@ -239,6 +242,9 @@
     WindowModeSnapshot,
     WorkspaceChangedEvent,
     WorkspaceSnapshot,
+    WorkspaceNode,
+    RefreshWorkspacesResponse,
+    ShelfTarget,
   } from './lib/types';
 
   const TOC_BREAKPOINT = 1120;
@@ -285,7 +291,10 @@
   let librarySelectedFolder = $state<string | null>(null);
   let busyLabel = $state<string | null>(null);
   let dialogPending = $state(false);
+  let reconnectPrompt = $state<{ before: string; after: string; resolve: (allow: boolean) => void } | null>(null);
   let errorMessage = $state<string | null>(null);
+  let positionSaveError = $state<string | null>(null);
+  let retryingPositions = $state(false);
   let pendingRelativePrompt = $state<PendingRelativePrompt | null>(null);
 
   let theme = $state<ThemeMode>('system');
@@ -306,6 +315,8 @@
   let appVersion = $state('0.0.0');
   let installKind = $state<InstallKind>('dev');
   let hostIsMobile = $state(false);
+  let mobileLibraryRoot = $state<string>();
+  const shelfScrollPositions: ShelfScrollPositions = new Map();
   let mobileChromeVisible = $state(true);
   let mobileBottomHeight = $state(0);
   let mobileSheet = $state<MobileSheetKind>(null);
@@ -314,7 +325,7 @@
   let knowledgeScope = $state<'notes' | 'text'>('notes');
   let mobilePrefs = $state<MobileReaderPrefs>(loadMobileReaderPrefs());
   let mobileActionTarget = $state<{ item: LibraryBookItem; inRecent: boolean } | null>(null);
-  let mobileFinished = $state.raw(loadMobileFinished());
+  let mobileFinished = $state.raw<ReadonlySet<string>>(new Set());
   const mobileProgress = $derived(mobileShelfProgress(readingProgress, mobileFinished));
   let mobileLibraryViewRef = $state<MobileLibraryView | null>(null);
   let mobileBatchSelecting = $state(false);
@@ -361,7 +372,7 @@
 
   async function handleSelectTab(path: string) {
     if (loading || printingPdf || !path) return;
-    if (activeDocument?.path && samePathCI(activeDocument.path, path)) return;
+    if (canReuseDocument(path)) return;
     const inFav = favoriteFiles.some((f) => samePathCI(f.path, path));
     const inRecent = recentFiles.some((r) => samePathCI(r.path, path));
     await openFromSwitcher(inFav ? 'favorite' : inRecent ? 'recent' : 'workspace', path);
@@ -435,7 +446,7 @@
       wikilinkPreviewShowTimer = null;
     }
     const basePath = activeDocument.path;
-    const cacheKey = `${basePath.toLowerCase()}||${target.trim()}`;
+    const cacheKey = `${normalizeProgressKey(basePath)}||${target.trim()}`;
     wikilinkPreviewShowTimer = setTimeout(() => {
       wikilinkPreviewShowTimer = null;
       wikilinkPreviewTarget = target;
@@ -621,6 +632,8 @@
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let workspace = $state<WorkspaceSnapshot | null>(null);
   let workspaces = $state<WorkspaceSnapshot[]>([]);
+  let unavailableTargets = $state<ShelfTarget[]>([]);
+  let refreshingShelf = $state(false);
   // Raw state keeps the externally produced document objects un-proxied so identity
   // comparisons (e.g. MarkdownView's `renderReadyForDoc === doc`, export snapshot checks)
   // stay reliable. Documents are always replaced wholesale, never mutated in place.
@@ -711,7 +724,10 @@
   } | null>(null);
   let pendingJumpSeq = 0;
   let consumedLaunchToken: number | null = null;
-  let queuedAuthorizedToken: number | null = null;
+  let androidViewSeq = 0;
+  let androidStageSeq = 0;
+  let androidShareQueue = Promise.resolve();
+  let queuedAuthorizedTarget: { token: number; mode: OpenTargetMode } | null = null;
 
   // v1.5.0: Backlinks, LOG Tail, PDF Extract, Offline Dictionary
   let documentBacklinks = $state<BacklinkEntry[]>([]);
@@ -791,7 +807,8 @@
   });
 
   const anyOverlayModalOpen = $derived(
-    mobileActionTarget !== null ||
+    reconnectPrompt !== null ||
+      mobileActionTarget !== null ||
       appSettingsOpen ||
       globalAnnotationsOpen ||
       readingStatsOpen ||
@@ -1189,10 +1206,6 @@
     }
   }
 
-  function normalizeProgressKey(path: string): string {
-    return path.replace(/\\/g, '/').toLowerCase();
-  }
-
   function updateReadingProgress(
     path: string,
     scrollRatio: number,
@@ -1207,25 +1220,66 @@
     readingProgress = { ...readingProgress, [key]: overall };
   }
 
+  // Only the most recent attempt for a document may change its retry state.
+  // The host also orders commits, including explicit progress resets.
+  const positionAttempts = new Map<string, object>();
+  const failedPositions = new Map<string, { path: string; position: ReadingPosition; message: string }>();
+
+  function refreshPositionError() {
+    const first = failedPositions.values().next().value;
+    positionSaveError = first
+      ? `${failedPositions.size} 篇阅读进度未保存（${first.path.split(/[\\/]/).pop()}）：${first.message}`
+      : null;
+  }
+
+  async function persistPosition(path: string, position: ReadingPosition, flush: boolean) {
+    const key = normalizeProgressKey(path);
+    const attempt = {};
+    positionAttempts.set(key, attempt);
+    failedPositions.delete(key);
+    try {
+      await saveReadingPosition(path, position, flush);
+    } catch (err) {
+      if (positionAttempts.get(key) === attempt) {
+        const message = err instanceof Error ? err.message : String(err);
+        failedPositions.set(key, { path, position, message });
+      }
+    } finally {
+      if (positionAttempts.get(key) === attempt) {
+        positionAttempts.delete(key);
+        refreshPositionError();
+      }
+    }
+  }
+
+  async function retryFailedPositions() {
+    if (retryingPositions) return;
+    retryingPositions = true;
+    try {
+      await Promise.all([...failedPositions.values()].map((entry) =>
+        persistPosition(entry.path, entry.position, true),
+      ));
+    } finally {
+      retryingPositions = false;
+    }
+  }
+
   async function flushCurrentPosition(): Promise<string | null> {
-    await flushReadingTimeDelta();
     const path = activeDocument?.path;
     const section = activeDocument?.section ?? null;
     const pos =
       activeDocument?.format === 'pdf'
         ? pdfView?.captureCurrentPosition()
         : markdownView?.captureCurrentPosition();
-    if (!path || !pos) return null;
-    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
+    const writes: Promise<void>[] = [flushReadingTimeDelta()];
+    if (path && pos) {
       initialPosition = pos;
+      updateReadingProgress(path, pos.scrollRatio, section);
+      writes.push(persistPosition(path, pos, true));
     }
-    updateReadingProgress(path, pos.scrollRatio, section);
-    try {
-      await saveReadingPosition(path, pos, true);
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    }
+    if (failedPositions.size) writes.push(retryFailedPositions());
+    await Promise.all(writes);
+    return positionSaveError;
   }
 
   onMount(() => {
@@ -1267,6 +1321,7 @@
 
     const onKeyDown = (event: KeyboardEvent) => {
       const modalOpen =
+        reconnectPrompt !== null ||
         closeDialogOpen ||
         contextMenu !== null ||
         globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
@@ -1500,6 +1555,7 @@
 
     const onMouseUp = (event: MouseEvent) => {
       const modalOpen =
+        reconnectPrompt !== null ||
         closeDialogOpen ||
         contextMenu !== null ||
         globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
@@ -1515,6 +1571,9 @@
 
     const onBeforeUnload = () => {
       void flushCurrentPosition();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') void flushCurrentPosition();
     };
 
     const onPopState = () => {
@@ -1587,6 +1646,7 @@
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('mouseup', onMouseUp);
     window.addEventListener('beforeunload', onBeforeUnload);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('popstate', onPopState);
 
     const onVoicesChanged = () => {
@@ -1666,10 +1726,6 @@
     registerSubscription(
       subscribeOpenAuthorizedTarget((token) => {
         if (!active || token === consumedLaunchToken) return;
-        if (loading || printingPdf) {
-          queuedAuthorizedToken = token;
-          return;
-        }
         void loadAuthorizedTarget(token, viewStage === 'library' ? 'import' : 'browse');
       }),
       (fn) => {
@@ -1738,10 +1794,13 @@
         appVersion = payload.appVersion;
         installKind = payload.installKind;
         hostIsMobile = payload.isMobile === true;
+        mobileLibraryRoot = payload.mobileLibraryRoot;
+        mobileFinished = loadMobileFinished(payload);
         lastCommittedRawHtmlPolicy = payload.rawHtmlPolicy;
         trayAvailable = payload.trayAvailable;
         workspace = payload.workspace;
         workspaces = payload.workspaces;
+        unavailableTargets = payload.unavailableTargets ?? [];
         activeDocument = payload.activeDocument;
         initialPosition = payload.activePosition;
         favoriteFiles = payload.favoriteFiles ?? [];
@@ -1774,29 +1833,26 @@
         }
         samplesAvailable = payload.samplesAvailable;
         consumedLaunchToken = payload.consumedLaunchToken ?? null;
-        if (
-          (payload.isMobile === true || detectMobileMode(false, viewportWidth)) &&
-          payload.activeDocument !== null
-        ) {
-          viewStage = 'reader';
-        } else if (consumedLaunchToken !== null && payload.activeDocument !== null) {
-          viewStage = 'reader';
-        } else {
-          viewStage = 'library';
-        }
+        // Android starts on the shelf. Explicit VIEW intents open their own book below.
+        const restoreNarrowDesktop = !hostIsMobile && detectMobileMode(false, viewportWidth);
+        viewStage = payload.activeDocument && (consumedLaunchToken !== null || restoreNarrowDesktop)
+          ? 'reader'
+          : 'library';
         if (payload.isMobile === true) {
+          const startupViewSeq = androidViewSeq;
           unlistenAndroidBack = await listenAndroidBack(() => {
             void handleAndroidHardwareBack();
           });
           unlistenAndroidIntent = await listenAndroidIntent((intentPayload) => {
-            void handleAndroidIncomingUris(intentPayload.uris);
+            void handleAndroidIncomingUris(intentPayload.uris, intentPayload.action);
           });
           unlistenAndroidVolumeKey = await listenAndroidVolumeKey((direction) => {
             handleAndroidVolumeKey(direction);
           });
           void androidConsumePendingIntents().then((pending) => {
-            if (active && pending.uris.length > 0) {
-              void handleAndroidIncomingUris(pending.uris);
+            if (active && pending.uris.length > 0 &&
+              (pending.action !== 'view' || startupViewSeq === androidViewSeq)) {
+              void handleAndroidIncomingUris(pending.uris, pending.action);
             }
           });
         }
@@ -1823,6 +1879,8 @@
 
     return () => {
       active = false;
+      finishReconnect(false);
+      androidViewSeq++;
       pendingJumpTarget = null;
       unlistenWindowResize?.();
       unlistenCloseRequested?.();
@@ -1865,6 +1923,7 @@
       window.removeEventListener('mouseup', onMouseUp);
       clearIgnorePopStateTimer();
       window.removeEventListener('beforeunload', onBeforeUnload);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('popstate', onPopState);
       if (canListenVoices) {
         window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
@@ -1882,7 +1941,7 @@
   $effect(() => {
     const docPath = activeDocument?.path ?? null;
     const isPdf = activeDocument?.format === 'pdf';
-    const nextKey = docPath ? `${docPath.replace(/\\/g, '/').toLowerCase()}|${isPdf ? 'pdf' : 'doc'}` : null;
+    const nextKey = docPath ? `${normalizeProgressKey(docPath)}|${isPdf ? 'pdf' : 'doc'}` : null;
     if (nextKey === loadedAnnotationKey) {
       return;
     }
@@ -1919,7 +1978,7 @@
 
   $effect(() => {
     const docPath = activeDocument?.path ?? null;
-    const nextKey = docPath ? docPath.replace(/\\/g, '/').toLowerCase() : null;
+    const nextKey = docPath ? normalizeProgressKey(docPath) : null;
     if (nextKey === loadedBookmarkKey) return;
     loadedBookmarkKey = nextKey;
     stopAutoScroll();
@@ -1965,7 +2024,7 @@
 
   $effect(() => {
     const docPath = activeDocument?.path ?? null;
-    const nextKey = docPath ? docPath.replace(/\\/g, '/').toLowerCase() : null;
+    const nextKey = docPath ? normalizeProgressKey(docPath) : null;
     if (nextKey !== logTailPrevDocKey) {
       logTailPrevDocKey = nextKey;
       logTailEnabled = false;
@@ -3295,24 +3354,97 @@
     showToast('已同步外部更改');
   }
 
+  // Keep an offline page readable, but never reopen its cached body as a fresh file.
+  const staleDocuments = new WeakSet<RenderedDocument>();
+  const offlineDocuments = new WeakSet<RenderedDocument>();
+
+  function finishReconnect(allow: boolean) {
+    const pending = reconnectPrompt;
+    reconnectPrompt = null;
+    pending?.resolve(allow);
+  }
+
+  function showReconnectDialog(node: HTMLDialogElement) {
+    node.showModal();
+    return { destroy: () => node.close() };
+  }
+
+  // Check a changed book before binding records previously saved at the same path.
+  async function allowReopen(next: RenderedDocument | null, position: ReadingPosition | null, seq: number) {
+    if (seq !== requestSeq) return false;
+    const previous = activeDocument;
+    if (!previous?.path || !next?.path || !samePathCI(previous.path, next.path) ||
+        !staleDocuments.has(previous)) return true;
+    const changed = previous.format !== next.format || previous.title !== next.title ||
+      previous.html !== next.html || previous.fileSizeBytes !== next.fileSizeBytes ||
+      next.format === 'pdf' || next.format === 'cbz';
+    const hasPosition = position && (position.scrollTop > 0 || position.scrollRatio > 0 ||
+      position.activeHeadingId || position.sectionIndex || position.pageOffsetRatio);
+    if (changed && (hasPosition || documentAnnotations.length || documentBookmarks.length)) {
+      finishReconnect(false);
+      const allowed = await new Promise<boolean>((resolve) => {
+        reconnectPrompt = { before: previous.title, after: next.title, resolve };
+      });
+      if (!allowed || seq !== requestSeq || previous !== activeDocument) return false;
+    }
+    // Reload sidecars even when both versions have the same path.
+    loadedAnnotationKey = null;
+    loadedBookmarkKey = null;
+    return true;
+  }
+
+  function openFailure(path: string, err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!activeDocument?.path || !samePathCI(activeDocument.path, path) || !staleDocuments.has(activeDocument)) {
+      return message;
+    }
+    return viewStage === 'reader'
+      ? `重新读取失败，当前显示的是缓存内容。${message}`
+      : `重新读取失败，未打开旧缓存。${message}`;
+  }
+
+  function canReuseDocument(path: string): boolean {
+    return !!activeDocument?.path && !staleDocuments.has(activeDocument) && samePathCI(activeDocument.path, path);
+  }
+
+  function replaceShelf(roots: WorkspaceSnapshot[], progress?: Record<string, number>) {
+    if (activeDocument?.path) {
+      const previous = shelfFile(workspaces, activeDocument.path);
+      const next = shelfFile(roots, activeDocument.path);
+      if (previous && !next) offlineDocuments.add(activeDocument);
+      if (!!previous !== !!next || previous?.modifiedAt !== next?.modifiedAt) {
+        staleDocuments.add(activeDocument);
+      }
+    }
+    workspaces = roots;
+    // A newer position may have been captured while the host scanned the folder.
+    if (progress) readingProgress = { ...progress, ...readingProgress };
+  }
+
+  function applyShelfRefresh(refreshed: RefreshWorkspacesResponse) {
+    replaceShelf(refreshed.workspaces, refreshed.readingProgress);
+    unavailableTargets = refreshed.unavailableTargets ?? [];
+    workspace = refreshed.workspace;
+  }
+
   async function handleWorkspaceChanged(ev: WorkspaceChangedEvent) {
     if (loading) return;
     const epochAtStart = sessionEpoch;
     const navSeqAtStart = requestSeq;
+    if (ev.activeDocumentChanged && activeDocument) staleDocuments.add(activeDocument);
     if (ev.treeChanged || ev.activeDocumentChanged) {
       wikilinkPreviewCache.clear();
     }
     if (ev.treeChanged && workspaces.length > 0) {
       const myTreeSeq = ++treeRefreshSeq;
       try {
-        const refreshed = await refreshActiveWorkspace(sessionEpoch, navSeqAtStart);
+        const refreshed = await refreshActiveWorkspace(sessionEpoch, navSeqAtStart, true);
         if (
           epochAtStart === sessionEpoch &&
           myTreeSeq === treeRefreshSeq &&
           navSeqAtStart === requestSeq
         ) {
-          workspaces = refreshed.workspaces;
-          workspace = refreshed.workspace;
+          applyShelfRefresh(refreshed);
           if (activeDocument?.path) {
             void refreshBacklinks(activeDocument.path);
           }
@@ -3363,7 +3495,7 @@
         });
     }
     if (!ev.activeDocumentChanged || !activeDocument?.path) return;
-    if (busyLabel || printingPdf) return;
+    if (busyLabel || printingPdf || reconnectPrompt) return;
 
     if (activeDocument.format === 'pdf') {
       pdfExternallyChanged = true;
@@ -3391,6 +3523,11 @@
       ) {
         return;
       }
+      if (offlineDocuments.has(activeDocument)) {
+        // A background reconnect must not switch books or interrupt the shelf.
+        if (viewStage === 'library' || !(await allowReopen(refreshedDoc, savedPos, navSeqAtStart))) return;
+        if (myDocSeq !== docRefreshSeq || navSeqAtStart !== requestSeq) return;
+      }
       pdfExternallyChanged = false;
       pendingFindScroll = false;
       activeDocument = refreshedDoc;
@@ -3410,10 +3547,8 @@
         myDocSeq === docRefreshSeq &&
         activeDocument?.path === curPath
       ) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/not found|no active workspace/i.test(msg)) {
-          showToast('当前文档已在外部移动或删除');
-        }
+        offlineDocuments.add(activeDocument);
+        if (viewStage === 'reader') errorMessage = openFailure(curPath, err);
       }
     }
   }
@@ -3427,14 +3562,14 @@
     busyLabel = '正在重新加载 PDF...';
     try {
       const refreshedDoc = await refreshActiveDocument(curPath, null, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
+      if (!(await allowReopen(refreshedDoc, savedPos, seq)) || seq !== requestSeq) return;
       pdfExternallyChanged = false;
       activeDocument = refreshedDoc;
       initialPosition = savedPos;
       pendingFindScroll = false;
     } catch (err) {
       if (seq !== requestSeq) return;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = openFailure(curPath, err);
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
@@ -3606,7 +3741,7 @@
     errorMessage = null;
     dialogPending = true;
     try {
-      const token = await pickWorkspaceFile();
+      const token = await pickWorkspaceFile('import');
       if (token === null) return;
       await loadAuthorizedTarget(token, 'import');
     } catch (err) {
@@ -3636,17 +3771,17 @@
   }
 
   function drainQueuedAuthorizedTarget() {
-    if (queuedAuthorizedToken === null || loading || printingPdf) return;
-    const pendingToken = queuedAuthorizedToken;
-    queuedAuthorizedToken = null;
-    if (pendingToken !== consumedLaunchToken) {
-      void loadAuthorizedTarget(pendingToken);
+    if (queuedAuthorizedTarget === null || loading || printingPdf) return;
+    const { token, mode } = queuedAuthorizedTarget;
+    queuedAuthorizedTarget = null;
+    if (token !== consumedLaunchToken) {
+      void loadAuthorizedTarget(token, mode);
     }
   }
 
   async function loadAuthorizedTarget(token: number, mode: OpenTargetMode = 'browse') {
     if (loading || printingPdf) {
-      queuedAuthorizedToken = token;
+      queuedAuthorizedTarget = { token, mode };
       return;
     }
     recordCurrentCheckpoint();
@@ -3657,16 +3792,31 @@
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
+    const view = hostIsMobile && mode === 'browse' ? androidViewSeq : null;
+    const isCurrent = () => seq === requestSeq && (view === null || view === androidViewSeq);
     busyLabel = '正在打开工作区...';
     try {
       await flushCurrentPosition();
-      if (seq !== requestSeq) return;
+      if (!isCurrent()) return;
       const res = await openAuthorizedTarget(token, sessionEpoch, seq, mode);
-      if (seq !== requestSeq) return;
+      if (!isCurrent()) return;
       if (mode === 'import') {
-        workspaces = res.workspaces;
+        const counts = res.shelfImport;
+        replaceShelf(res.workspaces, counts?.readingProgress);
         recentFiles = res.recentFiles;
-        showToast('已导入书架');
+        if (counts?.unavailableTargets) unavailableTargets = counts.unavailableTargets;
+        if (!counts) {
+          showToast('已导入书架');
+        } else {
+          const result = `已选 ${counts.requested} 项，新增 ${counts.added} 项，已包含 ${counts.covered} 项`;
+          if (counts.failed) errorMessage = `${result}，失败 ${counts.failed} 项。请检查文件格式和读取权限。`;
+          else showToast(result);
+        }
+        return;
+      }
+      const explicit = res.openedFileExplicitly || res.workspace.kind === 'single-file';
+      if (explicit && !res.document) {
+        errorMessage = '未能打开目标文档，请检查文件是否可读。';
         return;
       }
       workspace = res.workspace;
@@ -3674,8 +3824,9 @@
       activeDocument = res.document;
       initialPosition = res.position;
       recentFiles = res.recentFiles;
-      if (res.openedFileExplicitly || res.workspace.kind === 'single-file') {
+      if (explicit) {
         enterReaderStage(viewStage === 'library');
+        if (mobileMode) mobileChromeVisible = true;
       } else if (viewStage === 'library') {
         librarySelectedFolder = null;
         showToast(`已添加文件夹「${res.workspace.displayName}」`);
@@ -3683,10 +3834,10 @@
         showFiles = false;
       }
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (!isCurrent()) return;
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
-      if (seq === requestSeq) busyLabel = null;
+      if (seq === requestSeq && busyLabel === '正在打开工作区...') busyLabel = null;
     }
   }
 
@@ -3727,6 +3878,8 @@
   }
 
   function enterReaderStage(fromLibrary = false) {
+    // An explicit selection also wins when the shelf can reuse the cached page.
+    androidViewSeq++;
     viewStage = 'reader';
     if (fromLibrary && !mobileMode) {
       showFiles = false;
@@ -3735,6 +3888,7 @@
 
   async function handleGoHome() {
     if (loading || printingPdf) return;
+    androidViewSeq++;
     stopAutoScroll();
     ttsController?.stop();
     await flushCurrentPosition();
@@ -3757,24 +3911,44 @@
     mobileBatchSelecting = false;
   }
 
-  async function handleAndroidIncomingUris(uris: string[]) {
-    if (uris.length === 0) return;
+  function handleAndroidIncomingUris(uris: string[], action?: string | null) {
+    if (!uris.length) return;
+    if (action === 'view' && uris.length === 1) {
+      finishReconnect(false);
+      // Assign priority at receipt, before the provider starts copying the document.
+      const view = ++androidViewSeq;
+      const navigation = requestSeq;
+      return stageAndroidUris(uris, 'browse', () => view === androidViewSeq && navigation === requestSeq);
+    }
+    // Independent shares are additive. Do not let two imports cancel one another.
+    androidShareQueue = androidShareQueue.then(() => stageAndroidUris(uris, 'import'));
+    return androidShareQueue;
+  }
+
+  async function stageAndroidUris(uris: string[], mode: OpenTargetMode, current = () => true) {
+    const job = ++androidStageSeq;
+    const label = '正在导入文档...';
+    busyLabel = label;
     try {
-      busyLabel = '正在导入文档...';
-      const token = await importIncomingContentUris(uris);
+      const token = await importIncomingContentUris(uris, mode);
+      if (!current()) return;
       if (token !== null) {
-        await loadAuthorizedTarget(token, 'import');
-        viewStage = 'reader';
-        mobileChromeVisible = true;
+        await loadAuthorizedTarget(token, mode);
+      } else {
+        errorMessage = '未能读取外部文档，请检查文件和读取权限。';
       }
     } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
+      if (current()) errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
-      if (busyLabel === '正在导入文档...') busyLabel = null;
+      if (job === androidStageSeq && busyLabel === label) busyLabel = null;
     }
   }
 
   async function handleAndroidHardwareBack() {
+    if (reconnectPrompt) {
+      finishReconnect(false);
+      return;
+    }
     if (closeDialogOpen) {
       if (!closePending) {
         closeDialogOpen = false;
@@ -4074,7 +4248,7 @@
         onSelect: () => void handleRemoveRecent(item.path),
       });
     }
-    if (inWorkspace && !isGuide) {
+    if (inWorkspace && !isGuide && (!hostIsMobile || isManagedMobileCopy(item, mobileLibraryRoot))) {
       items.push({
         id: 'mob-remove-file',
         label: hostIsMobile ? '移除本地副本…' : '移入回收站…',
@@ -4087,7 +4261,7 @@
 
   async function handleOpenBookFromLibrary(item: LibraryBookItem) {
     if (loading || printingPdf) return;
-    if (activeDocument?.path && samePathCI(activeDocument.path, item.path)) {
+    if (canReuseDocument(item.path)) {
       errorMessage = null;
       enterReaderStage(true);
       return;
@@ -4124,7 +4298,7 @@
     if (loading || printingPdf) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
-    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
+    if (canReuseDocument(path)) {
       if (filesOverlayMode) showFiles = false;
       return true;
     }
@@ -4139,7 +4313,7 @@
       await flushCurrentPosition();
       if (seq !== requestSeq) return false;
       const res = await readMarkdownFile(path, sessionEpoch, seq);
-      if (seq !== requestSeq) return false;
+      if (!(await allowReopen(res.document, res.position, seq)) || seq !== requestSeq) return false;
       workspace = res.workspace;
       activeDocument = res.document;
       initialPosition = res.position;
@@ -4148,7 +4322,7 @@
       return true;
     } catch (err) {
       if (seq !== requestSeq) return false;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = openFailure(path, err);
       return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
@@ -4159,7 +4333,7 @@
     if (loading || printingPdf) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
-    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
+    if (canReuseDocument(path)) {
       if (filesOverlayMode) showFiles = false;
       return true;
     }
@@ -4174,7 +4348,7 @@
       await flushCurrentPosition();
       if (seq !== requestSeq) return false;
       const res = await openRecentFile(path, sessionEpoch, seq);
-      if (seq !== requestSeq) return false;
+      if (!(await allowReopen(res.document, res.position, seq)) || seq !== requestSeq) return false;
       workspace = res.workspace;
       workspaces = res.workspaces;
       activeDocument = res.document;
@@ -4184,7 +4358,7 @@
       return true;
     } catch (err) {
       if (seq !== requestSeq) return false;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = openFailure(path, err);
       return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
@@ -4195,7 +4369,7 @@
     if (loading || printingPdf) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
-    if (activeDocument?.path && samePathCI(activeDocument.path, path)) {
+    if (canReuseDocument(path)) {
       if (filesOverlayMode) showFiles = false;
       return true;
     }
@@ -4210,7 +4384,7 @@
       await flushCurrentPosition();
       if (seq !== requestSeq) return false;
       const res = await openFavoriteFile(path, sessionEpoch, seq);
-      if (seq !== requestSeq) return false;
+      if (!(await allowReopen(res.document, res.position, seq)) || seq !== requestSeq) return false;
       workspace = res.workspace;
       workspaces = res.workspaces;
       activeDocument = res.document;
@@ -4220,7 +4394,7 @@
       return true;
     } catch (err) {
       if (seq !== requestSeq) return false;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = openFailure(path, err);
       return false;
     } finally {
       if (seq === requestSeq) busyLabel = null;
@@ -4385,14 +4559,15 @@
       }
       const secTargetPath = secondaryDocument?.path ?? secondaryPendingPath;
       if (secTargetPath) {
-        const normRoot = rootPath.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-        const normSec = secTargetPath.replace(/\\/g, '/').toLowerCase();
+        const normRoot = normalizeProgressKey(rootPath).replace(/\/+$/, '');
+        const normSec = normalizeProgressKey(secTargetPath);
         if (normSec === normRoot || normSec.startsWith(`${normRoot}/`)) {
           handleCloseSplit();
         }
       }
       applyFileMutation(res, seq === requestSeq);
-      showToast('已从侧栏移除（原文件未删除）');
+      unavailableTargets = unavailableTargets.filter((target) => !samePathCI(target.path, rootPath));
+      showToast(hostIsMobile ? '已移出书架，原文件和本地副本均已保留' : '已从侧栏移除（原文件未删除）');
     } catch (err) {
       if (seq !== requestSeq) return;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -4435,6 +4610,7 @@
       const res = await addToShelf(path, sessionEpoch, seq);
       if (!res) return;
       applyFileMutation(res, seq === requestSeq);
+      unavailableTargets = unavailableTargets.filter((target) => !samePathCI(target.path, path));
       showToast('已加入书架');
     } catch (err) {
       if (seq !== requestSeq) return;
@@ -4508,6 +4684,7 @@
         handleCloseSplit();
       }
       applyFileMutation(res, seq === requestSeq);
+      unavailableTargets = [];
       showToast('已清空书架（原文件未删除）');
     } catch (err) {
       if (seq !== requestSeq) return;
@@ -4521,6 +4698,9 @@
     try {
       await resetReadingPosition(path);
       const key = normalizeProgressKey(path);
+      positionAttempts.delete(key);
+      failedPositions.delete(key);
+      refreshPositionError();
       updateMobileFinished(key, false);
       if (key in readingProgress) {
         const nextMap = { ...readingProgress };
@@ -4709,7 +4889,8 @@
   }
 
   async function handleRefreshAllWorkspaces() {
-    if (loading || workspaces.length === 0) return;
+    if (loading || refreshingShelf || (!workspaces.length && !unavailableTargets.length)) return;
+    refreshingShelf = true;
     const epochAtStart = sessionEpoch;
     const navSeqAtStart = requestSeq;
     const myTreeSeq = ++treeRefreshSeq;
@@ -4720,12 +4901,13 @@
         myTreeSeq === treeRefreshSeq &&
         navSeqAtStart === requestSeq
       ) {
-        workspaces = refreshed.workspaces;
-        workspace = refreshed.workspace;
-        showToast('已刷新工作区');
+        applyShelfRefresh(refreshed);
+        showToast(unavailableTargets.length ? `仍有 ${unavailableTargets.length} 项暂时不可用` : '已刷新工作区');
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      refreshingShelf = false;
     }
   }
 
@@ -4743,7 +4925,7 @@
     busyLabel = '正在重新加载文档...';
     try {
       const refreshed = await refreshActiveDocument(curPath, curSection, sessionEpoch, seq);
-      if (seq !== requestSeq) return;
+      if (!(await allowReopen(refreshed, savedPos, seq)) || seq !== requestSeq) return;
       pdfExternallyChanged = false;
       pendingFindScroll = false;
       activeDocument = refreshed;
@@ -4753,7 +4935,7 @@
       }
     } catch (err) {
       if (seq !== requestSeq) return;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = openFailure(curPath, err);
     } finally {
       if (seq === requestSeq) busyLabel = null;
     }
@@ -4764,39 +4946,32 @@
     return parts[parts.length - 1] ?? path;
   }
 
-  function samePathCI(a: string | null | undefined, b: string | null | undefined): boolean {
-    if (!a || !b) return false;
-    return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
-  }
-
   function isGuidePath(p: string): boolean {
-    return p.replace(/\\/g, '/').toLowerCase().endsWith('/samples/welcome.md');
+    return normalizeProgressKey(p).endsWith('/samples/welcome.md');
   }
 
   function isBundledGuidePath(p: string): boolean {
     return isGuidePath(p);
   }
 
-  function isBookPathInShelf(p: string): boolean {
-    const target = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    return workspaces.some((raw) => {
-      const ws = raw as unknown as {
-        kind?: string;
-        workspaceKind?: string;
-        path?: string;
-        rootPath?: string;
-      };
-      const kind = ws.kind ?? ws.workspaceKind;
-      const rootRaw = ws.path ?? ws.rootPath ?? '';
-      if (!rootRaw) return false;
-      if (kind === 'single-file' || kind === 'singleFile') {
-        return samePathCI(rootRaw, p);
+  function shelfFile(roots: WorkspaceSnapshot[], path: string): WorkspaceNode | undefined {
+    const key = normalizeProgressKey(path);
+    function find(nodes: WorkspaceNode[]): WorkspaceNode | undefined {
+      for (const node of nodes) {
+        if (node.isDir) {
+          const child = find(node.children);
+          if (child) return child;
+        } else if (normalizeProgressKey(node.path) === key) return node;
       }
-      if (kind !== 'folder') return false;
-      const root = rootRaw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-      if (!root) return false;
-      return target === root || target.startsWith(`${root}/`);
-    });
+    }
+    for (const root of roots) {
+      const match = find(root.tree);
+      if (match) return match;
+    }
+  }
+
+  function isBookPathInShelf(path: string): boolean {
+    return !!shelfFile(workspaces, path);
   }
 
   const activeDocumentPath = $derived(activeDocument?.path ?? null);
@@ -5844,7 +6019,7 @@
             if (expectedDocSeq !== annotationDocSeq || !samePathCI(activeDocument?.path, docPath)) {
               return;
             }
-            loadedAnnotationKey = `${docPath.replace(/\\/g, '/').toLowerCase()}|${activeDocument?.format === 'pdf' ? 'pdf' : 'doc'}`;
+            loadedAnnotationKey = `${normalizeProgressKey(docPath)}|${activeDocument?.format === 'pdf' ? 'pdf' : 'doc'}`;
             try {
               const items = await listAnnotations(docPath);
               if (expectedDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
@@ -5881,9 +6056,12 @@
       await annotationOpChain;
       const summary = await exportSyncBackup();
       if (summary) {
-        showToast(
-          `已导出备份：${summary.documentCount} 篇文档 · ${summary.annotationCount} 条批注`,
-        );
+        const complete = `已导出备份：${summary.documentCount} 篇文档 · ${summary.annotationCount} 条批注`;
+        if (summary.unavailableFolders) {
+          errorMessage = `${complete}。${summary.unavailableFolders} 个文件夹暂时不可用，其中的便携批注未包含在内，请重新连接后再导出。`;
+        } else {
+          showToast(complete);
+        }
       }
     } catch (err) {
       errorMessage = `导出备份失败：${err instanceof Error ? err.message : String(err)}`;
@@ -5908,13 +6086,17 @@
       prefsSeq += 1;
       theme = summary.theme;
       preferences = summary.preferences;
-      const unmatchedNote =
-        summary.unmatchedDocuments > 0
-          ? `（${summary.unmatchedDocuments} 篇未在当前工作区匹配）`
-          : '';
-      showToast(
-        `已导入备份：恢复 ${summary.restoredDocuments} 篇文档，新增 ${summary.mergedAnnotations} 条批注${unmatchedNote}`,
-      );
+      const parts = [
+        `已恢复 ${summary.restoredDocuments} 篇，新增 ${summary.mergedAnnotations - summary.conflictCopies} 条批注`,
+      ];
+      if (summary.conflictCopies) parts.push(`保留 ${summary.conflictCopies} 条冲突副本`);
+      if (summary.skippedAnnotations) parts.push(`跳过重复或无效批注 ${summary.skippedAnnotations} 条`);
+      if (summary.unmatchedDocuments) parts.push(`${summary.unmatchedDocuments} 篇未能唯一匹配，未写入`);
+      if (summary.unmatchedDocuments || summary.conflictCopies) {
+        errorMessage = parts.join('，');
+      } else {
+        showToast(parts.join('，'));
+      }
       const docPath = activeDocument?.path;
       if (docPath) {
         const expectedDocSeq = annotationDocSeq;
@@ -6427,9 +6609,7 @@
     if (mobileFinished.has(key) && updated < 0.95 && updated < prev - 0.02) {
       updateMobileFinished(key, false);
     }
-    void saveReadingPosition(path, position).catch(() => {
-      // Background scroll persistence should not disrupt reading
-    });
+    void persistPosition(path, position, false);
   }
 
   async function handleOpenRelativeFile(relativeHref: string) {
@@ -6681,6 +6861,17 @@
   }
 </script>
 
+{#snippet shelfNotice()}
+  {#if unavailableTargets.length}
+    <OfflineShelfNotice
+      targets={unavailableTargets}
+      disabled={loading || printingPdf || refreshingShelf}
+      onRefresh={handleRefreshAllWorkspaces}
+      onRemove={handleCloseWorkspaceRoot}
+    />
+  {/if}
+{/snippet}
+
 <div
   class="app-shell"
   class:maximized={isMaximized || mobileMode}
@@ -6745,6 +6936,8 @@
       />
     {:else if mobileMode}
       <MobileLibraryView
+        {shelfNotice}
+        scrollPositions={shelfScrollPositions}
         bind:this={mobileLibraryViewRef}
         currentLocation={activeDocument?.path && (activeDocument.section || mobilePdf)
           ? {
@@ -6766,6 +6959,7 @@
         disabled={loading || printingPdf}
         selectedFolderPath={librarySelectedFolder}
         onSelectFolderPath={(p) => (librarySelectedFolder = p)}
+        onCloseFolder={handleCloseWorkspaceRoot}
         onSelectionModeChange={(active) => (mobileBatchSelecting = active)}
         onBookActionSheet={(item, inRecent) => {
           mobileActionTarget = { item, inRecent };
@@ -6785,6 +6979,8 @@
       />
     {:else}
       <LibraryHome
+        {shelfNotice}
+        scrollPositions={shelfScrollPositions}
         {workspaces}
         {recentFiles}
         {favoriteFiles}
@@ -7707,7 +7903,7 @@
   {/if}
   {/if}
 
-  {#if (availableUpdate && !updateBannerDismissed && !updateDialogOpen && !appSettingsOpen) || errorMessage}
+  {#if (availableUpdate && !updateBannerDismissed && !updateDialogOpen && !appSettingsOpen) || errorMessage || positionSaveError}
     <div class="global-banner-stack">
       {#if availableUpdate && !updateBannerDismissed && !updateDialogOpen && !appSettingsOpen}
         <div class="scope-prompt update-banner global-banner-card" role="status" aria-label="发现新版本">
@@ -7730,6 +7926,12 @@
               稍后
             </button>
           </div>
+        </div>
+      {/if}
+      {#if positionSaveError}
+        <div class="error-banner global-banner-card" role="alert">
+          <span>{positionSaveError}</span>
+          <button type="button" disabled={retryingPositions} onclick={retryFailedPositions}>重试保存</button>
         </div>
       {/if}
       {#if errorMessage}
@@ -7940,6 +8142,26 @@
   }}
   onCopied={(ok) => showToast(ok ? '已复制链接到剪贴板' : '复制链接失败，请手动复制')}
 />
+
+{#if reconnectPrompt}
+  <dialog
+    class="reconnect-dialog"
+    aria-labelledby="reconnect-title"
+    aria-describedby="reconnect-body"
+    use:showReconnectDialog
+    oncancel={() => finishReconnect(false)}
+  >
+    <strong id="reconnect-title">确认文件是否仍是同一本书</strong>
+    <p id="reconnect-body">
+      「{reconnectPrompt.before}」所在位置的文件已变化。打开「{reconnectPrompt.after}」时要沿用原有进度、书签和批注吗？
+      如果已换书，请取消并将新书另存到其他路径。
+    </p>
+    <div class="scope-prompt-actions">
+      <button type="button" class="scope-secondary" onclick={() => finishReconnect(false)}>取消打开</button>
+      <button type="button" class="scope-primary" onclick={() => finishReconnect(true)}>是同一本书，继续打开</button>
+    </div>
+  </dialog>
+{/if}
 
 <CloseConfirmDialog
   open={closeDialogOpen}
@@ -8354,6 +8576,32 @@
     }
   }
 
+  .reconnect-dialog {
+    width: min(420px, 90vw);
+    margin: auto;
+    padding: 20px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    color: var(--text-primary);
+    background: var(--bg-paper);
+    box-shadow: var(--shadow-popover);
+    overflow-wrap: anywhere;
+  }
+
+  .reconnect-dialog::backdrop {
+    background: rgb(0 0 0 / 35%);
+  }
+
+  .reconnect-dialog p {
+    margin: 12px 0 18px;
+    color: var(--text-secondary);
+    line-height: 1.6;
+  }
+
+  .reconnect-dialog .scope-prompt-actions button {
+    min-height: 44px;
+  }
+
   .scope-prompt {
     padding: 8px 14px;
     background: var(--bg-sidebar);
@@ -8431,6 +8679,7 @@
   }
 
   .error-banner button {
+    flex-shrink: 0;
     background: rgba(255, 255, 255, 0.16);
     border: 1px solid rgba(255, 255, 255, 0.35);
     color: #ffffff;

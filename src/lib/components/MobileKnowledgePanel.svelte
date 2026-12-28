@@ -1,7 +1,8 @@
 <script lang="ts">
   import { listAllAnnotations, saveAllAnnotationsMarkdown, searchWorkspace } from '../api';
   import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
-  import type { Annotation, ReadingStats, SearchHit } from '../types';
+  import { searchLimitNotes } from '../searchSummary';
+  import type { Annotation, ReadingStats, SearchHit, WorkspaceSearchResponse } from '../types';
 
   interface Props {
     readingStats?: ReadingStats | null;
@@ -35,13 +36,14 @@
   const today = $derived(formatReadingDuration(getTodayReadingSeconds(readingStats)));
   const term = $derived(query.trim());
   let excerpts = $state.raw<Excerpt[]>([]);
-  let hits = $state.raw<SearchHit[]>([]);
+  let response = $state.raw<WorkspaceSearchResponse | null>(null);
+  const result = $derived(response?.query === term && scope === 'text' ? response : null);
+  const hits = $derived(result?.groups.flatMap((group) => group.hits) ?? []);
   let pending = $state(false);
   let exporting = $state(false);
   let error = $state('');
   let composing = $state(false);
   let retry = $state(0);
-  let lastLoadedScope: 'notes' | 'text' | null = null;
 
   function when(timestamp: number) {
     return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp)
@@ -52,24 +54,20 @@
   $effect(() => {
     const q = term;
     const searchText = scope === 'text';
-    const scopeChanged = lastLoadedScope !== null && lastLoadedScope !== scope;
-    lastLoadedScope = scope;
     void retry;
     let cancelled = false;
     error = '';
-    if (scopeChanged || (searchText && (!q || !shelfCount))) {
-      hits = [];
-      excerpts = [];
-    }
-    pending = false;
-    if (composing || (searchText && (!q || !shelfCount))) return;
+    response = null;
+    excerpts = [];
+    const canSearch = !searchText || (!!q && !!shelfCount);
+    pending = canSearch;
+    if (composing || !canSearch) return;
 
     async function load() {
-      pending = true;
       try {
         if (searchText) {
-          const result = await searchWorkspace({ query: q, limit: 20 });
-          if (!cancelled) hits = result.groups.flatMap((group) => group.hits);
+          const page = await searchWorkspace({ query: q, limit: 20 });
+          if (!cancelled && page.query === q) response = page;
         } else {
           const { groups } = await listAllAnnotations(null, q || null);
           if (cancelled) return;
@@ -151,11 +149,15 @@
   {#if error}
     <p role="alert">{error}</p>
     <button type="button" onclick={() => retry++}>重新加载</button>
-  {:else if pending && (scope === 'text' ? hits.length === 0 : excerpts.length === 0)}
+  {:else if pending}
     <p role="status">正在查找…</p>
   {:else if scope === 'text'}
+    {#if result}
+      {@const notes = searchLimitNotes(result)}
+      <p role="status">已扫描 {result.searchedFiles} 个文件{notes ? ' · ' + notes : ''}</p>
+    {/if}
     {#each hits as hit, idx (`${hit.path}:${hit.line}:${hit.sectionIndex ?? ''}:${idx}`)}
-      <button type="button" class="excerpt" {disabled} onclick={() => onSelectHit(hit, term)}>
+      <button type="button" class="excerpt" {disabled} onclick={() => result && onSelectHit(hit, result.query)}>
         <strong>{hit.title || hit.fileName}</strong>
         <span class="quote">
           {#if hit.snippetMatch}
@@ -167,7 +169,7 @@
         <span class="jump">回到原文 →</span>
       </button>
     {:else}
-      <p>{!shelfCount ? '请先把文档加入书架。' : term ? '没有找到匹配的正文。' : '输入关键词，从书架文档中查找原句。'}</p>
+      <p>{!shelfCount ? '请先把文档加入书架。' : term ? '已扫描的文件中没有匹配的正文。' : '输入关键词，从书架文档中查找原句。'}</p>
     {/each}
   {:else}
     {#each excerpts as entry (JSON.stringify([entry.path, entry.annotation.id]))}

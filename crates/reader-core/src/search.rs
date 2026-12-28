@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -97,6 +97,14 @@ pub struct SearchFileGroup {
     pub hits: Vec<SearchHit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchTruncation {
+    FileLimit,
+    ByteLimit,
+    HitLimit,
+}
+
 /// Result payload returned by `WorkspaceSearchEngine::search_workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,7 +116,13 @@ pub struct WorkspaceSearchResponse {
     pub searched_files: usize,
     pub skipped_pdf_files: usize,
     pub skipped_large_files: usize,
+    #[serde(default)]
+    pub skipped_unreadable_files: usize,
+    #[serde(default)]
+    pub skipped_unsupported_files: usize,
     pub truncated: bool,
+    #[serde(default)]
+    pub truncation_reasons: BTreeSet<SearchTruncation>,
     pub elapsed_ms: u64,
 }
 
@@ -144,12 +158,12 @@ fn search_file_identity(file: &File) -> Option<SearchFileIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return Some(SearchFileIdentity::Unix {
+        Some(SearchFileIdentity::Unix {
             device: meta.dev(),
             inode: meta.ino(),
             change_time_seconds: meta.ctime(),
             change_time_nanoseconds: meta.ctime_nsec(),
-        });
+        })
     }
     #[cfg(windows)]
     {
@@ -274,17 +288,7 @@ impl WorkspaceSearchEngine {
         let start_time = Instant::now();
         let query = options.query.trim();
         if query.is_empty() || options.limit == 0 {
-            return Ok(WorkspaceSearchResponse {
-                query: query.to_string(),
-                groups: Vec::new(),
-                total_hits: 0,
-                matched_files: 0,
-                searched_files: 0,
-                skipped_pdf_files: 0,
-                skipped_large_files: 0,
-                truncated: false,
-                elapsed_ms: start_time.elapsed().as_millis() as u64,
-            });
+            return Ok(empty_response(query, start_time));
         }
         if query.chars().count() > MAX_QUERY_CHARS {
             return Err(CoreError::Render(format!(
@@ -338,7 +342,9 @@ impl WorkspaceSearchEngine {
         let mut searched_files = 0usize;
         let mut skipped_pdf_files = 0usize;
         let mut skipped_large_files = 0usize;
-        let mut truncated = false;
+        let mut skipped_unreadable_files = 0usize;
+        let mut skipped_unsupported_files = 0usize;
+        let mut truncation_reasons = BTreeSet::new();
         let mut unread_scan_bytes = 0u64;
 
         'outer: for (scope, snapshot) in workspaces {
@@ -399,9 +405,6 @@ impl WorkspaceSearchEngine {
                 let Some(format) = DocumentFormat::from_path(&canonical) else {
                     continue;
                 };
-                if format == DocumentFormat::Cbz {
-                    continue;
-                }
                 if let Some(fmt_filter) = options.format_filter {
                     if format != fmt_filter {
                         continue;
@@ -414,15 +417,21 @@ impl WorkspaceSearchEngine {
                     continue;
                 }
 
+                if format == DocumentFormat::Cbz {
+                    skipped_unsupported_files += 1;
+                    continue;
+                }
                 if searched_files >= MAX_SEARCH_FILES {
-                    truncated = true;
+                    truncation_reasons.insert(SearchTruncation::FileLimit);
                     break 'outer;
                 }
 
                 let Ok(file) = open_verified_canonical_file(&canonical) else {
+                    skipped_unreadable_files += 1;
                     continue;
                 };
                 let Ok(meta) = file.metadata() else {
+                    skipped_unreadable_files += 1;
                     continue;
                 };
                 let file_size = meta.len();
@@ -446,6 +455,7 @@ impl WorkspaceSearchEngine {
 
                 let modified = meta.modified().ok();
                 let Some(identity) = search_file_identity(&file) else {
+                    skipped_unreadable_files += 1;
                     continue;
                 };
                 let cache_key = CacheKey {
@@ -466,7 +476,7 @@ impl WorkspaceSearchEngine {
                     None => {
                         if unread_scan_bytes.saturating_add(file_size) > MAX_UNREAD_SCAN_BYTES {
                             // Continue so already-cached or smaller files can still be searched.
-                            truncated = true;
+                            truncation_reasons.insert(SearchTruncation::ByteLimit);
                             continue;
                         }
                         let (extracted, decompressed_bytes) = match extract_document_text(
@@ -481,6 +491,8 @@ impl WorkspaceSearchEngine {
                             Err(_) => {
                                 if format == DocumentFormat::Pdf {
                                     skipped_pdf_files += 1;
+                                } else {
+                                    skipped_unreadable_files += 1;
                                 }
                                 unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
                                 continue;
@@ -518,7 +530,7 @@ impl WorkspaceSearchEngine {
 
                 if file_total_matches > 0 {
                     if remaining_global == 0 {
-                        truncated = true;
+                        truncation_reasons.insert(SearchTruncation::HitLimit);
                         break 'outer;
                     }
                     total_hits += file_hits.len();
@@ -528,7 +540,7 @@ impl WorkspaceSearchEngine {
                     // hits omit matching lines — including the per-file `max_hits_per_file`
                     // cap, not only a nearly exhausted global limit — the result is partial.
                     if file_hits.len() < file_matched_lines {
-                        truncated = true;
+                        truncation_reasons.insert(SearchTruncation::HitLimit);
                     }
                     let relative_path = if snapshot.kind == WorkspaceKind::Folder {
                         strip_prefix_components(&canonical, &ws_root_canon)
@@ -550,7 +562,9 @@ impl WorkspaceSearchEngine {
                         total_matches: file_total_matches,
                         hits: file_hits,
                     });
-                    if total_hits >= limit && truncated {
+                    if total_hits >= limit
+                        && truncation_reasons.contains(&SearchTruncation::HitLimit)
+                    {
                         break 'outer;
                     }
                 }
@@ -576,7 +590,10 @@ impl WorkspaceSearchEngine {
             searched_files,
             skipped_pdf_files,
             skipped_large_files,
-            truncated,
+            skipped_unreadable_files,
+            skipped_unsupported_files,
+            truncated: !truncation_reasons.is_empty(),
+            truncation_reasons,
             elapsed_ms: start_time.elapsed().as_millis() as u64,
         })
     }
@@ -591,7 +608,10 @@ fn empty_response(query: &str, start_time: Instant) -> WorkspaceSearchResponse {
         searched_files: 0,
         skipped_pdf_files: 0,
         skipped_large_files: 0,
+        skipped_unreadable_files: 0,
+        skipped_unsupported_files: 0,
         truncated: false,
+        truncation_reasons: BTreeSet::new(),
         elapsed_ms: start_time.elapsed().as_millis() as u64,
     }
 }
@@ -1654,6 +1674,23 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
             .unwrap();
         assert_eq!(exact.total_hits, 2);
         assert!(!exact.truncated);
+        assert!(exact.truncation_reasons.is_empty());
+        let partial = engine
+            .search_workspaces(
+                &workspaces,
+                &SearchOptions {
+                    query: "alpha".into(),
+                    limit: 1,
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert!(partial.truncated);
+        assert_eq!(
+            serde_json::to_value(&partial).unwrap()["truncationReasons"],
+            serde_json::json!(["hitLimit"])
+        );
 
         // Subfolder root_filter matches only files under that subfolder.
         let sub_filtered = engine

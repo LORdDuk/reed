@@ -492,17 +492,16 @@ describe('S-04 frontend printing guard (source contract)', () => {
     const fnStart = appSrc.indexOf('async function loadAuthorizedTarget');
     expect(fnStart).toBeGreaterThan(-1);
     const fnBody = appSrc.slice(fnStart, fnStart + 500);
-    expect(fnBody).toMatch(/if \(loading \|\| printingPdf\) \{\s*queuedAuthorizedToken = token;\s*return;/);
-
-    expect(appSrc).toMatch(
-      /subscribeOpenAuthorizedTarget\(\(token\) => \{[\s\S]{0,200}if \(loading \|\| printingPdf\) \{[\s\S]{0,120}queuedAuthorizedToken = token;/,
-    );
+    expect(fnBody).toMatch(/if \(loading \|\| printingPdf\) \{\s*queuedAuthorizedTarget = \{ token, mode \};\s*return;/);
+    expect(appSrc).toMatch(/subscribeOpenAuthorizedTarget\(\(token\) => \{[\s\S]{0,200}loadAuthorizedTarget\(token, viewStage === 'library' \? 'import' : 'browse'\)/);
+    expect(appSrc).toContain('const { token, mode } = queuedAuthorizedTarget;');
+    expect(appSrc).toContain('void loadAuthorizedTarget(token, mode);');
     expect(appSrc).toContain('function drainQueuedAuthorizedTarget()');
     expect(appSrc).toMatch(/printingPdf = false;\s*drainQueuedAuthorizedTarget\(\);/);
   });
 
   it('keeps a single queued authorized-token slot shared by bootstrap and export drains', () => {
-    expect(appSrc.match(/let queuedAuthorizedToken/g)?.length).toBe(1);
+    expect(appSrc.match(/let queuedAuthorizedTarget/g)?.length).toBe(1);
     expect(appSrc).toContain('drainQueuedAuthorizedTarget();');
   });
 });

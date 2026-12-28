@@ -176,12 +176,13 @@ describe('MobileReaderSettingsSheet.svelte', () => {
 });
 
 describe('sync-android-project.mjs helpers', () => {
-  it('computes strictly monotonic versionCode and reads independent Android version 1.2.0', () => {
-    expect(readAndroidVersion(process.cwd())).toBe('1.2.0');
+  it('computes strictly monotonic versionCode and reads independent Android version 1.2.1', () => {
+    expect(readAndroidVersion(process.cwd())).toBe('1.2.1');
     expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
     expect(computeAndroidVersionCode('1.0.0')).toBe(100000);
     expect(computeAndroidVersionCode('1.1.0')).toBe(101000);
     expect(computeAndroidVersionCode('1.2.0')).toBe(102000);
+    expect(computeAndroidVersionCode('1.2.1')).toBe(102010);
     expect(computeAndroidVersionCode('1.9.0')).toBe(109000);
     expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
     expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);

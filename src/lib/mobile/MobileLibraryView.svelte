@@ -1,5 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
+  import { normalizeCoverKey } from '../bookCovers';
+  import { createShelfWindow, useBookCovers, type ShelfScrollPositions } from '../shelfWindow.svelte';
   import { getFormatBadge } from '../formats';
   import type {
     BookCustomMeta,
@@ -19,12 +21,8 @@
     deriveMobileLibraryCatalog,
     filterAndSortMobileBooks,
     formatLastOpened,
-    getCachedMobileCover,
-    getCoverCacheEpoch,
-    normalizeCoverKey,
     normalizePathKey,
     progressPercent,
-    scheduleMobileCoverFetch,
     type MobileLibraryBookEntry,
   } from './mobileLibraryModel';
 
@@ -47,11 +45,14 @@
     disabled?: boolean;
     selectedFolderPath?: string | null;
     onSelectFolderPath?: (path: string | null) => void;
+    onCloseFolder?: (rootPath: string) => Promise<void>;
     onSelectionModeChange?: (active: boolean) => void;
     onBookActionSheet?: (item: LibraryBookItem, inRecent: boolean) => void;
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onImportFiles?: () => void;
+    shelfNotice?: import('svelte').Snippet;
+    scrollPositions?: ShelfScrollPositions;
     onImportFolder?: () => void;
     onOpenSamples: () => void;
     onOpenBook: (item: LibraryBookItem) => void;
@@ -77,11 +78,14 @@
     disabled = false,
     selectedFolderPath = null,
     onSelectFolderPath,
+    onCloseFolder,
     onSelectionModeChange,
     onBookActionSheet,
     onOpenFile,
     onOpenFolder,
     onImportFiles,
+    shelfNotice,
+    scrollPositions = new Map(),
     onImportFolder,
     onOpenSamples,
     onOpenBook,
@@ -139,7 +143,6 @@
   let batchTagOpen = $state(false);
   let batchAddTagsInput = $state('');
   let batchRemoveTags = $state<Set<string>>(new Set());
-  let covers = $state<Record<string, string | null>>({});
   let inlineSheetEl = $state<HTMLDivElement | null>(null);
   let inlinePreviouslyFocused: HTMLElement | null = null;
   const anyInlineSheetOpen = $derived(importSheetOpen || recentCleanSheetOpen || batchTagOpen);
@@ -474,77 +477,6 @@
     }
   }
 
-  // Bounded lazy cover loading
-  $effect(() => {
-    const candidates = mode === 'recent' ? catalog.historyBooks : displayedBooks;
-    const targets = candidates.filter(
-      (b) =>
-        b.format === 'epub' ||
-        b.format === 'mobi' ||
-        b.format === 'cbz' ||
-        b.format === 'docx' ||
-        b.format === 'pptx',
-    );
-    const currentCovers = untrack(() => covers);
-    if (targets.length === 0) {
-      if (Object.keys(currentCovers).length > 0) covers = {};
-      return;
-    }
-
-    let cancelled = false;
-    const runEpoch = getCoverCacheEpoch();
-    const targetKeys = new Set<string>();
-    const bounded: Array<{ item: LibraryBookItem; key: string }> = [];
-    for (const item of targets) {
-      const key = normalizeCoverKey(item.path, item.modifiedAt);
-      if (targetKeys.has(key)) continue;
-      if (targetKeys.size >= 100) break;
-      targetKeys.add(key);
-      bounded.push({ item, key });
-    }
-
-    const nextCovers: Record<string, string | null> = {};
-    let changed = false;
-    const queue: Array<{ item: LibraryBookItem; key: string }> = [];
-    for (const { item, key } of bounded) {
-      const cached = getCachedMobileCover(key);
-      if (cached !== undefined) {
-        nextCovers[key] = cached;
-        if (currentCovers[key] !== cached) changed = true;
-      } else {
-        if (Object.prototype.hasOwnProperty.call(currentCovers, key)) {
-          nextCovers[key] = currentCovers[key];
-        }
-        queue.push({ item, key });
-      }
-    }
-    if (!changed && Object.keys(currentCovers).some((k) => !targetKeys.has(k))) {
-      changed = true;
-    }
-    if (changed) covers = nextCovers;
-
-    for (const { item, key } of queue) {
-      void scheduleMobileCoverFetch(
-        key,
-        item.path,
-        () => cancelled || runEpoch !== getCoverCacheEpoch(),
-      )
-        .then((url) => {
-          if (cancelled || runEpoch !== getCoverCacheEpoch() || !targetKeys.has(key)) return;
-          const prev = untrack(() => covers);
-          if (prev[key] === url) return;
-          covers = { ...prev, [key]: url };
-        })
-        .catch(() => {
-          // Do not negative-cache transient IPC failures
-        });
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  });
-
   const showWelcome = $derived(mode === 'shelf' && catalog.isEmptyWelcome && !hasContentFilters);
   const showContinueCard = $derived(
     mode === 'shelf' &&
@@ -563,6 +495,15 @@
     const key = normalizePathKey(resume.path);
     return visibleBooks.filter((book) => normalizePathKey(book.path) !== key);
   });
+  const shelf = createShelfWindow(
+    () => displayedBooks,
+    () => viewMode,
+    () => [mode, shelfSegment, selectedFolderPath, searchQuery, statusFilter, formatFilter, folderFilter, selectedTag, sortMode],
+    () => scrollPositions,
+  );
+  const coverState = useBookCovers(() => mode === 'recent' ? catalog.historyBooks : shelf.books);
+  const covers = $derived(coverState.value);
+
   const showBatchBar = $derived(mode === 'shelf' && selectionMode);
 </script>
 
@@ -685,6 +626,7 @@
       </div>
     </header>
 
+    {@render shelfNotice?.()}
     <div class="ml-scroll ml-welcome-scroll">
       <section class="ml-welcome" aria-label="欢迎使用留白">
         <div class="ml-welcome-mark" aria-hidden="true">
@@ -800,6 +742,7 @@
       </div>
     </header>
 
+    {@render shelfNotice?.()}
     {#if searchOpen}
       <div class="ml-search-wrap">
         <div class="ml-search-box">
@@ -832,7 +775,7 @@
       </div>
     {/if}
 
-    <div class="ml-scroll" class:has-batch-bar={showBatchBar}>
+    <div class="ml-scroll" class:has-batch-bar={showBatchBar} bind:this={shelf.elements.viewport}>
       {#if busyLabel}
         <div class="ml-busy-pill" role="status">{busyLabel}</div>
       {/if}
@@ -992,16 +935,19 @@
       </div>
 
       {#if shelfSegment === 'folders' && activeFolder}
-        <button
-          type="button"
-          class="ml-folder-back"
-          onclick={() => onSelectFolderPath?.(null)}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M15 5l-7 7 7 7" />
-          </svg>
-          <span>{activeFolder.name}</span>
-        </button>
+        <div class="ml-folder-actions">
+          <button type="button" class="ml-folder-back" onclick={() => onSelectFolderPath?.(null)}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M15 5l-7 7 7 7" />
+            </svg>
+            <span>{activeFolder.name}</span>
+          </button>
+          {#if onCloseFolder && !selectionMode}
+            <button type="button" class="ml-folder-close" {disabled}
+              title="保留原文件和本地副本"
+              onclick={() => activeFolder && onCloseFolder?.(activeFolder.path)}>移出文件夹</button>
+          {/if}
+        </div>
       {/if}
 
       {#if shelfSegment === 'folders' && !activeFolder}
@@ -1061,30 +1007,18 @@
             <p class="ml-empty-desc">点击右上角「+」导入本地文档或同步手机文件夹。</p>
           {/if}
         </div>
-      {:else if viewMode === 'grid'}
-        <div class="ml-grid">
-          {#each displayedBooks as item (item.path)}
-            <MobileBookCard
-              {item}
-              viewMode="grid"
-              coverUrl={covers[normalizeCoverKey(item.path, item.modifiedAt)] ?? null}
-              {disabled}
-              {selectionMode}
-              selected={selectedKeys.has(normalizePathKey(item.path))}
-              onToggleSelect={() => toggleSelectBook(item.path)}
-              onOpen={onOpenBook}
-              onOpenActionSheet={onBookActionSheet
-                ? (book) => onBookActionSheet(book, recentKeySet.has(normalizePathKey(book.path)))
-                : undefined}
-            />
-          {/each}
-        </div>
       {:else}
-        <div class="ml-list">
-          {#each displayedBooks as item (item.path)}
+        <div
+          class:ml-grid={viewMode === 'grid'}
+          class:ml-list={viewMode === 'list'}
+          bind:this={shelf.elements.container}
+          style:padding-top={shelf.before + 'px'}
+          style:padding-bottom={shelf.after + 'px'}
+        >
+          {#each shelf.books as item (item.path)}
             <MobileBookCard
               {item}
-              viewMode="list"
+              {viewMode}
               coverUrl={covers[normalizeCoverKey(item.path, item.modifiedAt)] ?? null}
               {disabled}
               {selectionMode}
@@ -1738,6 +1672,12 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .ml-grid,
+  .ml-list {
+    flex: none;
+    overflow-anchor: none;
+  }
+
   .ml-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(90px * var(--ui-font-scale, 1))), 1fr));
@@ -1758,7 +1698,30 @@
     gap: 10px;
   }
 
+  .ml-folder-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .ml-folder-back span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .ml-folder-close {
+    flex: none;
+    min-height: 44px;
+    background: transparent;
+    border: none;
+    font-size: calc(13px * var(--ui-font-scale, 1));
+    color: var(--text-secondary);
+  }
+
   .ml-folder-back {
+    min-width: 0;
     align-self: flex-start;
     min-height: 44px;
     padding: 0 10px 0 4px;

@@ -134,7 +134,30 @@ describe('v1.6.0 WorkspaceSearchModal Batch 3 features', () => {
     renderModal();
 
     expect(await screen.findByText('第 3 页')).toBeTruthy();
-    expect(screen.getByText('另有 2 个扫描版或加密 PDF 无可检索文本层')).toBeTruthy();
+    expect(screen.getByText('跳过 2 个无法提取文本的 PDF')).toBeTruthy();
+  });
+
+  it('reports simultaneous scan and match limits without hiding skipped files', async () => {
+    searchWorkspace.mockResolvedValueOnce({
+      ...makeResponse('needle'), skippedLargeFiles: 3, truncated: true,
+      truncationReasons: ['fileLimit', 'hitLimit'],
+    });
+    renderModal();
+    const summary = (await screen.findByText(/扫描文件数上限/)).textContent;
+    expect(summary).toContain('结果上限');
+    expect(summary).toContain('跳过 3 个过大文件');
+    expect(summary).toContain('跳过 2 个无法提取文本的 PDF');
+  });
+
+  it('shows parse failures and unsupported formats even with no matches', async () => {
+    searchWorkspace.mockResolvedValueOnce({
+      ...makeResponse('needle'), groups: [], matchedFiles: 0, totalHits: 0, skippedPdfFiles: 0,
+      skippedUnreadableFiles: 1, skippedUnsupportedFiles: 2,
+    });
+    renderModal();
+    const notes = (await screen.findByText(/读取或解析失败/)).textContent;
+    expect(notes).toContain('跳过 1 个读取或解析失败的文件');
+    expect(notes).toContain('跳过 2 个不支持正文检索的文件');
   });
 
   it('calls onSelectHit with page=3 when clicking the PDF hit', async () => {

@@ -172,9 +172,9 @@ export async function androidExitApp(): Promise<void> {
   }
 }
 
-export async function importIncomingContentUris(uris: string[]): Promise<number | null> {
+export async function importIncomingContentUris(uris: string[], mode: 'browse' | 'import' = 'import'): Promise<number | null> {
   if (!safeIsTauri() || uris.length === 0) return null;
-  return invoke<number | null>('import_incoming_content_uris', { uris });
+  return invoke<number | null>('import_incoming_content_uris', { uris, mode });
 }
 
 export async function listenAndroidBack(cb: () => void): Promise<() => void> {

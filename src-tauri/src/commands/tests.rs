@@ -6,6 +6,8 @@ use crate::state::CloseIntent;
 
 use super::*;
 
+mod restore_and_shelf;
+
 /// Create a directory link (Windows junction or Unix symlink) redirecting `link` to `target`.
 fn create_test_directory_link(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
@@ -817,6 +819,62 @@ fn bootstrap_surfaces_error_and_falls_back_when_launch_target_fails() {
         "Welcome",
         "should fall back to sample workspace instead of blank state"
     );
+}
+
+#[test]
+fn mobile_bootstrap_keeps_the_guide_available_without_opening_it() {
+    let temp = TempDir::new().unwrap();
+    let samples = temp.path().join("samples");
+    fs::create_dir(&samples).unwrap();
+    fs::write(samples.join("welcome.md"), "# Welcome").unwrap();
+    let state = AppState::new(temp.path().join("state.json"));
+    let boot = bootstrap_session_with_stamp(Some(samples), state.begin_new_session(), &state, true)
+        .unwrap();
+    assert!(boot.samples_available);
+    assert!(boot.active_document.is_none());
+    assert!(boot.workspaces.is_empty());
+    assert!(boot.recent_files.is_empty());
+    assert!(state.get_active_document_path().is_none());
+}
+
+#[test]
+fn mobile_bootstrap_restores_shelf_progress_and_defers_reading_until_requested() {
+    let temp = TempDir::new().unwrap();
+    let state_file = temp.path().join("state.json");
+    let path = temp.path().join("book.md");
+    fs::write(&path, "# Book").unwrap();
+    let state = AppState::new(state_file.clone());
+    let book = open_workspace_internal(&path, None, &state).unwrap();
+    let name = book.document.unwrap().path.unwrap();
+    save_reading_position_with_seq(
+        &name,
+        ReadingPosition {
+            scroll_top: 120.0,
+            scroll_ratio: 0.63,
+            active_heading_id: None,
+            section_index: None,
+            section_total: None,
+            page_offset_ratio: None,
+            updated_at: 1,
+        },
+        true,
+        state.next_position_save_seq(),
+        &state,
+    )
+    .unwrap();
+
+    let fresh = AppState::new(state_file);
+    let boot = bootstrap_session_with_stamp(None, fresh.begin_new_session(), &fresh, true).unwrap();
+    assert_eq!(boot.workspaces.len(), 1);
+    assert_eq!(boot.recent_files[0].path, name);
+    assert_eq!(boot.reading_progress[&path_compare_key_local(&name)], 0.63);
+    assert!(boot.active_document.is_none());
+    assert!(boot.active_position.is_none());
+    assert!(fresh.get_active_document_path().is_none());
+
+    let resumed = read_markdown_file_impl(&name, &fresh).unwrap();
+    assert_eq!(resumed.document.title, "Book");
+    assert_eq!(resumed.position.unwrap().scroll_ratio, 0.63);
 }
 
 #[test]
@@ -1857,7 +1915,7 @@ fn shelf_progress_is_global_and_reset_invalidates_late_position_saves() {
     )
     .unwrap();
     assert_eq!(
-        collect_reading_progress_map(&state)[&normalized_progress_key(&path)],
+        collect_reading_progress_map(&state)[&path_compare_key_local(&path)],
         0.72
     );
     let reopened = AppState::new(tmp.path().join("state.json"));
@@ -1872,13 +1930,13 @@ fn shelf_progress_is_global_and_reset_invalidates_late_position_saves() {
     assert_eq!(recovered.scroll_ratio, 0.2);
     open_workspace_internal(&file, None, &reopened).unwrap();
     assert_eq!(
-        collect_reading_progress_map(&reopened)[&normalized_progress_key(&path)],
+        collect_reading_progress_map(&reopened)[&path_compare_key_local(&path)],
         0.72
     );
     let pending = state.next_position_save_seq();
     assert!(reset_reading_position_impl(&path, &state).unwrap());
     save_reading_position_with_seq(&path, pos, false, pending, &state).unwrap();
-    assert!(!collect_reading_progress_map(&state).contains_key(&normalized_progress_key(&path)));
+    assert!(!collect_reading_progress_map(&state).contains_key(&path_compare_key_local(&path)));
 }
 
 #[test]
@@ -2922,6 +2980,7 @@ fn v0120_split_view_portable_annotations_and_sync_backup() {
         doc_path: "C:\\other-pc\\missing.md".to_string(),
         relative_hint: "missing.md".to_string(),
         file_name: "missing.md".to_string(),
+        content_sha256: None,
         annotations: vec![ann.clone()],
     });
 
@@ -3031,7 +3090,7 @@ fn bootstrap_includes_reading_progress_map() {
     let payload = bootstrap_session_with_samples(None, &state).unwrap();
     let ratio = payload
         .reading_progress
-        .get(&normalized_progress_key(&doc_path))
+        .get(&path_compare_key_local(&doc_path))
         .copied()
         .expect("reading_progress should include doc");
     assert!((ratio - 0.42).abs() < 1e-6);
@@ -3164,7 +3223,7 @@ fn get_book_cover_enforces_scope_and_returns_data_url_for_epub_and_mobi() {
 }
 
 #[test]
-fn bootstrap_prunes_missing_recent_files_and_targets() {
+fn bootstrap_retains_offline_shelf_items_but_prunes_invalid_targets_and_missing_recents() {
     let temp = TempDir::new().unwrap();
     let existing_dir = temp.path().join("alive");
     let missing_dir = temp.path().join("gone");
@@ -3232,12 +3291,14 @@ fn bootstrap_prunes_missing_recent_files_and_targets() {
     let boot = bootstrap_session_with_samples(None, &reloaded).unwrap();
     assert_eq!(boot.workspaces.len(), 1);
     assert_eq!(boot.workspaces[0].display_name, "alive");
+    assert_eq!(boot.unavailable_targets.len(), 1);
+    assert_eq!(boot.unavailable_targets[0].kind, WorkspaceKind::Folder);
     assert_eq!(boot.recent_files.len(), 1);
     assert_eq!(boot.recent_files[0].file_name, "keep.md");
 
     let persisted = AppState::new(state_file);
     let session = persisted.session.lock().unwrap();
-    assert_eq!(session.store.state().opened_targets.len(), 1);
+    assert_eq!(session.store.state().opened_targets.len(), 2);
     assert_eq!(session.store.state().recent_files.len(), 1);
     assert_eq!(
         session
@@ -3250,7 +3311,8 @@ fn bootstrap_prunes_missing_recent_files_and_targets() {
             .store
             .state()
             .opened_targets
-            .first()
+            .iter()
+            .find(|t| t.path == boot.workspaces[0].root_path)
             .map(|t| t.path.as_str())
     );
     assert!(session.store.state().last_active_file.is_none());

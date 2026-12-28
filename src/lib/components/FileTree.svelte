@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { normalizePathKey } from '../pathKey';
   import OpenMenu from './OpenMenu.svelte';
   import { getFormatBadge } from '../formats';
   import type {
@@ -306,7 +307,7 @@
   }
 
   function normalizeKey(path: string | null): string {
-    return (path ?? '').replace(/\\/g, '/').toLowerCase();
+    return normalizePathKey(path ?? '');
   }
 
   function isActive(path: string): boolean {

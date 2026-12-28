@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { normalizePathKey } from '../pathKey';
   import { tick, untrack } from 'svelte';
   import { searchWorkspace } from '../api';
+  import { searchLimitNotes } from '../searchSummary';
   import { getFormatBadgeLabel } from '../formats';
   import type {
     DocumentFormat,
@@ -61,9 +63,9 @@
 
   const activeRootName = $derived.by(() => {
     if (!rootFilter) return null;
-    const normFilter = rootFilter.replace(/\\/g, '/').toLowerCase();
+    const normFilter = normalizePathKey(rootFilter);
     const match = workspaces.find(
-      (ws) => ws.rootPath.replace(/\\/g, '/').toLowerCase() === normFilter,
+      (ws) => normalizePathKey(ws.rootPath) === normFilter,
     );
     return match?.displayName ?? rootFilter.split(/[\\/]/).filter(Boolean).pop() ?? rootFilter;
   });
@@ -515,11 +517,7 @@
             {#if searching} · 更新中...{/if}
           </span>
           <span class="ws-footer-notes">
-            {#if currentResponse.truncated}
-              已达到结果上限，请缩小关键字或格式范围
-            {:else if currentResponse.skippedPdfFiles > 0}
-              另有 {currentResponse.skippedPdfFiles} 个扫描版或加密 PDF 无可检索文本层
-            {/if}
+            {searchLimitNotes(currentResponse)}
           </span>
         </div>
       {/if}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getFormatBadge } from '../formats';
+  import { progressPercent as toPercent } from '../bookCatalog';
   import type { LibraryBookItem, LibraryViewMode } from '../types';
 
   interface Props {
@@ -45,9 +46,7 @@
   }: Props = $props();
 
   const badge = $derived(getFormatBadge(item.format, item.fileName));
-  const progressPercent = $derived(
-    Math.round(Math.min(1, Math.max(0, Number.isFinite(item.progress) ? item.progress : 0)) * 100),
-  );
+  const progressPercent = $derived(toPercent(item.progress));
   const progressLabel = $derived(progressPercent > 0 ? `${progressPercent}%` : '未读');
   const displayAuthor = $derived((author ?? item.author ?? '').trim());
   const displayDescription = $derived((description ?? item.description ?? '').trim());

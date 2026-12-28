@@ -288,10 +288,10 @@ fn same_file_handle(left: &fs::File, right: &fs::File) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return match (left.metadata(), right.metadata()) {
+        match (left.metadata(), right.metadata()) {
             (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
             _ => false,
-        };
+        }
     }
     #[cfg(windows)]
     {
@@ -1449,6 +1449,24 @@ pub fn contains_file(snapshot: &WorkspaceSnapshot, target_path: &str) -> bool {
     tree_contains(&snapshot.tree, &target_key)
 }
 
+impl WorkspaceSnapshot {
+    /// Actual file membership, including when the directory scan stopped early.
+    pub fn visible_file_keys(&self) -> std::collections::HashSet<String> {
+        fn walk(nodes: &[WorkspaceNode], keys: &mut std::collections::HashSet<String>) {
+            for node in nodes {
+                if node.is_dir {
+                    walk(&node.children, keys);
+                } else {
+                    keys.insert(path_compare_key(&node.path));
+                }
+            }
+        }
+        let mut keys = std::collections::HashSet::with_capacity(self.file_count);
+        walk(&self.tree, &mut keys);
+        keys
+    }
+}
+
 fn tree_contains(nodes: &[WorkspaceNode], target_key: &str) -> bool {
     for node in nodes {
         if node.is_dir {
@@ -1488,7 +1506,7 @@ fn normalize_path_key_base(path: &str) -> String {
     normalized
 }
 
-pub(crate) fn path_compare_key(path: &str) -> String {
+pub fn path_compare_key(path: &str) -> String {
     let normalized = normalize_path_key_base(path);
     #[cfg(windows)]
     {

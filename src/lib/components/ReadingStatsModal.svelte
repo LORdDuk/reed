@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { normalizePathKey } from '../pathKey';
   import { tick } from 'svelte';
   import {
     buildReadingHeatmap,
@@ -38,14 +39,14 @@
     const map = new Map<string, string>();
     for (const [rawKey, title] of Object.entries(bookTitles)) {
       if (title?.trim()) {
-        map.set(rawKey.replace(/\\/g, '/').toLowerCase(), title.trim());
+        map.set(normalizePathKey(rawKey), title.trim());
       }
     }
     return map;
   });
 
   function resolveBookTitle(docPath: string): string {
-    const key = docPath.replace(/\\/g, '/').toLowerCase();
+    const key = normalizePathKey(docPath);
     const matched = normalizedBookTitles.get(key);
     if (matched) return matched;
     const parts = docPath.replace(/\\/g, '/').split('/');

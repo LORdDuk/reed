@@ -1,122 +1,12 @@
 <script module lang="ts">
-  const MAX_COVER_CACHE_ENTRIES = 100;
-  const MAX_COVER_CONCURRENCY = 4;
-  const coverCache = new Map<string, string | null>();
-  const inFlightCovers = new Map<string, Promise<string | null>>();
-  let coverCacheEpoch = 0;
-  let activeCoverFetches = 0;
-
-  interface QueuedCoverTask {
-    key: string;
-    inFlightKey: string;
-    path: string;
-    epoch: number;
-    isCancelled: () => boolean;
-    resolve: (url: string | null) => void;
-    reject: (err: unknown) => void;
-    fetcher: (path: string) => Promise<{ dataUrl: string | null } | null | undefined>;
-  }
-
-  const pendingCoverQueue: QueuedCoverTask[] = [];
-
-  function normalizeCoverKey(path: string, modifiedAt?: number | null): string {
-    return `${path.replace(/\\/g, '/').toLowerCase()}|${modifiedAt ?? ''}`;
-  }
-
-  function setCoverCacheEntry(key: string, value: string | null) {
-    if (coverCache.has(key)) {
-      coverCache.delete(key);
-    }
-    coverCache.set(key, value);
-    while (coverCache.size > MAX_COVER_CACHE_ENTRIES) {
-      const oldest = coverCache.keys().next().value;
-      if (oldest === undefined) break;
-      coverCache.delete(oldest);
-    }
-  }
-
-  function getCoverCacheEntry(key: string): string | null | undefined {
-    if (!coverCache.has(key)) return undefined;
-    const val = coverCache.get(key) ?? null;
-    coverCache.delete(key);
-    coverCache.set(key, val);
-    return val;
-  }
-
-  function pumpCoverQueue() {
-    while (activeCoverFetches < MAX_COVER_CONCURRENCY && pendingCoverQueue.length > 0) {
-      const task = pendingCoverQueue.shift()!;
-      if (task.epoch !== coverCacheEpoch || task.isCancelled()) {
-        inFlightCovers.delete(task.inFlightKey);
-        task.resolve(null);
-        continue;
-      }
-      activeCoverFetches += 1;
-      void task
-        .fetcher(task.path)
-        .then((resp) => {
-          const resolved = resp?.dataUrl ?? null;
-          if (task.epoch === coverCacheEpoch) {
-            setCoverCacheEntry(task.key, resolved);
-          }
-          task.resolve(resolved);
-        })
-        .catch((err) => {
-          task.reject(err);
-        })
-        .finally(() => {
-          activeCoverFetches -= 1;
-          if (task.epoch === coverCacheEpoch) {
-            inFlightCovers.delete(task.inFlightKey);
-          }
-          pumpCoverQueue();
-        });
-    }
-  }
-
-  function scheduleCoverFetch(
-    key: string,
-    path: string,
-    fetcher: QueuedCoverTask['fetcher'],
-    isCancelled: () => boolean,
-  ): Promise<string | null> {
-    const epoch = coverCacheEpoch;
-    const inFlightKey = `${epoch}|${key}`;
-    const existing = inFlightCovers.get(inFlightKey);
-    if (existing) {
-      return existing;
-    }
-    const promise = new Promise<string | null>((resolve, reject) => {
-      pendingCoverQueue.push({
-        key,
-        inFlightKey,
-        path,
-        epoch,
-        isCancelled,
-        resolve,
-        reject,
-        fetcher,
-      });
-    });
-    inFlightCovers.set(inFlightKey, promise);
-    pumpCoverQueue();
-    return promise;
-  }
-
-  export function clearBookCoverCache() {
-    coverCacheEpoch += 1;
-    coverCache.clear();
-    inFlightCovers.clear();
-    while (pendingCoverQueue.length > 0) {
-      const task = pendingCoverQueue.shift()!;
-      task.resolve(null);
-    }
-  }
+  export { clearCoverCache as clearBookCoverCache } from '../bookCovers';
 </script>
 
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { getBookCover } from '../api';
+  import { normalizePathKey } from '../pathKey';
+  import { normalizeCoverKey } from '../bookCovers';
+  import { createShelfWindow, useBookCovers, type ShelfScrollPositions } from '../shelfWindow.svelte';
+  import { progressPercent, readingStatus, selectContinueBook } from '../bookCatalog';
   import { getFormatBadge } from '../formats';
   import {
     computeReadingStreak,
@@ -164,6 +54,8 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onImportFiles?: () => void;
+    shelfNotice?: import('svelte').Snippet;
+    scrollPositions?: ShelfScrollPositions;
     onImportFolder?: () => void;
     onOpenSamples: () => void;
     onOpenBook: (item: LibraryBookItem) => void;
@@ -224,6 +116,8 @@
     onOpenFile,
     onOpenFolder,
     onImportFiles,
+    shelfNotice,
+    scrollPositions = new Map(),
     onImportFolder,
     onOpenSamples,
     onOpenBook,
@@ -317,7 +211,6 @@
   let batchRemoveTags = $state<Set<string>>(new Set());
 
   // Local reactive cover map synced with bounded module LRU cache
-  let covers = $state<Record<string, string | null>>({});
 
   function toggleViewMode() {
     const next: LibraryViewMode = viewMode === 'grid' ? 'list' : 'grid';
@@ -327,10 +220,6 @@
     } catch {
       // Ignore storage access errors
     }
-  }
-
-  function normalizePathKey(p: string): string {
-    return p.replace(/\\/g, '/').toLowerCase();
   }
 
   function isBundledGuidePath(p: string): boolean {
@@ -447,11 +336,6 @@
     return idx > 0 ? fileName.slice(0, idx) : fileName;
   }
 
-  function progressPercent(value: number | null | undefined): number {
-    const safe = typeof value === 'number' && Number.isFinite(value) ? value : 0;
-    return Math.round(Math.min(1, Math.max(0, safe)) * 100);
-  }
-
   function formatLastOpened(raw?: number | null): string {
     if (!raw || raw <= 0) return '';
     // Rust stores unix seconds; handle milliseconds gracefully if ever passed.
@@ -527,18 +411,6 @@
     return map;
   });
 
-  const mountedFolderRoots = $derived.by(() =>
-    workspaces
-      .filter((ws) => ws.kind === 'folder')
-      .map((ws) => normalizePathKey(ws.rootPath).replace(/\/+$/, ''))
-      .filter((root) => root.length > 0),
-  );
-
-  function isCoveredByMountedFolder(path: string): boolean {
-    const key = normalizePathKey(path);
-    return mountedFolderRoots.some((root) => key === root || key.startsWith(`${root}/`));
-  }
-
   // Shelf books come ONLY from imported workspaces (folder trees + single files).
   // Recent/favorite records annotate status but never inject unimported items.
   const shelfBooks = $derived.by(() => {
@@ -601,7 +473,7 @@
   const shelfKeySet = $derived(new Set(shelfBooks.map((b) => normalizePathKey(b.path))));
 
   function isInShelfPath(path: string): boolean {
-    return shelfKeySet.has(normalizePathKey(path)) || isCoveredByMountedFolder(path);
+    return shelfKeySet.has(normalizePathKey(path));
   }
 
   // Browsing history comes ONLY from recentFiles, newest first.
@@ -769,19 +641,9 @@
     return folderEntries.find((f) => normalizePathKey(f.path) === target) ?? null;
   });
 
-  const selectedBookItems = $derived.by(() => {
-    let pool: Array<LibraryBookItem & { inShelf?: boolean }>;
-    if (filterTab === 'favorites') {
-      pool = favoriteBooks;
-    } else if (filterTab === 'recent') {
-      pool = historyBooks;
-    } else if (filterTab === 'folders') {
-      pool = activeFolder ? activeFolder.items : [];
-    } else {
-      pool = shelfBooks;
-    }
-    return pool.filter((b) => selectedKeys.has(normalizePathKey(b.path)));
-  });
+  const selectedBookItems = $derived.by(() =>
+    visibleBooks.filter((b) => selectedKeys.has(normalizePathKey(b.path))),
+  );
 
   const selectedSingleFilePaths = $derived(
     selectedBookItems
@@ -837,13 +699,7 @@
       base = shelfBooks;
     }
 
-    if (statusFilter === 'unread') {
-      base = base.filter((b) => (b.progress || 0) <= 0);
-    } else if (statusFilter === 'reading') {
-      base = base.filter((b) => (b.progress || 0) > 0 && (b.progress || 0) < 0.95);
-    } else if (statusFilter === 'finished') {
-      base = base.filter((b) => (b.progress || 0) >= 0.95);
-    }
+    if (statusFilter !== 'all') base = base.filter((b) => readingStatus(b.progress) === statusFilter);
 
     if (selectedTag) {
       const targetTag = selectedTag.toLowerCase();
@@ -930,31 +786,8 @@
     !!searchQuery.trim() || statusFilter !== 'all' || selectedTag !== null,
   );
 
-  // Recent reading entry for welcome "continue last reading" card.
-  const lastReadBook = $derived.by(() => {
-    if (starterGuide && !isInShelfPath(starterGuide.path)) {
-      const guideProgress = starterGuide.progress || 0;
-      if (guideProgress > 0 && guideProgress < 0.95) return starterGuide;
-    }
-    for (const book of historyBooks) {
-      const p = book.progress || 0;
-      if (p > 0 && p < 0.95) return book;
-    }
-    return historyBooks[0] ?? null;
-  });
-
-  // Compact continue-reading strip for non-empty shelf in "书架" tab.
-  const continueBook = $derived.by(() => {
-    for (const book of shelfBooks) {
-      const p = book.progress || 0;
-      if (p > 0 && p < 0.95) return book;
-    }
-    const newest = [...shelfBooks].sort(
-      (a, b) => (b.lastOpenedAt ?? b.modifiedAt ?? 0) - (a.lastOpenedAt ?? a.modifiedAt ?? 0),
-    )[0];
-    if (newest && (newest.progress || 0) > 0) return newest;
-    return historyBooks[0] ?? null;
-  });
+  const lastReadBook = $derived(selectContinueBook(starterGuide ? [starterGuide] : [], historyBooks));
+  const continueBook = $derived(selectContinueBook(shelfBooks, historyBooks));
 
   const hasReadingStatsBadge = $derived(
     Boolean(readingStats && readingStats.totalSeconds >= 60),
@@ -1009,89 +842,18 @@
     }
   }
 
-  // Lazy, concurrency-capped (4) cover fetching for EPUB / MOBI / AZW3 / DOCX / PPTX with bounded LRU cache
-  $effect(() => {
-    const targets = visibleBooks.filter(
-      (b) =>
-        b.format === 'epub' ||
-        b.format === 'mobi' ||
-        b.format === 'cbz' ||
-        b.format === 'docx' ||
-        b.format === 'pptx',
-    );
-    const currentCovers = untrack(() => covers);
-    if (targets.length === 0) {
-      if (Object.keys(currentCovers).length > 0) {
-        covers = {};
-      }
-      return;
-    }
-
-    let cancelled = false;
-    const runEpoch = coverCacheEpoch;
-    const targetKeys = new Set<string>();
-    const boundedTargets: Array<{ item: LibraryBookItem; key: string }> = [];
-    for (const item of targets) {
-      const key = normalizeCoverKey(item.path, item.modifiedAt);
-      if (targetKeys.has(key)) continue;
-      if (targetKeys.size >= MAX_COVER_CACHE_ENTRIES) break;
-      targetKeys.add(key);
-      boundedTargets.push({ item, key });
-    }
-
-    const nextCovers: Record<string, string | null> = {};
-    let coversChanged = false;
-    const queue: Array<{ item: LibraryBookItem; key: string }> = [];
-
-    for (const { item, key } of boundedTargets) {
-      const cached = getCoverCacheEntry(key);
-      if (cached !== undefined) {
-        nextCovers[key] = cached;
-        if (!Object.prototype.hasOwnProperty.call(currentCovers, key) || currentCovers[key] !== cached) {
-          coversChanged = true;
-        }
-      } else {
-        if (Object.prototype.hasOwnProperty.call(currentCovers, key)) {
-          nextCovers[key] = currentCovers[key];
-        }
-        queue.push({ item, key });
-      }
-    }
-
-    if (!coversChanged) {
-      for (const existingKey of Object.keys(currentCovers)) {
-        if (!targetKeys.has(existingKey)) {
-          coversChanged = true;
-          break;
-        }
-      }
-    }
-    if (coversChanged) {
-      covers = nextCovers;
-    }
-
-    for (const { item, key } of queue) {
-      void scheduleCoverFetch(key, item.path, getBookCover, () => cancelled || runEpoch !== coverCacheEpoch)
-        .then((url) => {
-          if (cancelled || runEpoch !== coverCacheEpoch || !targetKeys.has(key)) return;
-          const prev = untrack(() => covers);
-          if (Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === url) return;
-          const updated: Record<string, string | null> = {};
-          for (const [k, v] of Object.entries(prev)) {
-            if (targetKeys.has(k)) updated[k] = v;
-          }
-          updated[key] = url;
-          covers = updated;
-        })
-        .catch(() => {
-          // Do not permanently negative-cache transient IPC errors.
-        });
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  });
+  const shelf = createShelfWindow(
+    () => visibleBooks,
+    () => viewMode,
+    () => [filterTab, selectedFolderPath, searchQuery, statusFilter, formatFilter, folderFilter, selectedTag, sortMode],
+    () => scrollPositions,
+  );
+  const coverState = useBookCovers(() =>
+    showShelfContinueBar && !continueBarCollapsed && continueBook
+      ? [continueBook, ...shelf.books]
+      : shelf.books,
+  );
+  const covers = $derived(coverState.value);
 
   $effect(() => {
     if (disabled) {
@@ -1530,6 +1292,7 @@
       {/if}
     </div>
   </header>
+  {@render shelfNotice?.()}
 
   <!-- Main borderless bookshelf / welcome area -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1984,7 +1747,7 @@
       </div>
     {/if}
 
-    <div class="lib-scroll">
+    <div class="lib-scroll" bind:this={shelf.elements.viewport}>
       <div class="lib-content-inner">
       {#if showShelfContinueBar}
         {#if continueBarCollapsed}
@@ -2218,54 +1981,18 @@
             </div>
           {/if}
         {/if}
-      {:else if viewMode === 'grid'}
-        <div class="lib-grid">
-          {#each visibleBooks as item (item.path)}
-            <BookCoverCard
-              {item}
-              viewMode="grid"
-              coverUrl={covers[normalizeCoverKey(item.path, item.modifiedAt)] ?? null}
-              author={item.author}
-              description={item.description}
-              selectionMode={selectionMode}
-              selected={selectedKeys.has(normalizePathKey(item.path))}
-              onToggleSelect={() => toggleSelectBook(item.path)}
-              {disabled}
-              onOpen={onOpenBook}
-              onToggleFavorite={onToggleFavorite}
-              onRemoveRecent={filterTab === 'recent' && onRemoveRecent
-                ? (book) => onRemoveRecent(book.path)
-                : undefined}
-              showAddToShelf={filterTab === 'recent'}
-              inShelf={item.inShelf ?? false}
-              onAddToShelf={filterTab === 'recent' && onAddToShelf
-                ? () => onAddToShelf(item.path)
-                : undefined}
-              {mobileMode}
-              onOpenActionSheet={onBookActionSheet
-                ? (book) => onBookActionSheet(book, filterTab === 'recent' || recentByKey.has(normalizePathKey(book.path)))
-                : undefined}
-              onContextMenu={onBookContextMenu ? handleBookContext : undefined}
-            />
-          {/each}
-
-          <button
-            type="button"
-            class="add-book-card"
-            {disabled}
-            title="导入文件到书架"
-            aria-label="导入文件到书架"
-            onclick={() => (onImportFiles ?? onOpenFile)()}
-          >
-            <span class="add-plus" aria-hidden="true">+</span>
-          </button>
-        </div>
       {:else}
-        <div class="lib-list">
-          {#each visibleBooks as item (item.path)}
+        <div
+          class:lib-grid={viewMode === 'grid'}
+          class:lib-list={viewMode === 'list'}
+          bind:this={shelf.elements.container}
+          style:padding-top={shelf.before + 'px'}
+          style:padding-bottom={shelf.after + 'px'}
+        >
+          {#each shelf.books as item (item.path)}
             <BookCoverCard
               {item}
-              viewMode="list"
+              {viewMode}
               coverUrl={covers[normalizeCoverKey(item.path, item.modifiedAt)] ?? null}
               author={item.author}
               description={item.description}
@@ -2290,16 +2017,30 @@
               onContextMenu={onBookContextMenu ? handleBookContext : undefined}
             />
           {/each}
-
-          <button
-            type="button"
-            class="list-add-row"
-            {disabled}
-            onclick={() => (onImportFiles ?? onOpenFile)()}
-          >
-            <span class="list-add-icon" aria-hidden="true">+</span>
-            <span>导入书籍或文档</span>
-          </button>
+          {#if shelf.atEnd}
+            {#if viewMode === 'grid'}
+              <button
+                type="button"
+                class="add-book-card"
+                {disabled}
+                title="导入文件到书架"
+                aria-label="导入文件到书架"
+                onclick={() => (onImportFiles ?? onOpenFile)()}
+              >
+                <span class="add-plus" aria-hidden="true">+</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="list-add-row"
+                {disabled}
+                onclick={() => (onImportFiles ?? onOpenFile)()}
+              >
+                <span class="list-add-icon" aria-hidden="true">+</span>
+                <span>导入书籍或文档</span>
+              </button>
+            {/if}
+          {/if}
         </div>
       {/if}
       </div>
@@ -3547,6 +3288,12 @@
     overflow-y: auto;
     padding-bottom: 32px;
     scrollbar-width: thin;
+  }
+
+  .lib-grid,
+  .lib-list {
+    flex: none;
+    overflow-anchor: none;
   }
 
   .lib-grid {

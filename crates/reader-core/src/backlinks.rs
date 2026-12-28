@@ -335,12 +335,12 @@ fn backlink_file_identity(file: &fs::File) -> Option<BacklinkFileIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return Some(BacklinkFileIdentity::Unix {
+        Some(BacklinkFileIdentity::Unix {
             dev: meta.dev(),
             ino: meta.ino(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
-        });
+        })
     }
     #[cfg(windows)]
     {

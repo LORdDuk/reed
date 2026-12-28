@@ -274,6 +274,9 @@ pub fn run() {
             app.manage(window_mode::WindowModeState::from_persisted(
                 initial_window_prefs,
             ));
+            #[cfg(mobile)]
+            app.manage(updater::UpdaterState);
+            #[cfg(desktop)]
             app.manage(updater::UpdaterState::default());
             #[cfg(desktop)]
             app.manage(watcher::WorkspaceWatcherState::default());

@@ -15,6 +15,32 @@ vi.mock('../src/lib/annotations', async (importOriginal) => {
 });
 
 const invokeMock = vi.hoisted(() => vi.fn());
+const intent = vi.hoisted(() => ({
+  receive: (_event: { action: string; uris: string[] }) => {},
+  consume: vi.fn(),
+  stage: vi.fn(),
+}));
+vi.mock('../src/lib/androidBridge', async (original) => ({
+  ...(await original<typeof import('../src/lib/androidBridge')>()),
+  listenAndroidIntent: async (cb: typeof intent.receive) => {
+    intent.receive = cb;
+    return () => {};
+  },
+  androidConsumePendingIntents: intent.consume,
+  importIncomingContentUris: intent.stage,
+}));
+
+const watcher = vi.hoisted(() => ({
+  emit: (_event: { treeChanged: boolean; activeDocumentChanged: boolean }) => {},
+}));
+vi.mock('../src/lib/window', async (original) => ({
+  ...(await original<typeof import('../src/lib/window')>()),
+  subscribeWorkspaceChanged: async (cb: typeof watcher.emit) => {
+    watcher.emit = cb;
+    return () => {};
+  },
+}));
+
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 vi.mock('../src/lib/api', async (importOriginal) => {
@@ -233,6 +259,10 @@ beforeEach(() => {
   Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(null);
+  intent.consume.mockResolvedValue({ uris: [] });
+  intent.stage.mockResolvedValue(22);
+  vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
+  vi.mocked(api.getBookCover).mockResolvedValue({ dataUrl: null });
   vi.mocked(api.bootstrapSession).mockResolvedValue(makeBootstrap());
   vi.mocked(api.listBacklinks).mockResolvedValue(emptyBacklinks());
   vi.mocked(api.listAnnotations).mockResolvedValue([]);
@@ -262,6 +292,323 @@ async function mountReader(overrides: Partial<BootstrapPayload> = {}) {
 }
 
 describe('Reader session regression checks', () => {
+  it.each([true, false])('limits the Android remove-copy action to managed files (managed=%s)', async (managed) => {
+    const root = managed ? '/app/library' : '/app/synced/vault';
+    const path = root + '/Book.md';
+    const ws: WorkspaceSnapshot = {
+      ...makeWorkspace(), kind: managed ? 'single-file' : 'folder',
+      rootPath: managed ? path : root, initialFile: path, fileCount: 1,
+      tree: [{ ...makeWorkspace().tree[0], name: 'Book.md', path }],
+    };
+    await mountReader({
+      workspace: ws, workspaces: [ws], isMobile: true, mobileLibraryRoot: '/app/library',
+      activeDocument: null, consumedLaunchToken: null,
+    });
+    const more = await screen.findByRole('button', { name: '更多操作 Book' });
+    await waitFor(() => expect(more.hasAttribute('disabled')).toBe(false));
+    await fireEvent.click(more);
+    await screen.findByText('打开阅读');
+    expect(!!screen.queryByText('移除本地副本…')).toBe(managed);
+  });
+
+  it.each([0.5, 0.95, 0.999, 1])('prioritizes the last unfinished book at progress %s on desktop', async (progress) => {
+    const recentFiles = ['B', 'A'].map((name, i) => ({
+      path: 'C:\\vault\\' + name + '.md', title: 'Doc ' + name, fileName: name + '.md',
+      lastOpenedAt: 1760000000 - i * 400,
+    }));
+    const { container } = await mountReader({
+      recentFiles, activeDocument: null, consumedLaunchToken: null,
+      readingProgress: { 'c:/vault/a.md': progress === 1 ? 1 : 0.3, 'c:/vault/b.md': progress },
+    });
+    await screen.findByRole('button', { name: '批量管理' });
+    if (progress === 1) {
+      expect(container.querySelector('.bento-continue-title')).toBeNull();
+    } else {
+      expect(container.querySelector('.bento-continue-title')?.textContent?.trim()).toBe('Doc B');
+      if (progress === 0.999) expect(container.querySelector('[aria-label="Doc B 阅读进度"]')?.getAttribute('aria-valuenow')).toBe('99');
+    }
+  });
+
+  it.each([false, true])('reconnects a shelf even when every root is offline (mobile=%s)', async (isMobile) => {
+    const ws = makeWorkspace();
+    vi.mocked(api.refreshActiveWorkspace).mockResolvedValueOnce({
+      workspace: ws, workspaces: [ws], unavailableTargets: [], readingProgress: { 'c:/vault/a.md': 0.63 },
+    });
+    await mountReader({
+      workspace: null, workspaces: [], activeDocument: null, consumedLaunchToken: null, isMobile,
+      unavailableTargets: [{ path: ws.rootPath, kind: 'folder' }],
+    });
+    await fireEvent.click(await screen.findByText('1 项暂时不可用'));
+    expect(document.body.textContent).toContain(ws.rootPath);
+    await fireEvent.click(screen.getByRole('button', { name: '重新连接' }));
+    await waitFor(() => expect(api.refreshActiveWorkspace).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByText('1 项暂时不可用')).toBeNull());
+    expect(screen.queryByText('已刷新工作区')).toBeTruthy();
+  });
+
+  it('removes an offline entry without opening or deleting its file', async () => {
+    const path = 'C:\\offline\\book.md';
+    vi.mocked(api.closeWorkspaceRoot).mockResolvedValueOnce({
+      workspace: null, workspaces: [], activeChanged: false, document: null, position: null,
+      recentFiles: [], favoriteFiles: [],
+    });
+    await mountReader({
+      workspace: null, workspaces: [], activeDocument: null, consumedLaunchToken: null,
+      unavailableTargets: [{ path, kind: 'single-file' }],
+    });
+    await fireEvent.click(await screen.findByText('1 项暂时不可用'));
+    await fireEvent.click(screen.getByRole('button', { name: '移出书架' }));
+    await waitFor(() => expect(api.closeWorkspaceRoot).toHaveBeenCalledWith(path, null, 1, expect.any(Number)));
+    await waitFor(() => expect(screen.queryByText('1 项暂时不可用')).toBeNull());
+    expect(api.readMarkdownFile).not.toHaveBeenCalled();
+  });
+
+  it('starts on the Android shelf even if the host restores the last document', async () => {
+    window.innerWidth = 390;
+    await mountReader({ isMobile: true, consumedLaunchToken: null });
+    await screen.findByRole('button', { name: '更多操作 A' });
+    expect(screen.queryByText(/Hello world from A/)).toBeNull();
+    expect(api.saveReadingPosition).not.toHaveBeenCalled();
+  });
+
+  it('opens the last Android book only after tapping Continue on the shelf', async () => {
+    const doc = makeMarkdownDoc();
+    const recentFiles = [{ path: doc.path!, fileName: 'A.md', title: doc.title, lastOpenedAt: 200 }];
+    const position = { scrollTop: 120, scrollRatio: 0.63, activeHeadingId: null, updatedAt: 200 };
+    vi.mocked(api.readMarkdownFile).mockResolvedValueOnce({
+      workspace: makeWorkspace(), document: doc, position, recentFiles,
+    });
+    await mountReader({
+      isMobile: true, activeDocument: null, consumedLaunchToken: null,
+      recentFiles, readingProgress: { 'c:/vault/a.md': 0.63 },
+    });
+    const resume = await screen.findByRole('button', { name: /继续阅读.*Doc A.*63%/ });
+    await waitFor(() => expect(resume.hasAttribute('disabled')).toBe(false));
+    expect(api.readMarkdownFile).not.toHaveBeenCalled();
+    await fireEvent.click(resume);
+    await screen.findByText(/Hello world from A/);
+    expect(api.readMarkdownFile).toHaveBeenCalledWith(doc.path, 1, expect.any(Number));
+  });
+
+  it.each(['cold', 'running'])('opens the requested Android VIEW document (%s)', async (when) => {
+    const payload = { action: 'view', uris: ['content://docs/B.md'] };
+    const b = makeMarkdownDoc({
+      path: 'C:\\vault\\B.md', fileName: 'B.md', title: 'Doc B', html: '<p>Body B</p>',
+    });
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValue({
+      workspace: makeWorkspace(), workspaces: [makeWorkspace()], document: b,
+      position: null, recentFiles: [], openedFileExplicitly: true,
+    });
+    if (when === 'cold') intent.consume.mockResolvedValueOnce(payload);
+    await mountReader(when === 'cold'
+      ? { isMobile: true, activeDocument: null, consumedLaunchToken: null }
+      : { isMobile: true });
+    if (when === 'running') {
+      await screen.findByText(/Hello world from A/);
+      intent.receive(payload);
+    }
+    await screen.findByText('Body B');
+    expect(intent.stage).toHaveBeenCalledWith(payload.uris, 'browse');
+    expect(api.openAuthorizedTarget).toHaveBeenCalledWith(22, 1, expect.any(Number), 'browse');
+    expect(screen.queryByText(/Hello world from A/)).toBeNull();
+  });
+
+  function openedAndroidBook(name: string) {
+    const document = makeMarkdownDoc({
+      path: 'C:\\vault\\' + name + '.md', fileName: name + '.md',
+      title: 'Doc ' + name, html: '<p>New body ' + name + '</p>',
+    });
+    return {
+      workspace: makeWorkspace(), workspaces: [makeWorkspace()], document,
+      position: null, recentFiles: [], openedFileExplicitly: true,
+    };
+  }
+
+  it('ignores a slow Android VIEW after a later document has opened', async () => {
+    const slow = deferred<number>();
+    intent.stage.mockImplementationOnce(() => slow.promise).mockResolvedValueOnce(32);
+    vi.mocked(api.openAuthorizedTarget).mockImplementation(async (token) =>
+      openedAndroidBook(token === 31 ? 'B' : 'C'),
+    );
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    intent.receive({ action: 'view', uris: ['content://docs/B.md'] });
+    intent.receive({ action: 'view', uris: ['content://docs/C.md'] });
+    await screen.findByText('New body C');
+    slow.resolve(31);
+    await wait(0);
+    expect(screen.queryByText('New body B')).toBeNull();
+    expect(screen.queryByText('New body C')).toBeTruthy();
+    expect(vi.mocked(api.openAuthorizedTarget).mock.calls.map(c => c[0])).toEqual([32]);
+  });
+
+  it.each(['success', 'error'])('ignores an older VIEW %s while the newer file is being copied', async (outcome) => {
+    const openingB = deferred<Awaited<ReturnType<typeof api.openAuthorizedTarget>>>();
+    const copyingC = deferred<number>();
+    intent.stage.mockResolvedValueOnce(31).mockImplementationOnce(() => copyingC.promise);
+    vi.mocked(api.openAuthorizedTarget)
+      .mockImplementationOnce(() => openingB.promise)
+      .mockResolvedValueOnce(openedAndroidBook('C'));
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    intent.receive({ action: 'view', uris: ['content://docs/B.md'] });
+    await waitFor(() => expect(api.openAuthorizedTarget).toHaveBeenCalledTimes(1));
+    intent.receive({ action: 'view', uris: ['content://docs/C.md'] });
+    if (outcome === 'error') openingB.reject(new Error('B 打开失败'));
+    else openingB.resolve(openedAndroidBook('B'));
+    await wait(0);
+    expect(screen.queryByText('B 打开失败')).toBeNull();
+    expect(screen.queryByText('New body B')).toBeNull();
+    expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+    copyingC.resolve(32);
+    await screen.findByText('New body C');
+  });
+
+  it('keeps the manual selection when a pending Android VIEW finishes', async () => {
+    const slow = deferred<number>();
+    intent.stage.mockImplementationOnce(() => slow.promise);
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValue(openedAndroidBook('B'));
+    await mountReader({ isMobile: true, consumedLaunchToken: null });
+    await waitFor(() => expect(intent.consume).toHaveBeenCalledTimes(1));
+    const [book] = await screen.findAllByRole('button', { name: /^打开 (Doc )?A(\.md)?$/i });
+    intent.receive({ action: 'view', uris: ['content://docs/B.md'] });
+    await fireEvent.click(book);
+    await screen.findByText(/Hello world from A/);
+    slow.resolve(31);
+    await wait(0);
+    expect(api.openAuthorizedTarget).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+  });
+
+  it('labels a cached page when an offline document cannot be read again', async () => {
+    vi.mocked(api.refreshActiveDocument).mockRejectedValueOnce(new Error('not found'));
+    await mountReader();
+    await screen.findByText(/Hello world from A/);
+    watcher.emit({ treeChanged: false, activeDocumentChanged: true });
+    await screen.findByText(/重新读取失败，当前显示的是缓存内容/);
+    expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+  });
+
+  it.each([false, true])('reads the replacement document after reconnecting (saved progress=%s)', async (saved) => {
+    const file = makeWorkspace().tree[0];
+    const ws: WorkspaceSnapshot = {
+      kind: 'single-file', rootPath: file.path, displayName: file.name, initialFile: file.path,
+      fileCount: 1, truncated: false, tree: [file],
+    };
+    const updated = { ...ws, tree: [{ ...file, modifiedAt: 901 }] };
+    vi.mocked(api.refreshActiveWorkspace).mockResolvedValueOnce({
+      workspace: null, workspaces: [], unavailableTargets: [{ path: ws.rootPath, kind: ws.kind }], readingProgress: {},
+    }).mockResolvedValueOnce({
+      workspace: updated, workspaces: [updated], unavailableTargets: [], readingProgress: {},
+    });
+    vi.mocked(api.refreshActiveDocument).mockRejectedValueOnce(new Error('not found'));
+    vi.mocked(api.readMarkdownFile).mockResolvedValue({
+      document: makeMarkdownDoc({ html: '<p>Replacement A.</p>' }),
+      position: saved ? { scrollTop: 51, scrollRatio: 0.63, activeHeadingId: null, updatedAt: 99 } : null,
+      recentFiles: [], workspace: updated,
+    });
+    await mountReader({ workspace: ws, workspaces: [ws] });
+    await screen.findByText(/Hello world from A/);
+    await fireEvent.click(await screen.findByRole('button', { name: '返回书架' }));
+    await waitFor(() => expect(screen.queryByText(/Hello world from A/)).toBeNull());
+    watcher.emit({ treeChanged: true, activeDocumentChanged: true });
+    await fireEvent.click(await screen.findByText('1 项暂时不可用'));
+    await fireEvent.click(await screen.findByRole('button', { name: '重新连接' }));
+    await screen.findByText('已刷新工作区');
+    const cards = await screen.findAllByRole('button', { name: /^打开 (Doc )?A(\.md)?$/i });
+    await fireEvent.click(cards[0]);
+    if (saved) {
+      await screen.findByRole('dialog', { name: '确认文件是否仍是同一本书' });
+      expect(screen.queryByText('Replacement A.')).toBeNull();
+      await fireEvent.click(screen.getByRole('button', { name: '取消打开' }));
+      expect(screen.queryByText('Replacement A.')).toBeNull();
+      await fireEvent.click(cards[0]);
+      await fireEvent.click(await screen.findByRole('button', { name: '是同一本书，继续打开' }));
+    }
+    await screen.findByText('Replacement A.');
+    expect(api.refreshActiveWorkspace).toHaveBeenCalledTimes(2);
+    expect(api.refreshActiveDocument).toHaveBeenCalledTimes(1);
+    expect(api.readMarkdownFile).toHaveBeenCalledTimes(saved ? 2 : 1);
+    expect(screen.queryByText(/Hello world from A/)).toBeNull();
+  });
+
+  it('returns progress with an Android share and imports consecutive shares in order', async () => {
+    const first = deferred<number>();
+    intent.stage.mockImplementationOnce(() => first.promise).mockResolvedValueOnce(51);
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValue({
+      workspace: makeWorkspace(), workspaces: [makeWorkspace()], document: null, position: null, recentFiles: [],
+      shelfImport: { requested: 1, added: 1, covered: 0, failed: 0, readingProgress: { 'c:/vault/a.md': 0.63 } },
+    });
+    await mountReader({ isMobile: true, consumedLaunchToken: null, activeDocument: null });
+    await screen.findByRole('button', { name: '更多操作 A' });
+    intent.receive({ action: 'send', uris: ['content://docs/A.md'] });
+    intent.receive({ action: 'send', uris: ['content://docs/B.md'] });
+    await waitFor(() => expect(intent.stage).toHaveBeenCalledTimes(1));
+    first.resolve(50);
+    await screen.findByRole('button', { name: /继续阅读.*63%/ });
+    await waitFor(() => expect(vi.mocked(api.openAuthorizedTarget).mock.calls.map(c => c[0])).toEqual([50, 51]));
+    expect(screen.queryByText(/Hello world from A/)).toBeNull();
+  });
+
+  it('keeps the original document when an Android VIEW target fails to open', async () => {
+    vi.mocked(api.openAuthorizedTarget).mockRejectedValueOnce(new Error('目标不可读'));
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    intent.receive({ action: 'view', uris: ['content://docs/B.md'] });
+    await screen.findByText('目标不可读');
+    expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+    expect(screen.queryByText('已导入书架')).toBeNull();
+  });
+
+  it('imports shared Android files without replacing the current document', async () => {
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValue({
+      workspace: makeWorkspace(), workspaces: [makeWorkspace()], document: null,
+      position: null, recentFiles: [], shelfImport: { requested: 2, added: 1, covered: 1, failed: 0 },
+    });
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    intent.receive({ action: 'send_multiple', uris: ['content://docs/B.md', 'content://docs/C.md'] });
+    await screen.findByText(/已选 2 项，新增 1 项，已包含 1 项/);
+    expect(api.openAuthorizedTarget).toHaveBeenCalledWith(22, 1, expect.any(Number), 'import');
+    expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+  });
+
+  it('keeps a failed position visible and retries the exact snapshot from the shelf', async () => {
+    vi.mocked(api.saveReadingPosition).mockRejectedValue(new Error('disk full'));
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    await fireEvent.click(await screen.findByRole('button', { name: '返回书架' }));
+    await screen.findByText(/阅读进度未保存.*disk full/);
+    await waitFor(() => expect(screen.queryByText(/Hello world from A/)).toBeNull());
+    const call = vi.mocked(api.saveReadingPosition).mock.calls.find((args) => args[2] === true);
+    expect(call).toBeTruthy();
+    vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
+    await fireEvent.click(screen.getByRole('button', { name: '重试保存' }));
+    expect(api.saveReadingPosition).toHaveBeenLastCalledWith(...call!);
+    await waitFor(() => expect(screen.queryByText(/阅读进度未保存/)).toBeNull());
+  });
+
+  it('submits only visible books when filtering a desktop batch selection', async () => {
+    const files = ['paper.pdf', 'guide.md'].map((name) => ({
+      name, path: 'C:\\in\\' + name, format: name.endsWith('.pdf') ? 'pdf' as const : 'markdown' as const,
+      isDir: false, children: [],
+    }));
+    const workspaces: WorkspaceSnapshot[] = files.map((f) => ({
+      kind: 'single-file', rootPath: f.path, displayName: f.name, initialFile: f.path,
+      tree: [f], fileCount: 1, truncated: false,
+    }));
+    vi.mocked(api.batchRemoveLibraryItems).mockResolvedValue({
+      workspaces: [], activeChanged: false, workspace: null, document: null, position: null,
+      recentFiles: [], favoriteFiles: [],
+    });
+    await mountReader({ workspaces, activeDocument: null, consumedLaunchToken: null });
+    await fireEvent.click(await screen.findByRole('button', { name: '批量管理' }));
+    await fireEvent.click(screen.getByRole('button', { name: '全选当前' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'PDF' }));
+    expect(screen.getByText('已选 1 项')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '批量移出书架' }));
+    expect(vi.mocked(api.batchRemoveLibraryItems).mock.calls[0][0]).toEqual([files[0].path]);
+  });
   it('does not restore a closed active tab during the next asynchronous read', async () => {
     const a = makeMarkdownDoc();
     const b = makeMarkdownDoc({

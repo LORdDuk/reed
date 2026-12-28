@@ -1,6 +1,6 @@
 mod recycle;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
@@ -89,8 +89,32 @@ pub struct PortableDocumentBackup {
     #[serde(default)]
     pub relative_hint: String,
     pub doc_path: String,
+    /// Optional for older backups, unavailable files, and large documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     #[serde(default)]
     pub annotations: Vec<Annotation>,
+}
+
+impl PortableDocumentBackup {
+    pub fn content_id(bytes: &[u8]) -> String {
+        sha256_hex(bytes)
+    }
+}
+
+/// One already resolved, authorized destination in a restore operation.
+pub struct AnnotationImport<'a> {
+    pub path: PathBuf,
+    pub portable_root: Option<PathBuf>,
+    pub incoming: &'a [Annotation],
+}
+
+#[derive(Debug, Default)]
+pub struct AnnotationImportStats {
+    pub restored_documents: usize,
+    pub added: usize,
+    pub conflicts: usize,
+    pub skipped: usize,
 }
 
 /// Portable cross-machine backup bundle for theme, typography, and annotations.
@@ -296,25 +320,28 @@ impl FileAnnotationStore {
         Ok(Some((text, len)))
     }
 
+    fn sanitize_annotation(raw: &Annotation) -> Option<Annotation> {
+        let id = raw.id.trim();
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Annotation {
+            id: id.to_string(),
+            anchor: Self::sanitize_anchor(&raw.anchor)?,
+            color: raw.color,
+            note: truncate_chars(raw.note.trim(), MAX_NOTE_CHARS),
+            created_at: raw.created_at,
+            updated_at: raw.updated_at.max(raw.created_at),
+        })
+    }
+
     fn sanitize_document_annotations(mut doc: DocumentAnnotations) -> DocumentAnnotations {
         let mut by_id: HashMap<String, usize> = HashMap::new();
         let mut cleaned: Vec<Annotation> =
             Vec::with_capacity(doc.annotations.len().min(MAX_ANNOTATIONS_PER_DOC));
         for raw_ann in doc.annotations.drain(..) {
-            let id = raw_ann.id.trim();
-            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            let Some(entry) = Self::sanitize_annotation(&raw_ann) else {
                 continue;
-            }
-            let Some(anchor) = Self::sanitize_anchor(&raw_ann.anchor) else {
-                continue;
-            };
-            let entry = Annotation {
-                id: id.to_string(),
-                anchor,
-                color: raw_ann.color,
-                note: truncate_chars(raw_ann.note.trim(), MAX_NOTE_CHARS),
-                created_at: raw_ann.created_at,
-                updated_at: raw_ann.updated_at.max(raw_ann.created_at),
             };
             if let Some(&idx) = by_id.get(&entry.id) {
                 if entry.updated_at >= cleaned[idx].updated_at {
@@ -524,11 +551,10 @@ impl FileAnnotationStore {
         Self::write_file_atomic_checked(dir, sidecar_path, payload)
     }
 
-    fn write_file_atomic_checked(
-        dir: &Path,
+    fn encode_sidecar(
         sidecar_path: &Path,
         payload: &DocumentAnnotations,
-    ) -> Result<(), CoreError> {
+    ) -> Result<String, CoreError> {
         if payload.annotations.len() > MAX_ANNOTATIONS_PER_DOC {
             return Err(CoreError::Render(format!(
                 "单篇批注合并后超过 {MAX_ANNOTATIONS_PER_DOC} 条，已保留原文件。"
@@ -542,6 +568,15 @@ impl FileAnnotationStore {
                 limit_bytes: MAX_SIDECAR_BYTES as u64,
             });
         }
+        Ok(json)
+    }
+
+    fn write_file_atomic_checked(
+        dir: &Path,
+        sidecar_path: &Path,
+        payload: &DocumentAnnotations,
+    ) -> Result<(), CoreError> {
+        let json = Self::encode_sidecar(sidecar_path, payload)?;
         let mut tmp = NamedTempFile::new_in(dir)?;
         tmp.write_all(json.as_bytes())?;
         tmp.flush()?;
@@ -1224,97 +1259,123 @@ impl FileAnnotationStore {
         Ok(())
     }
 
-    /// Merge incoming annotations (from a backup bundle) into a document's active sidecar store.
-    /// Returns the number of added or updated annotations.
+    /// Merge a single document using the same conflict policy as a full backup.
     pub fn merge_annotations_with_root(
         &self,
         doc_path: &Path,
         portable_root: Option<&Path>,
         incoming: &[Annotation],
     ) -> Result<usize, CoreError> {
-        if incoming.is_empty() {
-            return Ok(0);
-        }
+        let stats = self.merge_backup_batch(&[AnnotationImport {
+            path: doc_path.to_owned(),
+            portable_root: portable_root.map(Path::to_owned),
+            incoming,
+        }])?;
+        Ok(stats.added + stats.conflicts)
+    }
+
+    /// Preflight every destination before committing any incoming note. Re-reading
+    /// under the same lock bounds peak memory to one local sidecar, even when a
+    /// small backup targets thousands of already large annotation files.
+    pub fn merge_backup_batch(
+        &self,
+        imports: &[AnnotationImport<'_>],
+    ) -> Result<AnnotationImportStats, CoreError> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let normalized = Self::normalized_doc_path(doc_path);
-        let portable = match portable_root {
-            Some(root) => Self::portable_sidecar_for(doc_path, root)?,
+        let mut destinations = std::collections::HashSet::new();
+        let mut changes = Vec::new();
+        for item in imports {
+            if !destinations.insert(path_compare_key(&Self::normalized_doc_path(&item.path))) {
+                return Err(CoreError::Render(
+                    "备份中有多篇文档指向同一目标，已取消导入。".into(),
+                ));
+            }
+            let preview = self.merge_backup_document_locked(item, false)?;
+            if preview.restored_documents > 0 {
+                changes.push(item);
+            }
+        }
+
+        let mut total = AnnotationImportStats {
+            skipped: imports.iter().map(|item| item.incoming.len()).sum(),
+            ..Default::default()
+        };
+        for (index, item) in changes.iter().enumerate() {
+            let result = self.merge_backup_document_locked(item, true).map_err(|err| {
+                CoreError::Render(format!(
+                    "已完成 {} 篇，写入「{}」时出错，后续 {} 篇未处理。可重新导入同一备份，已恢复的批注不会重复。{err}",
+                    total.restored_documents, item.path.display(), changes.len() - index - 1,
+                ))
+            })?;
+            total.restored_documents += result.restored_documents;
+            total.added += result.added;
+            total.conflicts += result.conflicts;
+            total.skipped -= result.added + result.conflicts;
+        }
+        Ok(total)
+    }
+
+    fn merge_backup_document_locked(
+        &self,
+        item: &AnnotationImport<'_>,
+        commit: bool,
+    ) -> Result<AnnotationImportStats, CoreError> {
+        let mut stats = AnnotationImportStats::default();
+        if item.incoming.is_empty() {
+            return Ok(stats);
+        }
+        if item.incoming.len() > MAX_ANNOTATIONS_PER_DOC * 4 {
+            return Err(CoreError::Render("导入批注数量超出上限。".into()));
+        }
+        let normalized = Self::normalized_doc_path(&item.path);
+        let portable = match &item.portable_root {
+            Some(root) => Self::portable_sidecar_for(&item.path, root)?,
             None => None,
         };
+        let local = self.sidecar_path_for_normalized(&normalized);
+        let target = portable.as_ref().map(|(_, p, _)| p).unwrap_or(&local);
         self.restore_archived_locked(
-            doc_path,
+            &item.path,
             &normalized,
-            portable.as_ref().map(|(_, path, _)| path.as_path()),
+            portable.as_ref().map(|(_, p, _)| p.as_path()),
         )?;
         let mut doc = Self::sanitize_document_annotations(self.read_seed_annotations_locked(
             &normalized,
-            portable.as_ref().map(|(_, s, _)| s.as_path()),
-            portable.as_ref().map(|(_, _, r)| r.as_str()),
+            portable.as_ref().map(|(_, p, _)| p.as_path()),
+            portable.as_ref().map(|(_, _, rel)| rel.as_str()),
             MAX_SIDECAR_BYTES,
         )?);
-
-        let mut index_by_id: HashMap<String, usize> = doc
-            .annotations
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.id.clone(), i))
-            .collect();
-        let mut changed_ids: HashSet<String> = HashSet::new();
-        let max_incoming = MAX_ANNOTATIONS_PER_DOC * 4;
-        if incoming.len() > max_incoming {
-            return Err(CoreError::Render("导入批注数量超出上限。".into()));
-        }
-
-        for raw_ann in incoming.iter().take(max_incoming) {
-            let id = raw_ann.id.trim();
-            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
-                continue;
-            }
-            let Some(anchor) = Self::sanitize_anchor(&raw_ann.anchor) else {
-                continue;
-            };
-            let clean = Annotation {
-                id: id.to_string(),
-                anchor,
-                color: raw_ann.color,
-                note: truncate_chars(raw_ann.note.trim(), MAX_NOTE_CHARS),
-                created_at: raw_ann.created_at,
-                updated_at: raw_ann.updated_at.max(raw_ann.created_at),
-            };
-            if let Some(&idx) = index_by_id.get(&clean.id) {
-                if clean.updated_at > doc.annotations[idx].updated_at {
-                    changed_ids.insert(clean.id.clone());
-                    doc.annotations[idx] = clean;
+        for candidate in item.incoming.iter().filter_map(Self::sanitize_annotation) {
+            let before = doc.annotations.len();
+            let collision = doc.annotations.iter().any(|a| a.id == candidate.id);
+            Self::merge_distinct(&mut doc.annotations, vec![candidate])?;
+            if doc.annotations.len() > before {
+                if collision {
+                    stats.conflicts += 1;
+                } else {
+                    stats.added += 1;
                 }
-            } else if doc.annotations.len() < MAX_ANNOTATIONS_PER_DOC {
-                let id_key = clean.id.clone();
-                index_by_id.insert(id_key.clone(), doc.annotations.len());
-                changed_ids.insert(id_key);
-                doc.annotations.push(clean);
-            } else {
-                return Err(CoreError::Render(
-                    "合并后单篇批注超出上限，已保留原文件。".into(),
-                ));
             }
         }
-
-        let merged_count = changed_ids.len();
-        if merged_count > 0 {
-            doc.version = ANNOTATION_SCHEMA_VERSION;
-            Self::sort_annotations(&mut doc.annotations);
-            if let Some((ref ann_dir, ref p_sidecar, ref rel_posix)) = portable {
-                let app_sidecar = self.sidecar_path_for_normalized(&normalized);
-                doc.doc_path = rel_posix.clone();
-                Self::write_file_atomic_in_portable(ann_dir, p_sidecar, &doc)?;
-                remove_file_ignore_not_found(&app_sidecar)?;
-            } else {
-                let sidecar = self.sidecar_path_for_normalized(&normalized);
-                doc.doc_path = normalized;
-                self.write_file_atomic(&sidecar, &doc)?;
-            }
+        if stats.added + stats.conflicts == 0 {
+            return Ok(stats);
         }
-
-        Ok(merged_count)
+        doc.version = ANNOTATION_SCHEMA_VERSION;
+        doc.doc_path = portable
+            .as_ref()
+            .map(|(_, _, rel)| rel.clone())
+            .unwrap_or(normalized);
+        Self::sort_annotations(&mut doc.annotations);
+        if !commit {
+            Self::encode_sidecar(target, &doc)?;
+        } else if let Some((dir, path, _)) = &portable {
+            Self::write_file_atomic_in_portable(dir, path, &doc)?;
+            remove_file_ignore_not_found(&local)?;
+        } else {
+            self.write_file_atomic(&local, &doc)?;
+        }
+        stats.restored_documents = 1;
+        Ok(stats)
     }
 
     fn read_sidecars_from_dir(dir: &Path) -> Result<Vec<DocumentAnnotations>, CoreError> {
@@ -2296,7 +2357,7 @@ mod tests {
         assert_eq!(after_rename.len(), 1);
         assert_eq!(after_rename[0].id, added.id);
 
-        // Merging incoming backup deduplicates by id and keeps newer updated_at.
+        // A newer backup wins the primary ID, but keeps the local revision recoverable.
         let mut newer = added.clone();
         newer.note = "updated from backup".to_string();
         newer.updated_at = added.updated_at + 10;
@@ -2313,13 +2374,18 @@ mod tests {
             .unwrap();
         assert_eq!(merged, 2);
         let listed = store.list_with_root(&renamed, Some(&root)).unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|a| a.note == "updated from backup"));
+        assert_eq!(listed.len(), 3);
+        assert!(listed
+            .iter()
+            .any(|a| a.id == added.id && a.note == "updated from backup"));
+        assert!(listed
+            .iter()
+            .any(|a| a.id.starts_with("conflict-") && a.note == added.note));
 
         // Portable sidecar listing returns the document annotations.
         let all_portable = FileAnnotationStore::list_all_portable_sidecars(&root).unwrap();
         assert_eq!(all_portable.len(), 1);
-        assert_eq!(all_portable[0].1.annotations.len(), 2);
+        assert_eq!(all_portable[0].1.annotations.len(), 3);
 
         // Delete remaining removes portable sidecar cleanly.
         assert!(store
@@ -2463,7 +2529,13 @@ mod tests {
         let count = store
             .merge_annotations_with_root(&doc, Some(&root), &[dup1, dup2, bad_ctrl])
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
+        let notes = store.list_with_root(&doc, Some(&root)).unwrap();
+        assert!(notes.iter().any(|a| a.id == "ann-dup" && a.note == "v2"));
+        assert!(notes
+            .iter()
+            .any(|a| a.id.starts_with("conflict-") && a.note == "v1"));
+        assert!(!notes.iter().any(|a| a.note == "nope"));
 
         // Relative export path must be rejected.
         assert!(FileAnnotationStore::write_markdown_export(Path::new("notes.md"), "# Hi").is_err());

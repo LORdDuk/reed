@@ -27,21 +27,21 @@ use reader_core::{
     extract_docx_cover_image, extract_epub_cover_image, extract_markdown_preview_excerpt,
     extract_markdown_title_hint, extract_mobi_cover_image, extract_pptx_cover_image,
     inspect_relative_markdown, is_supported_document_file, is_unc_path, load_local_dictionary,
-    normalize_display_path, open_target, path_has_ignored_dir_relative_to, path_is_within,
-    paths_equal, read_document_in_scope_at_section, read_file_bounded,
-    reject_symlink_components_under, resolve_wikilink_target, strip_prefix_components,
-    validate_exported_svg, write_safe_export_file, Annotation, AnnotationAnchor,
-    AnnotationStorageMode, BacklinksResponse, BookCustomMeta, BookmarkEntry, CloseBehavior,
-    DictionaryInfo, DictionaryLookupResponse, DocumentFormat, FavoriteEntry, FileAnnotationStore,
-    GlobalAnnotationDocumentGroup, GlobalAnnotationsResponse, HighlightColor, PageOrientation,
-    PaperSize, PdfExportOptions, PdfRasterPage, PortableBackupBundle, PortableDocumentBackup,
-    RawHtmlPolicy, ReaderPreferences, ReadingPosition, ReadingStats, RecentEntry,
-    RelativeMarkdownResolution, RenderedDocument, SearchOptions, ThemeMode, WikilinkPreview,
-    WikilinkResolution, WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSearchResponse,
-    WorkspaceSnapshot, WorkspaceTarget, BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES,
-    MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES, MAX_OPENED_WORKSPACES, MAX_PDF_EXTRACT_PAGES,
-    MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES, PORTABLE_ANNOTATIONS_SUBDIR,
-    PORTABLE_REED_DIR,
+    normalize_display_path, open_target, path_compare_key as path_compare_key_local,
+    path_has_ignored_dir_relative_to, path_is_within, paths_equal,
+    read_document_in_scope_at_section, read_file_bounded, reject_symlink_components_under,
+    resolve_wikilink_target, strip_prefix_components, validate_exported_svg,
+    write_safe_export_file, Annotation, AnnotationAnchor, AnnotationStorageMode, BacklinksResponse,
+    BookCustomMeta, BookmarkEntry, CloseBehavior, DictionaryInfo, DictionaryLookupResponse,
+    DocumentFormat, FavoriteEntry, FileAnnotationStore, GlobalAnnotationDocumentGroup,
+    GlobalAnnotationsResponse, HighlightColor, PageOrientation, PaperSize, PdfExportOptions,
+    PdfRasterPage, PortableBackupBundle, PortableDocumentBackup, RawHtmlPolicy, ReaderPreferences,
+    ReadingPosition, ReadingStats, RecentEntry, RelativeMarkdownResolution, RenderedDocument,
+    SearchOptions, ThemeMode, WikilinkPreview, WikilinkResolution, WorkspaceKind, WorkspaceNode,
+    WorkspaceScope, WorkspaceSearchResponse, WorkspaceSnapshot, WorkspaceTarget,
+    BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES, MAX_BACKUP_DOCUMENTS, MAX_EXPORT_MEDIA_BYTES,
+    MAX_PDF_EXTRACT_PAGES, MAX_PDF_EXTRACT_PAGE_JPEG_BYTES, MAX_PDF_EXTRACT_TOTAL_BYTES,
+    PORTABLE_ANNOTATIONS_SUBDIR, PORTABLE_REED_DIR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -81,6 +81,8 @@ pub struct BootstrapPayload {
     pub install_kind: crate::updater::InstallKind,
     pub platform: String,
     pub is_mobile: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile_library_root: Option<String>,
     pub tray_available: bool,
     pub recent_files: Vec<RecentEntry>,
     pub favorite_files: Vec<FavoriteEntry>,
@@ -96,6 +98,8 @@ pub struct BootstrapPayload {
     pub active_bookmarks: Vec<BookmarkEntry>,
     pub workspace: Option<WorkspaceSnapshot>,
     pub workspaces: Vec<WorkspaceSnapshot>,
+    #[serde(default)]
+    pub unavailable_targets: Vec<WorkspaceTarget>,
     pub active_document: Option<RenderedDocument>,
     pub active_position: Option<ReadingPosition>,
     pub samples_available: bool,
@@ -214,18 +218,16 @@ fn ensure_pdf_export_navigation_allowed(state: &AppState) -> Result<(), String> 
 
 /// True for a symbolic link, and on Windows also for any other reparse point (e.g. a junction).
 fn metadata_is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        meta.file_type().is_symlink()
     }
 }
 
@@ -466,22 +468,6 @@ fn resolve_scoped_local_path_status(
 
 static COVER_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_COVERS);
 
-fn path_compare_key_local(path: &str) -> String {
-    let norm = path.replace('\\', "/");
-    #[cfg(windows)]
-    {
-        norm.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        norm
-    }
-}
-
-fn normalized_progress_key(path: &str) -> String {
-    path.replace('\\', "/").to_ascii_lowercase()
-}
-
 fn collect_workspace_file_paths(nodes: &[WorkspaceNode], out: &mut Vec<String>) {
     for node in nodes {
         if node.is_dir {
@@ -511,7 +497,10 @@ fn collect_reading_progress_from_state(
         .chain(s.recent_files.iter().map(|e| e.path.as_str()))
         .chain(s.favorite_files.iter().map(|e| e.path.as_str()))
     {
-        if let Some(pos) = s.get_position(path) {
+        // Workspace and recent paths have already been normalized. Avoid a disk
+        // lookup per book while holding the session lock on large shelves.
+        let key = path_compare_key_local(path);
+        if let Some(pos) = s.positions.get(&key) {
             let ratio = if pos.scroll_ratio.is_finite() {
                 pos.scroll_ratio.clamp(0.0, 1.0)
             } else {
@@ -523,7 +512,7 @@ fn collect_reading_progress_from_state(
                 }
                 _ => ratio,
             };
-            map.insert(normalized_progress_key(path), overall);
+            map.insert(key, overall);
         }
     }
     map
@@ -636,6 +625,19 @@ pub struct OpenTargetResponse {
     pub recent_files: Vec<RecentEntry>,
     #[serde(default)]
     pub opened_file_explicitly: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shelf_import: Option<ShelfImportSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfImportSummary {
+    pub requested: usize,
+    pub added: usize,
+    pub covered: usize,
+    pub failed: usize,
+    pub unavailable_targets: Vec<WorkspaceTarget>,
+    pub reading_progress: HashMap<String, f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -688,6 +690,8 @@ pub struct ConfirmRelativeResponse {
 pub struct RefreshWorkspacesResponse {
     pub workspace: Option<WorkspaceSnapshot>,
     pub workspaces: Vec<WorkspaceSnapshot>,
+    pub unavailable_targets: Vec<WorkspaceTarget>,
+    pub reading_progress: HashMap<String, f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -721,44 +725,78 @@ fn merge_workspace_list(
     existing: &[ActiveWorkspace],
     incoming: ActiveWorkspace,
 ) -> Vec<ActiveWorkspace> {
-    let incoming_root = PathBuf::from(&incoming.snapshot.root_path);
-    let mut next: Vec<ActiveWorkspace> = Vec::with_capacity(existing.len() + 1);
-    let mut replaced = false;
-
-    for ws in existing {
-        let ws_root = PathBuf::from(&ws.snapshot.root_path);
-        if incoming.snapshot.kind == WorkspaceKind::Folder
-            && ws.snapshot.kind == WorkspaceKind::SingleFile
-            && path_is_within(&ws_root, &incoming_root)
-        {
-            continue;
-        }
-        if ws.snapshot.kind == incoming.snapshot.kind && paths_equal(&ws_root, &incoming_root) {
-            if !replaced {
-                next.push(incoming.clone());
-                replaced = true;
-            }
-            continue;
-        }
-        next.push(ws.clone());
-    }
-
-    if !replaced {
-        next.push(incoming.clone());
-    }
-
-    while next.len() > MAX_OPENED_WORKSPACES {
-        if let Some(evict_idx) = next.iter().position(|ws| {
-            !(ws.snapshot.kind == incoming.snapshot.kind
-                && paths_equal(Path::new(&ws.snapshot.root_path), &incoming_root))
-        }) {
-            next.remove(evict_idx);
-        } else {
-            break;
-        }
-    }
-
+    let mut next = existing.to_vec();
+    merge_workspace_into(&mut next, incoming);
     next
+}
+
+fn folder_lists(ws: &ActiveWorkspace, file: &Path) -> bool {
+    ws.snapshot.kind == WorkspaceKind::Folder
+        && ws.scope.allows_document(file)
+        && contains_file(&ws.snapshot, &normalize_display_path(file))
+}
+
+// Persist the same membership as the visible snapshots. Keep unavailable roots
+// until the user removes them or an exact root is reconnected.
+fn merged_catalog(
+    session: &crate::state::SessionState,
+    merged: &[ActiveWorkspace],
+) -> Vec<WorkspaceTarget> {
+    let mut targets = Vec::with_capacity(merged.len());
+    let mut seen = HashSet::with_capacity(merged.len());
+    for ws in merged {
+        let snapshot = &ws.snapshot;
+        seen.insert(shelf_key(snapshot.kind, &snapshot.root_path));
+        targets.push(WorkspaceTarget {
+            kind: snapshot.kind,
+            path: snapshot.root_path.clone(),
+        });
+    }
+    targets.extend(unavailable_shelf_targets(session).into_iter().filter(|t| {
+        !seen.contains(&shelf_key(t.kind, &t.path))
+            && !(t.kind == WorkspaceKind::SingleFile
+                && merged.iter().any(|ws| folder_lists(ws, Path::new(&t.path))))
+    }));
+    targets
+}
+
+// Only a file actually listed in the snapshot can lose its standalone entry.
+fn merge_workspace_into(next: &mut Vec<ActiveWorkspace>, incoming: ActiveWorkspace) {
+    let kind = incoming.snapshot.kind;
+    let root = Path::new(&incoming.snapshot.root_path);
+    if kind == WorkspaceKind::SingleFile {
+        if next.iter().any(|ws| folder_lists(ws, root)) {
+            return;
+        }
+    } else {
+        let visible = incoming.snapshot.visible_file_keys();
+        next.retain(|ws| {
+            ws.snapshot.kind != WorkspaceKind::SingleFile
+                || !visible.contains(&path_compare_key_local(&ws.snapshot.root_path))
+        });
+    }
+    if let Some(previous) = next
+        .iter_mut()
+        .find(|ws| ws.snapshot.kind == kind && paths_equal(Path::new(&ws.snapshot.root_path), root))
+    {
+        *previous = incoming;
+    } else {
+        next.push(incoming);
+    }
+}
+
+fn check_shelf_capacity(roots: &[ActiveWorkspace]) -> Result<(), String> {
+    reader_core::ShelfUsage::from_kinds(roots.iter().map(|ws| ws.snapshot.kind)).validate()
+}
+
+// Bound work per operation independently of shelf size and filesystem watchers.
+pub(crate) const MAX_PICK_ITEMS: usize = 100;
+
+pub(crate) fn check_pick_count(requested: usize) -> Result<(), String> {
+    if requested > MAX_PICK_ITEMS {
+        return Err(format!("单次选择上限为 {MAX_PICK_ITEMS} 项，已选 {requested} 项。本次未添加，请分批选择或导入文件夹。"));
+    }
+    Ok(())
 }
 
 fn first_file_in_nodes(nodes: &[WorkspaceNode]) -> Option<&str> {
@@ -774,36 +812,56 @@ fn first_file_in_nodes(nodes: &[WorkspaceNode]) -> Option<&str> {
     None
 }
 
+/// Bound OS watcher registrations independently of the number of shelf entries.
+/// The current document wins a slot, then folders, then other independent files.
+fn live_roots<'a>(
+    workspaces: &'a [ActiveWorkspace],
+    active: Option<&Path>,
+) -> Vec<&'a ActiveWorkspace> {
+    const WATCH_LIMIT: usize = 20;
+    let mut roots: Vec<_> = workspaces.iter().collect();
+    roots.sort_by_key(|ws| {
+        if active.is_some_and(|p| ws.scope.allows_document(p)) {
+            0
+        } else if ws.snapshot.kind == WorkspaceKind::Folder {
+            1
+        } else {
+            2
+        }
+    });
+    roots.truncate(WATCH_LIMIT);
+    roots
+}
+
 #[cfg(desktop)]
 fn sync_watcher_from_state(app: &AppHandle, state: &AppState, active_file: Option<&str>) {
     let Some(watcher) = app.try_state::<crate::watcher::WorkspaceWatcherState>() else {
         return;
     };
-    let (roots, session_active_path) = {
+    let (roots, active_path) = {
         let Ok(session) = state.session.lock() else {
             return;
         };
-        let roots: Vec<crate::watcher::WatchRoot> = session
-            .workspaces
-            .iter()
+        let active_path = active_file
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| session.active_document_path.clone())
+            .or_else(|| {
+                session
+                    .active
+                    .as_ref()
+                    .filter(|a| a.snapshot.kind == WorkspaceKind::SingleFile)
+                    .map(|a| PathBuf::from(&a.snapshot.root_path))
+            });
+        let roots = live_roots(&session.workspaces, active_path.as_deref())
+            .into_iter()
             .map(|ws| crate::watcher::WatchRoot {
                 kind: ws.snapshot.kind,
                 root_path: PathBuf::from(&ws.snapshot.root_path),
             })
             .collect();
-        let fallback_active = session.active_document_path.clone().or_else(|| {
-            session
-                .active
-                .as_ref()
-                .filter(|a| a.snapshot.kind == WorkspaceKind::SingleFile)
-                .map(|a| PathBuf::from(&a.snapshot.root_path))
-        });
-        (roots, fallback_active)
+        (roots, active_path)
     };
-    let active_path = active_file
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or(session_active_path);
     watcher.sync_targets(app, roots, active_path);
 }
 
@@ -824,7 +882,13 @@ pub async fn bootstrap_session(
     let samples_dir = resolve_samples_dir(&app);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let mut payload = bootstrap_session_with_stamp(samples_dir, stamp, &state)?;
+        let mut payload = bootstrap_session_with_stamp(samples_dir, stamp, &state, cfg!(mobile))?;
+        #[cfg(mobile)]
+        {
+            payload.mobile_library_root = crate::mobile_io::mobile_library_dir(&app)
+                .ok()
+                .map(|path| normalize_display_path(&canonical_display_path(&path)));
+        }
         if let Some(wm_state) = app.try_state::<crate::window_mode::WindowModeState>() {
             payload.window_mode = wm_state.snapshot();
         }
@@ -845,7 +909,7 @@ pub(crate) fn bootstrap_session_with_samples(
 ) -> Result<BootstrapPayload, String> {
     let stamp = state.begin_new_session();
     state.mark_webview_ready();
-    bootstrap_session_with_stamp(samples_dir, stamp, state)
+    bootstrap_session_with_stamp(samples_dir, stamp, state, cfg!(mobile))
 }
 
 pub(crate) fn resolve_sample_guide_target(samples_dir: &Path) -> PathBuf {
@@ -856,17 +920,72 @@ pub(crate) fn resolve_sample_guide_target(samples_dir: &Path) -> PathBuf {
     samples_dir.to_path_buf()
 }
 
+#[derive(PartialEq, Eq)]
+enum ShelfTargetStatus {
+    Ready,
+    Unavailable,
+    Invalid,
+}
+
+/// Offline paths stay in the catalog, but never confer workspace permissions.
+/// Revalidate the original path on each reconnect, including all ancestors.
+fn shelf_target_status(target: &WorkspaceTarget) -> ShelfTargetStatus {
+    use ShelfTargetStatus::*;
+    let path = Path::new(&target.path);
+    if !path.is_absolute()
+        || is_unc_path(path)
+        || (target.kind == WorkspaceKind::SingleFile && !is_supported_document_file(path))
+    {
+        return Invalid;
+    }
+    let mut prefix = PathBuf::new();
+    for part in path.components() {
+        prefix.push(part);
+        match part {
+            std::path::Component::ParentDir => return Invalid,
+            std::path::Component::Normal(_) => {}
+            _ => continue,
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if metadata_is_reparse_or_symlink(&meta) => return Invalid,
+            Ok(_) => {}
+            Err(_) => return Unavailable,
+        }
+    }
+    let Ok(canonical) = canonicalize_local_path(path) else {
+        return Unavailable;
+    };
+    if is_unc_path(&canonical) || !paths_equal(&canonical, path) {
+        return Invalid;
+    }
+    match target.kind {
+        WorkspaceKind::Folder if canonical.is_dir() => Ready,
+        WorkspaceKind::SingleFile if canonical.is_file() => Ready,
+        _ => Invalid,
+    }
+}
+
+fn load_shelf_target(target: &WorkspaceTarget) -> Option<ActiveWorkspace> {
+    let path = Path::new(&target.path);
+    let snapshot = open_target(path).ok()?;
+    if snapshot.kind != target.kind || !paths_equal(Path::new(&snapshot.root_path), path) {
+        return None;
+    }
+    let scope = WorkspaceScope::from_snapshot(&snapshot).ok()?;
+    Some(ActiveWorkspace { scope, snapshot })
+}
+
 fn bootstrap_session_with_stamp(
     samples_dir: Option<PathBuf>,
     stamp: RequestStamp,
     state: &AppState,
+    is_mobile: bool,
 ) -> Result<BootstrapPayload, String> {
     let samples_available = samples_dir.is_some();
     let sample_guide_target = samples_dir.as_deref().map(resolve_sample_guide_target);
     let app_version = crate::updater::current_app_version();
     let install_kind = crate::updater::detect_install_kind();
     let platform = current_platform_name().to_string();
-    let is_mobile = cfg!(mobile);
 
     let (
         theme,
@@ -901,33 +1020,20 @@ fn bootstrap_session_with_stamp(
             session.store.read_only_reason().map(str::to_owned),
         )
     };
-    let target_is_valid = |t: &WorkspaceTarget| -> bool {
-        let p = Path::new(&t.path);
-        if is_unc_path(p) || path_has_reparse_point_component(p) {
-            return false;
+    let mut unavailable_keys = HashSet::new();
+    let mut removed_target_keys = HashSet::new();
+    for target in &raw_opened_targets {
+        let key = path_compare_key_local(&target.path);
+        match shelf_target_status(target) {
+            ShelfTargetStatus::Ready => {}
+            ShelfTargetStatus::Unavailable => {
+                unavailable_keys.insert(key);
+            }
+            ShelfTargetStatus::Invalid => {
+                removed_target_keys.insert(key);
+            }
         }
-        let Ok(sym) = fs::symlink_metadata(p) else {
-            return false;
-        };
-        if sym.file_type().is_symlink() {
-            return false;
-        }
-        let Ok(canon) = canonicalize_local_path(p) else {
-            return false;
-        };
-        if is_unc_path(&canon) || !paths_equal(&canon, p) {
-            return false;
-        }
-        match t.kind {
-            WorkspaceKind::Folder => canon.is_dir(),
-            WorkspaceKind::SingleFile => canon.is_file() && is_supported_document_file(&canon),
-        }
-    };
-    let removed_target_keys: HashSet<String> = raw_opened_targets
-        .iter()
-        .filter(|t| !target_is_valid(t))
-        .map(|t| path_compare_key_local(&t.path))
-        .collect();
+    }
     let removed_recent_keys: HashSet<String> = raw_recent_files
         .iter()
         .filter(|r| !is_valid_recent_local_file(&r.path))
@@ -940,7 +1046,7 @@ fn bootstrap_session_with_stamp(
         .collect();
     let prune_last_target = last_target
         .as_ref()
-        .map(|t| !target_is_valid(t))
+        .map(|t| shelf_target_status(t) != ShelfTargetStatus::Ready)
         .unwrap_or(false);
     let prune_last_active = last_active_file
         .as_deref()
@@ -1032,7 +1138,11 @@ fn bootstrap_session_with_stamp(
                     });
                 }
                 if prune_last_target {
-                    s.last_target = s.opened_targets.first().cloned();
+                    s.last_target = s
+                        .opened_targets
+                        .iter()
+                        .find(|t| !unavailable_keys.contains(&path_compare_key_local(&t.path)))
+                        .cloned();
                 }
                 if prune_last_active {
                     s.last_active_file = None;
@@ -1065,46 +1175,32 @@ fn bootstrap_session_with_stamp(
     let mut consumed_launch_token: Option<u64> = None;
     let launch_target = pending_launch.map(|p| p.path);
 
-    let mut restored_workspaces: Vec<ActiveWorkspace> = Vec::new();
-
+    // The persisted catalog is already deduplicated. Build each authorized
+    // scope once instead of re-cloning every previous tree for each book.
+    let mut restored_workspaces = Vec::with_capacity(opened_targets.len());
+    let mut unavailable_targets = Vec::new();
     for target in &opened_targets {
-        let p = Path::new(&target.path);
-        if is_unc_path(p) || !p.exists() {
+        if state.is_request_stale(stamp) {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        let key = path_compare_key_local(&target.path);
+        if removed_target_keys.contains(&key) {
             continue;
         }
-        if target.kind == WorkspaceKind::SingleFile {
-            let canonical = canonical_display_path(p);
-            if restored_workspaces.iter().any(|ws| {
-                ws.snapshot.kind == WorkspaceKind::Folder && ws.scope.allows_document(&canonical)
-            }) {
+        if !unavailable_keys.contains(&key) {
+            if let Some(ws) = load_shelf_target(target) {
+                restored_workspaces.push(ws);
                 continue;
             }
         }
-        if let Ok(snapshot) = open_target(p) {
-            if paths_equal(Path::new(&snapshot.root_path), p) {
-                if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
-                    restored_workspaces = merge_workspace_list(
-                        &restored_workspaces,
-                        ActiveWorkspace { scope, snapshot },
-                    );
-                }
-            }
-        }
+        unavailable_targets.push(target.clone());
     }
 
-    if restored_workspaces.is_empty() {
+    if restored_workspaces.is_empty() && opened_targets.is_empty() {
         if let Some(target) = last_target.as_ref() {
-            let p = Path::new(&target.path);
-            if !is_unc_path(p) && p.exists() {
-                if let Ok(snapshot) = open_target(p) {
-                    if paths_equal(Path::new(&snapshot.root_path), p) {
-                        if let Ok(scope) = WorkspaceScope::from_snapshot(&snapshot) {
-                            restored_workspaces = merge_workspace_list(
-                                &restored_workspaces,
-                                ActiveWorkspace { scope, snapshot },
-                            );
-                        }
-                    }
+            if shelf_target_status(target) == ShelfTargetStatus::Ready {
+                if let Some(ws) = load_shelf_target(target) {
+                    restored_workspaces.push(ws);
                 }
             }
         }
@@ -1160,6 +1256,7 @@ fn bootstrap_session_with_stamp(
                     install_kind,
                     platform,
                     is_mobile,
+                    mobile_library_root: None,
                     tray_available,
                     recent_files: opened.recent_files,
                     favorite_files: favorite_files.clone(),
@@ -1170,6 +1267,7 @@ fn bootstrap_session_with_stamp(
                     active_bookmarks,
                     workspace: Some(opened.workspace),
                     workspaces: opened.workspaces,
+                    unavailable_targets,
                     active_document: opened.document,
                     active_position: opened.position,
                     samples_available,
@@ -1193,7 +1291,8 @@ fn bootstrap_session_with_stamp(
         }
     }
 
-    if restored_workspaces.is_empty() {
+    // Mobile shows the shelf first. The guide and saved book are opened on demand.
+    if !is_mobile && restored_workspaces.is_empty() {
         if let Some(target_path) = sample_guide_target {
             match open_workspace_internal_with_options(&target_path, None, false, stamp, state) {
                 Ok(opened) => {
@@ -1217,6 +1316,7 @@ fn bootstrap_session_with_stamp(
                         install_kind,
                         platform,
                         is_mobile,
+                        mobile_library_root: None,
                         tray_available,
                         recent_files: opened.recent_files,
                         favorite_files: favorite_files.clone(),
@@ -1227,6 +1327,7 @@ fn bootstrap_session_with_stamp(
                         active_bookmarks,
                         workspace: Some(opened.workspace),
                         workspaces: opened.workspaces,
+                        unavailable_targets,
                         active_document: opened.document,
                         active_position: opened.position,
                         samples_available,
@@ -1280,7 +1381,7 @@ fn bootstrap_session_with_stamp(
         if let Some((active_ws, preferred_file)) = chosen {
             let dialect = state.current_dialect();
             let active_doc = match preferred_file.as_deref() {
-                Some(fp) if Path::new(fp).exists() => {
+                Some(fp) if !is_mobile && Path::new(fp).exists() => {
                     let target_path = Path::new(fp);
                     let saved_section = saved_section_for_path(state, target_path);
                     match read_document_in_scope_at_section(
@@ -1353,6 +1454,7 @@ fn bootstrap_session_with_stamp(
                 install_kind,
                 platform,
                 is_mobile,
+                mobile_library_root: None,
                 tray_available,
                 recent_files,
                 favorite_files,
@@ -1363,6 +1465,7 @@ fn bootstrap_session_with_stamp(
                 active_bookmarks,
                 workspace: Some(active_ws.snapshot),
                 workspaces,
+                unavailable_targets,
                 active_document: active_doc,
                 active_position,
                 samples_available,
@@ -1389,6 +1492,7 @@ fn bootstrap_session_with_stamp(
         install_kind,
         platform,
         is_mobile,
+        mobile_library_root: None,
         tray_available,
         recent_files,
         favorite_files,
@@ -1399,6 +1503,7 @@ fn bootstrap_session_with_stamp(
         active_bookmarks,
         workspace: None,
         workspaces: Vec::new(),
+        unavailable_targets,
         active_document: None,
         active_position: None,
         samples_available,
@@ -1410,6 +1515,7 @@ fn bootstrap_session_with_stamp(
 #[tauri::command]
 pub async fn pick_workspace_file(
     #[allow(unused_variables)] window: tauri::Window,
+    #[allow(unused_variables)] mode: Option<OpenTargetMode>,
     app: AppHandle,
 ) -> Result<Option<u64>, String> {
     use tauri_plugin_dialog::DialogExt;
@@ -1448,7 +1554,14 @@ pub async fn pick_workspace_file(
     #[cfg(mobile)]
     let paths = {
         let app_clone = app.clone();
-        run_blocking(move || crate::mobile_io::import_picked_files(&app_clone, file_paths)).await?
+        run_blocking(move || {
+            crate::mobile_io::import_picked_files(
+                &app_clone,
+                file_paths,
+                mode == Some(OpenTargetMode::Import),
+            )
+        })
+        .await?
     };
     #[cfg(desktop)]
     let paths = {
@@ -1548,10 +1661,25 @@ pub(crate) fn open_authorized_target_with_stamp(
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
-    let Some(mut paths) = target_paths.filter(|p| !p.is_empty()) else {
+    let Some(paths) = target_paths.filter(|p| !p.is_empty()) else {
         return Err("Target authorization expired or is invalid.".to_string());
     };
-    paths.truncate(MAX_OPENED_WORKSPACES);
+    check_pick_count(paths.len())?;
+    // Limit recursive work before scanning, even when mixed with a large
+    // selection of cheap single-file entries. The final check also accounts
+    // for folders that were already on the shelf.
+    if paths.len() > reader_core::MAX_OPENED_WORKSPACES {
+        let folders: HashSet<_> = paths
+            .iter()
+            .filter(|p| !is_unc_path(p) && p.is_dir())
+            .map(|p| path_compare_key_local(&normalize_display_path(&canonical_display_path(p))))
+            .collect();
+        reader_core::ShelfUsage {
+            files: 0,
+            folders: folders.len(),
+        }
+        .validate()?;
+    }
     let preferred_file = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         session.store.state().last_active_file.clone()
@@ -1560,6 +1688,7 @@ pub(crate) fn open_authorized_target_with_stamp(
     if matches!(mode, OpenTargetMode::Import) {
         let mut imported: Vec<ActiveWorkspace> = Vec::new();
         let mut first_err: Option<String> = None;
+        let mut valid = 0usize;
         for target_path in &paths {
             if state.is_request_stale(stamp) {
                 return Err(STALE_REQUEST_ERR.to_string());
@@ -1567,8 +1696,8 @@ pub(crate) fn open_authorized_target_with_stamp(
             match open_target(target_path) {
                 Ok(snapshot) => match WorkspaceScope::from_snapshot(&snapshot) {
                     Ok(scope) => {
-                        imported =
-                            merge_workspace_list(&imported, ActiveWorkspace { scope, snapshot });
+                        valid += 1;
+                        merge_workspace_into(&mut imported, ActiveWorkspace { scope, snapshot });
                     }
                     Err(err) => {
                         if first_err.is_none() {
@@ -1589,10 +1718,6 @@ pub(crate) fn open_authorized_target_with_stamp(
         }
 
         let focused_ws = imported[0].clone();
-        let focused_target = WorkspaceTarget {
-            kind: focused_ws.snapshot.kind,
-            path: focused_ws.snapshot.root_path.clone(),
-        };
         let mut session = state.session.lock().map_err(|e| e.to_string())?;
         if state.is_request_stale(stamp) || stamp < session.last_committed {
             return Err(STALE_REQUEST_ERR.to_string());
@@ -1601,8 +1726,21 @@ pub(crate) fn open_authorized_target_with_stamp(
 
         let mut merged = session.workspaces.clone();
         for ws in imported.iter().rev() {
-            merged = merge_workspace_list(&merged, ws.clone());
+            merge_workspace_into(&mut merged, ws.clone());
         }
+        check_shelf_capacity(&merged)?;
+        let added = merged
+            .iter()
+            .filter(|ws| {
+                !session.workspaces.iter().any(|old| {
+                    old.snapshot.kind == ws.snapshot.kind
+                        && paths_equal(
+                            Path::new(&old.snapshot.root_path),
+                            Path::new(&ws.snapshot.root_path),
+                        )
+                })
+            })
+            .count();
         let preserve_reader = session.active_document_path.is_some();
         let clears_ephemeral = session
             .ephemeral_workspace
@@ -1618,20 +1756,28 @@ pub(crate) fn open_authorized_target_with_stamp(
             })
             .unwrap_or(false);
 
+        let catalog = merged_catalog(&session, &merged);
+        let focused_ws = if focused_ws.snapshot.kind == WorkspaceKind::SingleFile {
+            merged
+                .iter()
+                .find(|ws| folder_lists(ws, Path::new(&focused_ws.snapshot.root_path)))
+                .cloned()
+                .unwrap_or(focused_ws)
+        } else {
+            focused_ws
+        };
         session
             .store
             .update_and_save(|persisted| {
                 let previous_target = persisted.last_target.clone();
-                for ws in imported.iter().rev() {
-                    persisted.add_opened_target(WorkspaceTarget {
-                        kind: ws.snapshot.kind,
-                        path: ws.snapshot.root_path.clone(),
-                    });
-                }
+                persisted.opened_targets = catalog;
                 persisted.last_target = if preserve_reader {
                     previous_target
                 } else {
-                    Some(focused_target.clone())
+                    Some(WorkspaceTarget {
+                        kind: focused_ws.snapshot.kind,
+                        path: focused_ws.snapshot.root_path.clone(),
+                    })
                 };
             })
             .map_err(|err| err.to_string())?;
@@ -1654,6 +1800,9 @@ pub(crate) fn open_authorized_target_with_stamp(
         session.last_committed = stamp;
         state.prune_secondary_scope(&session.workspaces);
 
+        let unavailable_targets = unavailable_shelf_targets(&session);
+        let reading_progress =
+            collect_reading_progress_from_state(session.store.state(), &imported);
         let recent_files = session.store.state().recent_files.clone();
         let workspaces = snapshots_of(&session.workspaces);
         drop(session);
@@ -1669,6 +1818,14 @@ pub(crate) fn open_authorized_target_with_stamp(
             position: None,
             recent_files,
             opened_file_explicitly: false,
+            shelf_import: Some(ShelfImportSummary {
+                requested: paths.len(),
+                added,
+                covered: valid - added,
+                failed: paths.len() - valid,
+                unavailable_targets,
+                reading_progress,
+            }),
         });
     }
 
@@ -1816,22 +1973,19 @@ pub(crate) fn open_authorized_target_with_stamp(
 
     let mut merged = session.workspaces.clone();
     for ws in formal_workspaces.iter().rev() {
-        merged = merge_workspace_list(&merged, ws.clone());
+        merge_workspace_into(&mut merged, ws.clone());
     }
+    check_shelf_capacity(&merged)?;
     let focused_target = WorkspaceTarget {
         kind: focused_ws.snapshot.kind,
         path: focused_ws.snapshot.root_path.clone(),
     };
 
+    let catalog = merged_catalog(&session, &merged);
     session
         .store
         .update_and_save(|persisted| {
-            for ws in formal_workspaces.iter().rev() {
-                persisted.add_opened_target(WorkspaceTarget {
-                    kind: ws.snapshot.kind,
-                    path: ws.snapshot.root_path.clone(),
-                });
-            }
+            persisted.opened_targets = catalog;
             persisted.last_target = Some(focused_target.clone());
             if let Some(doc) = document.as_ref() {
                 if let Some(doc_path) = doc.path.as_ref() {
@@ -1884,6 +2038,7 @@ pub(crate) fn open_authorized_target_with_stamp(
         position: pos,
         recent_files,
         opened_file_explicitly,
+        shelf_import: None,
     })
 }
 
@@ -1973,11 +2128,19 @@ pub(crate) fn refresh_active_document_with_stamp(
             opaque_error: OPAQUE_SCOPE_ERR,
         },
     )?;
-    let owning = state
-        .find_workspace_for_document(&canonical)
+    // A promoted single file still serves images from its original parent.
+    // Re-render against the same scope used by the primary asset protocol.
+    let scope = state
+        .get_active_scope()
+        .filter(|scope| scope.allows_document(&canonical))
+        .or_else(|| {
+            state
+                .find_workspace_for_document(&canonical)
+                .map(|ws| ws.scope)
+        })
         .ok_or_else(|| "No active workspace contains this document.".to_string())?;
     let dialect = state.current_dialect();
-    let doc = read_document_in_scope_at_section(&canonical, section_index, &owning.scope, &dialect)
+    let doc = read_document_in_scope_at_section(&canonical, section_index, &scope, &dialect)
         .map_err(|err| err.to_string())?;
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
@@ -1992,13 +2155,18 @@ pub(crate) fn refresh_active_document_with_stamp(
 pub async fn refresh_active_workspace(
     session_epoch: Option<u64>,
     request_seq: Option<u64>,
+    from_watcher: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RefreshWorkspacesResponse, String> {
     let stamp = state.register_request(session_epoch, request_seq);
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let res = refresh_active_workspace_with_stamp(stamp, &state)?;
+        let res = if from_watcher.unwrap_or(false) {
+            refresh_shelf_with_stamp(stamp, &state, true)?
+        } else {
+            refresh_active_workspace_with_stamp(stamp, &state)?
+        };
         sync_watcher_from_state(&app, &state, None);
         Ok(res)
     })
@@ -2009,62 +2177,69 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     stamp: RequestStamp,
     state: &AppState,
 ) -> Result<RefreshWorkspacesResponse, String> {
+    refresh_shelf_with_stamp(stamp, state, false)
+}
+
+fn shelf_key(kind: WorkspaceKind, path: &str) -> (bool, String) {
+    (kind == WorkspaceKind::Folder, path_compare_key_local(path))
+}
+
+fn unavailable_shelf_targets(session: &crate::state::SessionState) -> Vec<WorkspaceTarget> {
+    let available: HashSet<_> = session
+        .workspaces
+        .iter()
+        .map(|ws| shelf_key(ws.snapshot.kind, &ws.snapshot.root_path))
+        .collect();
+    session
+        .store
+        .state()
+        .opened_targets
+        .iter()
+        .filter(|t| !available.contains(&shelf_key(t.kind, &t.path)))
+        .cloned()
+        .collect()
+}
+
+fn refresh_shelf_with_stamp(
+    stamp: RequestStamp,
+    state: &AppState,
+    from_watcher: bool,
+) -> Result<RefreshWorkspacesResponse, String> {
     if state.is_request_stale(stamp) {
         return Err(STALE_REQUEST_ERR.to_string());
     }
     ensure_pdf_export_navigation_allowed(state)?;
-    let current_list = state.get_workspaces();
-    if current_list.is_empty() {
-        return Err("No active workspace is open.".to_string());
-    }
-
-    let mut refreshed_map: Vec<(WorkspaceKind, PathBuf, Option<ActiveWorkspace>)> =
-        Vec::with_capacity(current_list.len());
-    for existing in &current_list {
-        let root_path = PathBuf::from(&existing.snapshot.root_path);
-        if is_unc_path(&root_path)
-            || !root_path.exists()
-            || path_has_reparse_point_component(&root_path)
-        {
-            refreshed_map.push((existing.snapshot.kind, root_path, None));
-            continue;
+    // Automatic events refresh just the monitored roots. An explicit refresh
+    // also retries offline catalog entries, even when no live scopes remain.
+    let targets = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let mut targets = if from_watcher {
+            live_roots(&session.workspaces, session.active_document_path.as_deref())
+        } else {
+            session.workspaces.iter().collect()
         }
-        match open_target(&root_path) {
-            Ok(refreshed) => {
-                // An ancestor junction swap makes the same path string resolve to a different
-                // canonical root. Never accept that snapshot: drop the workspace, and let the
-                // merge below clear the active/secondary scope when the active root is gone.
-                if refreshed.kind != existing.snapshot.kind
-                    || !paths_equal(Path::new(&refreshed.root_path), &root_path)
-                {
-                    refreshed_map.push((existing.snapshot.kind, root_path, None));
-                    continue;
-                }
-                match WorkspaceScope::from_snapshot(&refreshed) {
-                    Ok(scope) => {
-                        refreshed_map.push((
-                            existing.snapshot.kind,
-                            root_path,
-                            Some(ActiveWorkspace {
-                                scope,
-                                snapshot: refreshed,
-                            }),
-                        ));
-                    }
-                    Err(_) => {
-                        refreshed_map.push((
-                            existing.snapshot.kind,
-                            root_path,
-                            Some(existing.clone()),
-                        ));
-                    }
-                }
-            }
-            Err(_) => {
-                // Keep existing entry on transient read error (e.g. editor atomic replace).
-                refreshed_map.push((existing.snapshot.kind, root_path, Some(existing.clone())));
-            }
+        .into_iter()
+        .map(|ws| WorkspaceTarget {
+            kind: ws.snapshot.kind,
+            path: ws.snapshot.root_path.clone(),
+        })
+        .collect::<Vec<_>>();
+        if !from_watcher {
+            targets.extend(unavailable_shelf_targets(&session));
         }
+        targets
+    };
+    let mut refreshed = HashMap::with_capacity(targets.len());
+    for target in targets {
+        if state.is_request_stale(stamp) {
+            return Err(STALE_REQUEST_ERR.to_string());
+        }
+        let result = if shelf_target_status(&target) == ShelfTargetStatus::Ready {
+            load_shelf_target(&target)
+        } else {
+            None
+        };
+        refreshed.insert(shelf_key(target.kind, &target.path), result);
     }
 
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
@@ -2072,22 +2247,29 @@ pub(crate) fn refresh_active_workspace_with_stamp(
         return Err(STALE_REQUEST_ERR.to_string());
     }
     ensure_pdf_export_navigation_allowed(state)?;
-    // Merge refreshed snapshots into the *current* workspace list by root path so concurrently
-    // opened or closed roots are never wiped out by a background directory refresh.
-    let mut merged: Vec<ActiveWorkspace> = Vec::with_capacity(session.workspaces.len());
-    for cur in &session.workspaces {
-        let cur_root = Path::new(&cur.snapshot.root_path);
-        if let Some((_, _, outcome)) = refreshed_map
-            .iter()
-            .find(|(kind, rp, _)| *kind == cur.snapshot.kind && paths_equal(rp, cur_root))
-        {
-            if let Some(refreshed) = outcome {
-                merged.push(refreshed.clone());
-            }
-        } else {
-            merged.push(cur.clone());
+    let mut merged = Vec::with_capacity(session.workspaces.len());
+    for current in std::mem::take(&mut session.workspaces) {
+        match refreshed.remove(&shelf_key(
+            current.snapshot.kind,
+            &current.snapshot.root_path,
+        )) {
+            Some(Some(next)) => merged.push(next),
+            Some(None) => {}
+            None => merged.push(current),
         }
     }
+    // A concurrent close must win over a slow reconnect. Re-check membership
+    // against the current persisted catalog, never an old copy from the client.
+    for target in &session.store.state().opened_targets {
+        if let Some(Some(next)) = refreshed.remove(&shelf_key(target.kind, &target.path)) {
+            merged.push(next);
+        }
+    }
+    let reading_progress = if from_watcher {
+        HashMap::new()
+    } else {
+        collect_reading_progress_from_state(session.store.state(), &merged)
+    };
 
     let prev_active_root = session
         .active
@@ -2096,10 +2278,21 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     let kept_active = prev_active_root.as_ref().and_then(|(kind, rp)| {
         merged
             .iter()
+            .chain(session.ephemeral_workspace.iter())
             .find(|ws| {
                 ws.snapshot.kind == *kind && paths_equal(Path::new(&ws.snapshot.root_path), rp)
             })
             .cloned()
+    });
+    // Import can promote the displayed standalone book into a folder. Its
+    // rendered URLs remain relative to the original file until the next read.
+    let kept_active = kept_active.or_else(|| {
+        let current = session.active.as_ref()?;
+        let path = session.active_document_path.as_deref()?;
+        (current.snapshot.kind == WorkspaceKind::SingleFile
+            && paths_equal(Path::new(&current.snapshot.root_path), path)
+            && merged.iter().any(|ws| folder_lists(ws, path)))
+        .then(|| current.clone())
     });
     let active_changed_ws = kept_active.is_none();
     let next_active = kept_active.or_else(|| merged.first().cloned());
@@ -2121,6 +2314,8 @@ pub(crate) fn refresh_active_workspace_with_stamp(
     Ok(RefreshWorkspacesResponse {
         workspace: next_active.map(|a| a.snapshot),
         workspaces: snapshots_of(&session.workspaces),
+        unavailable_targets: unavailable_shelf_targets(&session),
+        reading_progress,
     })
 }
 
@@ -2305,8 +2500,26 @@ pub(crate) fn save_reading_position_with_seq(
         },
     )? {
         ScopedPathStatus::Present(p) => p,
-        // Document was deleted externally while open; do not block hiding to tray or exiting.
-        ScopedPathStatus::MissingInScope => return Ok(()),
+        // An external volume may have been detached. Save only the position in app
+        // state, using the previously opened path. Never recreate the missing file.
+        ScopedPathStatus::MissingInScope => {
+            let session = state.session.lock().map_err(|e| e.to_string())?;
+            session
+                .active_document_path
+                .as_deref()
+                .into_iter()
+                .chain(
+                    session
+                        .store
+                        .state()
+                        .recent_files
+                        .iter()
+                        .map(|r| Path::new(&r.path)),
+                )
+                .find(|known| paths_equal(known, Path::new(path)))
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "文档暂时不可用，请重新连接后重试保存进度。".to_string())?
+        }
     };
     let canonical_str = normalize_display_path(&canonical);
     let key = position_seq_key(&canonical_str);
@@ -2746,6 +2959,7 @@ pub(crate) fn open_recent_file_with_stamp(
                 position,
                 recent_files,
                 opened_file_explicitly: true,
+                shelf_import: None,
             });
         }
     }
@@ -2895,8 +3109,7 @@ pub(crate) fn open_workspace_internal_with_options(
             .into_iter()
             .filter(|ws| {
                 let root = Path::new(&ws.snapshot.root_path);
-                ws.snapshot.kind == WorkspaceKind::Folder
-                    && ws.scope.allows_document(&canonical_file)
+                folder_lists(ws, &canonical_file)
                     && !path_has_ignored_dir_relative_to(&canonical_file, root)
                     && root.is_dir()
             })
@@ -2927,9 +3140,12 @@ pub(crate) fn open_workspace_internal_with_options(
             }
             ensure_pdf_export_navigation_allowed(state)?;
 
+            let merged = merge_workspace_list(&session.workspaces, active_ws.clone());
+            let catalog = merged_catalog(&session, &merged);
             session
                 .store
                 .update_and_save(|persisted| {
+                    persisted.opened_targets = catalog;
                     persisted.last_target = Some(target.clone());
                     let file_name = document
                         .file_name
@@ -2947,7 +3163,7 @@ pub(crate) fn open_workspace_internal_with_options(
                 })
                 .map_err(|err| err.to_string())?;
 
-            session.workspaces = merge_workspace_list(&session.workspaces, active_ws.clone());
+            session.workspaces = merged;
             let clear_ephemeral = match session.ephemeral_workspace.as_ref() {
                 Some(ws) => {
                     ws.snapshot.root_path == refreshed.root_path
@@ -2986,6 +3202,7 @@ pub(crate) fn open_workspace_internal_with_options(
                 position: pos,
                 recent_files,
                 opened_file_explicitly: true,
+                shelf_import: None,
             });
         }
     }
@@ -3038,12 +3255,23 @@ pub(crate) fn open_workspace_internal_with_options(
     let use_ephemeral_workspace = !persist_to_shelf
         && workspace.kind == WorkspaceKind::SingleFile
         && !has_existing_single_file_override;
+    let merged = if use_ephemeral_workspace {
+        None
+    } else {
+        let next = merge_workspace_list(&session.workspaces, active_ws.clone());
+        check_shelf_capacity(&next)?;
+        Some(next)
+    };
 
+    let catalog = merged
+        .as_deref()
+        .map(|roots| merged_catalog(&session, roots));
     session
         .store
         .update_and_save(|persisted| {
-            if !use_ephemeral_workspace {
-                persisted.add_opened_target(target.clone());
+            if let Some(targets) = catalog {
+                persisted.opened_targets = targets;
+                persisted.last_target = Some(target.clone());
             }
             if let Some(doc) = document.as_ref() {
                 if let Some(doc_path) = doc.path.as_ref() {
@@ -3059,11 +3287,8 @@ pub(crate) fn open_workspace_internal_with_options(
         })
         .map_err(|err| err.to_string())?;
 
-    if use_ephemeral_workspace {
-        session.ephemeral_workspace = Some(active_ws.clone());
-        session.active = Some(active_ws);
-    } else {
-        session.workspaces = merge_workspace_list(&session.workspaces, active_ws.clone());
+    if let Some(merged) = merged {
+        session.workspaces = merged;
         let clear_ephemeral = match session.ephemeral_workspace.as_ref() {
             Some(ws) => {
                 ws.snapshot.root_path == workspace.root_path
@@ -3075,8 +3300,10 @@ pub(crate) fn open_workspace_internal_with_options(
         if clear_ephemeral {
             session.ephemeral_workspace = None;
         }
-        session.active = Some(active_ws);
+    } else {
+        session.ephemeral_workspace = Some(active_ws.clone());
     }
+    session.active = Some(active_ws);
     session.active_format = document.as_ref().map(|d| d.format);
     session.active_document_path = document
         .as_ref()
@@ -3108,6 +3335,7 @@ pub(crate) fn open_workspace_internal_with_options(
         position: pos,
         recent_files,
         opened_file_explicitly,
+        shelf_import: None,
     })
 }
 

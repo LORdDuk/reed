@@ -38,7 +38,16 @@ describe('NavigationHistory', () => {
     expect(history.canGoForward()).toBe(false);
   });
 
-  it('renames and removes paths case-insensitively and under root', () => {
+  it('keeps Android navigation independent for files differing only in case', () => {
+    const history = new NavigationHistory();
+    history.push(cp('/storage/Book.md', 10, 0.1));
+    history.push(cp('/storage/book.md', 10, 0.1));
+    expect(history.snapshot().backStack).toHaveLength(2);
+    history.removePath('/storage/book.md');
+    expect(history.snapshot().backStack.map((entry) => entry.path)).toEqual(['/storage/Book.md']);
+  });
+
+  it('renames and removes Windows paths case-insensitively and under root', () => {
     const history = new NavigationHistory();
     history.push(cp('D:\\Vault\\sub\\note.md', 10, 0.1));
     history.push(cp('D:\\Vault\\other.md', 20, 0.2));

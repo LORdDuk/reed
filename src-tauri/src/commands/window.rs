@@ -608,7 +608,7 @@ pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
     #[cfg(mobile)]
     {
         let _ = app;
-        return Err("移动端不支持系统托盘。".to_string());
+        Err("移动端不支持系统托盘。".to_string())
     }
     #[cfg(desktop)]
     {

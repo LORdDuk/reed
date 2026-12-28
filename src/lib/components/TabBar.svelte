@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { sameDocumentPath as samePath } from '../pathKey';
   import { getFormatBadgeLabel } from '../formats';
   import type { OpenDocumentTab } from '../types';
 
@@ -20,10 +21,6 @@
     onCloseOtherTabs,
   }: Props = $props();
 
-  function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
-    if (!a || !b) return false;
-    return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
-  }
 </script>
 
 <div class="reed-tabbar" role="region" aria-label="文档标签栏">

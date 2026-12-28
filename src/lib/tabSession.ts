@@ -1,3 +1,4 @@
+import { sameDocumentPath } from './pathKey';
 import type { OpenDocumentTab } from './types';
 
 export const OPEN_TABS_STORAGE_KEY = 'reed:open-tabs';
@@ -17,8 +18,7 @@ function defaultStorage(): StorageLike | null {
 }
 
 export function samePathCaseInsensitive(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (!a || !b) return false;
-  return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+  return sameDocumentPath(a, b);
 }
 
 export function loadInitialOpenTabs(storage: StorageLike | null = defaultStorage()): OpenDocumentTab[] {

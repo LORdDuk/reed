@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reader_core::MAX_OPENED_WORKSPACES;
 use reader_core::{
     is_supported_document_file, normalize_display_path, MAX_CBZ_BYTES, MAX_DOCUMENT_BYTES,
     MAX_DOCX_BYTES, MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES, MAX_PDF_BYTES, MAX_PPTX_BYTES,
@@ -267,12 +266,88 @@ fn persist_unique_noclobber(
         .map_err(|err| format!("保存导入文件失败：{}", err.error))
 }
 
-/// Stream a document into `library_dir` atomically while enforcing per-format size limits.
+// Only remember a basename in app-private storage. A source key is just a
+// lookup hint: never reuse a file without comparing the complete byte stream.
+fn source_marker(dir: &Path, hint: &str) -> PathBuf {
+    dir.join(format!(".reed-source-{}", fnv1a_64_hex(hint)))
+}
+
+fn previous_import(dir: &Path, hint: &str) -> Option<PathBuf> {
+    let bytes = reader_core::read_file_bounded(&source_marker(dir, hint), 512).ok()?;
+    let name = std::str::from_utf8(&bytes).ok()?;
+    if name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+        || !is_supported_document_file(Path::new(name))
+    {
+        return None;
+    }
+    let path = dir.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    (meta.is_file() && !meta.file_type().is_symlink()).then_some(path)
+}
+
+fn same_import_bytes(path: &Path, temp: &NamedTempFile, len: u64) -> io::Result<bool> {
+    let mut current = fs::File::open(path)?;
+    if current.metadata()?.len() != len {
+        return Ok(false);
+    }
+    let mut incoming = temp.reopen()?;
+    let mut left = vec![0; COPY_CHUNK_BYTES];
+    let mut right = vec![0; COPY_CHUNK_BYTES];
+    loop {
+        let n = incoming.read(&mut left)?;
+        if n == 0 {
+            return Ok(current.read(&mut right)? == 0);
+        }
+        current.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+struct StagedDocument {
+    path: PathBuf,
+    new_marker: Option<PathBuf>,
+}
+
+impl StagedDocument {
+    fn finish(self) -> PathBuf {
+        if let (Some(marker), Some(name)) = (self.new_marker, self.path.file_name()) {
+            // The index is a cache. Failure must never discard a successful copy.
+            if let Some(dir) = marker.parent() {
+                if let Ok(mut tmp) = NamedTempFile::new_in(dir) {
+                    if io::Write::write_all(&mut tmp, name.to_string_lossy().as_bytes()).is_ok() {
+                        let _ = tmp.persist(&marker);
+                    }
+                }
+            }
+        }
+        self.path
+    }
+}
+
+fn rollback_staged(staged: &[StagedDocument]) {
+    for item in staged.iter().filter(|item| item.new_marker.is_some()) {
+        let _ = fs::remove_file(&item.path);
+    }
+}
+
+#[cfg(test)]
 pub fn stage_stream_into_library<R: Read>(
-    mut reader: R,
+    reader: R,
     library_dir: &Path,
     raw_hint: &str,
 ) -> Result<PathBuf, String> {
+    stage_document(reader, library_dir, raw_hint).map(StagedDocument::finish)
+}
+
+/// Stream a document into `library_dir` atomically while enforcing per-format size limits.
+fn stage_document<R: Read>(
+    mut reader: R,
+    library_dir: &Path,
+    raw_hint: &str,
+) -> Result<StagedDocument, String> {
     ensure_library_dir_safe(library_dir)?;
 
     let mut sniff_buf = vec![0u8; MAGIC_SNIFF_BYTES];
@@ -351,17 +426,28 @@ pub fn stage_stream_into_library<R: Read>(
         }
     }
 
+    if let Some(path) = previous_import(library_dir, raw_hint) {
+        if path.extension() == Path::new(&file_name).extension()
+            && same_import_bytes(&path, &temp, written).unwrap_or(false)
+        {
+            return Ok(StagedDocument {
+                path,
+                new_marker: None,
+            });
+        }
+    }
     let dest = persist_unique_noclobber(temp, library_dir, &file_name)?;
-    Ok(PathBuf::from(normalize_display_path(&dest)))
+    Ok(StagedDocument {
+        path: PathBuf::from(normalize_display_path(&dest)),
+        new_marker: Some(source_marker(library_dir, raw_hint)),
+    })
 }
 
 /// Filter incoming Android Intent URI strings strictly to unique `content://` URIs.
-pub fn filter_incoming_content_uris(uris: &[String]) -> Vec<String> {
+pub fn filter_incoming_content_uris(uris: &[String]) -> Result<Vec<String>, String> {
+    crate::commands::check_pick_count(uris.len())?;
     let mut out = Vec::new();
     for raw in uris {
-        if out.len() >= MAX_OPENED_WORKSPACES {
-            break;
-        }
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.len() > 4096 {
             continue;
@@ -378,15 +464,16 @@ pub fn filter_incoming_content_uris(uris: &[String]) -> Vec<String> {
             out.push(trimmed.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(mobile)]
 pub fn import_content_uri_strings(
     app: &tauri::AppHandle,
     uris: Vec<String>,
+    for_shelf: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let filtered = filter_incoming_content_uris(&uris);
+    let filtered = filter_incoming_content_uris(&uris)?;
     if filtered.is_empty() {
         return Ok(Vec::new());
     }
@@ -399,7 +486,7 @@ pub fn import_content_uri_strings(
     if file_paths.is_empty() {
         return Ok(Vec::new());
     }
-    import_picked_files(app, file_paths)
+    import_picked_files(app, file_paths, for_shelf)
 }
 
 /// Stage a picked dictionary file (`.tsv`, `.txt`, `.json`, or StarDict `.zip`) into `dict_root_dir`.
@@ -546,7 +633,7 @@ const SAF_MANIFEST_FILE: &str = ".reed-saf-manifest.json";
 pub struct SafSyncEntryMeta {
     pub uri: String,
     pub relative_path: String,
-    pub size: u64,
+    pub size: Option<u64>,
     pub last_modified: i64,
 }
 
@@ -639,7 +726,6 @@ pub fn is_allowed_saf_sync_relative_path(raw: &str) -> bool {
     )
 }
 
-#[cfg(mobile)]
 fn fnv1a_64_hex(input: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in input.bytes() {
@@ -690,6 +776,19 @@ fn sync_saf_entries_into_dir<R: Read, F: FnMut(&str) -> Result<R, String>>(
     )
 }
 
+fn write_saf_manifest(path: &Path, manifest: &SafManifestFile) -> Result<(), String> {
+    let parent = path.parent().ok_or("同步清单路径无效")?;
+    let mut temp =
+        NamedTempFile::new_in(parent).map_err(|e| format!("创建临时同步清单失败：{e}"))?;
+    serde_json::to_writer(&mut temp, manifest).map_err(|e| format!("写入同步清单失败：{e}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| format!("刷新同步清单失败：{e}"))?;
+    temp.persist(path)
+        .map_err(|e| format!("保存同步清单失败：{}", e.error))?;
+    Ok(())
+}
+
 fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
     dest_root: &Path,
     tree_uri: &str,
@@ -699,12 +798,18 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
     annotations: &reader_core::FileAnnotationStore,
     mut open_entry: F,
 ) -> Result<SafSyncSummary, String> {
+    // One writer owns the mirror and its manifest throughout a refresh.
+    static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = SYNC_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     ensure_library_dir_safe(dest_root)?;
     let manifest_path = dest_root.join(SAF_MANIFEST_FILE);
-    let prev_manifest: SafManifestFile = fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let prev_manifest: SafManifestFile = match fs::read(&manifest_path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| format!("同步清单损坏，已保留本地副本：{e}"))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => SafManifestFile::default(),
+        Err(e) => return Err(format!("无法读取同步清单：{e}")),
+    };
+    let mut staged = Vec::new();
 
     let mut next_manifest = SafManifestFile {
         tree_uri: tree_uri.to_string(),
@@ -729,17 +834,23 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
         let Some(rel) = normalize_saf_relative_path(&entry.relative_path) else {
             continue;
         };
+        if next_manifest.entries.contains_key(&rel) {
+            return Err(format!("同步目录中存在重复文件：{rel}"));
+        }
         let target_path = dest_root.join(&rel);
         let annotation = rel.to_ascii_lowercase().starts_with(".reed/annotations/");
         let old = prev_manifest.entries.get(&rel);
         if let Some(old_stamp) = old {
             if entry.last_modified > 0
                 && old_stamp.last_modified == entry.last_modified
-                && old_stamp.size == entry.size
+                && entry.size == Some(old_stamp.size)
                 && (!annotation || old_stamp.annotation_revisions.is_some())
             {
                 if let Ok(meta) = fs::symlink_metadata(&target_path) {
-                    if !meta.file_type().is_symlink() && meta.is_file() {
+                    if !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && (annotation || meta.len() == old_stamp.size)
+                    {
                         if total_bytes.saturating_add(meta.len()) > MAX_SAF_SYNC_TOTAL_BYTES {
                             stopped_early = true;
                             break;
@@ -764,7 +875,7 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
         } else {
             24 * 1024 * 1024
         };
-        if total_bytes.saturating_add(entry.size) > MAX_SAF_SYNC_TOTAL_BYTES {
+        if total_bytes.saturating_add(entry.size.unwrap_or(0)) > MAX_SAF_SYNC_TOTAL_BYTES {
             stopped_early = true;
             break;
         }
@@ -795,33 +906,64 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
             io::Write::write_all(&mut temp, &chunk[..n])
                 .map_err(|e| format!("写入同步文件失败：{e}"))?;
         }
+        if entry.size.is_some_and(|expected| expected != written) {
+            return Err(format!(
+                "同步文件 {rel} 长度不符，原副本已保留，请重新同步。"
+            ));
+        }
         io::Write::flush(&mut temp).map_err(|e| format!("刷新同步文件失败：{e}"))?;
-        let annotation_revisions = if annotation {
-            Some(
-                annotations
-                    .sync_portable_sidecar(
-                        temp.path(),
-                        &target_path,
-                        old.and_then(|s| s.annotation_revisions.as_ref()),
-                    )
-                    .map_err(|err| format!("同步批注 {rel} 失败：{err}"))?,
-            )
-        } else {
-            temp.persist(&target_path)
-                .map_err(|e| format!("保存同步文件失败：{}", e.error))?;
-            None
-        };
-
         total_bytes = total_bytes.saturating_add(written);
         copied += 1;
         next_manifest.entries.insert(
-            rel,
+            rel.clone(),
             SafManifestEntry {
-                size: entry.size,
+                size: written,
                 last_modified: entry.last_modified,
-                annotation_revisions,
+                annotation_revisions: None,
             },
         );
+        // Close the file handle while staging, even for very large directories.
+        staged.push((rel, temp.into_temp_path(), annotation));
+    }
+
+    // No mirror changes until every input stream has been checked. Persist a
+    // recoverable inventory first. An interrupted replacement can never match
+    // an old timestamp, and a new mirror file remains tracked on the next scan.
+    if !staged.is_empty() {
+        let mut pending = prev_manifest.clone();
+        pending.tree_uri.clone_from(&next_manifest.tree_uri);
+        pending.display_name.clone_from(&next_manifest.display_name);
+        for (rel, _, _) in &staged {
+            let stamp = pending
+                .entries
+                .entry(rel.clone())
+                .or_insert_with(|| next_manifest.entries[rel].clone());
+            stamp.last_modified = 0;
+        }
+        write_saf_manifest(&manifest_path, &pending)?;
+        for (rel, temp, annotation) in staged {
+            let target_path = dest_root.join(&rel);
+            if annotation {
+                let revisions = annotations
+                    .sync_portable_sidecar(
+                        &temp,
+                        &target_path,
+                        prev_manifest
+                            .entries
+                            .get(&rel)
+                            .and_then(|s| s.annotation_revisions.as_ref()),
+                    )
+                    .map_err(|err| format!("同步批注 {rel} 失败：{err}"))?;
+                next_manifest
+                    .entries
+                    .get_mut(&rel)
+                    .ok_or("同步清单缺少批注记录")?
+                    .annotation_revisions = Some(revisions);
+            } else {
+                temp.persist(&target_path)
+                    .map_err(|e| format!("保存同步文件 {rel} 失败：{}", e.error))?;
+            }
+        }
     }
 
     if stopped_early {
@@ -843,29 +985,24 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
             }
             if !next_manifest.entries.contains_key(old_rel) {
                 let old_path = dest_root.join(old_rel);
-                if fs::symlink_metadata(&old_path)
-                    .map(|m| !m.file_type().is_symlink() && m.is_file())
-                    .unwrap_or(false)
-                {
-                    let _ = fs::remove_file(&old_path);
-                    if let Some(parent) = old_path.parent() {
-                        prune_empty_ancestors(parent, dest_root);
+                match fs::symlink_metadata(&old_path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("检查旧副本 {old_rel} 失败：{e}")),
+                    Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                        fs::remove_file(&old_path)
+                            .map_err(|e| format!("移除旧副本 {old_rel} 失败：{e}"))?;
+                        if let Some(parent) = old_path.parent() {
+                            prune_empty_ancestors(parent, dest_root);
+                        }
+                        removed += 1;
                     }
-                    removed += 1;
+                    Ok(_) => continue,
                 }
             }
         }
     }
 
-    let manifest_json = serde_json::to_vec_pretty(&next_manifest)
-        .map_err(|e| format!("序列化同步清单失败：{e}"))?;
-    let mut temp_manifest =
-        NamedTempFile::new_in(dest_root).map_err(|e| format!("创建临时同步清单失败：{e}"))?;
-    io::Write::write_all(&mut temp_manifest, &manifest_json)
-        .map_err(|e| format!("写入同步清单失败：{e}"))?;
-    temp_manifest
-        .persist(&manifest_path)
-        .map_err(|e| format!("保存同步清单失败：{}", e.error))?;
+    write_saf_manifest(&manifest_path, &next_manifest)?;
 
     Ok(SafSyncSummary {
         root_path: PathBuf::from(normalize_display_path(dest_root)),
@@ -918,6 +1055,18 @@ pub fn sync_saf_tree_listing(
         })
         .collect();
     let state = app.state::<crate::state::AppState>();
+    {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let catalog = session.store.state();
+        if !catalog.opened_targets.iter().any(|target| {
+            target.kind == reader_core::WorkspaceKind::Folder
+                && reader_core::paths_equal(Path::new(&target.path), &dest_root)
+        }) {
+            let mut usage = catalog.shelf_usage();
+            usage.folders += 1;
+            usage.validate()?;
+        }
+    }
     sync_saf_listing(
         &dest_root,
         &listing.tree_uri,
@@ -953,36 +1102,74 @@ pub fn mobile_library_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 pub fn import_picked_files(
     app: &tauri::AppHandle,
     picked: Vec<tauri_plugin_dialog::FilePath>,
+    for_shelf: bool,
 ) -> Result<Vec<PathBuf>, String> {
+    use tauri::Manager;
     use tauri_plugin_fs::{FsExt, OpenOptions};
 
+    crate::commands::check_pick_count(picked.len())?;
     let library_dir = mobile_library_dir(app)?;
-    let limit = picked.len().min(MAX_OPENED_WORKSPACES);
-    let mut imported = Vec::with_capacity(limit);
-    for file_path in picked.into_iter().take(MAX_OPENED_WORKSPACES) {
-        let hint = file_path.to_string();
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let file = match app.fs().open(file_path, opts) {
-            Ok(f) => f,
-            Err(err) => {
-                for staged in &imported {
-                    let _ = fs::remove_file(staged);
-                }
-                return Err(format!("无法打开所选文档：{err}"));
-            }
-        };
-        match stage_stream_into_library(file, &library_dir, &hint) {
-            Ok(dest) => imported.push(dest),
-            Err(err) => {
-                for staged in &imported {
-                    let _ = fs::remove_file(staged);
-                }
-                return Err(err);
-            }
+    ensure_library_dir_safe(&library_dir)?;
+    // Serialize staging so a second intent cannot reuse an uncommitted copy.
+    static STAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = STAGE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    let files: Vec<_> = picked
+        .into_iter()
+        .filter(|p| seen.insert(p.to_string()))
+        .collect();
+    let check_capacity = |paths: &[Option<&Path>]| -> Result<(), String> {
+        if !for_shelf {
+            return Ok(());
         }
+        let state = app.state::<crate::state::AppState>();
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let new_roots = paths
+            .iter()
+            .filter(|path| {
+                !path.is_some_and(|p| {
+                    session
+                        .workspaces
+                        .iter()
+                        .any(|ws| ws.scope.allows_document(p))
+                })
+            })
+            .count();
+        let mut usage = session.store.state().shelf_usage();
+        usage.files += new_roots;
+        usage.validate()
+    };
+    let previous: Vec<_> = files
+        .iter()
+        .map(|p| previous_import(&library_dir, &p.to_string()))
+        .collect();
+    check_capacity(&previous.iter().map(Option::as_deref).collect::<Vec<_>>())?;
+
+    let mut staged = Vec::with_capacity(files.len());
+    let stage_all = || -> Result<(), String> {
+        for file_path in files {
+            let hint = file_path.to_string();
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            let file = app
+                .fs()
+                .open(file_path, opts)
+                .map_err(|err| format!("无法打开所选文档：{err}"))?;
+            staged.push(stage_document(file, &library_dir, &hint)?);
+        }
+        // A source with changed content needs a new slot even if its URI is unchanged.
+        check_capacity(
+            &staged
+                .iter()
+                .map(|s| Some(s.path.as_path()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    if let Err(err) = stage_all() {
+        rollback_staged(&staged);
+        return Err(err);
     }
-    Ok(imported)
+    Ok(staged.into_iter().map(StagedDocument::finish).collect())
 }
 
 #[cfg(mobile)]
@@ -1227,6 +1414,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_import_reuses_only_unchanged_source_and_rollback_keeps_it() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("library");
+        let uri = "content://first/document/book.md";
+        let original = stage_stream_into_library(&b"# A"[..], &dir, uri).unwrap();
+        let reused = stage_document(&b"# A"[..], &dir, uri).unwrap();
+        assert_eq!(original, reused.path);
+        let other = stage_document(&b"# A"[..], &dir, "content://other/document/book.md").unwrap();
+        assert_ne!(other.path, original);
+        let changed = stage_document(&b"# B"[..], &dir, uri).unwrap();
+        assert_ne!(changed.path, original);
+        let copies = [reused, other, changed];
+        rollback_staged(&copies);
+        assert!(!copies[1].path.exists() && !copies[2].path.exists());
+        assert_eq!(fs::read(&original).unwrap(), b"# A");
+        assert_eq!(
+            stage_stream_into_library(&b"# A"[..], &dir, uri).unwrap(),
+            original
+        );
+    }
+
+    #[test]
     fn stage_stream_rejects_oversized_import_without_leaving_file() {
         let temp = TempDir::new().unwrap();
         let lib = temp.path().join("library");
@@ -1252,19 +1461,18 @@ mod tests {
             "content://bad\nuri".to_string(),
             "   ".to_string(),
         ];
-        let filtered = filter_incoming_content_uris(&raw);
+        let filtered = filter_incoming_content_uris(&raw).unwrap();
         assert_eq!(filtered.len(), 2);
         assert!(filtered[0].starts_with("content://"));
         assert!(filtered[1].starts_with("CONTENT://"));
 
         raw.clear();
-        for i in 0..(MAX_OPENED_WORKSPACES + 10) {
+        for i in 0..(crate::commands::MAX_PICK_ITEMS + 1) {
             raw.push(format!("content://provider/doc/{i}"));
         }
-        assert_eq!(
-            filter_incoming_content_uris(&raw).len(),
-            MAX_OPENED_WORKSPACES
-        );
+        assert!(filter_incoming_content_uris(&raw)
+            .unwrap_err()
+            .contains("上限"));
     }
 
     #[test]
@@ -1294,6 +1502,170 @@ mod tests {
         .is_err());
     }
 
+    fn saf_entry(name: &str, n: u64, t: i64) -> SafSyncEntryMeta {
+        SafSyncEntryMeta {
+            uri: name.into(),
+            relative_path: name.into(),
+            size: Some(n),
+            last_modified: t,
+        }
+    }
+
+    #[test]
+    fn saf_length_mismatch_preserves_previous_copy_and_forces_retry() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        sync_saf_entries_into_dir(dest, "tree", "Vault", &[saf_entry("a.md", 6, 6)], |_| {
+            Ok(io::Cursor::new(b"before".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"before");
+        let list = [saf_entry("a.md", 6, 7)];
+        let result = sync_saf_entries_into_dir(dest, "tree", "Vault", &list, |_| {
+            Ok(io::Cursor::new(b"abc".to_vec()))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"before");
+        let retry = sync_saf_entries_into_dir(dest, "tree", "Vault", &list, |_| {
+            Ok(io::Cursor::new(b"abcdef".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(retry.copied, 1);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"abcdef");
+        fs::write(dest.join("a.md"), b"ab").unwrap();
+        assert_eq!(
+            sync_saf_entries_into_dir(dest, "tree", "Vault", &list, |_| Ok(io::Cursor::new(
+                b"abcdef"
+            )))
+            .unwrap()
+            .copied,
+            1
+        );
+        let mut item = saf_entry("zero.md", 0, 1);
+        assert!(sync_saf_entries_into_dir(
+            dest,
+            "tree",
+            "Vault",
+            std::slice::from_ref(&item),
+            |_| Ok(io::Cursor::new(b"x"))
+        )
+        .is_err());
+        item.size = None;
+        sync_saf_entries_into_dir(dest, "tree", "Vault", &[item], |_| {
+            Ok(io::Cursor::new(b"x"))
+        })
+        .unwrap();
+        assert_eq!(fs::read(dest.join("zero.md")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn saf_failed_read_preserves_disk_and_manifest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        let old = [saf_entry("a.md", 3, 1), saf_entry("b.md", 3, 1)];
+        let new = [saf_entry("a.md", 3, 2), saf_entry("b.md", 3, 2)];
+        sync_saf_entries_into_dir(dest, "tree", "Vault", &old, |_| {
+            Ok(io::Cursor::new(b"old".to_vec()))
+        })
+        .unwrap();
+        let failed = sync_saf_entries_into_dir(dest, "tree", "Vault", &new, |uri| {
+            if uri == "b.md" {
+                return Err("simulated provider failure".to_string());
+            }
+            Ok(io::Cursor::new(b"new".to_vec()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("b.md")).unwrap(), b"old");
+        let retry = sync_saf_entries_into_dir(dest, "tree", "Vault", &old, |_| {
+            Ok(io::Cursor::new(b"old".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(retry.skipped, 2);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn saf_failed_first_sync_leaves_no_orphan() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        let entries = [saf_entry("a.md", 3, 1), saf_entry("b.md", 3, 1)];
+        let failure = sync_saf_entries_into_dir(dest, "tree", "Vault", &entries, |uri| {
+            if uri == "b.md" {
+                return Err("storage disconnected".to_string());
+            }
+            Ok(io::Cursor::new(b"one".to_vec()))
+        });
+        assert!(failure.is_err());
+        assert!(!dest.join("a.md").exists());
+        let rescan =
+            sync_saf_entries_into_dir(dest, "tree", "Vault", &[saf_entry("b.md", 3, 2)], |_| {
+                Ok(io::Cursor::new(b"two".to_vec()))
+            })
+            .unwrap();
+        assert!(!rescan.incomplete);
+        assert_eq!(rescan.removed, 0);
+        assert!(dest.join("b.md").is_file());
+        assert!(!dest.join("a.md").exists());
+    }
+
+    #[test]
+    fn saf_manifest_failure_leaves_staged_files_uninstalled_and_retryable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        let manifest = dest.join(SAF_MANIFEST_FILE);
+        let entries = [saf_entry("empty.md", 0, 1)];
+        let failure = sync_saf_entries_into_dir(dest, "tree", "Vault", &entries, |_| {
+            // Simulate a failed manifest replacement after the provider opened.
+            fs::create_dir(&manifest).unwrap();
+            Ok(io::Cursor::new(b""))
+        });
+        assert!(failure.unwrap_err().contains("同步清单"));
+        assert!(!dest.join("empty.md").exists());
+        fs::remove_dir(&manifest).unwrap();
+        let retry = sync_saf_entries_into_dir(dest, "tree", "Vault", &entries, |_| {
+            Ok(io::Cursor::new(b""))
+        })
+        .unwrap();
+        assert_eq!(retry.copied, 1);
+        assert_eq!(fs::metadata(dest.join("empty.md")).unwrap().len(), 0);
+        let duplicate = [saf_entry("empty.md", 3, 2), saf_entry("empty.md", 0, 1)];
+        let failure = sync_saf_entries_into_dir(dest, "tree", "Vault", &duplicate, |_| {
+            Ok(io::Cursor::new(b"new"))
+        });
+        assert!(failure.unwrap_err().contains("重复文件"));
+        assert_eq!(fs::metadata(dest.join("empty.md")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn saf_interrupted_install_rechecks_files_and_cleans_only_known_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        let old = [saf_entry("a.md", 3, 1)];
+        sync_saf_entries_into_dir(dest, "tree", "Vault", &old, |_| Ok(io::Cursor::new(b"old")))
+            .unwrap();
+        fs::write(dest.join("unrelated.md"), "keep").unwrap();
+        let changed = [
+            saf_entry("a.md", 3, 2),
+            saf_entry("extra.md", 3, 1),
+            saf_entry(".reed/annotations/invalid.json", 3, 2),
+        ];
+        assert!(
+            sync_saf_entries_into_dir(dest, "tree", "Vault", &changed, |_| Ok(io::Cursor::new(
+                b"new"
+            )))
+            .is_err()
+        );
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"new");
+        let retry =
+            sync_saf_entries_into_dir(dest, "tree", "Vault", &old, |_| Ok(io::Cursor::new(b"old")))
+                .unwrap();
+        assert_eq!((retry.copied, retry.removed), (1, 1));
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"old");
+        assert!(!dest.join("extra.md").exists());
+        assert!(dest.join("unrelated.md").exists());
+    }
+
     #[test]
     fn saf_unknown_timestamp_refreshes_and_partial_listings_never_prune() {
         let temp = TempDir::new().unwrap();
@@ -1308,7 +1680,7 @@ mod tests {
         let entry = [SafSyncEntryMeta {
             uri: "content://t/a".into(),
             relative_path: "a.md".into(),
-            size: 1,
+            size: Some(1),
             last_modified: 0,
         }];
         sync(&entry, true, b'A');
@@ -1318,7 +1690,7 @@ mod tests {
             .map(|i| SafSyncEntryMeta {
                 uri: format!("content://t/{i}"),
                 relative_path: format!("{i}.dat"),
-                size: 1,
+                size: Some(1),
                 last_modified: 1,
             })
             .collect();
@@ -1355,7 +1727,7 @@ mod tests {
             let entry = SafSyncEntryMeta {
                 uri: "content://t/notes".into(),
                 relative_path: rel.into(),
-                size: bytes.len() as u64,
+                size: Some(bytes.len() as u64),
                 last_modified: 0,
             };
             sync_saf_entries_into_dir(&root, "tree", "Vault", &[entry], |_| {
@@ -1419,25 +1791,25 @@ mod tests {
             SafSyncEntryMeta {
                 uri: "content://t/a".to_string(),
                 relative_path: "notes/a.md".to_string(),
-                size: 7,
+                size: Some(7),
                 last_modified: 100,
             },
             SafSyncEntryMeta {
                 uri: "content://t/img".to_string(),
                 relative_path: "notes/pic.png".to_string(),
-                size: 4,
+                size: Some(4),
                 last_modified: 100,
             },
             SafSyncEntryMeta {
                 uri: "content://t/ann".to_string(),
                 relative_path: ".reed/annotations/a.json".to_string(),
-                size: 2,
+                size: Some(blobs["content://t/ann"].len() as u64),
                 last_modified: 100,
             },
             SafSyncEntryMeta {
                 uri: "content://t/bad".to_string(),
                 relative_path: "../escape.md".to_string(),
-                size: 4,
+                size: Some(4),
                 last_modified: 100,
             },
         ];
@@ -1474,7 +1846,7 @@ mod tests {
             SafSyncEntryMeta {
                 uri: "content://t/a".to_string(),
                 relative_path: "notes/a.md".to_string(),
-                size: 9,
+                size: Some(9),
                 last_modified: 200,
             },
             entries_v1[2].clone(),
@@ -1503,14 +1875,14 @@ mod tests {
             .map(|i| SafSyncEntryMeta {
                 uri: format!("content://t/ign-{i}"),
                 relative_path: format!("node_modules/pkg/f{i}.js"),
-                size: 1,
+                size: Some(1),
                 last_modified: 1,
             })
             .collect();
         entries.push(SafSyncEntryMeta {
             uri: "content://t/keep".to_string(),
             relative_path: "keep.md".to_string(),
-            size: 6,
+            size: Some(6),
             last_modified: 10,
         });
         let s1 = sync_saf_entries_into_dir(&dest, "content://tree/cap", "Cap", &entries, |u| {
@@ -1526,13 +1898,13 @@ mod tests {
             SafSyncEntryMeta {
                 uri: "content://t/huge".to_string(),
                 relative_path: "huge.pdf".to_string(),
-                size: MAX_SAF_SYNC_TOTAL_BYTES + 1,
+                size: Some(MAX_SAF_SYNC_TOTAL_BYTES + 1),
                 last_modified: 20,
             },
             SafSyncEntryMeta {
                 uri: "content://t/keep".to_string(),
                 relative_path: "keep.md".to_string(),
-                size: 6,
+                size: Some(6),
                 last_modified: 10,
             },
         ];

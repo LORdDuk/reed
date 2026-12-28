@@ -1,9 +1,9 @@
 {
-  "version": "1.2.1",
-  "tag": "android-v1.2.1",
-  "pub_date": "2026-12-28T01:40:51Z",
-  "notes": "- fix: harden shelf/backup/SAF reliability, virtualize large shelves, release v1.9.1 & Android v1.2.1 (`e89abc9`)",
-  "apk_name": "reed-android-v1.2.1-arm64.apk",
-  "sha256": "c5f88418f42c45f1de9a8f1ff8a5b30d8d6474051f304153cc0788ffca1ff739",
-  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.2.1"
+  "version": "1.2.2",
+  "tag": "android-v1.2.2",
+  "pub_date": "2026-12-28T02:21:37Z",
+  "notes": "- fix(android): refine adaptive launcher icon to 38dp vector safe zone, release Android v1.2.2 (`e824437`)\n- test: canonicalize remaining TempDir paths in reed tests for Windows CI (`65e6fb5`)\n- test: canonicalize TempDir paths for Windows 8.3 CI runners (`d24e00a`)",
+  "apk_name": "reed-android-v1.2.2-arm64.apk",
+  "sha256": "d8c457f5c9cf549d0fc049e27d6b8fecd4376c2532e02989ba939e646ec9b999",
+  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.2.2"
 }

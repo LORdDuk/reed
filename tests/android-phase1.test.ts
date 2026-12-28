@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -176,13 +178,14 @@ describe('MobileReaderSettingsSheet.svelte', () => {
 });
 
 describe('sync-android-project.mjs helpers', () => {
-  it('computes strictly monotonic versionCode and reads independent Android version 1.2.1', () => {
-    expect(readAndroidVersion(process.cwd())).toBe('1.2.1');
+  it('computes strictly monotonic versionCode and reads independent Android version 1.2.2', () => {
+    expect(readAndroidVersion(process.cwd())).toBe('1.2.2');
     expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
     expect(computeAndroidVersionCode('1.0.0')).toBe(100000);
     expect(computeAndroidVersionCode('1.1.0')).toBe(101000);
     expect(computeAndroidVersionCode('1.2.0')).toBe(102000);
     expect(computeAndroidVersionCode('1.2.1')).toBe(102010);
+    expect(computeAndroidVersionCode('1.2.2')).toBe(102020);
     expect(computeAndroidVersionCode('1.9.0')).toBe(109000);
     expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
     expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);
@@ -220,5 +223,65 @@ describe('sync-android-project.mjs helpers', () => {
     expect(propsOnce).toContain('tauri.android.versionCode=100000');
     expect(propsTwice).toContain('tauri.android.versionName=1.1.0');
     expect(propsTwice).not.toContain('100000');
+  });
+
+  it('ships vector adaptive launcher icons inside the safe zone and 5-density legacy PNGs', () => {
+    const iconRoot = path.join(process.cwd(), 'src-tauri', 'icons', 'android');
+
+    for (const file of ['ic_launcher.xml', 'ic_launcher_round.xml']) {
+      const xml = fs.readFileSync(path.join(iconRoot, 'mipmap-anydpi-v26', file), 'utf8');
+      expect(xml).toContain('android:drawable="@drawable/ic_launcher_background"');
+      expect(xml).toContain('android:drawable="@drawable/ic_launcher_foreground"');
+      expect(xml).toContain('android:drawable="@drawable/ic_launcher_monochrome"');
+    }
+
+    const bgDrawable = fs.readFileSync(
+      path.join(iconRoot, 'drawable', 'ic_launcher_background.xml'),
+      'utf8',
+    );
+    expect(bgDrawable).toContain('<shape');
+    expect(bgDrawable).toContain('<gradient');
+    expect(fs.existsSync(path.join(iconRoot, 'values', 'ic_launcher_background.xml'))).toBe(true);
+
+    for (const file of ['ic_launcher_foreground.xml', 'ic_launcher_monochrome.xml']) {
+      const vec = fs.readFileSync(path.join(iconRoot, 'drawable', file), 'utf8');
+      expect(vec).toContain('android:width="108dp"');
+      expect(vec).toContain('android:height="108dp"');
+      expect(vec).toContain('android:viewportWidth="108"');
+      expect(vec).toContain('android:viewportHeight="108"');
+      expect(vec).not.toContain('<circle');
+      const paths = [...vec.matchAll(/android:pathData="([^"]+)"/g)].map((m) => m[1]);
+      expect(paths.length).toBeGreaterThanOrEqual(3);
+      for (const d of paths) {
+        const coords = [...d.matchAll(/-?\d+(?:\.\d+)?/g)].map((m) => Number(m[0]));
+        expect(coords.length % 2).toBe(0);
+        for (let i = 0; i < coords.length; i += 2) {
+          const x = coords[i];
+          const y = coords[i + 1];
+          expect(x).toBeGreaterThanOrEqual(21);
+          expect(x).toBeLessThanOrEqual(87);
+          expect(y).toBeGreaterThanOrEqual(21);
+          expect(y).toBeLessThanOrEqual(87);
+        }
+      }
+    }
+
+    const expectedSizes: Record<string, number> = {
+      mdpi: 48,
+      hdpi: 72,
+      xhdpi: 96,
+      xxhdpi: 144,
+      xxxhdpi: 192,
+    };
+    for (const [density, size] of Object.entries(expectedSizes)) {
+      const dir = path.join(iconRoot, `mipmap-${density}`);
+      for (const legacy of ['ic_launcher.png', 'ic_launcher_round.png']) {
+        const buf = fs.readFileSync(path.join(dir, legacy));
+        expect(buf.readUInt32BE(16)).toBe(size);
+        expect(buf.readUInt32BE(20)).toBe(size);
+      }
+      expect(fs.existsSync(path.join(dir, 'ic_launcher_foreground.png'))).toBe(false);
+      expect(fs.existsSync(path.join(dir, 'ic_launcher_monochrome.png'))).toBe(false);
+    }
   });
 });

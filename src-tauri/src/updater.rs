@@ -874,7 +874,7 @@ mod tests {
         }"#;
         assert_eq!(
             parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON).as_deref(),
-            Some("1.2.1")
+            Some("1.2.2")
         );
         let res = parse_mobile_latest_manifest(json, "1.0.0").unwrap();
         match res {

@@ -28,7 +28,7 @@
     "highlight.js": "^11.13.0",
     "katex": "^0.19.1",
     "mermaid": "^13.0.0",
-    "pdfjs-dist": "^4.10.38"
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5",

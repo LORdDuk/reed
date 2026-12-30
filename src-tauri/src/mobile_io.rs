@@ -309,7 +309,8 @@ fn source_marker(dir: &Path, hint: &str) -> PathBuf {
 }
 
 fn previous_import(dir: &Path, hint: &str) -> Option<PathBuf> {
-    let bytes = reader_core::read_file_bounded(&source_marker(dir, hint), 512).ok()?;
+    let canonical_dir = reader_core::canonicalize_local_path(dir).ok()?;
+    let bytes = reader_core::read_file_bounded(&source_marker(&canonical_dir, hint), 512).ok()?;
     let name = std::str::from_utf8(&bytes).ok()?;
     if name.contains(['/', '\\', ':'])
         || !visible_file_name(name)
@@ -878,6 +879,9 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
     static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _writer = SYNC_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     ensure_library_dir_safe(dest_root)?;
+    let canonical_root =
+        reader_core::canonicalize_local_path(dest_root).map_err(|_| "无法访问同步目录")?;
+    let dest_root = canonical_root.as_path();
     let manifest_path = dest_root.join(SAF_MANIFEST_FILE);
     safe_mirror_path(dest_root, SAF_MANIFEST_FILE)?;
     let prev_manifest: SafManifestFile = match fs::symlink_metadata(&manifest_path) {

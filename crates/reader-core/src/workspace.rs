@@ -2675,26 +2675,27 @@ mod tests {
 
     #[test]
     fn strip_prefix_rejects_parent_dir_and_ignored_dir_check_and_canonicalize_local_blocks_unc() {
-        let root = Path::new(r"C:\Workspace");
-        assert!(!path_is_within(
-            Path::new(r"C:\Workspace\..\secret.md"),
-            root
-        ));
+        let root = if cfg!(windows) {
+            Path::new(r"C:\Workspace")
+        } else {
+            Path::new("/workspace")
+        };
+        assert!(!path_is_within(&root.join("..").join("secret.md"), root));
         assert!(
-            strip_prefix_components(Path::new(r"C:\Workspace\sub\..\secret.md"), root).is_none()
+            strip_prefix_components(&root.join("sub").join("..").join("secret.md"), root).is_none()
         );
-        assert!(path_is_within(Path::new(r"C:\Workspace\sub\note.md"), root));
+        assert!(path_is_within(&root.join("sub").join("note.md"), root));
 
         assert!(path_has_ignored_dir_relative_to(
-            Path::new(r"C:\Workspace\.git\config.md"),
+            &root.join(".git").join("config.md"),
             root
         ));
         assert!(path_has_ignored_dir_relative_to(
-            Path::new(r"C:\Workspace\NODE_MODULES\pkg\README.md"),
+            &root.join("NODE_MODULES").join("pkg").join("README.md"),
             root
         ));
         assert!(!path_has_ignored_dir_relative_to(
-            Path::new(r"C:\Workspace\docs\note.md"),
+            &root.join("docs").join("note.md"),
             root
         ));
 

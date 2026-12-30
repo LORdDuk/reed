@@ -1434,7 +1434,10 @@ mod tests {
         assert!(doc
             .html
             .contains("<kbd>Ctrl</kbd><sub>2</sub><mark>hi</mark>"));
-        assert!(doc.html.contains("mdasset.localhost/pic.png"));
+        assert!(
+            doc.html.contains("mdasset.localhost/pic.png")
+                || doc.html.contains("mdasset://localhost/pic.png")
+        );
         assert!(doc.html.contains("width=\"200\""));
         assert!(doc.html.contains("type=\"checkbox\""));
         assert!(doc.html.contains("language-rust"));

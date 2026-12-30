@@ -87,8 +87,25 @@ fn loads_legacy_state_without_preferences_field() {
     assert_eq!(store.state().raw_html_policy, RawHtmlPolicy::Omit);
 }
 
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+fn set_persist_blocked(parent: &Path, state_path: &Path, blocked: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = state_path;
+        let mode = if blocked { 0o555 } else { 0o755 };
+        fs::set_permissions(parent, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = parent;
+        let mut perms = fs::metadata(state_path).unwrap().permissions();
+        perms.set_readonly(blocked);
+        fs::set_permissions(state_path, perms).unwrap();
+    }
+}
+
 #[test]
-#[allow(clippy::permissions_set_readonly_false)]
 fn rolls_back_in_memory_and_preserves_disk_when_atomic_replace_fails() {
     let temp = TempDir::new().expect("tempdir");
     let state_path = temp.path().join("reader-state.json");
@@ -102,10 +119,8 @@ fn rolls_back_in_memory_and_preserves_disk_when_atomic_replace_fails() {
 
     let original_bytes = fs::read_to_string(&state_path).unwrap();
 
-    // Make target read-only so `persist` fails without deleting the original file first.
-    let mut perms = fs::metadata(&state_path).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&state_path, perms).unwrap();
+    // Block atomic replace so `persist` fails without deleting the original file first.
+    set_persist_blocked(temp.path(), &state_path, true);
 
     let err = store
         .update_and_save(|s| {
@@ -123,9 +138,7 @@ fn rolls_back_in_memory_and_preserves_disk_when_atomic_replace_fails() {
     assert_eq!(store.state().preferences, ReaderPreferences::default());
 
     // Restore writable permission so TempDir cleans up cleanly.
-    let mut restore_perms = fs::metadata(&state_path).unwrap().permissions();
-    restore_perms.set_readonly(false);
-    fs::set_permissions(&state_path, restore_perms).unwrap();
+    set_persist_blocked(temp.path(), &state_path, false);
 
     let after_bytes = fs::read_to_string(&state_path).unwrap();
     assert_eq!(after_bytes, original_bytes);
@@ -390,7 +403,6 @@ fn sanitizes_non_finite_reading_position_floats_and_prunes_positions() {
 }
 
 #[test]
-#[allow(clippy::permissions_set_readonly_false)]
 fn update_and_save_relaxed_persists_atomically_and_rolls_back_on_error() {
     let temp = TempDir::new().expect("tempdir");
     let state_path = temp.path().join("relaxed-state.json");
@@ -425,9 +437,7 @@ fn update_and_save_relaxed_persists_atomically_and_rolls_back_on_error() {
         240.0
     );
 
-    let mut perms = fs::metadata(&state_path).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&state_path, perms).unwrap();
+    set_persist_blocked(temp.path(), &state_path, true);
 
     let err = store
         .update_and_save_relaxed(|s| {
@@ -437,9 +447,7 @@ fn update_and_save_relaxed_persists_atomically_and_rolls_back_on_error() {
     assert!(matches!(err, CoreError::Io(_)));
     assert_eq!(store.state().theme, ThemeMode::Dark);
 
-    let mut restore_perms = fs::metadata(&state_path).unwrap().permissions();
-    restore_perms.set_readonly(false);
-    fs::set_permissions(&state_path, restore_perms).unwrap();
+    set_persist_blocked(temp.path(), &state_path, false);
 }
 
 #[test]

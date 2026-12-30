@@ -2064,13 +2064,18 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].anchor.exact, "real note");
 
-        // Case-only rename must keep the sidecar intact.
+        // Case-only rename preserves the sidecar under the destination path
+        // (and under the original casing on case-insensitive Windows filesystems).
         let upper_doc = temp.path().join("NEW.md");
         store.rename_document(&new_doc, &upper_doc).unwrap();
+        assert_eq!(store.list(&upper_doc).unwrap().len(), 1);
+        #[cfg(windows)]
         assert_eq!(store.list(&new_doc).unwrap().len(), 1);
-
-        assert!(store.remove_document(&new_doc).unwrap());
+        #[cfg(not(windows))]
         assert!(store.list(&new_doc).unwrap().is_empty());
+
+        assert!(store.remove_document(&upper_doc).unwrap());
+        assert!(store.list(&upper_doc).unwrap().is_empty());
     }
 
     #[test]

@@ -335,6 +335,7 @@ fn parse_mobi_from_file_with_threshold(
     let stats = compute_stats(&all_plain_text);
     let paginated = total_chapters > 1;
     let section = paginated.then(|| DocumentSectionInfo {
+        section_ids: Vec::new(),
         index: active_idx,
         total: total_chapters,
         title: chapter_titles[active_idx].clone(),

@@ -1,14 +1,16 @@
 <script lang="ts">
-  import type { TtsState, TtsVoiceOption } from '../tts';
+  import type { TtsSleep, TtsState, TtsVoiceOption } from '../tts';
 
   interface Props {
     state: TtsState;
     voices: TtsVoiceOption[];
     mobileMode?: boolean;
+    docked?: boolean;
     onPauseResume: () => void;
     onStep: (delta: 1 | -1) => void;
     onChangeRate: (rate: number) => void;
     onChangeVoice: (voiceURI: string) => void;
+    onChangeSleep?: (minutes: TtsSleep) => void;
     onStop: () => void;
   }
 
@@ -16,10 +18,12 @@
     state: tts,
     voices,
     mobileMode = false,
+    docked = false,
     onPauseResume,
     onStep,
     onChangeRate,
     onChangeVoice,
+    onChangeSleep,
     onStop,
   }: Props = $props();
 
@@ -27,9 +31,12 @@
 </script>
 
 {#if tts.speaking || tts.paused}
-  <div class="tts-bar" class:mobile-tts={mobileMode} role="toolbar" aria-label="离线听书控制栏">
+  <div class="tts-bar" class:docked class:mobile-tts={mobileMode} role="toolbar" aria-label="离线听书控制栏">
     <span class="tts-dot" class:is-paused={tts.paused} aria-hidden="true"></span>
-    <span class="tts-progress">
+    <span class="tts-progress" title={tts.backgroundTitle}>
+      {#if tts.backgroundTitle}
+        <span class="tts-book">{tts.backgroundTitle}</span>
+      {/if}
       第 {tts.currentIndex + 1} / {Math.max(1, tts.totalBlocks)} 段
     </span>
 
@@ -80,29 +87,47 @@
       </svg>
     </button>
 
-    <select
-      class="tts-select"
-      aria-label="朗读语速"
-      value={String(tts.rate)}
-      onchange={(e) => onChangeRate(Number((e.currentTarget as HTMLSelectElement).value))}
-    >
-      {#each rates as r}
-        <option value={String(r)}>{r}x</option>
-      {/each}
-    </select>
-
-    {#if voices.length > 1}
+    <div class="tts-options">
       <select
-        class="tts-select voice-select"
-        aria-label="朗读音色"
-        value={tts.voiceURI}
-        onchange={(e) => onChangeVoice((e.currentTarget as HTMLSelectElement).value)}
+        class="tts-select"
+        aria-label="朗读语速"
+        value={String(tts.rate)}
+        onchange={(e) => onChangeRate(Number((e.currentTarget as HTMLSelectElement).value))}
       >
-        {#each voices as v (v.voiceURI)}
-          <option value={v.voiceURI}>{v.name}</option>
+        {#each rates as r}
+          <option value={String(r)}>{r}x</option>
         {/each}
       </select>
-    {/if}
+
+      {#if onChangeSleep}
+        <select
+          class="tts-select"
+          aria-label="定时关闭听书"
+          value={String(tts.sleep ?? 0)}
+          onchange={(e) => onChangeSleep?.(Number(e.currentTarget.value) as TtsSleep)}
+        >
+          <option value="0">不定时</option>
+          <option value="15">15 分钟</option>
+          <option value="30">30 分钟</option>
+          <option value="60">60 分钟</option>
+          <option value="-1">本章完</option>
+        </select>
+      {/if}
+
+      {#if voices.length > 1}
+        <select
+          class="tts-select voice-select"
+          aria-label="朗读音色"
+          value={tts.voiceURI}
+          onchange={(e) => onChangeVoice((e.currentTarget as HTMLSelectElement).value)}
+        >
+          {#if onChangeSleep}<option value="">自动音色</option>{/if}
+          {#each voices as v (v.voiceURI)}
+            <option value={v.voiceURI}>{v.name}</option>
+          {/each}
+        </select>
+      {/if}
+    </div>
 
     <button
       type="button"
@@ -197,6 +222,10 @@
     height: 14px;
   }
 
+  .tts-options {
+    display: contents;
+  }
+
   .tts-select {
     height: 24px;
     border: none;
@@ -219,21 +248,82 @@
     min-height: 44px;
     padding: 6px 10px;
     gap: 6px;
-    max-width: calc(100vw - 16px);
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    width: min(400px, calc(100vw - 16px));
+    box-sizing: border-box;
+    border-radius: 22px;
+    flex-wrap: wrap;
+    justify-content: center;
     border: 1px solid var(--border-subtle);
   }
 
   .tts-bar.mobile-tts .tts-btn {
-    width: 34px;
-    height: 34px;
+    width: 44px;
+    height: 44px;
     flex-shrink: 0;
   }
 
-  .tts-bar.mobile-tts .tts-select {
-    height: 30px;
-    flex-shrink: 0;
+  /* Reserve the first row for the title, progress and four playback buttons. */
+  .mobile-tts .tts-options {
+    display: flex;
+    order: 1;
+    flex: 1 1 100%;
+    min-width: 0;
+    gap: inherit;
+  }
+
+  .mobile-tts .tts-select {
+    height: 44px;
+    min-width: 0;
+    flex: 1 1 72px;
+  }
+
+  .mobile-tts .voice-select {
+    flex-basis: 96px;
+  }
+
+  .mobile-tts .tts-progress {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+  }
+
+  .tts-book {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-primary);
+  }
+
+  .mobile-tts .tts-sep {
+    display: none;
+  }
+
+  /* Inside the reader, let pagination measure the space above playback controls. */
+  .tts-bar.docked {
+    position: static;
+    transform: none;
+    flex: none;
+    align-self: center;
+    z-index: auto;
+    margin-block: 4px 6px;
+    max-width: calc(100% - 16px);
+    box-shadow: none;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+  }
+
+  @media (min-width: 580px) {
+    .mobile-tts.docked {
+      width: min(704px, calc(100% - 16px));
+      padding-block: 2px;
+      flex-wrap: nowrap;
+    }
+
+    .mobile-tts.docked .tts-options {
+      flex: 1.8 1 0;
+    }
   }
 
   @media print {

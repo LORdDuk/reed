@@ -56,6 +56,7 @@
 </script>
 
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import { copyTextToClipboard } from '../clipboard';
   import type { DictionaryEntry, DictionaryLookupResponse } from '../types';
 
@@ -119,11 +120,7 @@
 
   function hasHigherLayer(): boolean {
     if (typeof document === 'undefined') return false;
-    return (
-      document.querySelector(
-        '[role="dialog"][aria-modal="true"], [data-modal-layer], [role="menu"]',
-      ) !== null
-    );
+    return hasOpenModal('[data-modal-layer], [role="menu"]');
   }
 
   function shouldYieldEscape(event: KeyboardEvent): boolean {

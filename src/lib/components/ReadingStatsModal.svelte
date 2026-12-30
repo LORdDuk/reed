@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { normalizePathKey } from '../pathKey';
   import { tick } from 'svelte';
   import {
@@ -65,6 +66,7 @@
       if (open) (closeBtnEl ?? dialogEl)?.focus();
     });
     const onKey = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         if (

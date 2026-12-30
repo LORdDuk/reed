@@ -1,5 +1,13 @@
 <script lang="ts">
+  import { SPEAKING_CLASS } from '../reader/speechFollow';
+  import { hasOpenModal } from '../modal';
   import { onMount, tick, untrack } from 'svelte';
+  import { animatePageTurn, startsInBackGesture } from '../reader/androidPageTurn';
+  import type { AndroidReaderMetrics } from '../androidBridge';
+  import {
+    captureLocator, fallbackRatio, findParagraph, indexHeadings, invalidateBlockLayout,
+    paragraphBlocks, paragraphOffset, reflowParagraph,
+  } from '../reader/readingAnchor';
   import MediaLightbox from './MediaLightbox.svelte';
   import {
     applyAnnotationHighlights,
@@ -20,6 +28,7 @@
     computeEdgeBrightness,
     isLeftEdgeBrightnessZone,
     type CbzReadingMode,
+    type PageTurnMode,
     type TapZoneMode,
   } from '../platform';
   import {
@@ -64,8 +73,13 @@
     printing?: boolean;
     focusMode?: boolean;
     mobileMode?: boolean;
+    androidSelection?: boolean;
+    androidTurnMode?: PageTurnMode;
+    readerMetrics?: AndroidReaderMetrics | null;
     tapZoneMode?: TapZoneMode;
     cbzReadingMode?: CbzReadingMode;
+    comicScale?: number;
+    onComicScale?: (scale: number) => void;
     edgeBrightnessGesture?: boolean;
     currentBrightness?: number | null;
     onAdjustBrightness?: (brightness: number) => void;
@@ -110,6 +124,7 @@
     onUpdateAnnotation?: (id: string, color: HighlightColor | null, note: string | null) => void;
     onDeleteAnnotation?: (id: string) => void;
     onSelectAnnotation?: (id: string | null) => void;
+    onRelocate?: (text: string) => void;
     onOrphanedAnnotationsChange?: (orphaned: Set<string>) => void;
     onReaderContextMenu?: (
       event: MouseEvent,
@@ -135,8 +150,13 @@
     printing = false,
     focusMode = false,
     mobileMode = false,
+    androidSelection = false,
+    androidTurnMode,
+    readerMetrics,
     tapZoneMode = 'standard',
     cbzReadingMode = 'vertical-strip',
+    comicScale = 1,
+    onComicScale,
     edgeBrightnessGesture = false,
     currentBrightness = null,
     onAdjustBrightness,
@@ -169,6 +189,7 @@
     onUpdateAnnotation,
     onDeleteAnnotation,
     onSelectAnnotation,
+    onRelocate,
     onOrphanedAnnotationsChange,
     onReaderContextMenu,
   }: Props = $props();
@@ -190,6 +211,43 @@
   let totalSpreads = $state(1);
   let lastWheelFlipAt = 0;
   let lastRatioBeforeLayout = 0;
+  let retained: ReadingPosition | null = null;
+  let renderedBook: RenderedDocument | null = null;
+  let missingQuote = $state<string | null>(null);
+  let blocks: HTMLElement[] | undefined;
+  let headings: ReturnType<typeof indexHeadings> | undefined;
+
+  function invalidateLayout() {
+    invalidateBlockLayout(blocks);
+    headings?.invalidate();
+  }
+
+  function revealTarget(node: Node) {
+    // The browser queues 'toggle', but a jump can save its new location synchronously.
+    if (openAncestorDetails(node)) invalidateLayout();
+  }
+
+  function pageGeometry() {
+    return isPaginated && trackEl ? { track: trackEl, stride: pageStride, index: currentSpreadIndex } : null;
+  }
+
+  function readingBlocks() {
+    if (!articleEl || !doc || !['epub', 'plain-text', 'markdown', 'html'].includes(doc.format)) return [];
+    return blocks ??= paragraphBlocks(articleEl);
+  }
+
+  let locationFrame: number | null = null;
+  function scheduleLocationCapture() {
+    if (locationFrame !== null) return;
+    locationFrame = requestAnimationFrame(() => {
+      locationFrame = null;
+      rememberLocation();
+    });
+  }
+
+  function rememberLocation() {
+    if (doc && renderReadyForDoc === doc && !printing) retained = captureCurrentPosition();
+  }
   let prevTypographyKey = '';
   let prevReadingLayout: ReadingLayout = 'scroll';
 
@@ -197,10 +255,12 @@
   const isPaginated = $derived(
     isCbz ? cbzReadingMode !== 'vertical-strip' : readingLayout !== 'scroll',
   );
-  const effectiveColumns = $derived(readingLayout === 'dual' && pagedViewportW >= 960 ? 2 : 1);
-  const colGap = $derived(effectiveColumns === 2 ? 48 : 40);
+  const androidComic = $derived(isCbz && androidSelection && !printing);
+  const effectiveColumns = $derived(readingLayout === 'dual' && (androidComic || pagedViewportW >= 960) ? 2 : 1);
+  const colGap = $derived(androidComic ? 4 : effectiveColumns === 2 ? 48 : 40);
   const stageWidth = $derived.by(() => {
     const availW = Math.max(240, Math.floor(pagedViewportW));
+    if (androidComic) return availW - (availW % effectiveColumns);
     if (effectiveColumns === 2) {
       const target = Math.min(availW, Math.max(960, Math.min(1320, Math.round(contentWidth * 1.55))));
       const evenTarget = target - (target % 2);
@@ -209,10 +269,13 @@
     return Math.max(240, Math.min(availW, Math.floor(contentWidth)));
   });
   const colWidth = $derived(
-    effectiveColumns === 2 ? Math.max(120, Math.floor((stageWidth - colGap) / 2)) : stageWidth,
+    effectiveColumns === 2 ? Math.max(1, Math.floor((stageWidth - colGap) / 2)) : stageWidth,
   );
   const pageStride = $derived(stageWidth + colGap);
-  const stageHeight = $derived(Math.max(260, Math.floor(pagedViewportH)));
+  // A landscape phone can have less than 260 CSS px left after system bars
+  // and controls. Never lay out a page taller than the visible reading pane.
+  const minStageHeight = $derived(mobileMode ? 80 : 260);
+  const stageHeight = $derived(Math.max(minStageHeight, Math.floor(pagedViewportH)));
 
   let selectionPill = $state<{
     x: number;
@@ -329,7 +392,7 @@
     const padY =
       (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
     const nextW = Math.max(240, Math.floor(viewportEl.clientWidth - padX));
-    const nextH = Math.max(260, Math.floor(viewportEl.clientHeight - padY));
+    const nextH = Math.max(minStageHeight, Math.floor(viewportEl.clientHeight - padY));
     if (Math.abs(nextW - pagedViewportW) > 1 || Math.abs(nextH - pagedViewportH) > 1) {
       pagedViewportW = nextW;
       pagedViewportH = nextH;
@@ -349,6 +412,11 @@
       }
     }
     measureSpreadCount(preserveRatio);
+    // A bare resize (no quote locator) can change the number of pages without
+    // a scroll event. Keep both the status text and the progress line in sync.
+    if (preserveRatio && mobileMode && trackEl && doc) {
+      onProgressChange(lastRatioBeforeLayout);
+    }
     return true;
   }
 
@@ -374,7 +442,9 @@
         maxRight = sentRelRight;
       }
     }
-    const nextTotal = Math.max(1, Math.ceil((maxRight + colGap - 2) / stride));
+    const nextTotal = androidComic
+      ? Math.max(1, Math.ceil(trackEl.querySelectorAll('figure.cbz-page').length / effectiveColumns))
+      : Math.max(1, Math.ceil((maxRight + colGap - 2) / stride));
     totalSpreads = nextTotal;
     const nextIndex = preserveRatio
       ? Math.min(nextTotal - 1, Math.max(0, Math.round(prevRatio * Math.max(0, nextTotal - 1))))
@@ -394,11 +464,36 @@
     });
   }
 
+  let cancelTurn: (() => void) | undefined;
+
+  function interruptTurn() {
+    cancelTurn?.();
+    cancelTurn = undefined;
+  }
+
+  $effect(() => {
+    // A pending native snapshot belongs to this document, layout and mode only.
+    void [doc, trackEl, androidTurnMode, cbzReadingMode, readingLayout, printing, pageStride, stageHeight];
+    return interruptTurn;
+  });
+
   function goToSpread(index: number, persist = true) {
+    interruptTurn();
+    applySpread(index, persist);
+  }
+
+  function applySpread(index: number, persist: boolean) {
     if (!isPaginated || !doc) return;
+    // Explicit navigation supersedes the previous speech target. A speech
+    // jump installs its new target after committing this spread.
+    spokenBlock = null;
     restoreScrollToken += 1;
     const clamped = Math.min(Math.max(0, totalSpreads - 1), Math.max(0, Math.round(index)));
     currentSpreadIndex = clamped;
+    // Track-relative coordinates already describe the destination, even before
+    // Svelte updates the transform. Don't wait for a frame that can be cancelled.
+    if (locationFrame !== null) cancelAnimationFrame(locationFrame);
+    locationFrame = null;
     lastRatioBeforeLayout = totalSpreads > 1 ? clamped / (totalSpreads - 1) : 0;
     if (selectionPill) selectionPill = null;
     if (annotationPopover) annotationPopover = null;
@@ -407,6 +502,7 @@
     onProgressChange(current.scrollRatio);
     onActiveHeadingChange(current.activeHeadingId);
 
+    retained = positionFrom(current);
     if (!persist || !doc.path) return;
     const docPath = doc.path;
     const activeSectionIdx = doc.section?.index ?? null;
@@ -414,15 +510,18 @@
     saveTimer = setTimeout(() => {
       saveTimer = null;
       if (doc?.path !== docPath || (doc.section?.index ?? null) !== activeSectionIdx) return;
-      onPositionChange(docPath, {
-        scrollTop: current.scrollTop,
-        scrollRatio: current.scrollRatio,
-        activeHeadingId: current.activeHeadingId,
-        sectionIndex: activeSectionIdx,
-        sectionTotal: doc.section?.total ?? null,
-        updatedAt: Math.floor(Date.now() / 1000),
-      });
+      const position = captureCurrentPosition();
+      if (position) {
+        retained = position;
+        onPositionChange(docPath, position);
+      }
     }, 240);
+  }
+
+  export function getMobilePages(): { page: number; total: number } | null {
+    return mobileMode && isPaginated && doc && !printing
+      ? { page: currentSpreadIndex + 1, total: totalSpreads }
+      : null;
   }
 
   export function turnPage(delta: 1 | -1): void {
@@ -440,6 +539,46 @@
   } | null = null;
   let cbzPinchState: { startDist: number; startScale: number; lastScale: number } | null = null;
   let cbzZoomScale = $state(1);
+  let comicTapTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearComicTap() {
+    clearTimeout(comicTapTimer);
+    lastCbzTap = null;
+  }
+
+  $effect(() => {
+    void [doc, cbzReadingMode, readingLayout, tapZoneMode];
+    cbzPinchState = null;
+    cbzZoomScale = androidComic ? comicScale : 1;
+    return clearComicTap;
+  });
+
+  function zoomComic(scale: number, event: TouchEvent) {
+    const target = event.target instanceof Element ? event.target : null;
+    const scroller = isPaginated ? target?.closest('figure.cbz-page') : viewportEl;
+    if (androidComic && scroller) {
+      const rect = scroller.getBoundingClientRect();
+      const a = event.touches[0] ?? event.changedTouches[0];
+      const b = event.touches[1] ?? a;
+      const dx = (a.clientX + b.clientX) / 2 - rect.left;
+      const dy = (a.clientY + b.clientY) / 2 - rect.top;
+      const factor = scale / cbzZoomScale;
+      const left = (scroller.scrollLeft + dx) * factor - dx;
+      const top = (scroller.scrollTop + dy) * factor - dy;
+      void tick().then(() => {
+        if (scroller.isConnected) {
+          scroller.scrollLeft = left;
+          scroller.scrollTop = top;
+        }
+      });
+    }
+    cbzZoomScale = scale;
+  }
+
+  function watchTouchMove(node: HTMLElement) {
+    node.addEventListener('touchmove', handleTouchMove, { passive: false });
+    return { destroy: () => node.removeEventListener('touchmove', handleTouchMove) };
+  }
   let lastCbzTap: { x: number; y: number; time: number } | null = null;
   let brightnessHud = $state<string | null>(null);
   let brightnessHudTimer: ReturnType<typeof setTimeout> | null = null;
@@ -462,8 +601,15 @@
   });
 
   function handleTouchStart(event: TouchEvent) {
+    if (androidTurnMode && event.touches.length === 1 &&
+        startsInBackGesture(event.touches[0].clientX, window.innerWidth, readerMetrics)) {
+      touchStartInfo = null;
+      return;
+    }
     onUserManualScroll?.();
     if (mobileMode && isCbz && event.touches.length === 2) {
+      clearComicTap();
+      interruptTurn();
       touchStartInfo = null;
       const dist = Math.hypot(
         event.touches[0].clientX - event.touches[1].clientX,
@@ -515,8 +661,8 @@
         2.8,
       );
       cbzPinchState.lastScale = next;
-      cbzZoomScale = next;
-      event.preventDefault();
+      zoomComic(next, event);
+      if (event.cancelable) event.preventDefault();
       return;
     }
     if (!touchStartInfo || !touchStartInfo.inLeftEdge || event.touches.length !== 1) return;
@@ -544,6 +690,7 @@
     if (cbzPinchState && event.touches.length < 2) {
       cbzZoomScale = cbzPinchState.lastScale;
       cbzPinchState = null;
+      if (androidComic) onComicScale?.(cbzZoomScale);
       return;
     }
     const start = touchStartInfo;
@@ -570,8 +717,17 @@
       }
     }
 
-    if (mobileMode && !start.inScrollable && Math.abs(dx) < 12 && Math.abs(dy) < 12 && elapsed < 300) {
+    if (mobileMode && Math.abs(dx) < 12 && Math.abs(dy) < 12 && elapsed < 300) {
       const target = event.target instanceof Element ? event.target : null;
+      // A full-page table or code block may cover every point in the center zone.
+      // Keep its drags and interactive cells local, but let a plain tap show the toolbar.
+      if (start.inScrollable && (isTabularDoc || !target?.closest('table, pre'))) return;
+      const zone = classifyTapZone(touch.clientX, touch.clientY, window.innerWidth, window.innerHeight, tapZoneMode);
+      // Both sides advance in one-handed mode. Mirror only directional tap zones.
+      const mirrorTap = rtl && tapZoneMode === 'standard';
+      const turnByTap = () => {
+        if (zone === 'next' || zone === 'prev') stepPage((zone === 'next') !== mirrorTap ? 1 : -1);
+      };
       if (isCbz) {
         const now = Date.now();
         if (
@@ -579,11 +735,24 @@
           now - lastCbzTap.time < 280 &&
           Math.hypot(touch.clientX - lastCbzTap.x, touch.clientY - lastCbzTap.y) < 28
         ) {
-          lastCbzTap = null;
-          cbzZoomScale = cbzZoomScale > 1.1 ? 1 : 1.8;
+          clearComicTap();
+          zoomComic(cbzZoomScale > 1.1 ? 1 : 1.8, event);
+          if (androidComic) onComicScale?.(cbzZoomScale);
           return;
         }
+        clearComicTap();
         lastCbzTap = { x: touch.clientX, y: touch.clientY, time: now };
+        if (androidComic) {
+          comicTapTimer = setTimeout(() => {
+            if (zone === 'center') onTapCenter?.();
+            else if (zone === 'next' || zone === 'prev') {
+              if (isPaginated) turnByTap();
+              else onTapCenter?.();
+            }
+            lastCbzTap = null;
+          }, 280);
+          return;
+        }
       }
       if (target?.closest('a, button, input, textarea, select, summary, img, .reed-mermaid-canvas, .ann-float-pill, .ann-popover')) {
         return;
@@ -591,28 +760,34 @@
       if (!isSecondary && hitTestAnnotationAtPoint(annotationRanges, touch.clientX, touch.clientY)) {
         return;
       }
-      const zone = classifyTapZone(
-        touch.clientX,
-        touch.clientY,
-        window.innerWidth,
-        window.innerHeight,
-        tapZoneMode,
-      );
       if (zone === 'center') {
         onTapCenter?.();
-      } else if (zone === 'prev' && isPaginated) {
-        stepPage(rtl ? 1 : -1);
-      } else if (zone === 'next' && isPaginated) {
-        stepPage(rtl ? -1 : 1);
+      } else if (!start.inScrollable && isPaginated) {
+        turnByTap();
       }
     }
   }
 
   function stepPage(delta: 1 | -1) {
     if (!isPaginated || !doc) return;
+    interruptTurn();
     const target = currentSpreadIndex + delta;
     if (target >= 0 && target < totalSpreads) {
-      goToSpread(target, true);
+      if (androidTurnMode && trackEl && !printing) {
+        const book = doc;
+        const from = currentSpreadIndex;
+        cancelTurn = animatePageTurn({
+          track: trackEl, mode: androidTurnMode, from, to: target, stride: pageStride,
+          rtl: isCbz && cbzReadingMode === 'paged-rtl',
+          commit: () => {
+            if (doc === book && from === currentSpreadIndex && isPaginated && !printing) {
+              applySpread(target, true);
+            }
+          },
+        });
+      } else {
+        goToSpread(target, true);
+      }
       return;
     }
     if (doc.section) {
@@ -624,23 +799,46 @@
     }
   }
 
-  function scrollTargetToView(rangeOrEl: Range | Element) {
+  let spokenBlock: HTMLElement | null = null;
+
+  function onCurrentSpread(target: Element | Range, trackLeft: number) {
+    const left = trackLeft + currentSpreadIndex * pageStride;
+    return Array.from(target.getClientRects()).some(rect =>
+      rect.width > 0 && rect.height > 0 && rect.right > left && rect.left < left + stageWidth,
+    );
+  }
+
+  function firstSpreadOf(target: Element | Range, trackLeft: number) {
+    const relative = target.getBoundingClientRect().left - trackLeft;
+    return Math.floor(Math.max(0, relative + 2) / Math.max(1, pageStride));
+  }
+
+  export function followSpeech(block: HTMLElement, behavior: ScrollBehavior) {
+    if (!doc || printing || isSecondary || !articleEl?.contains(block)) return;
+    scrollTargetToView(block, behavior);
+    spokenBlock = isPaginated ? block : null;
+  }
+
+  function scrollTargetToView(rangeOrEl: Range | Element, speechBehavior?: ScrollBehavior) {
     if (!viewportEl) return;
-    restoreScrollToken += 1;
-    openAncestorDetails(rangeOrEl instanceof Range ? rangeOrEl.startContainer : rangeOrEl);
+    revealTarget(rangeOrEl instanceof Range ? rangeOrEl.startContainer : rangeOrEl);
     if (isPaginated && trackEl) {
       measureSpreadCount(false);
       const trackRect = trackEl.getBoundingClientRect();
-      const targetRect = rangeOrEl.getBoundingClientRect();
-      const relLeft = targetRect.left - trackRect.left;
-      const spreadIdx = Math.floor(Math.max(0, relLeft + 2) / Math.max(1, pageStride));
-      goToSpread(spreadIdx, true);
+      if (speechBehavior) {
+        interruptTurn();
+        // Do not jump back to the start of a long paragraph that already
+        // has a fragment on the current spread.
+        if (onCurrentSpread(rangeOrEl, trackRect.left)) return;
+      }
+      goToSpread(firstSpreadOf(rangeOrEl, trackRect.left), true);
       return;
     }
+    restoreScrollToken += 1;
     if (rangeOrEl instanceof Range) {
       scrollRangeIntoCenter(viewportEl, rangeOrEl);
     } else {
-      rangeOrEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      rangeOrEl.scrollIntoView({ behavior: speechBehavior ?? 'smooth', block: 'center' });
     }
   }
 
@@ -791,7 +989,7 @@
   }
 
   export function restoreScrollToCheckpoint(pos: ReadingPosition): void {
-    restoreScrollPosition(pos);
+    void restoreScrollPosition(pos).then(rememberLocation);
   }
 
   export function seekToProgress(ratio: number): void {
@@ -799,7 +997,7 @@
     if (isPaginated && trackEl) {
       measureSpreadCount(false);
       const targetSpread = Math.round(safe * Math.max(0, totalSpreads - 1));
-      goToSpread(targetSpread, false);
+      goToSpread(targetSpread, true);
       return;
     }
     if (!viewportEl) return;
@@ -994,6 +1192,7 @@
   }
 
   function handleArticleMouseUp(event: MouseEvent) {
+    if (androidSelection) return;
     if (event.button !== 0 || !articleEl || !doc || !onCreateAnnotation) return;
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest('.ann-float-pill, .ann-popover')) return;
@@ -1029,6 +1228,8 @@
   }
 
   function clearPendingTimers() {
+    if (locationFrame !== null) cancelAnimationFrame(locationFrame);
+    locationFrame = null;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -1047,27 +1248,13 @@
     }
   }
 
+  function articleHeadings() {
+    if (!articleEl || !doc) return;
+    return headings ??= indexHeadings(articleEl, doc.toc, doc.section?.index);
+  }
+
   function resolveHeadingElement(id: string): HTMLElement | null {
-    if (!articleEl || !id) return null;
-    const escaped =
-      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-        ? CSS.escape(id)
-        : id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const anchor = articleEl.querySelector<HTMLElement>(`[id="${escaped}"]`);
-    if (anchor) {
-      return (anchor.closest('h1, h2, h3, h4, h5, h6') as HTMLElement | null) ?? anchor;
-    }
-    // Fallback: match heading text for wikilink fragments like `[[doc#核心架构]]`
-    const normalizedNeedle = id.trim().replace(/\s+/g, ' ').toLowerCase();
-    if (!normalizedNeedle) return null;
-    const headings = Array.from(articleEl.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'));
-    for (const h of headings) {
-      const txt = (h.textContent ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
-      if (txt === normalizedNeedle) {
-        return h;
-      }
-    }
-    return null;
+    return id ? articleHeadings()?.resolve(id) ?? null : null;
   }
 
   function applyScrollToBottom(): void {
@@ -1105,7 +1292,7 @@
     if (!el) return;
     restoreScrollToken += 1;
     clearPendingTimers();
-    openAncestorDetails(el);
+    revealTarget(el);
     if (isPaginated && trackEl) {
       scrollTargetToView(el);
     } else if (instant) {
@@ -1133,9 +1320,7 @@
       return { scrollTop: 0, scrollRatio: 0, activeHeadingId: null };
     }
 
-    const sectionToc = doc.section
-      ? doc.toc.filter((item) => item.sectionIndex === doc.section?.index)
-      : doc.toc;
+    const index = doc.toc.length ? articleHeadings() : undefined;
 
     if (isPaginated && trackEl) {
       const scrollRatio =
@@ -1144,19 +1329,7 @@
           : 0;
       const trackRect = trackEl.getBoundingClientRect();
       const spreadRightLimit = (currentSpreadIndex + 1) * pageStride - colGap / 2;
-      let activeHeadingId: string | null = sectionToc[0]?.id ?? null;
-
-      for (const item of sectionToc) {
-        const headingEl = resolveHeadingElement(item.id);
-        if (!headingEl) continue;
-        const relLeft = headingEl.getBoundingClientRect().left - trackRect.left;
-        if (relLeft <= spreadRightLimit) {
-          activeHeadingId = item.id;
-        } else {
-          break;
-        }
-      }
-
+      const activeHeadingId = index?.at(trackRect.left + spreadRightLimit, true) ?? null;
       return { scrollTop: 0, scrollRatio, activeHeadingId };
     }
 
@@ -1165,26 +1338,19 @@
     const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
 
     const viewportTop = viewportEl.getBoundingClientRect().top;
-    let activeHeadingId: string | null = sectionToc[0]?.id ?? null;
-
-    for (const item of sectionToc) {
-      const headingEl = resolveHeadingElement(item.id);
-      if (!headingEl) continue;
-      const offsetFromTop = headingEl.getBoundingClientRect().top - viewportTop;
-      if (offsetFromTop <= 48) {
-        activeHeadingId = item.id;
-      } else {
-        break;
-      }
-    }
-
+    const activeHeadingId = index?.at(viewportTop + 48, false) ?? null;
     return { scrollTop, scrollRatio, activeHeadingId };
   }
 
   export function captureCurrentPosition(): ReadingPosition | null {
     if (!viewportEl || !doc) return null;
-    const current = computeCurrentState();
+    return positionFrom(computeCurrentState());
+  }
+
+  function positionFrom(current: ReturnType<typeof computeCurrentState>): ReadingPosition | null {
+    if (!viewportEl || !doc) return null;
     return {
+      locator: captureLocator(readingBlocks(), viewportEl, pageGeometry(), doc.section, current.scrollRatio),
       scrollTop: current.scrollTop,
       scrollRatio: current.scrollRatio,
       activeHeadingId: current.activeHeadingId,
@@ -1229,7 +1395,7 @@
 
     restoreScrollToken += 1;
     clearPendingTimers();
-    openAncestorDetails(el);
+    revealTarget(el);
 
     if (isPaginated && trackEl) {
       void (async () => {
@@ -1264,9 +1430,9 @@
 
     restoreScrollToken += 1;
     clearPendingTimers();
+    revealTarget(headingEl);
     if (isPaginated && trackEl) {
       void (async () => {
-        openAncestorDetails(headingEl);
         const ok = await syncPagedLayoutAndMeasure(false);
         if (!ok || !trackEl || !isPaginated) return;
         const trackRect = trackEl.getBoundingClientRect();
@@ -1316,7 +1482,7 @@
     }
   }
 
-  function restoreScrollPosition(pos: ReadingPosition | null, toBottom = false): Promise<void> {
+  function restoreScrollPosition(pos: ReadingPosition | null, toBottom = false, reflow = false): Promise<void> {
     if (!viewportEl || !doc) return Promise.resolve();
 
     clearPendingTimers();
@@ -1325,26 +1491,51 @@
       !doc.section ||
       pos?.sectionIndex == null ||
       pos.sectionIndex === doc.section.index;
+    const locator = toBottom ? null : pos?.locator;
+    const target = locator?.exact
+      ? (reflow ? reflowParagraph : findParagraph)(readingBlocks(), locator)
+      : null;
+    const ratio = pos && (sameSection || locator) ? fallbackRatio(pos, doc.section) : 0;
+    if (!reflow || toBottom || !isPaginated) spokenBlock = null;
+    if (!reflow || toBottom) {
+      const lostSection = !!locator?.sectionId && !doc.section?.sectionIds?.includes(locator.sectionId);
+      missingQuote = locator && !target && (locator.exact || lostSection) && !isSecondary
+        ? locator.exact : null;
+    }
+    if (target) revealTarget(target);
 
     if (isPaginated && trackEl) {
+      // Reflow can separate a spoken paragraph from the top of its old page.
+      // Never pull the reader back if they have paged away from the highlight.
+      const speaking = spokenBlock && articleEl?.contains(spokenBlock) &&
+        onCurrentSpread(spokenBlock, trackEl.getBoundingClientRect().left) ? spokenBlock : null;
       const myRestore = ++restoreScrollToken;
       return (async () => {
         const ok = await syncPagedLayoutAndMeasure(false);
         if (!ok || myRestore !== restoreScrollToken || !trackEl || !isPaginated || !doc) return;
         if (toBottom) {
           currentSpreadIndex = Math.max(0, totalSpreads - 1);
-        } else if (pos && sameSection && pos.scrollRatio > 0 && totalSpreads > 1) {
-          currentSpreadIndex = Math.min(
-            totalSpreads - 1,
-            Math.max(0, Math.round(pos.scrollRatio * (totalSpreads - 1))),
-          );
+        } else if (target && locator && viewportEl) {
+          currentSpreadIndex = Math.min(totalSpreads - 1, paragraphOffset(target, locator, viewportEl, pageGeometry()));
         } else {
-          currentSpreadIndex = 0;
+          currentSpreadIndex = Math.round(ratio * Math.max(0, totalSpreads - 1));
+        }
+        if (speaking && speaking === spokenBlock) {
+          const left = trackEl.getBoundingClientRect().left;
+          if (!onCurrentSpread(speaking, left)) {
+            currentSpreadIndex = Math.min(totalSpreads - 1, firstSpreadOf(speaking, left));
+          }
+          // Stop removes the highlight before the dock disappears. Commit
+          // the page containing that last fragment once, then release it.
+          if (!speaking.classList.contains(SPEAKING_CLASS)) {
+            goToSpread(currentSpreadIndex);
+            return;
+          }
         }
         lastRatioBeforeLayout = totalSpreads > 1 ? currentSpreadIndex / (totalSpreads - 1) : 0;
         const current = computeCurrentState();
         onProgressChange(current.scrollRatio);
-        onActiveHeadingChange(toBottom ? current.activeHeadingId : (pos?.activeHeadingId ?? current.activeHeadingId));
+        onActiveHeadingChange(toBottom || target ? current.activeHeadingId : (pos?.activeHeadingId ?? current.activeHeadingId));
       })();
     }
 
@@ -1352,9 +1543,11 @@
 
     if (toBottom) {
       viewportEl.scrollTop = maxScroll;
-    } else if (pos && sameSection) {
-      if (maxScroll > 0 && pos.scrollRatio > 0) {
-        viewportEl.scrollTop = pos.scrollRatio * maxScroll;
+    } else if (target && locator) {
+      viewportEl.scrollTop = Math.min(maxScroll, paragraphOffset(target, locator, viewportEl, null));
+    } else if (pos && (sameSection || locator)) {
+      if (maxScroll > 0 && (ratio > 0 || locator)) {
+        viewportEl.scrollTop = ratio * maxScroll;
       } else if (pos.scrollTop > 0) {
         viewportEl.scrollTop = Math.min(pos.scrollTop, maxScroll);
       } else {
@@ -1366,14 +1559,42 @@
 
     const current = computeCurrentState();
     onProgressChange(current.scrollRatio);
-    onActiveHeadingChange(toBottom ? current.activeHeadingId : (pos?.activeHeadingId ?? current.activeHeadingId));
+    onActiveHeadingChange(toBottom || target ? current.activeHeadingId : (pos?.activeHeadingId ?? current.activeHeadingId));
     return Promise.resolve();
   }
+
+  // A font, layout or variant change can rebuild the article before a
+  // debounced turn is saved. Flush that turn while the old DOM is still live.
+  $effect.pre(() => {
+    void [typographyKey, readingLayout, chineseVariant];
+    const book = doc;
+    untrack(() => {
+      if (!book || book !== renderedBook || printing) return;
+      if (locationFrame !== null && prevReadingLayout === readingLayout) rememberLocation();
+      if (saveTimer && retained && book.path) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        onPositionChange(book.path, retained);
+      }
+    });
+  });
 
   $effect(() => {
     const currentDoc = doc;
     const activeVariant = chineseVariant;
-    const pos = untrack(() => initialPosition);
+    return untrack(() => renderArticle(currentDoc, activeVariant));
+  });
+
+  function renderArticle(currentDoc: RenderedDocument | null, activeVariant: ChineseVariant) {
+    const reflow = currentDoc !== null && currentDoc === renderedBook && !!retained;
+    const pos = reflow ? retained : initialPosition;
+    renderedBook = currentDoc;
+    spokenBlock = null;
+    if (!reflow) {
+      retained = null;
+      missingQuote = null;
+    }
+    blocks = headings = undefined;
     const activeTheme = untrack(() => theme);
 
     clearPendingTimers();
@@ -1467,6 +1688,8 @@
         }
       }
 
+        // Early scroll/resize events may have queried the unfinished DOM.
+        blocks = headings = undefined;
         renderReadyForDoc = currentDoc;
         requestAnimationFrame(() => {
           if (cancelled) {
@@ -1500,7 +1723,8 @@
           }
           const wantBottom = pendingBottomDoc === currentDoc;
           if (wantBottom) pendingBottomDoc = null;
-          void restoreScrollPosition(pos, wantBottom).then(() => {
+          void restoreScrollPosition(pos, wantBottom, reflow).then(() => {
+            if (!cancelled) rememberLocation();
             if (!cancelled && !isSecondary) {
               onRenderReady?.();
             }
@@ -1528,19 +1752,15 @@
         cleanup();
       }
     };
-  });
+  }
 
-  // PPTX speaker notes are `<details>` blocks inside the rendered HTML. `toggle`
-  // does not bubble, so bind directly to each notes element and re-measure spreads
-  // after it expands/collapses in paged/dual layout.
+  // A toggle changes layout order without changing the full-text index.
   $effect(() => {
     const el = articleEl;
     const readyDoc = renderReadyForDoc;
     if (!el || !readyDoc || readyDoc !== doc) return;
-    const notesEls = Array.from(
-      el.querySelectorAll<HTMLDetailsElement>('details.reed-pptx-notes'),
-    );
     const onToggle = () => {
+      invalidateLayout();
       if (!isPaginated || printing) return;
       void tick().then(() => {
         if (isPaginated && !printing) {
@@ -1548,14 +1768,8 @@
         }
       });
     };
-    for (const notesEl of notesEls) {
-      notesEl.addEventListener('toggle', onToggle);
-    }
-    return () => {
-      for (const notesEl of notesEls) {
-        notesEl.removeEventListener('toggle', onToggle);
-      }
-    };
+    el.addEventListener('toggle', onToggle, true);
+    return () => el.removeEventListener('toggle', onToggle, true);
   });
 
   $effect(() => {
@@ -1620,6 +1834,7 @@
       return;
     }
     if (nextKey === prevTypographyKey && nextLayout === prevReadingLayout) return;
+    invalidateLayout();
 
     const savedRatio = untrack(() => {
       if (prevReadingLayout !== 'scroll') {
@@ -1634,6 +1849,16 @@
     prevTypographyKey = nextKey;
     prevReadingLayout = nextLayout;
     lastRatioBeforeLayout = savedRatio;
+
+    if (retained?.locator) {
+      const saved = retained;
+      const token = ++restoreScrollToken;
+      annotationPopover = null;
+      void tick().then(() => {
+        if (!printing && currentDoc === doc && token === restoreScrollToken) void restoreScrollPosition(saved, false, true);
+      });
+      return;
+    }
 
     if (nextLayout === 'scroll') {
       totalSpreads = 1;
@@ -1665,18 +1890,35 @@
     const el = viewportEl;
     if (!el || typeof ResizeObserver === 'undefined') return;
     let resizeRaf: number | null = null;
+    let width = el.clientWidth;
+    let height = el.clientHeight;
     const resizeObserver = new ResizeObserver(() => {
-      if (printing || !isPaginated) return;
+      if (printing || !el.clientWidth || !el.clientHeight) return;
+      if (width === el.clientWidth && height === el.clientHeight) return;
+      width = el.clientWidth;
+      height = el.clientHeight;
+      interruptTurn();
+      const currentDoc = doc;
+      const token = restoreScrollToken;
       if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = null;
-        if (printing || !isPaginated) return;
-        void syncPagedLayoutAndMeasure(true);
+        if (printing || currentDoc !== doc || token !== restoreScrollToken) return;
+        const saved = retained;
+        if (saved && (saved.locator || (isPaginated && spokenBlock))) {
+          // Restoring clears the debounce timer. Flush an actual page turn first
+          // so toggling the toolbar immediately afterwards cannot lose that turn.
+          if (saveTimer && currentDoc?.path) onPositionChange(currentDoc.path, saved);
+          invalidateLayout();
+          void restoreScrollPosition(saved, false, true);
+        } else if (isPaginated) void syncPagedLayoutAndMeasure(true);
       });
     });
     resizeObserver.observe(el);
     if (isPaginated && !printing) {
-      void syncPagedLayoutAndMeasure(true);
+      // The observer follows the viewport, not the dimensions it writes. A second
+      // ratio-based measurement during tick() would cancel the paragraph restore.
+      untrack(() => void syncPagedLayoutAndMeasure(true));
     }
     return () => {
       if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
@@ -1699,9 +1941,7 @@
     const onDocKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' && (selectionPill || annotationPopover)) {
-        if (
-          document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-layer]') !== null
-        ) {
+        if (hasOpenModal('[data-popover-layer]')) {
           return;
         }
         event.preventDefault();
@@ -1721,11 +1961,7 @@
       ) {
         return;
       }
-      if (
-        document.querySelector(
-          '[role="dialog"][aria-modal="true"], [role="menu"], [data-popover-layer]',
-        ) !== null
-      ) {
+      if (hasOpenModal('[role="menu"], [data-popover-layer]')) {
         return;
       }
       const target = event.target instanceof HTMLElement ? event.target : null;
@@ -1824,6 +2060,7 @@
     onProgressChange(current.scrollRatio);
     onActiveHeadingChange(current.activeHeadingId);
 
+    scheduleLocationCapture();
     if (Date.now() < suppressScrollUntil) {
       return;
     }
@@ -1842,14 +2079,11 @@
     saveTimer = setTimeout(() => {
       saveTimer = null;
       if (doc?.path !== docPath || (doc.section?.index ?? null) !== activeSectionIdx) return;
-      onPositionChange(docPath, {
-        scrollTop: current.scrollTop,
-        scrollRatio: current.scrollRatio,
-        activeHeadingId: current.activeHeadingId,
-        sectionIndex: activeSectionIdx,
-        sectionTotal: doc.section?.total ?? null,
-        updatedAt: Math.floor(Date.now() / 1000),
-      });
+      const position = captureCurrentPosition();
+      if (position) {
+        retained = position;
+        onPositionChange(docPath, position);
+      }
     }, 300);
   }
 
@@ -1931,6 +2165,7 @@
       line.classList.toggle('is-filtered-out', !show);
       if (show) visC += 1;
     }
+    invalidateLayout();
     logCounts = {
       total: lines.length,
       error: errC,
@@ -2241,6 +2476,7 @@
   }
 
   function handleArticleClick(event: MouseEvent) {
+    if (androidComic && event.target instanceof Element && event.target.closest('figure.cbz-page img')) return;
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest('a') as HTMLAnchorElement | null;
     if (!anchor) {
@@ -2332,11 +2568,15 @@
 
   function handlePaneContextMenu(event: MouseEvent) {
     if (!onReaderContextMenu || !doc) return;
+    // WebView can target the margin around the selected word, including outside
+    // the article. Only explicit link/image actions need Reed's menu on Android.
+    const target = event.target instanceof Element ? event.target : null;
+    if (androidSelection && !target?.closest('a, img, .reed-mermaid-block')) return;
     closeAnnotationOverlays();
-    const target = event.target as HTMLElement | null;
     if (
       target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
+        (target instanceof HTMLElement && target.isContentEditable))
     ) {
       return;
     }
@@ -2379,7 +2619,13 @@
 </script>
 
 <main class="reader-pane" class:focus-mode={focusMode} aria-busy={busy} bind:this={paneEl}>
-  {#if linkNotice}
+  {#if missingQuote !== null && onRelocate}
+    <div class="link-notice location-notice" role="status">
+      原段落无法唯一定位，已恢复到附近位置。
+      <button type="button" onclick={() => { onRelocate?.(Array.from(missingQuote ?? '').slice(0, 32).join('')); missingQuote = null; }}>重新定位</button>
+      <button type="button" onclick={() => { missingQuote = null; }}>关闭</button>
+    </div>
+  {:else if linkNotice}
     <div class="link-notice" role="status">{linkNotice}</div>
   {/if}
 
@@ -2516,15 +2762,21 @@
       class="reader-scroll"
       class:is-busy={busy}
       class:is-paginated={isPaginated}
+      class:android-comic={androidComic}
+      class:reverse-pair={androidComic && effectiveColumns === 2 && cbzReadingMode === 'paged-rtl'}
+      style:--comic-size={`${cbzZoomScale * 100}%`}
+      style:--comic-width={`${colWidth}px`}
+      style:--comic-gap={`${colGap}px`}
       bind:this={viewportEl}
       onscroll={handleScroll}
       onwheel={handlePagedWheel}
       onmouseup={handleArticleMouseUp}
       ontouchstart={handleTouchStart}
-      ontouchmove={handleTouchMove}
+      use:watchTouchMove
       ontouchend={handleTouchEnd}
       ontouchcancel={() => {
         touchStartInfo = null;
+        if (cbzPinchState) cbzZoomScale = cbzPinchState.startScale;
         cbzPinchState = null;
       }}
       oncontextmenu={handlePaneContextMenu}
@@ -2538,6 +2790,7 @@
         <div
           class={isPaginated ? 'paged-track' : 'scroll-track'}
           class:is-dual={isPaginated && effectiveColumns === 2}
+          class:android-track={isPaginated && !!androidTurnMode}
           bind:this={trackEl}
           style={isPaginated
             ? `--paged-stage-height: ${stageHeight}px; width: ${stageWidth}px; height: ${stageHeight}px; column-width: ${colWidth}px; column-gap: ${colGap}px; transform: translateX(${-currentSpreadIndex * pageStride}px);`
@@ -2638,7 +2891,7 @@
               class:is-mobi={doc.format === 'mobi'}
               class:is-cbz={doc.format === 'cbz'}
               class:cbz-strip={doc.format === 'cbz' && cbzReadingMode === 'vertical-strip'}
-              style={doc.format === 'cbz' && cbzZoomScale > 1.01
+              style={!androidComic && doc.format === 'cbz' && cbzZoomScale > 1.01
                 ? `transform: scale(${cbzZoomScale}); transform-origin: center top;`
                 : undefined}
               bind:this={articleEl}
@@ -2688,7 +2941,7 @@
       </div>
     </div>
 
-    {#if isPaginated}
+    {#if isPaginated && !mobileMode}
       {@const sec = doc.section}
       {@const unitLabel =
         doc.format === 'epub' || doc.format === 'mobi'
@@ -2710,7 +2963,7 @@
         <div class="flip-status">
           <span>第 {currentSpreadIndex + 1} / {totalSpreads} 页</span>
           {#if effectiveColumns === 2}
-            <span class="flip-badge">双栏</span>
+            <span class="flip-badge">{androidComic ? '双页' : '双栏'}</span>
           {/if}
           {#if sec}
             <span class="flip-sec" title={sec.title}>
@@ -3130,6 +3383,9 @@
     box-shadow: var(--shadow-popover);
   }
 
+  .location-notice { white-space: normal; pointer-events: auto; }
+  .location-notice button { min-height: 44px; padding: 0 8px; border: 0; background: transparent; color: var(--text-accent); cursor: pointer; }
+
   .ann-float-pill {
     position: absolute;
     z-index: 28;
@@ -3414,6 +3670,10 @@
     will-change: transform;
   }
 
+  .paged-track.android-track {
+    transition: none;
+  }
+
   .paged-track.is-dual {
     column-rule: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
   }
@@ -3428,6 +3688,13 @@
   .paged-track :global(.reed-mermaid-canvas) {
     max-height: calc(var(--paged-stage-height, 560px) - 24px);
     overflow: auto;
+  }
+
+  /* Keep an adjacent heading with the table instead of leaving a mostly
+     empty page before a tall, internally scrollable table on narrow phones. */
+  :global(.mobile-shell) .paged-track :global(:is(h1, h2, h3, h4) + table) {
+    margin-top: 0.5em;
+    max-height: max(3em, calc(var(--paged-stage-height, 560px) - 6em));
   }
 
   .paged-track :global(img) {
@@ -3552,5 +3819,46 @@
     .reader-container {
       padding: 24px 20px 36px;
     }
+  }
+
+  .reader-scroll.android-comic {
+    touch-action: pan-x pan-y;
+    padding: 0;
+    overscroll-behavior: contain;
+  }
+  .android-comic .reader-container { padding: 0; max-width: none; }
+  .android-comic .doc-meta,
+  .android-comic :global(.cbz-meta),
+  .android-comic :global(.cbz-page-caption),
+  .android-comic .paged-end-sentinel { display: none; }
+  .android-comic .cbz-strip { width: var(--comic-size); }
+  .android-comic .paged-track { column-width: auto !important; column-rule: none; }
+  .android-comic.is-paginated :global(.md-prose.is-cbz .cbz-reader) {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: var(--comic-width);
+    gap: var(--comic-gap);
+    height: var(--paged-stage-height);
+  }
+  .android-comic.is-paginated :global(figure.cbz-page) {
+    height: var(--paged-stage-height);
+    overflow: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-x pan-y;
+  }
+  .android-comic.is-paginated.reverse-pair :global(figure.cbz-page:nth-of-type(odd)) {
+    transform: translateX(calc(100% + var(--comic-gap)));
+  }
+  .android-comic.is-paginated.reverse-pair :global(figure.cbz-page:nth-of-type(even)) {
+    transform: translateX(calc(-100% - var(--comic-gap)));
+  }
+  .android-comic.is-paginated :global(.md-prose.is-cbz figure.cbz-page img) {
+    width: var(--comic-size);
+    height: var(--comic-size);
+    max-width: none;
+    max-height: none;
+    object-fit: contain;
+    border-radius: 0;
+    box-shadow: none;
   }
 </style>

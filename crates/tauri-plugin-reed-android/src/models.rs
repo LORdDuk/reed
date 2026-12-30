@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderMetrics {
+    pub width: u32,
+    pub back_left: u32,
+    pub back_right: u32,
+    pub battery: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemBarsOptions {
@@ -22,12 +31,16 @@ pub struct OpenUrlRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingIntentsResponse {
-    #[serde(default)]
+    pub items: Vec<ReaderIntent>,
+    pub overflow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReaderIntent {
+    pub action: String,
     pub uris: Vec<String>,
-    #[serde(default)]
-    pub action: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -61,11 +74,23 @@ pub struct TtsVoicesResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TtsSpeakRequest {
-    pub text: String,
+pub struct TtsCommand {
+    pub session_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub blocks: Vec<String>,
+    #[serde(default)]
+    pub boundaries: Vec<usize>,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
     pub rate: f32,
-    pub voice_id: Option<String>,
-    pub utterance_id: String,
+    #[serde(default)]
+    pub voice_id: String,
+    #[serde(default)]
+    pub sleep: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,3 +136,9 @@ pub struct FetchManifestResponse {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct EmptyResponse {}
+
+#[derive(serde::Deserialize)]
+pub struct PickedFont {
+    pub uri: String,
+    pub name: String,
+}

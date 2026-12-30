@@ -22,18 +22,25 @@ pub fn extract_stardict_zip_into_dir(
     zip_bytes: &[u8],
     dest_dir: &Path,
 ) -> Result<PathBuf, CoreError> {
-    use std::io::{Cursor, Read};
-    use zip::ZipArchive;
+    extract_stardict_archive(std::io::Cursor::new(zip_bytes), dest_dir)
+}
 
-    if zip_bytes.is_empty() || zip_bytes.len() > MAX_STARDICT_ZIP_BYTES {
+/// Stream a seekable, staged archive to new, bounded files. Never overwrite
+/// an existing dictionary even if the archive contains a duplicate filename.
+pub fn extract_stardict_archive<R: Read + Seek>(
+    mut input: R,
+    dest_dir: &Path,
+) -> Result<PathBuf, CoreError> {
+    let size = input.seek(SeekFrom::End(0))?;
+    if size == 0 || size > MAX_STARDICT_ZIP_BYTES as u64 {
         return Err(CoreError::FileTooLarge {
             path: dest_dir.display().to_string(),
-            size_bytes: zip_bytes.len() as u64,
+            size_bytes: size,
             limit_bytes: MAX_STARDICT_ZIP_BYTES as u64,
         });
     }
-
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+    input.rewind()?;
+    let mut archive = zip::ZipArchive::new(input)
         .map_err(|err| CoreError::InvalidPath(format!("无法解析词典 ZIP 压缩包：{err}")))?;
 
     if archive.is_empty() || archive.len() > MAX_STARDICT_ZIP_ENTRIES {
@@ -112,72 +119,39 @@ pub fn extract_stardict_zip_into_dir(
         if !allowed {
             continue;
         }
-        let stem = file_name.split('.').next().unwrap_or("").trim();
-        let is_reserved = matches!(
-            stem.to_ascii_uppercase().as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        );
-        if file_name.contains(':') || is_reserved || !seen_names.insert(lower.clone()) {
+        if !crate::filenames::portable_segment(&file_name)
+            || file_name.starts_with('.')
+            || !seen_names.insert(lower.clone())
+        {
             cleanup(&created_files);
-            return Err(CoreError::InvalidPath(format!(
-                "词典压缩包包含重复或非法文件名：{file_name}"
-            )));
+            return Err(CoreError::InvalidPath(
+                "词典压缩包包含重复或非法文件名".into(),
+            ));
         }
 
         let target = dest_dir.join(&file_name);
-        if let Ok(existing_meta) = fs::symlink_metadata(&target) {
-            if is_reparse_or_symlink(&existing_meta) || !existing_meta.is_file() {
-                cleanup(&created_files);
-                return Err(CoreError::OutOfScope(format!(
-                    "词典目标文件不允许为符号链接或非普通文件：{file_name}"
-                )));
-            }
-        }
-        let mut buf = Vec::new();
+        let mut output = File::create_new(&target).map_err(|err| {
+            cleanup(&created_files);
+            CoreError::InvalidPath(format!("无法创建词典文件：{err}"))
+        })?;
+        created_files.push(target.clone());
         let remaining = MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES.saturating_sub(total_written);
-        let read_n = entry
-            .by_ref()
-            .take(remaining.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|err| {
-                cleanup(&created_files);
-                CoreError::InvalidPath(format!("解压词典文件失败：{err}"))
-            })?;
-        if read_n as u64 > remaining {
+        let read = std::io::copy(&mut entry.by_ref().take(remaining + 1), &mut output)
+            .and_then(|n| output.sync_all().map(|()| n));
+        drop(output);
+        let read = read.map_err(|err| {
+            cleanup(&created_files);
+            CoreError::InvalidPath(format!("解压词典文件失败：{err}"))
+        })?;
+        total_written = total_written.saturating_add(read);
+        if total_written > MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES {
             cleanup(&created_files);
             return Err(CoreError::FileTooLarge {
                 path: file_name,
-                size_bytes: total_written.saturating_add(read_n as u64),
+                size_bytes: total_written,
                 limit_bytes: MAX_STARDICT_ZIP_UNCOMPRESSED_BYTES,
             });
         }
-        total_written = total_written.saturating_add(read_n as u64);
-        fs::write(&target, &buf).map_err(|err| {
-            cleanup(&created_files);
-            CoreError::InvalidPath(format!("写入词典文件失败：{err}"))
-        })?;
-        created_files.push(target.clone());
         if lower.ends_with(".ifo") {
             ifo_paths.push(target);
         }
@@ -2145,6 +2119,22 @@ mod tests {
         assert_eq!(res.entries.len(), 1);
         assert!(res.entries[0].definition.contains("test word"));
 
+        let before = fs::read(&ifo_path).unwrap();
+        let clash = make_zip(&[("new.idx", &idx_data), ("mini.ifo", b"replacement")]);
+        assert!(extract_stardict_zip_into_dir(&clash, &temp.path().join("sd")).is_err());
+        assert_eq!(fs::read(&ifo_path).unwrap(), before);
+        assert!(!temp.path().join("sd/new.idx").exists());
+        for name in [
+            "misleading\u{202e}.ifo",
+            "name\u{2067}.ifo",
+            "LPT¹.ifo",
+            "CONOUT$.ifo",
+        ] {
+            let unsafe_name = make_zip(&[(name, ifo.as_bytes())]);
+            assert!(
+                extract_stardict_zip_into_dir(&unsafe_name, &temp.path().join("unsafe")).is_err()
+            );
+        }
         let bad_zip = make_zip(&[("../evil.ifo", ifo.as_bytes())]);
         assert!(extract_stardict_zip_into_dir(&bad_zip, &temp.path().join("bad")).is_err());
 

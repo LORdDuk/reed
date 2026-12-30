@@ -6,7 +6,9 @@ on:
       - main
     paths:
       - 'crates/reader-core/**'
+      - 'crates/reed-sources/**'
       - 'crates/tauri-plugin-reed-android/**'
+      - 'tests/android/**'
       - 'src-tauri/**'
       - 'src/**'
       - 'scripts/**'
@@ -24,7 +26,9 @@ on:
       - main
     paths:
       - 'crates/reader-core/**'
+      - 'crates/reed-sources/**'
       - 'crates/tauri-plugin-reed-android/**'
+      - 'tests/android/**'
       - 'src-tauri/**'
       - 'src/**'
       - 'scripts/**'
@@ -48,11 +52,15 @@ concurrency:
 
 jobs:
   android-check:
-    name: Cross-check Rust core & host (aarch64-linux-android)
+    name: Android runtime tests and Rust cross-check (aarch64-linux-android)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Android runtime and speech tests on the JVM
+        if: github.event_name != 'workflow_dispatch'
+        run: bash scripts/check-android-runtime.sh
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -74,10 +82,22 @@ jobs:
           npm ci
           npm run build
 
-      - name: Check reader-core, reed-android plugin & reed host for Android
+      - name: Select NDK compiler for the rustls ring provider
         run: |
-          cargo check -p reader-core -p tauri-plugin-reed-android --target aarch64-linux-android --locked
-          cargo check -p reed --lib --target aarch64-linux-android --locked
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$ndk" ]]; then
+            ndk="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          fi
+          tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$tools/aarch64-linux-android24-clang"
+          test -x "$tools/llvm-ar"
+          echo "CC_aarch64_linux_android=$tools/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$tools/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Check offline core, sources, Android plugin and host
+        run: |
+          node scripts/run-cargo.mjs check --workspace --all-targets --target aarch64-linux-android --locked
 
   android-apk:
     name: Build Android APK (aarch64)
@@ -99,33 +119,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android NDK 27
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
-            exit 1
-          fi
-          set +o pipefail
-          yes | "$SDKMANAGER" --licenses > /dev/null
-          set -o pipefail
-          "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-36" "build-tools;35.0.0" > /dev/null
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Install Android SDK 37 and NDK 27
+        run: bash scripts/setup-android-sdk.sh
 
       - name: Setup Rust toolchain (Android aarch64)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: '1.100.1'
           targets: aarch64-linux-android
+          components: clippy, rustfmt
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Check frontend and Android Rust code before building or signing
+        run: bash scripts/check-android-build.sh
 
       - name: Enable mobile crate-type & initialize Tauri Android project
         run: |
@@ -141,7 +149,7 @@ jobs:
           # prepare-android-cargo.mjs temporarily edits tracked src-tauri/Cargo.toml.
           # Restore on every exit path (success or failure) so the change never leaks.
           trap 'node scripts/prepare-android-cargo.mjs --restore' EXIT
-          npx tauri android build --apk --split-per-abi --target aarch64 --ci
+          npx tauri android build --apk --split-per-abi --target aarch64 --ci -- --locked
 
       - name: Restore tracked src-tauri/Cargo.toml (always)
         if: ${{ always() }}
@@ -157,27 +165,24 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          umask 077
           ZIPALIGN="$BUILD_TOOLS/zipalign"
           APKSIGNER="$BUILD_TOOLS/apksigner"
 
-          echo "Built APK candidates:"
-          find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -exec ls -lh {} +
-
-          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
-          fi
-          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
-            echo "No APK found after tauri android build" >&2
+          shopt -s nullglob
+          apks=(src-tauri/gen/android/app/build/outputs/apk/arm64/release/*.apk)
+          if (( ${#apks[@]} != 1 )); then
+            echo "Expected exactly one ARM64 Release APK" >&2
             exit 1
           fi
+          RAW_APK="${apks[0]}"
 
           mkdir -p dist-apk
           ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
-          "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+          "$ZIPALIGN" -f -P 16 4 "$RAW_APK" "$ALIGNED_APK"
 
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            VERIFY_MODE=release
             KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
@@ -192,6 +197,7 @@ jobs:
               "$ALIGNED_APK"
           else
             echo "No ANDROID_KEYSTORE_* secrets configured; signing release APK with CI self-signed test key for installable testing."
+            VERIFY_MODE=test
             KEYSTORE_FILE="$RUNNER_TEMP/ci-test.keystore"
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
@@ -214,11 +220,12 @@ jobs:
           fi
 
           "$APKSIGNER" verify --verbose "$OUT_APK"
+          node scripts/verify-android-apk.mjs "$BUILD_TOOLS" "$OUT_APK" "$VERIFY_MODE"
           ls -lh "$OUT_APK"
 
       - name: Cleanup temporary keystores (always)
         if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP"/*.keystore "$RUNNER_TEMP/aligned.apk"
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/ci-test.keystore" "$RUNNER_TEMP/aligned.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

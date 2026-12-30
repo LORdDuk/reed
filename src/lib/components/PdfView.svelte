@@ -1,418 +1,44 @@
 <script module lang="ts">
-  import type { PdfExtractPagePayload as PdfExtractPayload } from '../types';
-
-  export type MobilePdfAction = 'in' | 'out' | 'width' | 'rotate' | 'thumbs' | 'crop' | 'filter' | 'dual';
-
-  export interface MobilePdfControls {
-    zoom: number;
-    filter: string;
-    canDual: boolean;
-    active: Partial<Record<MobilePdfAction, boolean>>;
-  }
-
-  export interface ParsedPdfDestination {
-    mode: string | null;
-    named: string | null;
-    ref: { num: number; gen: number } | null;
-    pageIndex: number | null;
-    left: number | null;
-    top: number | null;
-  }
-
-  export interface PdfDestDocumentLike {
-    getDestination(name: string): Promise<unknown>;
-    getPageIndex(ref: unknown): Promise<number>;
-  }
-
-  export interface ResolvedPdfDestTarget {
-    pageNumber: number;
-    mode: string | null;
-    left: number | null;
-    top: number | null;
-  }
-
-  export interface PdfPageBoxLike {
-    rotation: number;
-    viewBoxXMin: number;
-    viewBoxXMax: number;
-    viewBoxYMin: number;
-    viewBoxYMax: number;
-  }
-
-  export interface PdfExtractRenderTaskLike {
-    promise: Promise<void>;
-    cancel?: () => void;
-  }
-
-  export interface PdfExtractViewportLike {
-    width: number;
-    height: number;
-  }
-
-  export interface PdfExtractPageLike {
-    rotate?: number | null;
-    getViewport: (params: { scale?: number; rotation?: number }) => PdfExtractViewportLike;
-    render: (params: { canvasContext: unknown; viewport: unknown }) => PdfExtractRenderTaskLike;
-  }
-
-  export interface PdfExtractCanvasLike {
-    width: number;
-    height: number;
-    getContext: (
-      contextId: '2d',
-    ) => { fillStyle?: string; fillRect?: (x: number, y: number, w: number, h: number) => void } | null;
-    toDataURL: (type?: string, quality?: number) => string;
-  }
-
-  export interface PdfExtractPageLease {
-    page: PdfExtractPageLike;
-    release?: () => void;
-  }
-
-  export interface PdfExtractRenderOptions {
-    pageNumbers: number[];
-    scale: number;
-    userRotation: number;
-    acquirePage: (pageNum: number) => Promise<PdfExtractPageLease>;
-    createCanvas: () => PdfExtractCanvasLike;
-    onProgress: (done: number, total: number) => void;
-    isCancelled: () => boolean;
-    pollIntervalMs?: number;
-  }
-
-  function toFiniteNumber(value: unknown): number | null {
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-  }
-
-  function normalizeQuarterRotation(rotation: unknown): number {
-    const n = typeof rotation === 'number' && Number.isFinite(rotation) ? Math.round(rotation) : 0;
-    return ((n % 360) + 360) % 360;
-  }
-
-  /**
-   * PDF pages may carry a built-in /Rotate (page.rotate). The main canvas combines
-   * it with the user's clockwise rotation, so thumbnails, the page-extract renderer
-   * and every render key must use this exact same effective rotation.
-   */
-  export function effectivePdfRotation(
-    pageRotate: number | null | undefined,
-    userRotation: number,
-  ): number {
-    return (normalizeQuarterRotation(pageRotate) + normalizeQuarterRotation(userRotation)) % 360;
-  }
-
-  /**
-   * Parse the shapes `annotation.dest` / `getDestination()` can take in pdf.js:
-   * a named destination string, a 0-based page index, or an explicit destination
-   * array `[pageRef | pageIndex, { name: 'XYZ' | 'FitH' | ... }, ...args]`
-   * (pdf.js clones the PDF Name into `{ name }`; some producers instead expose
-   * the coordinates directly on the second object).
-   */
-  export function parsePdfDestination(dest: unknown): ParsedPdfDestination | null {
-    if (dest === null || dest === undefined) return null;
-    if (typeof dest === 'string') {
-      const named = dest.trim();
-      return named ? { mode: null, named, ref: null, pageIndex: null, left: null, top: null } : null;
-    }
-    if (typeof dest === 'number') {
-      if (!Number.isFinite(dest)) return null;
-      return { mode: null, named: null, ref: null, pageIndex: Math.trunc(dest), left: null, top: null };
-    }
-    if (Array.isArray(dest)) {
-      if (dest.length === 0) return null;
-      const head = dest[0];
-      let ref: { num: number; gen: number } | null = null;
-      let pageIndex: number | null = null;
-      let named: string | null = null;
-      if (typeof head === 'number' && Number.isFinite(head)) {
-        pageIndex = Math.trunc(head);
-      } else if (typeof head === 'string') {
-        named = head.trim() || null;
-      } else if (head && typeof head === 'object') {
-        const obj = head as Record<string, unknown>;
-        const num = toFiniteNumber(obj.num);
-        if (num !== null) {
-          ref = { num, gen: toFiniteNumber(obj.gen) ?? 0 };
-        } else if (typeof obj.name === 'string' && obj.name.trim()) {
-          named = obj.name.trim();
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-
-      let mode: string | null = null;
-      let left: number | null = null;
-      let top: number | null = null;
-      const second = dest[1];
-      if (typeof second === 'string') {
-        mode = second;
-      } else if (second && typeof second === 'object') {
-        const obj = second as Record<string, unknown>;
-        if (typeof obj.name === 'string') mode = obj.name;
-        left = toFiniteNumber(obj.left);
-        top = toFiniteNumber(obj.top);
-      }
-      const args = dest.slice(2);
-      const arg = (idx: number) => toFiniteNumber(args[idx]);
-      switch ((mode ?? '').toUpperCase()) {
-        case 'XYZ':
-          if (left === null) left = arg(0);
-          if (top === null) top = arg(1);
-          break;
-        case 'FITH':
-        case 'FITBH':
-          if (top === null) top = arg(0);
-          break;
-        case 'FITV':
-        case 'FITBV':
-          if (left === null) left = arg(0);
-          break;
-        case 'FITR':
-          if (left === null) left = arg(0);
-          if (top === null) top = arg(3);
-          break;
-        default:
-          break;
-      }
-      return { mode, named, ref, pageIndex, left, top };
-    }
-    if (typeof dest === 'object') {
-      const obj = dest as Record<string, unknown>;
-      const pageIndex = toFiniteNumber(obj.pageIndex) ?? toFiniteNumber(obj.page);
-      if (pageIndex !== null) {
-        return {
-          mode: null,
-          named: null,
-          ref: null,
-          pageIndex: Math.trunc(pageIndex),
-          left: toFiniteNumber(obj.left),
-          top: toFiniteNumber(obj.top),
-        };
-      }
-      if (typeof obj.name === 'string' && obj.name.trim()) {
-        return {
-          mode: null,
-          named: obj.name.trim(),
-          ref: null,
-          pageIndex: null,
-          left: toFiniteNumber(obj.left),
-          top: toFiniteNumber(obj.top),
-        };
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Resolve a named destination or an indirect page reference into a 1-based page
-   * number plus optional in-page PDF coordinates.
-   */
-  export async function resolvePdfDestinationTarget(
-    docProxy: PdfDestDocumentLike,
-    rawDest: unknown,
-  ): Promise<ResolvedPdfDestTarget | null> {
-    let parsed = parsePdfDestination(rawDest);
-    if (!parsed) return null;
-    if (parsed.pageIndex === null && parsed.ref === null && parsed.named) {
-      let resolved: unknown = null;
-      try {
-        resolved = await docProxy.getDestination(parsed.named);
-      } catch {
-        return null;
-      }
-      const fromName = parsePdfDestination(resolved);
-      if (!fromName || fromName.named) return null;
-      parsed = fromName;
-    }
-    let pageIndex = parsed.pageIndex;
-    if (pageIndex === null && parsed.ref !== null) {
-      try {
-        pageIndex = await docProxy.getPageIndex(parsed.ref);
-      } catch {
-        return null;
-      }
-    }
-    if (pageIndex === null || !Number.isFinite(pageIndex)) return null;
-    const idx = Math.trunc(pageIndex);
-    if (idx < 0) return null;
-    return { pageNumber: idx + 1, mode: parsed.mode, left: parsed.left, top: parsed.top };
-  }
-
-  /**
-   * Convert PDF user-space destination coordinates into a 0..1 vertical offset
-   * within the target page, taking the page's built-in /Rotate and the viewer's
-   * user rotation into account. This mirrors pdf.js PageViewport maths at scale 1:
-   *   rot 0:   viewportY = viewBoxYMax - y
-   *   rot 180: viewportY = y - viewBoxYMin
-   *   rot 90:  viewportY = x - viewBoxXMin
-   *   rot 270: viewportY = viewBoxXMax - x
-   */
-  export function computePdfDestinationVerticalRatio(
-    dest: { mode?: string | null; left?: number | null; top?: number | null },
-    page: PdfPageBoxLike,
-    userRotation: number,
-  ): number {
-    const effective = effectivePdfRotation(page.rotation, userRotation);
-    const spanX = page.viewBoxXMax - page.viewBoxXMin;
-    const spanY = page.viewBoxYMax - page.viewBoxYMin;
-    const left = toFiniteNumber(dest.left);
-    const top = toFiniteNumber(dest.top);
-    const mode = (dest.mode ?? '').toUpperCase();
-    let x: number | null = null;
-    let y: number | null = null;
-    switch (mode) {
-      case 'XYZ':
-        x = left;
-        y = top;
-        break;
-      case 'FITH':
-      case 'FITBH':
-        y = top;
-        break;
-      case 'FITV':
-      case 'FITBV':
-        x = left;
-        break;
-      case 'FITR':
-        x = left;
-        y = top;
-        break;
-      default:
-        // Normalised destination objects without an explicit mode behave like XYZ.
-        x = left;
-        y = top;
-        break;
-    }
-    let ratio = 0;
-    if (effective === 0) {
-      if (y !== null && spanY > 0) ratio = (page.viewBoxYMax - y) / spanY;
-    } else if (effective === 180) {
-      if (y !== null && spanY > 0) ratio = (y - page.viewBoxYMin) / spanY;
-    } else if (effective === 90) {
-      if (x !== null && spanX > 0) ratio = (x - page.viewBoxXMin) / spanX;
-    } else if (effective === 270) {
-      if (x !== null && spanX > 0) ratio = (page.viewBoxXMax - x) / spanX;
-    }
-    if (!Number.isFinite(ratio)) return 0;
-    return Math.min(1, Math.max(0, ratio));
-  }
-
-  /**
-   * Render the requested pages to JPEG payloads for the "extract pages" feature.
-   * Every page uses `page.rotate + userRotation` (identical to the main canvas),
-   * checks `isCancelled` before/after each async step and polls it while pdf.js is
-   * rendering so the active RenderTask is cancelled promptly; once cancelled no
-   * progress is reported and no payloads are returned.
-   */
-  export async function renderPdfPagesForExtract(
-    options: PdfExtractRenderOptions,
-  ): Promise<PdfExtractPayload[]> {
-    const { pageNumbers, scale, userRotation, acquirePage, createCanvas, onProgress, isCancelled } =
-      options;
-    const pollIntervalMs = options.pollIntervalMs ?? 32;
-    const cancelledError = () => new Error('已取消页面提取。');
-    const throwIfCancelled = () => {
-      if (isCancelled()) throw cancelledError();
-    };
-    const results: PdfExtractPayload[] = [];
-    const total = pageNumbers.length;
-    for (let i = 0; i < total; i += 1) {
-      throwIfCancelled();
-      const pageNum = pageNumbers[i];
-      let release: (() => void) | undefined;
-      let canvas: PdfExtractCanvasLike | null = null;
-      let renderTask: PdfExtractRenderTaskLike | null = null;
-      let cancelPoll: ReturnType<typeof setInterval> | null = null;
-      try {
-        const lease = await acquirePage(pageNum);
-        release = lease.release;
-        const page = lease.page;
-        throwIfCancelled();
-        const effectiveRot = effectivePdfRotation(page.rotate, userRotation);
-        const vpBase = page.getViewport({ scale: 1, rotation: effectiveRot });
-        const clampedScale = Math.min(3.5, Math.max(1.0, scale));
-        const vp = page.getViewport({ scale: clampedScale, rotation: effectiveRot });
-        canvas = createCanvas();
-        canvas.width = Math.max(1, Math.round(vp.width));
-        canvas.height = Math.max(1, Math.round(vp.height));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          throw new Error('无法创建离屏画布上下文。');
-        }
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect?.(0, 0, canvas.width, canvas.height);
-        throwIfCancelled();
-        const task = page.render({ canvasContext: ctx, viewport: vp });
-        renderTask = task;
-        cancelPoll = setInterval(() => {
-          if (!isCancelled()) return;
-          try {
-            task.cancel?.();
-          } catch {
-            // Ignore already-settled render tasks.
-          }
-        }, pollIntervalMs);
-        try {
-          await task.promise;
-        } catch (err) {
-          if (isCancelled()) throw cancelledError();
-          throw err;
-        } finally {
-          if (cancelPoll !== null) {
-            clearInterval(cancelPoll);
-            cancelPoll = null;
-          }
-          renderTask = null;
-        }
-        // Drop the image as soon as cancellation is observed: before the expensive
-        // synchronous JPEG encoding and again before reporting progress/returning.
-        throwIfCancelled();
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-        throwIfCancelled();
-        const commaIdx = dataUrl.indexOf(',');
-        const jpegBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-        if (!jpegBase64) {
-          throw new Error(`第 ${pageNum} 页图像编码失败。`);
-        }
-        results.push({
-          widthPt: vpBase.width,
-          heightPt: vpBase.height,
-          jpegBase64,
-        });
-        onProgress(i + 1, total);
-      } finally {
-        if (cancelPoll !== null) {
-          clearInterval(cancelPoll);
-          cancelPoll = null;
-        }
-        if (renderTask) {
-          try {
-            renderTask.cancel?.();
-          } catch {
-            // Ignore already-settled render tasks.
-          }
-          renderTask = null;
-        }
-        if (canvas) {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
-        try {
-          release?.();
-        } catch {
-          // Ignore page cleanup errors.
-        }
-      }
-    }
-    throwIfCancelled();
-    return results;
-  }
+  export {
+    type MobilePdfAction,
+    type MobilePdfControls,
+    type ParsedPdfDestination,
+    type PdfDestDocumentLike,
+    type ResolvedPdfDestTarget,
+    type PdfPageBoxLike,
+    type PdfExtractRenderTaskLike,
+    type PdfExtractViewportLike,
+    type PdfExtractPageLike,
+    type PdfExtractCanvasLike,
+    type PdfExtractPageLease,
+    type PdfExtractRenderOptions,
+    effectivePdfRotation,
+    parsePdfDestination,
+    resolvePdfDestinationTarget,
+    computePdfDestinationVerticalRatio,
+    renderPdfPagesForExtract,
+  } from '../reader/pdfDocument';
 </script>
 
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
+  import {
+    type MobilePdfAction,
+    type MobilePdfControls,
+    type ResolvedPdfDestTarget,
+    type PdfExtractPageLike,
+    type PdfExtractCanvasLike,
+    effectivePdfRotation,
+    resolvePdfDestinationTarget,
+    computePdfDestinationVerticalRatio,
+    renderPdfPagesForExtract,
+  } from '../reader/pdfDocument';
+  import PdfReflowView from './PdfReflowView.svelte';
+  import { reflowText } from '../reader/pdfReflow';
   import { onMount, tick, untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
+  import { pdfPageTop, pdfTarget } from '../reader/readingAnchor';
+  import { backingScale, distantPages, rememberPageText } from '../reader/pdfWindow';
   import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
   import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
   import type {
@@ -459,6 +85,8 @@
 
   const SMALL_PDF_THRESHOLD = 2 * 1024 * 1024;
   const MAX_RENDERED_PAGES = 10;
+  let missingPage = $state(false);
+  let recoveryPage = $state<number | undefined>();
   const MIN_PDF_SCALE = 0.25;
   const MAX_PDF_SCALE = 3.0;
   const FIT_MAX_PDF_SCALE = 2.4;
@@ -470,6 +98,8 @@
     activeAnnotationId?: string | null;
     focusMode?: boolean;
     mobileMode?: boolean;
+    androidSelection?: boolean;
+    onNotice?: (message: string) => void;
     isSecondary?: boolean;
     busy?: boolean;
     onTapCenter?: () => void;
@@ -523,6 +153,8 @@
     activeAnnotationId = null,
     focusMode = false,
     mobileMode = false,
+    androidSelection = false,
+    onNotice,
     isSecondary = false,
     busy = false,
     onTapCenter,
@@ -665,7 +297,7 @@
       thumbObserver = null;
     }
     visibleThumbPages.clear();
-    for (const pageNum of renderedThumbPages) {
+    for (const pageNum of thumbCanvasEls.keys()) {
       const c = thumbCanvasEls.get(pageNum);
       if (c) {
         c.width = 0;
@@ -689,6 +321,7 @@
   }
 
   function registerThumbCanvas(node: HTMLCanvasElement, pageNum: number) {
+    node.width = node.height = 0;
     thumbCanvasEls.set(pageNum, node);
     return {
       destroy() {
@@ -702,23 +335,34 @@
     };
   }
 
+  function trimThumbs(center: number) {
+    for (const page of distantPages(renderedThumbPages, visibleThumbPages, center, mobileMode ? 10 : MAX_RENDERED_THUMBS)) {
+      const canvas = thumbCanvasEls.get(page);
+      if (canvas) canvas.width = canvas.height = 0;
+      renderedThumbPages.delete(page);
+      thumbRenderedKeys.delete(page);
+    }
+  }
+
   function pumpThumbQueue() {
     if (thumbQueueRunning || !showThumbs || !pdfDoc) return;
     thumbQueueRunning = true;
     const myEpoch = thumbEpoch;
     const myDoc = pdfDoc;
     const myRotation = userRotation;
+    const attempted = new Set<number>();
     void (async () => {
       try {
         while (showThumbs && myEpoch === thumbEpoch && pdfDoc === myDoc) {
           let nextPage: number | null = null;
           for (const p of visibleThumbPages) {
-            if (!renderedThumbPages.has(p) && thumbCanvasEls.has(p)) {
+            if (!attempted.has(p) && !renderedThumbPages.has(p) && thumbCanvasEls.has(p)) {
               nextPage = p;
               break;
             }
           }
           if (nextPage === null) break;
+          attempted.add(nextPage);
           const canvas = thumbCanvasEls.get(nextPage);
           if (!canvas) continue;
           let tempProxy: PDFPageProxy | null = null;
@@ -747,7 +391,8 @@
             thumbRenderedKeys.delete(nextPage);
             const vpBase = page.getViewport({ scale: 1, rotation: effectiveRot });
             const scale = targetW / Math.max(1, vpBase.width);
-            const vp = page.getViewport({ scale: scale * dpr, rotation: effectiveRot });
+            const pixelScale = mobileMode ? backingScale(targetW, vpBase.height * scale, dpr, true) : dpr;
+            const vp = page.getViewport({ scale: scale * pixelScale, rotation: effectiveRot });
             canvas.width = Math.max(1, Math.round(vp.width));
             canvas.height = Math.max(1, Math.round(vp.height));
             canvas.style.width = `${targetW}px`;
@@ -786,25 +431,13 @@
               renderedThumbPages.add(nextPage);
               thumbRenderedKeys.set(nextPage, renderKey);
             }
-            // Evict distant rendered thumbnails when cap exceeded
-            if (renderedThumbPages.size > MAX_RENDERED_THUMBS) {
-              const candidates = Array.from(renderedThumbPages)
-                .filter((p) => !visibleThumbPages.has(p))
-                .sort((a, b) => Math.abs(b - currentPage) - Math.abs(a - currentPage));
-              while (renderedThumbPages.size > MAX_RENDERED_THUMBS && candidates.length > 0) {
-                const evict = candidates.shift()!;
-                const c = thumbCanvasEls.get(evict);
-                if (c) {
-                  c.width = 0;
-                  c.height = 0;
-                }
-                renderedThumbPages.delete(evict);
-                thumbRenderedKeys.delete(evict);
-              }
-            }
+            trimThumbs(nextPage);
           } catch {
             // Skip individual thumbnail error
           } finally {
+            if (myEpoch === thumbEpoch && !renderedThumbPages.has(nextPage) && thumbCanvasEls.get(nextPage) === canvas) {
+              canvas.width = canvas.height = 0;
+            }
             if (tempProxy && !pageProxies.has(nextPage)) {
               try {
                 tempProxy.cleanup();
@@ -840,6 +473,7 @@
           if (entry.isIntersecting) visibleThumbPages.add(p);
           else visibleThumbPages.delete(p);
         }
+        trimThumbs(visibleThumbPages.values().next().value ?? currentPage);
         pumpThumbQueue();
       },
       { root: rootEl, rootMargin: '160px 0px', threshold: 0.01 },
@@ -907,12 +541,32 @@
     return totalPages;
   }
 
+  let reflow = $state(false);
+  let stageEl: HTMLDivElement | undefined;
+  async function readReflow(pageNumber: number) {
+    const source = pdfDoc;
+    if (!source) throw new Error('PDF 未就绪');
+    const page = pageProxies.get(pageNumber) ?? await source.getPage(pageNumber);
+    try {
+      return reflowText((await page.getTextContent()).items, page.rotate);
+    } finally {
+      if (source === pdfDoc && !pageProxies.has(pageNumber)) page.cleanup();
+    }
+  }
+
+  function exitReflow(reason?: string) {
+    reflow = false;
+    if (reason) onNotice?.(reason);
+  }
+
   export function getMobileControls(): MobilePdfControls {
     return {
       zoom: displayZoomPercent,
       filter: currentFilterOption.label,
       canDual: canShowDual,
+      canReflow: androidSelection,
       active: {
+        reflow,
         width: zoomMode === 'fit-width',
         thumbs: showThumbs,
         crop: cropMargins,
@@ -923,6 +577,14 @@
 
   export function runMobileAction(action: MobilePdfAction) {
     if (!mobileMode || pdfLoading || !totalPages) return;
+    if (action === 'reflow') {
+      if (androidSelection) {
+        showThumbs = false;
+        reflow = !reflow;
+      }
+      return;
+    }
+    reflow = false;
     switch (action) {
       case 'in': return zoomIn();
       case 'out': return zoomOut();
@@ -930,7 +592,7 @@
       case 'rotate': return rotateClockwise();
       case 'dual': return toggleDualPage();
       case 'thumbs': showThumbs = !showThumbs; break;
-      case 'crop': cropMargins = !cropMargins; break;
+      case 'crop': toggleCrop(); break;
       case 'filter': colorFilter = nextPdfColorFilter(colorFilter); break;
     }
   }
@@ -944,6 +606,12 @@
   }
 
   export function scrollByPixels(dy: number): boolean {
+    if (reflow) {
+      const article = stageEl?.querySelector<HTMLElement>('.pdf-reflow');
+      if (!article) return false;
+      article.scrollTop += dy;
+      return article.scrollTop + article.clientHeight < article.scrollHeight - 1;
+    }
     if (!viewportEl) return false;
     const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
     if (maxScroll <= 0) return false;
@@ -964,15 +632,28 @@
     const range = sel.getRangeAt(0);
     const node = range.commonAncestorContainer;
     const el = node instanceof Element ? node : node.parentElement;
-    if (!el || !viewportEl.contains(el)) return null;
-    const slot = el.closest('.pdf-page-slot[data-page]') as HTMLElement | null;
+    if (!el || !stageEl?.contains(el)) return null;
+    const slot = el.closest('.pdf-page-slot[data-page], .pdf-reflow[data-page]') as HTMLElement | null;
     const rawPage = slot?.dataset.page;
+    const context = el.closest('.textLayer, .pdf-reflow');
+    let prefix = '';
+    let suffix = '';
+    if (context && androidSelection) {
+      const before = range.cloneRange();
+      before.collapse(true);
+      before.setStart(context, 0);
+      const after = range.cloneRange();
+      after.collapse(false);
+      after.setEnd(context, context.childNodes.length);
+      prefix = before.toString().slice(-48);
+      suffix = after.toString().slice(0, 48);
+    }
     const pageNum = rawPage ? Number.parseInt(rawPage, 10) : currentPage;
     const safePage = Number.isFinite(pageNum) && pageNum >= 1 ? pageNum : Math.max(1, currentPage);
     return {
       exact: exact.slice(0, 4000),
-      prefix: '',
-      suffix: '',
+      prefix,
+      suffix,
       sourceLine: safePage,
       sectionIndex: safePage - 1,
       headingId: `pdf-page-${safePage}`,
@@ -981,6 +662,7 @@
   }
 
   function handlePdfMouseUp(event: MouseEvent) {
+    if (androidSelection) return;
     if (event.button !== 0 || !viewportEl || !onCreateAnnotation) return;
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest('.pdf-sel-pill')) return;
@@ -1208,6 +890,7 @@
     caseSensitive: boolean,
     shouldScroll = true,
   ): Promise<{ total: number; current: number }> {
+    if (query.trim() && shouldScroll) reflow = false;
     const mySearch = ++pdfSearchEpoch;
     pdfStepEpoch += 1;
     pendingScrollToActiveMatch = false;
@@ -1240,7 +923,7 @@
           text = content.items
             .map((item) => ('str' in item ? item.str : ''))
             .join('');
-          pageTextCache.set(pageNum, text);
+          rememberPageText(pageTextCache, pageNum, text, mobileMode);
         } catch {
           if (mySearch !== pdfSearchEpoch || pdfDoc !== docProxy) {
             return { total: 0, current: -1 };
@@ -1312,12 +995,8 @@
         return;
       }
       const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
-      const offsetPx =
-        pageOffsetRatio !== null && Number.isFinite(pageOffsetRatio)
-          ? Math.round(Math.min(1, Math.max(0, pageOffsetRatio)) * slot.offsetHeight)
-          : 0;
       suppressScrollUntil = Date.now() + 260;
-      viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, slotTopInScroll(slot) + offsetPx));
+      viewportEl.scrollTop = pdfPageTop(slotTopInScroll(slot), slot.offsetHeight, pageOffsetRatio, maxScroll);
       currentPage = clamped;
       pageInput = String(clamped);
       onCurrentPageChange?.(clamped);
@@ -1332,8 +1011,11 @@
   const pageProxies = new Map<number, PDFPageProxy>();
   const activeRenderTasks = new Map<number, RenderTask>();
   const activeTextLayers = new Map<number, InstanceType<typeof pdfjsLib.TextLayer>>();
-  const renderedKeys = new Map<number, string>();
-  const queuedPages = new Map<number, number>();
+  // The same page can leave and re-enter the window in a single render epoch.
+  // Even identical zoom keys must not let an older task publish into its replacement.
+  const renderedKeys = new Map<number, { key: string; owner: symbol }>();
+  const queuedPages = new Map<number, symbol>();
+  const failedPages = new SvelteSet<number>();
   const visiblePages = new Set<number>();
   const outlineTargets = new Map<string, PdfOutlineTarget>();
   let outlineOrder: PdfOutlineTarget[] = [];
@@ -1512,46 +1194,33 @@
   }
 
   function evictPage(pageNum: number) {
-    cancelPageRender(pageNum);
-    renderedKeys.delete(pageNum);
     queuedPages.delete(pageNum);
+    renderedKeys.delete(pageNum);
+    cancelPageRender(pageNum);
     const proxy = pageProxies.get(pageNum);
-    if (proxy) {
-      try {
-        proxy.cleanup();
-      } catch {
-        // Ignore page cleanup errors
-      }
-      pageProxies.delete(pageNum);
-    }
+    pageProxies.delete(pageNum);
+    try { proxy?.cleanup(); } catch { /* Already destroyed by pdf.js. */ }
+
     const canvas = canvasEls.get(pageNum);
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-    const textEl = textEls.get(pageNum);
-    if (textEl) {
-      textEl.replaceChildren();
-    }
-    const linkEl = linkEls.get(pageNum);
-    if (linkEl) {
-      linkEl.replaceChildren();
-    }
+    if (canvas) canvas.width = canvas.height = 0;
+    textEls.get(pageNum)?.replaceChildren();
+    linkEls.get(pageNum)?.replaceChildren();
+    annotEls.get(pageNum)?.replaceChildren();
+    delete pageCropBoxes[pageNum];
+    pageTextCache.delete(pageNum);
   }
 
   function resetAllPageTasks() {
     renderEpoch += 1;
-    for (const pageNum of Array.from(activeRenderTasks.keys())) {
-      cancelPageRender(pageNum);
-    }
-    renderedKeys.clear();
-    queuedPages.clear();
-    for (const pageNum of Array.from(canvasEls.keys())) {
-      evictPage(pageNum);
-    }
+    renderBacklog = [];
+    desiredPages.clear();
+    failedPages.clear();
+    const pages = new Set([...queuedPages.keys(), ...renderedKeys.keys(), ...pageProxies.keys()]);
+    for (const pageNum of pages) evictPage(pageNum);
   }
 
   function cleanupDocument(): Promise<void> {
+    reflow = false;
     jumpEpoch += 1;
     clearSaveTimer();
     clearScrollRaf();
@@ -1584,31 +1253,9 @@
     const docToDestroy = pdfDoc;
     pdfDoc = null;
 
-    const proxiesToClean = Array.from(pageProxies.values());
-    pageProxies.clear();
-    for (const proxy of proxiesToClean) {
-      try {
-        proxy.cleanup();
-      } catch {
-        // Ignore page cleanup errors
-      }
-    }
-
     const next = cleanupChain.then(async () => {
-      if (taskToDestroy) {
-        try {
-          await taskToDestroy.destroy();
-        } catch {
-          // Ignore destroy errors during rapid switches
-        }
-      }
-      if (docToDestroy) {
-        try {
-          await docToDestroy.destroy();
-        } catch {
-          // Ignore destroy errors
-        }
-      }
+      // PDFDocumentProxy.destroy() forwards to its loading task.
+      try { await (taskToDestroy ?? docToDestroy)?.destroy(); } catch { /* Already closed. */ }
     });
     cleanupChain = next.catch(() => {});
     return next;
@@ -1626,11 +1273,15 @@
   }
 
   function registerCanvas(node: HTMLCanvasElement, pageNum: number) {
+    node.width = node.height = 0;
     canvasEls.set(pageNum, node);
     return {
       destroy() {
-        cancelPageRender(pageNum);
-        canvasEls.delete(pageNum);
+        if (canvasEls.get(pageNum) === node) {
+          evictPage(pageNum);
+          canvasEls.delete(pageNum);
+        }
+        node.width = node.height = 0;
       },
     };
   }
@@ -1639,9 +1290,8 @@
     textEls.set(pageNum, node);
     return {
       destroy() {
-        const layer = activeTextLayers.get(pageNum);
-        layer?.cancel();
-        activeTextLayers.delete(pageNum);
+        if (textEls.get(pageNum) !== node) return;
+        cancelPageRender(pageNum);
         textEls.delete(pageNum);
       },
     };
@@ -1678,6 +1328,35 @@
         cropInnerEls.delete(pageNum);
       },
     };
+  }
+
+  function toggleCrop() {
+    cropMargins = !cropMargins;
+    if (cropMargins) {
+      for (const page of renderedKeys.keys()) measureCrop(page);
+    }
+  }
+
+  function measureCrop(page: number) {
+    const canvas = canvasEls.get(page);
+    if (!cropMargins || !canvas?.width || !canvas.height || page in pageCropBoxes) return;
+    // Crop detection needs a preview, not a second full-size page in JS memory.
+    const preview = document.createElement('canvas');
+    const scale = Math.min(1, 1024 / Math.max(canvas.width, canvas.height));
+    preview.width = Math.max(1, Math.round(canvas.width * scale));
+    preview.height = Math.max(1, Math.round(canvas.height * scale));
+    try {
+      const context = preview.getContext('2d');
+      if (!context) return;
+      context.drawImage(canvas, 0, 0, preview.width, preview.height);
+      const pixels = context.getImageData(0, 0, preview.width, preview.height);
+      const box = detectCanvasCropBox(pixels.data, preview.width, preview.height);
+      pageCropBoxes = { ...pageCropBoxes, [page]: box };
+    } catch {
+      // Keep the uncropped page when canvas readback is unavailable.
+    } finally {
+      preview.width = preview.height = 0;
+    }
   }
 
   function cropStyleForPage(pageNum: number): string {
@@ -1738,7 +1417,7 @@
   }
 
   function renderAllVisibleAnnotationHighlights(): void {
-    for (const pageNum of annotEls.keys()) {
+    for (const pageNum of renderedKeys.keys()) {
       renderPageAnnotationHighlights(pageNum);
     }
   }
@@ -1758,6 +1437,7 @@
   }
 
   export function jumpToAnnotation(annotationId: string): boolean {
+    reflow = false;
     const target = annotations.find((ann) => ann.id === annotationId);
     if (!target) return false;
     const pageNum = getPdfAnnotationPage(target);
@@ -1813,13 +1493,13 @@
     page: PDFPageProxy,
     pageNum: number,
     viewport: ReturnType<PDFPageProxy['getViewport']>,
-    epoch: number,
+    owner: symbol,
   ): Promise<void> {
     const linkEl = linkEls.get(pageNum);
-    if (!linkEl || !pdfDoc || epoch !== renderEpoch) return;
+    if (!linkEl || !pdfDoc || renderedKeys.get(pageNum)?.owner !== owner) return;
     try {
       const annotations = await page.getAnnotations({ intent: 'display' });
-      if (epoch !== renderEpoch || !pdfDoc || linkEls.get(pageNum) !== linkEl) return;
+      if (!pdfDoc || renderedKeys.get(pageNum)?.owner !== owner || linkEls.get(pageNum) !== linkEl) return;
       linkEl.replaceChildren();
       const docProxy = pdfDoc;
       for (const ann of annotations) {
@@ -1932,10 +1612,11 @@
 
   function computeDesiredRenderSet(): number[] {
     if (totalPages === 0) return [];
-    const want = new Set<number>();
+    const want = new Set<number>([currentPage]);
     const anchors = visiblePages.size > 0 ? Array.from(visiblePages) : [currentPage];
     for (const p of anchors) {
-      for (let delta = -1; delta <= 1; delta += 1) {
+      const radius = mobileMode && visiblePages.size >= 3 ? 0 : 1;
+      for (let delta = -radius; delta <= radius; delta += 1) {
         const candidate = p + delta;
         if (candidate >= 1 && candidate <= totalPages) {
           want.add(candidate);
@@ -1946,29 +1627,42 @@
   }
 
   function evictDistantPages(keepSet: Set<number>) {
-    const cap = effectiveDual ? 14 : MAX_RENDERED_PAGES;
-    const allPages = new Set<number>([...renderedKeys.keys(), ...pageProxies.keys()]);
-    if (allPages.size <= cap) return;
-    const candidates = Array.from(allPages)
-      .filter((p) => !keepSet.has(p) && !activeRenderTasks.has(p))
-      .sort((a, b) => Math.abs(b - currentPage) - Math.abs(a - currentPage));
-    let remaining = allPages.size;
-    for (const p of candidates) {
-      if (remaining <= cap) break;
-      evictPage(p);
-      remaining -= 1;
+    const cap = mobileMode ? 4 : effectiveDual ? 14 : MAX_RENDERED_PAGES;
+    const allPages = new Set([...renderedKeys.keys(), ...pageProxies.keys()]);
+    const protectedPages = new Set([...keepSet, ...queuedPages.keys()]);
+    for (const page of distantPages(allPages, protectedPages, currentPage, cap)) evictPage(page);
+  }
+
+  let renderBacklog: number[] = [];
+  let desiredPages = new Set<number>();
+  let inFlight = 0;
+
+  function pumpRenders() {
+    while (pdfDoc && renderBacklog.length && inFlight < (mobileMode ? 2 : 4)) {
+      const page = renderBacklog.shift()!;
+      if (queuedPages.has(page) || failedPages.has(page)) continue;
+      inFlight++;
+      void renderPage(page, renderEpoch).finally(() => {
+        inFlight--;
+        evictDistantPages(desiredPages);
+        pumpRenders();
+      });
     }
   }
 
   function scheduleVisibleRenders() {
     if (!pdfDoc || totalPages === 0) return;
-    const ordered = computeDesiredRenderSet();
-    const keepSet = new Set(ordered);
-    evictDistantPages(keepSet);
+    renderBacklog = computeDesiredRenderSet();
+    desiredPages = new Set(renderBacklog);
+    evictDistantPages(desiredPages);
+    pumpRenders();
+  }
 
-    for (const pageNum of ordered) {
-      void renderPage(pageNum, renderEpoch);
-    }
+  function retryPage(pageNum: number) {
+    if (!pdfDoc || !failedPages.delete(pageNum)) return;
+    desiredPages.add(pageNum);
+    renderBacklog.unshift(pageNum);
+    pumpRenders();
   }
 
   async function renderPage(pageNum: number, epoch: number) {
@@ -1981,27 +1675,29 @@
     const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2.5);
     const metaRotate = pageMetas[pageNum - 1]?.rotation ?? 0;
     const renderKey = `${scale.toFixed(4)}|${effectivePdfRotation(metaRotate, userRotation)}|${dpr.toFixed(2)}`;
-    if (renderedKeys.get(pageNum) === renderKey || queuedPages.get(pageNum) === epoch) {
-      return;
-    }
+    if (renderedKeys.get(pageNum)?.key === renderKey || queuedPages.has(pageNum)) return;
 
-    queuedPages.set(pageNum, epoch);
-    cancelPageRender(pageNum);
-
-    let myTask: RenderTask | null = null;
-    let myTextLayer: InstanceType<typeof pdfjsLib.TextLayer> | null = null;
+    const owner = Symbol();
     const activeDoc = pdfDoc;
+    const current = () => epoch === renderEpoch && pdfDoc === activeDoc &&
+      queuedPages.get(pageNum) === owner && canvasEls.get(pageNum) === canvas && textEls.get(pageNum) === textEl;
+    queuedPages.set(pageNum, owner);
+    renderedKeys.delete(pageNum);
+    linkEls.get(pageNum)?.replaceChildren();
+    annotEls.get(pageNum)?.replaceChildren();
+
+    let failed = false;
     try {
-      const page = await activeDoc.getPage(pageNum);
-      if (epoch !== renderEpoch || pdfDoc !== activeDoc) {
-        try {
-          page.cleanup();
-        } catch {
-          // Ignore page cleanup errors
+      const page = pageProxies.get(pageNum) ?? await activeDoc.getPage(pageNum);
+      if (!current()) {
+        // pdf.js may hand different generations the very same cached proxy.
+        if (pdfDoc !== activeDoc || (!pageProxies.has(pageNum) && !queuedPages.has(pageNum))) {
+          try { page.cleanup(); } catch { /* Already destroyed. */ }
         }
         return;
       }
       pageProxies.set(pageNum, page);
+      if (!desiredPages.has(pageNum)) return;
 
       const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
       const vb = rawViewport.viewBox;
@@ -2020,31 +1716,32 @@
         yMin,
         yMax,
       );
-      if (epoch !== renderEpoch || !pdfDoc) return;
+      if (!current() || !desiredPages.has(pageNum)) return;
 
       const finalScale = pageDisplaySize(pageNum).scale;
       const effectiveRot = effectivePdfRotation(page.rotate, userRotation);
       const finalRenderKey = `${finalScale.toFixed(4)}|${effectiveRot}|${dpr.toFixed(2)}`;
       const viewport = page.getViewport({ scale: finalScale, rotation: effectiveRot });
 
-      canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-      canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+      const pixelScale = mobileMode ? backingScale(viewport.width, viewport.height, dpr) : dpr;
+      canvas.width = Math.max(1, Math.floor(viewport.width * pixelScale));
+      canvas.height = Math.max(1, Math.floor(viewport.height * pixelScale));
       canvas.style.width = `${Math.floor(viewport.width)}px`;
       canvas.style.height = `${Math.floor(viewport.height)}px`;
 
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) throw new Error('无法创建 PDF 画布');
 
       const task = page.render({
         canvasContext: ctx,
         viewport,
-        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+        transform: pixelScale !== 1 ? [pixelScale, 0, 0, pixelScale, 0, 0] : undefined,
       });
-      myTask = task;
       activeRenderTasks.set(pageNum, task);
       await task.promise;
 
-      if (epoch !== renderEpoch) return;
+      if (!current()) return;
+      activeRenderTasks.delete(pageNum);
 
       textEl.replaceChildren();
       textEl.style.setProperty('--scale-factor', String(viewport.scale));
@@ -2056,24 +1753,16 @@
         container: textEl,
         viewport,
       });
-      myTextLayer = textLayer;
       activeTextLayers.set(pageNum, textLayer);
       await textLayer.render();
 
-      if (epoch === renderEpoch) {
-        if (canvas.width > 0 && canvas.height > 0 && !(pageNum in pageCropBoxes)) {
-          try {
-            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const detected = detectCanvasCropBox(imgData.data, canvas.width, canvas.height);
-            pageCropBoxes = { ...pageCropBoxes, [pageNum]: detected };
-          } catch {
-            // Skip auto-crop if canvas pixels are unavailable
-          }
-        }
-        void renderPdfLinkLayer(page, pageNum, viewport, epoch);
+      if (current()) {
+        activeTextLayers.delete(pageNum);
+        measureCrop(pageNum);
         renderPageAnnotationHighlights(pageNum);
         tryScrollToPendingAnnotationHighlight(pageNum);
-        renderedKeys.set(pageNum, finalRenderKey);
+        renderedKeys.set(pageNum, { key: finalRenderKey, owner });
+        void renderPdfLinkLayer(page, pageNum, viewport, owner);
         if (activeFindQuery && pdfFindMatches.length > 0) {
           applyPdfFindHighlights();
           const activeMatch = activePdfFindIndex >= 0 ? pdfFindMatches[activePdfFindIndex] : null;
@@ -2087,22 +1776,18 @@
           }
         }
       }
-    } catch (err) {
-      if (
-        err instanceof pdfjsLib.RenderingCancelledException ||
-        (err instanceof Error && err.name === 'AbortException')
-      ) {
-        return;
-      }
+    } catch {
+      // Our cancellations revoke ownership before touching pdf.js. An abort
+      // from the current worker can still leave a visible page needing retry.
+      failed = desiredPages.has(pageNum);
     } finally {
-      if (myTask && activeRenderTasks.get(pageNum) === myTask) {
-        activeRenderTasks.delete(pageNum);
-      }
-      if (myTextLayer && activeTextLayers.get(pageNum) === myTextLayer) {
-        activeTextLayers.delete(pageNum);
-      }
-      if (queuedPages.get(pageNum) === epoch) {
-        queuedPages.delete(pageNum);
+      if (queuedPages.get(pageNum) === owner) {
+        if (renderedKeys.get(pageNum)?.owner === owner) {
+          queuedPages.delete(pageNum);
+        } else {
+          if (failed && current()) failedPages.add(pageNum);
+          evictPage(pageNum);
+        }
       }
     }
   }
@@ -2289,7 +1974,7 @@
       }
       return candidate;
     };
-    const bestPage = findBestPage();
+    const bestPage = Date.now() < suppressScrollUntil ? currentPage : findBestPage();
 
     const activeId = resolveActiveOutlineId(viewportEl.scrollTop, bestPage);
 
@@ -2468,16 +2153,23 @@
     void jumpToOutlineAsync(item);
   }
 
+  function preservePage() {
+    const page = currentPage;
+    const offset = viewportEl ? computePageOffsetRatio(page, viewportEl.scrollTop) : 0;
+    clearSaveTimer();
+    clearScrollRaf();
+    return () => {
+      resetAllPageTasks();
+      if (totalPages > 0) jumpToCheckpoint(page, offset);
+    };
+  }
+
   function applyZoomScale(nextScale: number) {
     pdfSelectionPill = null;
-    const savedPage = currentPage;
+    const restoreLayout = preservePage();
     zoomMode = 'custom';
     customScale = Math.min(MAX_PDF_SCALE, Math.max(MIN_PDF_SCALE, Math.round(nextScale * 100) / 100));
-    resetAllPageTasks();
-    void tick().then(() => {
-      if (totalPages > 0) jumpToPage(savedPage);
-      else scheduleVisibleRenders();
-    });
+    restoreLayout();
   }
 
   function zoomIn() {
@@ -2490,35 +2182,24 @@
 
   function setFitWidth() {
     pdfSelectionPill = null;
-    const savedPage = currentPage;
+    const restoreLayout = preservePage();
     zoomMode = 'fit-width';
-    resetAllPageTasks();
-    void tick().then(() => {
-      if (totalPages > 0) jumpToPage(savedPage);
-      else scheduleVisibleRenders();
-    });
+    restoreLayout();
   }
 
   function rotateClockwise() {
     pdfSelectionPill = null;
-    const savedPage = currentPage;
+    const restoreLayout = preservePage();
     userRotation = ((userRotation + 90) % 360) as 0 | 90 | 180 | 270;
     pageCropBoxes = {};
-    resetAllPageTasks();
-    void tick().then(() => {
-      if (totalPages > 0) jumpToPage(savedPage);
-      else scheduleVisibleRenders();
-    });
+    restoreLayout();
   }
 
   function toggleDualPage() {
     pdfSelectionPill = null;
-    const savedPage = currentPage;
+    const restoreLayout = preservePage();
     dualPage = !dualPage;
-    resetAllPageTasks();
-    void tick().then(() => {
-      jumpToPage(savedPage);
-    });
+    restoreLayout();
   }
 
   function commitPageInput() {
@@ -2542,12 +2223,11 @@
       const next = viewportEl.clientWidth;
       if (next > 0 && Math.abs(next - viewportWidth) > 2) {
         const prevDual = dualPage && viewportWidth >= 900 && totalPages >= 2;
-        viewportWidth = next;
         const nextDual = dualPage && next >= 900 && totalPages >= 2;
-        if ((zoomMode === 'fit-width' || prevDual !== nextDual) && totalPages > 0) {
-          resetAllPageTasks();
-          void tick().then(() => scheduleVisibleRenders());
-        }
+        const restoreLayout = (zoomMode === 'fit-width' || prevDual !== nextDual) && totalPages > 0
+          ? preservePage() : null;
+        viewportWidth = next;
+        restoreLayout?.();
       }
     };
 
@@ -2573,7 +2253,7 @@
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' && pdfSelectionPill) {
-        if (document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-layer]') === null) {
+        if (!hasOpenModal('[data-popover-layer]')) {
           event.preventDefault();
           event.stopImmediatePropagation();
           pdfSelectionPill = null;
@@ -2581,12 +2261,12 @@
         }
       }
       if (event.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-layer]') !== null) return;
+      if (hasOpenModal('[data-popover-layer]')) return;
       const target = event.target as HTMLElement | null;
       const isEditing =
         target !== null &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-      if (document.querySelector('[role="menu"], [role="dialog"][aria-modal="true"], [data-popover-layer]') !== null) {
+      if (document.querySelector('[role="menu"]') !== null) {
         return;
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !isEditing && totalPages > 0) {
@@ -2647,6 +2327,7 @@
     const resourceUrl = doc.resourceUrl;
     const knownSize = doc.fileSizeBytes ?? null;
     const pos = untrack(() => initialPosition);
+    missingPage = false;
     const myEpoch = ++loadEpoch;
 
     pdfLoading = true;
@@ -2667,12 +2348,18 @@
       return;
     }
 
+    function failLoad(error: unknown) {
+      if (myEpoch !== loadEpoch) return;
+      loadEpoch += 1;
+      pdfError = error instanceof Error ? error.message : String(error);
+      pdfLoading = false;
+      totalPages = 0;
+      pageMetas = [];
+      void cleanupDocument();
+    }
+
     (async () => {
-      await cleanupDocument();
-      pageTextCache.clear();
-      if (!isSecondary) {
-        clearFind();
-      }
+      await untrack(cleanupDocument);
       if (myEpoch !== loadEpoch) return;
 
       try {
@@ -2711,12 +2398,7 @@
             isEvalSupported: false,
           });
         } else {
-          const transport = new ScopedPdfRangeTransport(byteLength, resourceUrl, (err) => {
-            if (myEpoch !== loadEpoch) return;
-            pdfError = err.message;
-            pdfLoading = false;
-            void loadingTask?.destroy().catch(() => {});
-          });
+          const transport = new ScopedPdfRangeTransport(byteLength, resourceUrl, failLoad);
           activeRangeTransport = transport;
           task = pdfjsLib.getDocument({
             length: byteLength,
@@ -2732,10 +2414,7 @@
 
         loadingTask = task;
         const loadedDoc = await task.promise;
-        if (myEpoch !== loadEpoch) {
-          await loadedDoc.destroy();
-          return;
-        }
+        if (myEpoch !== loadEpoch) return;
 
         pdfDoc = loadedDoc;
         const page1 = await loadedDoc.getPage(1);
@@ -2772,10 +2451,10 @@
         }));
         totalPages = loadedDoc.numPages;
 
-        const targetPage =
-          pos?.sectionIndex != null
-            ? Math.min(loadedDoc.numPages, Math.max(1, pos.sectionIndex + 1))
-            : 1;
+        const target = pdfTarget(pos, loadedDoc.numPages);
+        const targetPage = target.page;
+        missingPage = target.missing;
+        recoveryPage = targetPage;
         if (targetPage > 1) {
           await ensurePageMeta(targetPage);
           if (myEpoch !== loadEpoch) return;
@@ -2809,7 +2488,14 @@
         await tick();
         if (myEpoch !== loadEpoch || !viewportEl) return;
 
-        viewportWidth = viewportEl.clientWidth || 760;
+        // Rendering the page slots may introduce a scrollbar. Let their
+        // fit-width heights settle before summing the pages above the target.
+        const contentWidth = viewportEl.clientWidth || 760;
+        if (contentWidth !== viewportWidth) {
+          viewportWidth = contentWidth;
+          await tick();
+          if (myEpoch !== loadEpoch || !viewportEl) return;
+        }
         observer = new IntersectionObserver(
           (entries) => {
             let changed = false;
@@ -2832,7 +2518,7 @@
           },
           {
             root: viewportEl,
-            rootMargin: '480px 0px',
+            rootMargin: mobileMode ? '120px 0px' : '480px 0px',
             threshold: 0.01,
           },
         );
@@ -2849,12 +2535,8 @@
 
         const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
         const targetSlot = slotEls.get(targetPage);
-        if (pos && pos.pageOffsetRatio != null && targetSlot) {
-          const targetTop =
-            slotTopInScroll(targetSlot) + Math.round(pos.pageOffsetRatio * targetSlot.offsetHeight);
-          viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, targetTop));
-        } else if (targetPage > 1 && targetSlot) {
-          viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, slotTopInScroll(targetSlot)));
+        if (target.usePage && targetSlot) {
+          viewportEl.scrollTop = pdfPageTop(slotTopInScroll(targetSlot), targetSlot.offsetHeight, target.offset, maxScroll);
         } else if (pos && pos.scrollRatio > 0 && maxScroll > 0) {
           viewportEl.scrollTop = Math.min(maxScroll, Math.max(0, pos.scrollRatio * maxScroll));
         } else if (pos && pos.scrollTop > 0 && maxScroll > 0) {
@@ -2863,14 +2545,12 @@
           viewportEl.scrollTop = 0;
         }
 
+        if (!target.usePage) suppressScrollUntil = 0;
         syncScrollState(false);
         scheduleVisibleRenders();
         onDocumentReady?.();
       } catch (err) {
-        if (myEpoch !== loadEpoch) return;
-        if (err instanceof Error && err.name === 'AbortError') return;
-        pdfError = err instanceof Error ? err.message : String(err);
-        pdfLoading = false;
+        failLoad(err);
       }
     })();
 
@@ -2887,6 +2567,15 @@
 </script>
 
 <main class="pdf-pane" class:focus-mode={focusMode} aria-busy={busy || pdfLoading}>
+  {#if missingPage && !pdfLoading && !isSecondary}
+    <div class="pdf-recovery" role="status">
+      原页码已失效，已按全书进度恢复。
+      <input aria-label="重新定位页码" type="number" min="1" max={totalPages} bind:value={recoveryPage} />
+      <button type="button" disabled={!recoveryPage || recoveryPage < 1 || recoveryPage > totalPages}
+        onclick={() => { jumpToPage(recoveryPage ?? 1); missingPage = false; }}>重新定位</button>
+      <button type="button" onclick={() => { missingPage = false; }}>关闭</button>
+    </div>
+  {/if}
   {#if !mobileMode}
   <div class="pdf-controls">
     <div class="control-group">
@@ -3021,7 +2710,7 @@
         class="ctrl-btn text-btn"
         class:active={cropMargins}
         disabled={pdfLoading || totalPages === 0}
-        onclick={() => (cropMargins = !cropMargins)}
+        onclick={toggleCrop}
         title="自动裁剪页面白边以增大阅读视野"
       >
         裁白边
@@ -3053,7 +2742,11 @@
 
   {/if}
 
-  <div class="pdf-stage">
+  <div class="pdf-stage" bind:this={stageEl}>
+    {#if reflow}
+      <PdfReflowView page={currentPage} total={totalPages} read={readReflow}
+        exit={exitReflow} step={stepPage} toggleChrome={onTapCenter} />
+    {/if}
     {#if showThumbs && !pdfLoading && totalPages > 0}
       <aside class="pdf-thumb-drawer" aria-label="页面缩略图">
         {#if mobileMode}
@@ -3094,6 +2787,8 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="pdf-scroll"
+    inert={reflow}
+    style:visibility={reflow ? 'hidden' : undefined}
     bind:this={viewportEl}
     onscroll={handleScroll}
     onwheel={(e) => {
@@ -3120,9 +2815,10 @@
       }
     }}
     oncontextmenu={(event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (androidSelection && !target?.closest('.pdf-link-hotspot[data-pdf-link-url]')) return;
       if (pdfSelectionPill) pdfSelectionPill = null;
       if (!onReaderContextMenu) return;
-      const target = event.target instanceof Element ? event.target : null;
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -3176,6 +2872,13 @@
                 <div class="pdf-annot-layer" use:registerAnnotLayer={pageNum}></div>
                 <div class="pdf-link-layer" use:registerLinkLayer={pageNum}></div>
               </div>
+              {#if failedPages.has(pageNum)}
+                <div class="pdf-page-error" role="status">
+                  <span>第 {pageNum} 页加载失败</span>
+                  <button type="button" class="ctrl-btn" aria-label={`重试加载第 ${pageNum} 页`}
+                    onclick={() => retryPage(pageNum)}>重试</button>
+                </div>
+              {/if}
             </div>
           </div>
         {/each}
@@ -3229,6 +2932,18 @@
 </main>
 
 <style>
+  .pdf-recovery {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 6px 12px;
+    gap: 6px;
+    color: var(--text-primary);
+    background: var(--bg-paper);
+    font-size: 13px;
+  }
+  .pdf-recovery input { width: 5em; color: inherit; background: transparent; border: 1px solid var(--border-strong); }
+  .pdf-recovery button { color: var(--text-accent); background: transparent; border: none; cursor: pointer; min-height: 44px; }
   .pdf-pane {
     flex: 1;
     min-width: 0;
@@ -3343,6 +3058,7 @@
   }
 
   .pdf-stage {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -3508,6 +3224,19 @@
     box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
     transition: filter 0.18s ease;
   }
+
+  .pdf-page-error {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 8px;
+    background: var(--bg-paper);
+    color: var(--text-primary);
+  }
+
+  .pdf-page-error .ctrl-btn { min-height: 44px; padding: 0 18px; }
 
   .pdf-page-crop-inner {
     position: relative;

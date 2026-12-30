@@ -13,6 +13,10 @@
     ThemeMode,
   } from '../types';
 
+  import type { ComicSettings } from '../reader/androidComic';
+  import type { LocalFont } from '../reader/androidFonts';
+  import AndroidFontPicker from './AndroidFontPicker.svelte';
+
   interface Props {
     theme: ThemeMode;
     preferences: ReaderPreferences;
@@ -20,10 +24,14 @@
     backupBusy?: boolean;
     disabled?: boolean;
     isCbz?: boolean;
+    comic?: ComicSettings | null;
+    onComic?: (settings: ComicSettings) => void;
+    androidReader?: boolean;
     ttsSupported?: boolean;
     ttsActive?: boolean;
     onChangeTheme: (theme: ThemeMode) => void;
     onChangePreferences: (prefs: ReaderPreferences) => void;
+    onFontRemoved?: (font: LocalFont) => void;
     onChangeMobilePrefs: (prefs: MobileReaderPrefs) => void;
     onToggleTts?: () => void;
     onExportBackup?: () => void;
@@ -38,10 +46,14 @@
     backupBusy = false,
     disabled = false,
     isCbz = false,
+    comic,
+    onComic,
+    androidReader = false,
     ttsSupported = false,
     ttsActive = false,
     onChangeTheme,
     onChangePreferences,
+    onFontRemoved,
     onChangeMobilePrefs,
     onToggleTts,
     onExportBackup,
@@ -71,12 +83,21 @@
     { value: 'traditional', label: '繁体' },
   ];
 
+  const turnModes = [
+    { value: 'none', label: '无动画' },
+    { value: 'slide', label: '滑页' },
+    { value: 'cover', label: '覆盖' },
+  ] as const;
+
   const tapZoneOptions: { value: TapZoneMode; label: string }[] = [
     { value: 'standard', label: '左右翻页' },
     { value: 'left-handed', label: '左手单手' },
     { value: 'swipe-only', label: '仅滑动' },
   ];
 
+  const comicLayouts = [
+    { value: 'strip', label: '条漫' }, { value: 'single', label: '单页' }, { value: 'double', label: '双页' },
+  ] as const;
   const cbzModeOptions: { value: CbzReadingMode; label: string }[] = [
     { value: 'vertical-strip', label: '条漫竖滑' },
     { value: 'paged-ltr', label: '左→右翻页' },
@@ -222,14 +243,20 @@
           <button
             type="button"
             class="ms-seg-btn"
-            class:active={(preferences.fontFamily ?? 'system') === f.value}
+            class:active={(!androidReader || !preferences.customFontFamily) && (preferences.fontFamily ?? 'system') === f.value}
             {disabled}
-            onclick={() => updatePref('fontFamily', f.value)}
+            onclick={() => androidReader
+                ? onChangePreferences({ ...preferences, fontFamily: f.value, customFontFamily: '' })
+                : updatePref('fontFamily', f.value)}
           >
             {f.label}
           </button>
         {/each}
       </div>
+        {#if androidReader}
+          <AndroidFontPicker family={preferences.customFontFamily ?? ''} {disabled} onRemoved={onFontRemoved}
+            choose={(family) => updatePref('customFontFamily', family)} />
+        {/if}
 
       <div class="ms-row-head">
         <span class="ms-label">段距</span>
@@ -329,6 +356,38 @@
       aria-labelledby="ms-tab-interaction"
     >
     <section class="ms-group">
+      {#if comic}
+        {@const book = comic}
+        <div class="ms-label">本书漫画模式</div>
+        <div class="ms-seg ms-seg-3">
+          {#each comicLayouts as layout}
+            <button type="button" class="ms-seg-btn" class:active={book.layout === layout.value}
+              aria-pressed={book.layout === layout.value} {disabled}
+              onclick={() => onComic?.({ ...book, layout: layout.value })}>{layout.label}</button>
+          {/each}
+        </div>
+        {#if book.layout !== 'strip'}
+          <div class="ms-label">翻页方向</div>
+          <div class="ms-seg ms-seg-2">
+            {#each [false, true] as rtl}
+              <button type="button" class="ms-seg-btn" class:active={book.rtl === rtl}
+                aria-pressed={book.rtl === rtl} {disabled}
+                onclick={() => onComic?.({ ...book, rtl })}>{rtl ? '日漫右→左' : '左→右'}</button>
+            {/each}
+          </div>
+        {/if}
+        <div class="ms-row-head">
+          <span class="ms-label">双指缩放 · 双击放大或还原</span>
+          <span class="ms-val">{Math.round(book.scale * 100)}%</span>
+        </div>
+        <div class="ms-seg ms-seg-3">
+          <button class="ms-seg-btn" disabled={disabled || book.scale <= 1}
+            onclick={() => onComic?.({ ...book, scale: book.scale - .2 })}>缩小</button>
+          <button class="ms-seg-btn" {disabled} onclick={() => onComic?.({ ...book, scale: 1 })}>还原</button>
+          <button class="ms-seg-btn" disabled={disabled || book.scale >= 2.8}
+            onclick={() => onComic?.({ ...book, scale: book.scale + .2 })}>放大</button>
+        </div>
+      {:else}
       <div class="ms-label">阅读方式</div>
       <div class="ms-seg ms-seg-2">
         <button
@@ -350,6 +409,23 @@
           横向翻页
         </button>
       </div>
+
+      {/if}
+      {#if androidReader}
+        <div class="ms-label">横向翻页动效</div>
+        <div class="ms-seg ms-seg-3" role="group" aria-label="横向翻页动效">
+          {#each turnModes as mode (mode.value)}
+            <button
+              type="button"
+              class="ms-seg-btn"
+              class:active={mobilePrefs.pageTurnMode === mode.value}
+              aria-pressed={mobilePrefs.pageTurnMode === mode.value}
+              {disabled}
+              onclick={() => onChangeMobilePrefs({ ...mobilePrefs, pageTurnMode: mode.value })}
+            >{mode.label}</button>
+          {/each}
+        </div>
+      {/if}
 
       <div class="ms-label">点击翻页区域</div>
       <div class="ms-seg ms-seg-3">
@@ -415,7 +491,7 @@
         {/each}
       </div>
 
-      {#if isCbz}
+      {#if isCbz && !comic}
         <div class="ms-label">漫画阅读模式</div>
         <div class="ms-seg ms-seg-3">
           {#each cbzModeOptions as cm (cm.value)}
@@ -433,6 +509,22 @@
       {/if}
 
       <div class="ms-toggle-list">
+        {#if androidReader}
+          <div class="ms-toggle-row">
+            <span>底部阅读状态栏</span>
+            <button
+              type="button"
+              class="ms-switch"
+              role="switch"
+              aria-label="底部阅读状态栏"
+              aria-checked={mobilePrefs.showReadingStatus}
+              {disabled}
+              onclick={() => onChangeMobilePrefs({
+                ...mobilePrefs, showReadingStatus: !mobilePrefs.showReadingStatus,
+              })}
+            ></button>
+          </div>
+        {/if}
         <div class="ms-toggle-row">
           <span>左侧边缘滑动调亮度</span>
           <button

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="reed_recent"
+        android:icon="@drawable/reed_recent"
+        android:shortcutShortLabel="@string/reed_shortcut_recent">
+        <intent android:action="io.github.lordduk.reed.action.RECENT"
+            android:targetPackage="io.github.lordduk.reed"
+            android:targetClass="io.github.lordduk.reed.ReedShortcutActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="reed_shelf"
+        android:icon="@drawable/reed_shelf"
+        android:shortcutShortLabel="@string/reed_shortcut_shelf">
+        <intent android:action="io.github.lordduk.reed.action.SHELF"
+            android:targetPackage="io.github.lordduk.reed"
+            android:targetClass="io.github.lordduk.reed.ReedShortcutActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="reed_annotations"
+        android:icon="@drawable/reed_annotations"
+        android:shortcutShortLabel="@string/reed_shortcut_annotations">
+        <intent android:action="io.github.lordduk.reed.action.ANNOTATIONS"
+            android:targetPackage="io.github.lordduk.reed"
+            android:targetClass="io.github.lordduk.reed.ReedShortcutActivity" />
+    </shortcut>
+</shortcuts>

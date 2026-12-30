@@ -16,8 +16,8 @@ use mobile as platform;
 
 pub use models::{
     BrightnessRequest, EmptyResponse, FetchManifestRequest, FetchManifestResponse,
-    KeepScreenOnRequest, OpenUrlRequest, PendingIntentsResponse, SafListRequest, SafTreeEntry,
-    SafTreeListing, SystemBarsOptions, TtsSpeakRequest, TtsVoiceModel, TtsVoicesResponse,
+    KeepScreenOnRequest, OpenUrlRequest, PendingIntentsResponse, ReaderMetrics, SafListRequest,
+    SafTreeEntry, SafTreeListing, SystemBarsOptions, TtsCommand, TtsVoiceModel, TtsVoicesResponse,
     VolumeKeyPagingRequest,
 };
 pub use platform::ReedAndroid;

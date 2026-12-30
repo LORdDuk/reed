@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "io.github.lordduk.reed.android"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 24

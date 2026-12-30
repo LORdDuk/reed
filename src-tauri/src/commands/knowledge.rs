@@ -1,7 +1,33 @@
 use super::*;
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRequest {
+    id: String,
+    retry_paths: Option<Vec<String>>,
+}
+
 #[tauri::command]
+pub fn cancel_workspace_search(request_id: String, state: State<'_, AppState>) -> bool {
+    state.cancel_search(request_id)
+}
+
+// Dropping the command future does not stop spawn_blocking. Invalidate only
+// our own sequence so the worker can exit and a newer search stays current.
+pub(super) struct SearchGuard<'a>(pub(super) &'a AppState, pub(super) Option<u64>);
+
+impl Drop for SearchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(seq) = self.1 {
+            self.0.end_search(seq, true);
+        }
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn search_workspace(
+    request: Option<SearchRequest>,
     query: String,
     case_sensitive: Option<bool>,
     format_filter: Option<DocumentFormat>,
@@ -10,7 +36,18 @@ pub async fn search_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSearchResponse, String> {
-    let my_seq = state.next_search_seq();
+    let (id, retry_paths) = match request {
+        Some(request) => (Some(request.id), request.retry_paths),
+        None => (None, None),
+    };
+    if retry_paths
+        .as_ref()
+        .is_some_and(|paths| paths.is_empty() || paths.len() > reader_core::MAX_SKIPPED_ENTRIES)
+    {
+        return Err("请选择 1 至 100 个文档重试。".into());
+    }
+    let my_seq = state.begin_search(id)?;
+    let mut guard = SearchGuard(&state, Some(my_seq));
     let opts = SearchOptions {
         query,
         case_sensitive: case_sensitive.unwrap_or(false),
@@ -19,29 +56,69 @@ pub async fn search_workspace(
         format_filter,
         root_filter,
     };
-    run_blocking(move || {
+    let result = run_blocking(move || {
         let state = app.state::<AppState>();
-        search_workspace_impl(opts, my_seq, &state)
+        let retry_keys =
+            retry_paths.map(|paths| paths.iter().map(|p| path_compare_key_local(p)).collect());
+        search_selected_impl(opts, my_seq, &state, retry_keys.as_ref())
     })
-    .await
+    .await;
+    let current = state.finish_search(my_seq);
+    guard.1 = None;
+    if !current {
+        return Err("检索已停止".into());
+    }
+    result
 }
 
+#[cfg(test)]
 pub(crate) fn search_workspace_impl(
     options: SearchOptions,
     search_seq: u64,
     state: &AppState,
 ) -> Result<WorkspaceSearchResponse, String> {
-    let pairs: Vec<(WorkspaceScope, WorkspaceSnapshot)> = state
-        .get_workspaces()
-        .into_iter()
-        .map(|ws| (ws.scope, ws.snapshot))
-        .collect();
-    state
+    search_selected_impl(options, search_seq, state, None)
+}
+
+pub(super) fn search_selected_impl(
+    options: SearchOptions,
+    search_seq: u64,
+    state: &AppState,
+    retry_keys: Option<&HashSet<String>>,
+) -> Result<WorkspaceSearchResponse, String> {
+    let cancelled = || state.current_search_seq() != search_seq;
+    let (pairs, offline) = {
+        let session = state.session.lock().map_err(|e| e.to_string())?;
+        let mut pairs = Vec::with_capacity(session.workspaces.len());
+        for ws in &session.workspaces {
+            if cancelled() {
+                return Err("检索已停止".into());
+            }
+            pairs.push((ws.scope.clone(), ws.snapshot.clone()));
+        }
+        let offline = unavailable_shelf_targets(&session)
+            .into_iter()
+            .filter(|target| {
+                options.root_filter.as_deref().is_none_or(|root| {
+                    root.trim().is_empty() || paths_equal(Path::new(&target.path), Path::new(root))
+                })
+            })
+            .filter(|target| {
+                retry_keys.is_none_or(|keys| keys.contains(&path_compare_key_local(&target.path)))
+            })
+            .map(|target| target.path)
+            .collect();
+        (pairs, offline)
+    };
+    let mut result = state
         .search_engine
-        .search_workspaces(&pairs, &options, || {
-            state.current_search_seq() != search_seq
-        })
-        .map_err(|err| err.to_string())
+        .search_selected(&pairs, &options, retry_keys, cancelled)
+        .map_err(|err| err.to_string())?;
+    if cancelled() {
+        return Err("检索已停止".into());
+    }
+    result.coverage.offline_roots = offline;
+    Ok(result)
 }
 
 pub(crate) fn open_wikilink_with_stamp(
@@ -112,15 +189,19 @@ pub(crate) fn open_wikilink_with_stamp(
                 .find_workspace_for_document(&path)
                 .or_else(|| state.get_active_workspace())
                 .ok_or_else(|| "No active workspace contains the target document.".to_string())?;
-            let saved_section = if fragment.is_some() || block_id.is_some() {
+            let saved_position = if fragment.is_some() || block_id.is_some() {
                 None
             } else {
-                saved_section_for_path(state, &path)
+                saved_position_for_path(state, &path)
             };
             let dialect = state.current_dialect();
-            let document =
-                read_document_in_scope_at_section(&path, saved_section, &target_ws.scope, &dialect)
-                    .map_err(|err| err.to_string())?;
+            let document = read_document_in_scope_at_position(
+                &path,
+                saved_position.as_ref(),
+                &target_ws.scope,
+                &dialect,
+            )
+            .map_err(|err| err.to_string())?;
             let (position, recent_files) =
                 record_document_open(state, &document, &target_ws, stamp)?;
             Ok(RelativeOpenResponse::Opened {

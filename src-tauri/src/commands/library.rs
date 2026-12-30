@@ -822,11 +822,11 @@ pub(crate) fn remove_library_item_with_stamp(
         if let Some(ref fp) = ws.snapshot.initial_file {
             let target_file = Path::new(fp);
             if !is_unc_path(target_file) && target_file.exists() {
-                let saved_section = saved_section_for_path(state, target_file);
+                let saved_position = saved_position_for_path(state, target_file);
                 let dialect = state.current_dialect();
-                let doc = read_document_in_scope_at_section(
+                let doc = read_document_in_scope_at_position(
                     target_file,
-                    saved_section,
+                    saved_position.as_ref(),
                     &ws.scope,
                     &dialect,
                 )
@@ -1038,11 +1038,11 @@ pub(crate) fn batch_remove_library_items_with_stamp(
         if let Some(ref fp) = ws.snapshot.initial_file {
             let target_file = Path::new(fp);
             if !is_unc_path(target_file) && target_file.exists() {
-                let saved_section = saved_section_for_path(state, target_file);
+                let saved_position = saved_position_for_path(state, target_file);
                 let dialect = state.current_dialect();
-                let doc = read_document_in_scope_at_section(
+                let doc = read_document_in_scope_at_position(
                     target_file,
-                    saved_section,
+                    saved_position.as_ref(),
                     &ws.scope,
                     &dialect,
                 )
@@ -1212,9 +1212,29 @@ pub(crate) fn clear_library_records_with_stamp(
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
+    let session = &mut *session;
+    let roots = &session.workspaces;
     session
         .store
         .update_and_save(|persisted| {
+            if !persisted.book_identities.is_empty() {
+                let visible: HashSet<_> = roots
+                    .iter()
+                    .flat_map(|ws| ws.snapshot.visible_file_keys())
+                    .collect();
+                persisted.prune_unused_book_identities(|key| {
+                    let doc = Path::new(key);
+                    if !visible.contains(key) || !doc.is_file() {
+                        return false;
+                    }
+                    let folders = roots
+                        .iter()
+                        .filter(|ws| ws.snapshot.kind == WorkspaceKind::Folder)
+                        .map(|ws| Path::new(&ws.snapshot.root_path))
+                        .filter(|root| path_is_within(doc, root));
+                    matches!(state.annotations.has_sidecar(doc, folders), Ok(false))
+                });
+            }
             persisted.clear_library_records();
         })
         .map_err(|err| err.to_string())?;
@@ -1465,6 +1485,7 @@ pub(crate) fn rename_scoped_file_with_stamp(
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
+    state.ensure_library_writable()?;
     let valid_name = validate_new_file_name(new_name)?;
     let canonical = validate_mutable_document_target(Path::new(path), state, false)?;
 
@@ -1527,10 +1548,11 @@ pub(crate) fn rename_scoped_file_with_stamp(
             .is_some_and(|p| paths_equal(&p, &canonical));
 
     let portable_root = resolve_portable_root_for_doc(&canonical, state, true);
+    let mut has_annotations = false;
     if old_name != valid_name {
         // Check both stores before touching the original file. A repaired
         // sidecar can then be retried with the exact same rename operation.
-        state
+        has_annotations = state
             .annotations
             .validate_rename_source(&canonical, portable_root.as_deref())
             .map_err(|e| format!("无法读取原文批注，已取消重命名。请检查批注文件后重试：{e}"))?;
@@ -1564,11 +1586,11 @@ pub(crate) fn rename_scoped_file_with_stamp(
 
     let (next_doc, next_pos) = if active_changed {
         if let Some(ref owning) = new_owning {
-            let saved_section = saved_section_for_path(state, &canonical);
+            let saved_position = saved_position_for_path(state, &canonical);
             let dialect = state.current_dialect();
-            match read_document_in_scope_at_section(
+            match read_document_in_scope_at_position(
                 &new_canonical,
-                saved_section,
+                saved_position.as_ref(),
                 &owning.scope,
                 &dialect,
             ) {
@@ -1600,11 +1622,12 @@ pub(crate) fn rename_scoped_file_with_stamp(
         session
             .store
             .update_and_save(|persisted| {
-                persisted.rename_file_history(
+                persisted.rename_file_history_with_annotations(
                     &old_display,
                     &new_display,
                     &valid_name,
                     new_title_opt,
+                    has_annotations,
                 );
             })
             .map_err(|e| e.to_string())
@@ -1623,6 +1646,10 @@ pub(crate) fn rename_scoped_file_with_stamp(
         }
         return Err(format!("无法保存阅读记录，已保留原文件名：{err}"));
     }
+    // A worker may have resolved either path just before the rename.
+    let barrier = state.next_position_save_seq();
+    session.record_position_seq(position_seq_key(&old_display), barrier);
+    session.record_position_seq(position_seq_key(&new_display), barrier);
     let mut warning = None;
     if !paths_equal(&canonical, &new_canonical) || old_name != valid_name {
         if let Err(err) = state.annotations.rename_document_with_root(
@@ -2075,6 +2102,7 @@ where
     }
     ensure_pdf_export_navigation_allowed(state)?;
 
+    state.ensure_library_writable()?;
     // Re-validate right before deletion to prevent TOCTOU scope drift or dialog target swap.
     let canonical = validate_trash_target(path, state)?;
     if let Some(expected) = expected_canonical {
@@ -2141,11 +2169,11 @@ where
             if let Some(fp) = next_file {
                 let target_file = Path::new(fp);
                 if !is_unc_path(target_file) && target_file.exists() {
-                    let saved_section = saved_section_for_path(state, target_file);
+                    let saved_position = saved_position_for_path(state, target_file);
                     let dialect = state.current_dialect();
-                    next_doc = read_document_in_scope_at_section(
+                    next_doc = read_document_in_scope_at_position(
                         target_file,
-                        saved_section,
+                        saved_position.as_ref(),
                         &ws.scope,
                         &dialect,
                     )
@@ -2170,6 +2198,8 @@ where
             persisted.last_active_file = next_doc.as_ref().and_then(|d| d.path.clone());
         }
     });
+
+    session.record_position_seq(position_seq_key(&display), state.next_position_save_seq());
 
     // Patch matching workspaces inside current `session.workspaces` (removing deleted SingleFile root).
     let mut merged: Vec<ActiveWorkspace> = Vec::with_capacity(session.workspaces.len());
@@ -2458,11 +2488,11 @@ pub(crate) fn open_favorite_file_with_stamp(
 
     if let Some(owning) = state.find_workspace_for_document(&canonical_target) {
         if Path::new(&owning.snapshot.root_path).exists() {
-            let saved_section = saved_section_for_path(state, &canonical_target);
+            let saved_position = saved_position_for_path(state, &canonical_target);
             let dialect = state.current_dialect();
-            let document = read_document_in_scope_at_section(
+            let document = read_document_in_scope_at_position(
                 &canonical_target,
-                saved_section,
+                saved_position.as_ref(),
                 &owning.scope,
                 &dialect,
             )

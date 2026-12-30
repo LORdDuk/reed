@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::event::{ModifyKind, RemoveKind};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use reader_core::{
     is_supported_document_file, path_is_within, paths_equal, should_ignore_dir,
     strip_prefix_components, WorkspaceKind,
@@ -14,6 +14,7 @@ use reader_core::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+const WATCH_RETRY: Duration = Duration::from_secs(30);
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(1);
 const WORKSPACE_CHANGED_EVENT: &str = "reed://workspace-changed";
@@ -40,7 +41,7 @@ struct WatchEvent {
 struct ActiveWatcher {
     signature: Vec<(u8, String)>,
     active_file: Arc<Mutex<Option<PathBuf>>>,
-    _watcher: RecommendedWatcher,
+    successful: Arc<Mutex<Vec<(u8, String)>>>,
     stop_tx: mpsc::Sender<()>,
 }
 
@@ -82,6 +83,60 @@ fn normalized_signature(roots: &[WatchRoot]) -> Vec<(u8, String)> {
     sig
 }
 
+// A failed parent must not suppress a healthy nested folder. Remember only
+// successful OS registrations and retry the missing ones on the same handle.
+#[derive(Default)]
+struct RegisteredRoots {
+    folders: Vec<PathBuf>,
+    parents: Vec<PathBuf>,
+}
+
+impl RegisteredRoots {
+    fn recursive(&self, path: &Path) -> bool {
+        self.folders.iter().any(|outer| path_is_within(path, outer))
+    }
+
+    fn covers(&self, root: &WatchRoot) -> bool {
+        match root.kind {
+            WorkspaceKind::Folder => self.recursive(&root.root_path),
+            WorkspaceKind::SingleFile => root.root_path.parent().is_some_and(|parent| {
+                self.recursive(parent) || self.parents.iter().any(|p| paths_equal(p, parent))
+            }),
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        roots: &[WatchRoot],
+        mut register: impl FnMut(&Path, RecursiveMode) -> bool,
+    ) -> Vec<WatchRoot> {
+        let mut folders: Vec<_> = roots
+            .iter()
+            .filter(|r| r.kind == WorkspaceKind::Folder)
+            .collect();
+        folders.sort_by_key(|r| r.root_path.components().count());
+        for folder in folders {
+            if !self.covers(folder) && register(&folder.root_path, RecursiveMode::Recursive) {
+                self.folders.push(folder.root_path.clone());
+            }
+        }
+        let mut attempted = Vec::<PathBuf>::new();
+        for file in roots.iter().filter(|r| r.kind == WorkspaceKind::SingleFile) {
+            let Some(parent) = file.root_path.parent() else {
+                continue;
+            };
+            if self.covers(file) || attempted.iter().any(|p| paths_equal(p, parent)) {
+                continue;
+            }
+            attempted.push(parent.to_owned());
+            if register(parent, RecursiveMode::NonRecursive) {
+                self.parents.push(parent.to_owned());
+            }
+        }
+        roots.iter().filter(|r| self.covers(r)).cloned().collect()
+    }
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -91,6 +146,24 @@ fn is_stopped(stop_rx: &mpsc::Receiver<()>) -> bool {
 }
 
 impl WorkspaceWatcherState {
+    pub fn folder_keys(&self) -> Vec<String> {
+        let guard = lock_unpoisoned(&self.inner);
+        guard
+            .as_ref()
+            .map(|watcher| {
+                lock_unpoisoned(&watcher.successful)
+                    .iter()
+                    .filter(|(kind, _)| *kind == 1)
+                    .map(|(_, key)| key.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn shutdown(&self) {
+        *lock_unpoisoned(&self.inner) = None;
+    }
+
     pub fn sync_targets(
         &self,
         app: &AppHandle,
@@ -113,7 +186,8 @@ impl WorkspaceWatcherState {
             }
         }
 
-        // Drop old watcher (signals stop_tx in Drop) before creating the new OS handle.
+        // A changed target set replaces the worker. Failed registrations
+        // alone do not change the requested signature.
         *guard = None;
 
         let (event_tx, event_rx) = mpsc::sync_channel::<WatchEvent>(512);
@@ -153,71 +227,16 @@ impl WorkspaceWatcherState {
             return;
         };
 
-        // Deduplicate nested folder roots (keep outermost folders only).
-        let mut raw_folders: Vec<PathBuf> = roots
-            .iter()
-            .filter(|r| r.kind == WorkspaceKind::Folder)
-            .map(|r| r.root_path.clone())
-            .collect();
-        raw_folders.sort_by_key(|p| p.components().count());
-
-        let mut folder_roots: Vec<PathBuf> = Vec::new();
-        for folder in raw_folders {
-            if folder_roots
-                .iter()
-                .any(|outer| path_is_within(&folder, outer))
-            {
-                continue;
-            }
-            folder_roots.push(folder);
-        }
-
-        let mut watched_folders: Vec<PathBuf> = Vec::new();
-        for folder in &folder_roots {
-            if watcher.watch(folder, RecursiveMode::Recursive).is_ok() {
-                watched_folders.push(folder.clone());
-            }
-        }
-
-        let mut watched_parents: Vec<PathBuf> = Vec::new();
-        for root in roots.iter().filter(|r| r.kind == WorkspaceKind::SingleFile) {
-            let Some(parent) = root.root_path.parent() else {
-                continue;
-            };
-            if watched_folders.iter().any(|fr| path_is_within(parent, fr)) {
-                continue;
-            }
-            if watched_parents.iter().any(|p| paths_equal(p, parent)) {
-                continue;
-            }
-            if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
-                watched_parents.push(parent.to_path_buf());
-            }
-        }
-
-        let successfully_watched_roots: Vec<WatchRoot> = roots
-            .into_iter()
-            .filter(|root| match root.kind {
-                WorkspaceKind::Folder => watched_folders
-                    .iter()
-                    .any(|fr| path_is_within(&root.root_path, fr)),
-                WorkspaceKind::SingleFile => root.root_path.parent().is_some_and(|parent| {
-                    watched_folders.iter().any(|fr| path_is_within(parent, fr))
-                        || watched_parents.iter().any(|p| paths_equal(p, parent))
-                }),
-            })
-            .collect();
-
-        if successfully_watched_roots.is_empty() {
-            return;
-        }
-        let signature = normalized_signature(&successfully_watched_roots);
-
+        let mut registered = RegisteredRoots::default();
+        let mut watched_roots =
+            registered.refresh(&roots, |path, mode| watcher.watch(path, mode).is_ok());
+        let successful = Arc::new(Mutex::new(normalized_signature(&watched_roots)));
+        let keys = successful.clone();
         let app_handle = app.clone();
-        let watched_roots = successfully_watched_roots;
         let active_file_thread = Arc::clone(&active_file_shared);
 
         thread::spawn(move || {
+            let mut retry = Instant::now() + WATCH_RETRY;
             let mut pending_active = false;
             let mut pending_tree = false;
             let mut first_event_at: Option<Instant> = None;
@@ -254,6 +273,18 @@ impl WorkspaceWatcherState {
             loop {
                 if is_stopped(&stop_rx) {
                     break;
+                }
+                if watched_roots.len() < roots.len() && Instant::now() >= retry {
+                    let next =
+                        registered.refresh(&roots, |path, mode| watcher.watch(path, mode).is_ok());
+                    if next.len() != watched_roots.len() {
+                        *lock_unpoisoned(&keys) = normalized_signature(&next);
+                        watched_roots = next;
+                        // Refresh the restored root once to catch changes that
+                        // happened before its watch could be established.
+                        overflowed.store(true, Ordering::Release);
+                    }
+                    retry = Instant::now() + WATCH_RETRY;
                 }
                 // Always flush overdue changes BEFORE recv_timeout so continuous filesystem noise
                 // cannot starve the debounce timer indefinitely.
@@ -337,7 +368,7 @@ impl WorkspaceWatcherState {
         *guard = Some(ActiveWatcher {
             signature,
             active_file: active_file_shared,
-            _watcher: watcher,
+            successful,
             stop_tx,
         });
     }
@@ -486,6 +517,48 @@ fn classify_watch_events(
 mod tests {
     use super::*;
     use notify::event::{CreateKind, DataChange, RenameMode};
+
+    #[test]
+    fn failed_root_is_retried_without_replacing_healthy_or_nested_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("offline");
+        let healthy = tmp.path().join("good");
+        let nested = parent.join("nested");
+        let folder = |p: &Path| WatchRoot {
+            kind: WorkspaceKind::Folder,
+            root_path: p.to_owned(),
+        };
+        let file = |p: &str| WatchRoot {
+            kind: WorkspaceKind::SingleFile,
+            root_path: tmp.path().join(p),
+        };
+        let roots = vec![
+            folder(&parent),
+            folder(&nested),
+            folder(&healthy),
+            file("good/a.md"),
+            file("new/f.md"),
+            file("new/b.md"),
+        ];
+        let mut requested = Vec::new();
+        let mut registered = RegisteredRoots::default();
+        let first = registered.refresh(&roots, |path, _| {
+            requested.push(path.to_owned());
+            path != parent && path != tmp.path().join("new")
+        });
+        assert_eq!(requested.len(), 4);
+        assert_eq!(first.len(), 3);
+        assert!(first.contains(&folder(&nested)));
+        assert!(first.contains(&file("good/a.md")));
+        requested.clear();
+        let all = registered.refresh(&roots, |path, _| {
+            requested.push(path.to_owned());
+            true
+        });
+        assert_eq!(requested, vec![parent, tmp.path().join("new")]);
+        assert_eq!(all, roots);
+        registered.refresh(&roots, |_, _| panic!("healthy handles should be reused"));
+    }
 
     #[test]
     fn single_file_watcher_triggers_only_for_target_file() {

@@ -16,17 +16,30 @@ vi.mock('../src/lib/annotations', async (importOriginal) => {
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const intent = vi.hoisted(() => ({
+  back: () => {},
+  volume: (_direction: 'up' | 'down') => {},
+  paging: vi.fn(),
   receive: (_event: { action: string; uris: string[] }) => {},
   consume: vi.fn(),
   stage: vi.fn(),
 }));
 vi.mock('../src/lib/androidBridge', async (original) => ({
   ...(await original<typeof import('../src/lib/androidBridge')>()),
+  listenAndroidBack: async (cb: () => void) => {
+    intent.back = cb;
+    return () => {};
+  },
   listenAndroidIntent: async (cb: typeof intent.receive) => {
     intent.receive = cb;
     return () => {};
   },
   androidConsumePendingIntents: intent.consume,
+  androidSetVolumeKeyPaging: intent.paging,
+  androidSelectionToolbar: async () => true,
+  listenAndroidVolumeKey: async (cb: typeof intent.volume) => {
+    intent.volume = cb;
+    return () => { intent.volume = () => {}; };
+  },
   importIncomingContentUris: intent.stage,
 }));
 
@@ -41,7 +54,10 @@ vi.mock('../src/lib/window', async (original) => ({
   },
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
+  addPluginListener: vi.fn(async () => ({ unregister: async () => {} })),
+}));
 
 vi.mock('../src/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/api')>();
@@ -249,6 +265,7 @@ function makeBootstrap(overrides: Partial<BootstrapPayload> = {}): BootstrapPayl
     activeDocument: null,
     activePosition: null,
     samplesAvailable: false,
+    openedFileExplicitly: false,
     consumedLaunchToken: 1,
     ...overrides,
   };
@@ -259,7 +276,7 @@ beforeEach(() => {
   Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(null);
-  intent.consume.mockResolvedValue({ uris: [] });
+  intent.consume.mockResolvedValue({ items: [], overflow: false });
   intent.stage.mockResolvedValue(22);
   vi.mocked(api.saveReadingPosition).mockResolvedValue(undefined);
   vi.mocked(api.getBookCover).mockResolvedValue({ dataUrl: null });
@@ -286,12 +303,64 @@ beforeEach(() => {
 async function mountReader(overrides: Partial<BootstrapPayload> = {}) {
   const doc = makeMarkdownDoc();
   vi.mocked(api.bootstrapSession).mockResolvedValue(
-    makeBootstrap({ activeDocument: doc, consumedLaunchToken: 1, ...overrides }),
+    makeBootstrap({ activeDocument: doc, openedFileExplicitly: true, consumedLaunchToken: 1, ...overrides }),
   );
   return render(App);
 }
 
 describe('Reader session regression checks', () => {
+  it.each([true, false])('waits for desktop bootstrap before deciding to show the welcome page (empty=%s)', async empty => {
+    const boot = deferred<BootstrapPayload>();
+    vi.mocked(api.bootstrapSession).mockReturnValueOnce(boot.promise);
+    const { container } = render(App);
+    await screen.findByText('正在加载书架…');
+    expect(container.querySelector('.lib-welcome')).toBeNull();
+    boot.resolve(makeBootstrap(empty ? { workspaces: [], workspace: null } : {}));
+    await waitFor(() => expect(screen.queryByText('正在加载书架…')).toBeNull());
+    expect(!!container.querySelector('.lib-welcome')).toBe(empty);
+  });
+
+  it('pauses both native and queued volume turns while editing a PDF excerpt and resumes on close', async () => {
+    vi.doMock('../src/lib/components/PdfView.svelte', () => import('./fixtures/PdfSelectionStub.svelte'));
+    window.innerWidth = 395;
+    localStorage.setItem('reed.mobileReaderPrefs.v1', JSON.stringify({ volumeKeyPaging: true }));
+    const step = vi.fn();
+    window.addEventListener('pdf-page-step', step);
+    try {
+      const ui = await mountReader({
+        isMobile: true, activeDocument: makeMarkdownDoc({ path: '/a.pdf', fileName: 'a.pdf', format: 'pdf' }),
+      });
+      const node = (await screen.findByText('正文段落')).firstChild!;
+      await waitFor(() => expect(intent.paging).toHaveBeenLastCalledWith(true));
+      const selection = window.getSelection()!;
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.setEnd(node, 2);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      vi.spyOn(selection.getRangeAt(0), 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 190, 50, 20));
+      document.dispatchEvent(new Event('selectionchange'));
+      await fireEvent.click(await screen.findByRole('button', { name: '摘录' }));
+      const draft = await screen.findByLabelText('摘录笔记') as HTMLTextAreaElement;
+      await fireEvent.input(draft, { target: { value: '保留这段草稿' } });
+      expect(intent.paging).toHaveBeenLastCalledWith(false);
+      intent.volume('down');
+      expect(step).not.toHaveBeenCalled();
+      expect(draft.closest('dialog')?.open).toBe(true);
+      expect(draft.value).toBe('保留这段草稿');
+      intent.back();
+      await waitFor(() => expect(intent.paging).toHaveBeenLastCalledWith(true));
+      expect(ui.container.querySelector('dialog[open]')).toBeNull();
+      intent.volume('down');
+      expect(step).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock('../src/lib/components/PdfView.svelte');
+      window.removeEventListener('pdf-page-step', step);
+      localStorage.removeItem('reed.mobileReaderPrefs.v1');
+      window.getSelection()?.removeAllRanges();
+    }
+  });
+
   it.each([true, false])('limits the Android remove-copy action to managed files (managed=%s)', async (managed) => {
     const root = managed ? '/app/library' : '/app/synced/vault';
     const path = root + '/Book.md';
@@ -363,9 +432,20 @@ describe('Reader session regression checks', () => {
     expect(api.readMarkdownFile).not.toHaveBeenCalled();
   });
 
+  it('reads an explicit desktop file on cold launch without an event token', async () => {
+    await mountReader({ openedFileExplicitly: true, consumedLaunchToken: null });
+    await screen.findByText(/Hello world from A/);
+  });
+
+  it('keeps a restored document on the shelf when a failed event was consumed', async () => {
+    const { container } = await mountReader({ openedFileExplicitly: false, consumedLaunchToken: 7 });
+    await waitFor(() => expect(container.querySelector('.library-shell')).not.toBeNull());
+    expect(screen.queryByText(/Hello world from A/)).toBeNull();
+  });
+
   it('starts on the Android shelf even if the host restores the last document', async () => {
     window.innerWidth = 390;
-    await mountReader({ isMobile: true, consumedLaunchToken: null });
+    await mountReader({ isMobile: true, openedFileExplicitly: false, consumedLaunchToken: null });
     await screen.findByRole('button', { name: '更多操作 A' });
     expect(screen.queryByText(/Hello world from A/)).toBeNull();
     expect(api.saveReadingPosition).not.toHaveBeenCalled();
@@ -390,6 +470,86 @@ describe('Reader session regression checks', () => {
     expect(api.readMarkdownFile).toHaveBeenCalledWith(doc.path, 1, expect.any(Number));
   });
 
+  it.each(['cold', 'running'])('opens the shelf Continue card from the Android widget (%s)', async (when) => {
+    const doc = makeMarkdownDoc();
+    const recentFiles = [{ path: doc.path!, fileName: 'A.md', title: doc.title, lastOpenedAt: 200 }];
+    const event = { action: 'continue', uris: [] };
+    vi.mocked(api.readMarkdownFile).mockResolvedValueOnce({
+      workspace: makeWorkspace(), document: doc, position: null, recentFiles,
+    });
+    if (when === 'cold') intent.consume.mockResolvedValueOnce({ items: [event], overflow: false });
+    await mountReader({
+      isMobile: true, activeDocument: null, consumedLaunchToken: null, recentFiles,
+      readingProgress: { 'c:/vault/a.md': 0.63 },
+    });
+    if (when === 'running') {
+      await screen.findByRole('button', { name: /继续阅读.*Doc A/ });
+      intent.receive(event);
+    }
+    await screen.findByText(/Hello world from A/);
+    expect(api.readMarkdownFile).toHaveBeenCalledTimes(1);
+    expect(intent.stage).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'failure'])('discards an outdated Android Continue result (%s)', async outcome => {
+    const doc = makeMarkdownDoc();
+    const recentFiles = [{ path: doc.path!, fileName: 'A.md', title: doc.title, lastOpenedAt: 200 }];
+    const first = deferred<Awaited<ReturnType<typeof api.readMarkdownFile>>>();
+    const response = { workspace: makeWorkspace(), document: doc, position: null, recentFiles };
+    vi.mocked(api.readMarkdownFile).mockReturnValueOnce(first.promise).mockResolvedValueOnce(response);
+    await mountReader({
+      isMobile: true, activeDocument: null, consumedLaunchToken: null, recentFiles,
+      readingProgress: { 'c:/vault/a.md': 0.63 },
+    });
+    await screen.findByRole('button', { name: /继续阅读.*Doc A/ });
+    intent.receive({ action: 'continue', uris: [] });
+    await waitFor(() => expect(api.readMarkdownFile).toHaveBeenCalledTimes(1));
+    intent.receive({ action: 'recent', uris: [] });
+    await waitFor(() => expect(document.querySelector('.mobile-home-nav [aria-current="page"]')?.textContent).toMatch(/最近/));
+    if (outcome === 'failure') first.reject(new Error('过期的打开失败'));
+    else first.resolve(response);
+    await waitFor(() => expect(screen.queryByText(/正在切换文档/)).toBeNull());
+    expect(screen.queryByText(/过期的打开失败|Hello world from A/)).toBeNull();
+    intent.receive({ action: 'continue', uris: [] });
+    await screen.findByText(/Hello world from A/);
+    expect(api.readMarkdownFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the shelf visible when no Android book can be resumed', async () => {
+    intent.consume.mockResolvedValueOnce({ items: [{ action: 'continue', uris: [] }], overflow: false });
+    await mountReader({ isMobile: true, activeDocument: null, consumedLaunchToken: null });
+    await screen.findByText('暂无可继续阅读的书籍，已打开书架');
+    expect(api.readMarkdownFile).not.toHaveBeenCalled();
+    expect(intent.stage).not.toHaveBeenCalled();
+  });
+
+  it('routes cold and live Android shortcuts without importing files or replaying startup', async () => {
+    intent.consume.mockResolvedValueOnce({ items: [{ action: 'recent', uris: [] }], overflow: false });
+    await mountReader({ isMobile: true, activeDocument: null, consumedLaunchToken: null });
+    const active = () => document.querySelector('.mobile-home-nav [aria-current="page"]')?.textContent?.trim();
+    await waitFor(() => expect(active()).toBe('最近'));
+    intent.receive({ action: 'annotations', uris: [] });
+    await screen.findByRole('dialog', { name: '全局批注汇总' });
+    expect(active()).toBe('知识');
+    intent.receive({ action: 'shelf', uris: [] });
+    await waitFor(() => expect(active()).toBe('书架'));
+    expect(screen.queryByRole('dialog', { name: '全局批注汇总' })).toBeNull();
+    expect(intent.stage).not.toHaveBeenCalled();
+  });
+
+  it('ignores an old shortcut when an external document already won startup', async () => {
+    const startup = deferred<{ action: string; uris: string[] }>();
+    intent.consume.mockReturnValueOnce(startup.promise.then(request => ({ items: [request], overflow: false })));
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValueOnce(openedAndroidBook('C'));
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    intent.receive({ action: 'view', uris: ['content://docs/C.md'] });
+    await screen.findByText('New body C');
+    startup.resolve({ action: 'shelf', uris: [] });
+    await wait(0);
+    expect(screen.getByText('New body C')).toBeTruthy();
+  });
+
   it.each(['cold', 'running'])('opens the requested Android VIEW document (%s)', async (when) => {
     const payload = { action: 'view', uris: ['content://docs/B.md'] };
     const b = makeMarkdownDoc({
@@ -399,7 +559,7 @@ describe('Reader session regression checks', () => {
       workspace: makeWorkspace(), workspaces: [makeWorkspace()], document: b,
       position: null, recentFiles: [], openedFileExplicitly: true,
     });
-    if (when === 'cold') intent.consume.mockResolvedValueOnce(payload);
+    if (when === 'cold') intent.consume.mockResolvedValueOnce({ items: [payload], overflow: false });
     await mountReader(when === 'cold'
       ? { isMobile: true, activeDocument: null, consumedLaunchToken: null }
       : { isMobile: true });
@@ -423,6 +583,20 @@ describe('Reader session regression checks', () => {
       position: null, recentFiles: [], openedFileExplicitly: true,
     };
   }
+
+  it('ignores a startup VIEW received after a live VIEW already opened', async () => {
+    const startup = deferred<{ action: string; uris: string[] }>();
+    intent.consume.mockReturnValueOnce(startup.promise.then(request => ({ items: [request], overflow: false })));
+    vi.mocked(api.openAuthorizedTarget).mockResolvedValueOnce(openedAndroidBook('C'));
+    await mountReader({ isMobile: true });
+    await screen.findByText(/Hello world from A/);
+    intent.receive({ action: 'view', uris: ['content://docs/C.md'] });
+    await screen.findByText('New body C');
+    startup.resolve({ action: 'view', uris: ['content://docs/B.md'] });
+    await wait(0);
+    expect(intent.stage.mock.calls).toEqual([[['content://docs/C.md'], 'browse']]);
+    expect(screen.getByText('New body C')).toBeTruthy();
+  });
 
   it('ignores a slow Android VIEW after a later document has opened', async () => {
     const slow = deferred<number>();
@@ -468,7 +642,7 @@ describe('Reader session regression checks', () => {
     const slow = deferred<number>();
     intent.stage.mockImplementationOnce(() => slow.promise);
     vi.mocked(api.openAuthorizedTarget).mockResolvedValue(openedAndroidBook('B'));
-    await mountReader({ isMobile: true, consumedLaunchToken: null });
+    await mountReader({ isMobile: true, openedFileExplicitly: false, consumedLaunchToken: null });
     await waitFor(() => expect(intent.consume).toHaveBeenCalledTimes(1));
     const [book] = await screen.findAllByRole('button', { name: /^打开 (Doc )?A(\.md)?$/i });
     intent.receive({ action: 'view', uris: ['content://docs/B.md'] });
@@ -478,6 +652,23 @@ describe('Reader session regression checks', () => {
     await wait(0);
     expect(api.openAuthorizedTarget).not.toHaveBeenCalled();
     expect(screen.queryByText(/Hello world from A/)).toBeTruthy();
+  });
+
+  it('keeps the newest listener result when two document refreshes finish in reverse order', async () => {
+    const slow = deferred<RenderedDocument>();
+    vi.mocked(api.refreshActiveDocument)
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce(makeMarkdownDoc({ html: '<p>Newest revision</p>' }));
+    await mountReader();
+    await screen.findByText(/Hello world from A/);
+    watcher.emit({ treeChanged: false, activeDocumentChanged: true });
+    watcher.emit({ treeChanged: false, activeDocumentChanged: true });
+    await screen.findByText('Newest revision');
+    slow.resolve(makeMarkdownDoc({ html: '<p>Earlier revision</p>' }));
+    await wait(0);
+    expect(api.refreshActiveDocument).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Earlier revision')).toBeNull();
+    expect(screen.getByText('Newest revision')).toBeTruthy();
   });
 
   it('labels a cached page when an offline document cannot be read again', async () => {
@@ -653,6 +844,159 @@ describe('Reader session regression checks', () => {
     }
   });
 
+  it('refreshes the active chapter, bookmarks and annotations without saving the pre-restore chapter again', async () => {
+    const doc = makeMarkdownDoc({
+      section: { index: 7, total: 10, title: 'Chapter 8', hasPrev: true, hasNext: true },
+    });
+    const path = doc.path!;
+    const next = makeMarkdownDoc({
+      html: '<p>RESTORED CHAPTER</p>',
+      section: { index: 2, total: 10, title: 'Chapter 3', hasPrev: true, hasNext: true },
+    });
+    const ws = makeWorkspace();
+    const restored = { scrollRatio: 0.5, scrollTop: 50, sectionIndex: 2, activeHeadingId: null, updatedAt: 200 };
+    vi.mocked(api.previewSyncBackup).mockResolvedValueOnce({
+      token: 40, version: 2, sections: ['positions', 'bookmarks'], targets: [path],
+      documents: [{
+        index: 0, sourcePath: path, bookId: 'a', sample: null, kind: 'exact', target: 0,
+        candidates: [0], parts: ['positions', 'bookmarks'], conflicts: ['positions'],
+        existingParts: ['positions'], addedAnnotations: 0, conflictCopies: 0, issue: null,
+      }],
+    });
+    vi.mocked(api.applySyncBackupSelection).mockResolvedValueOnce({
+      theme: 'dark', preferences: { ...DEFAULT_READER_PREFERENCES }, restoredDocuments: 1,
+      mergedAnnotations: 0, conflictCopies: 0, skippedAnnotations: 0, unmatchedDocuments: 0,
+      shelf: { workspace: ws, workspaces: [ws], readingProgress: { [path]: 0.25 } },
+      favoriteFiles: [], bookTags: {}, bookMetadata: {}, changedPositions: [path],
+      readingStats: { totalSeconds: 42, dailySeconds: {}, documentSeconds: {} },
+    });
+    vi.mocked(api.readMarkdownFile).mockResolvedValueOnce({
+      document: next, workspace: ws, position: restored, recentFiles: [],
+    });
+    await mountReader({ activeDocument: doc });
+    await screen.findByText(/Hello world from A/);
+    await openAppSettings();
+    await fireEvent.click(await screen.findByRole('button', { name: '导入' }));
+    await fireEvent.click(await screen.findByText('采用备份'));
+    vi.mocked(api.saveReadingPosition).mockClear();
+    vi.mocked(api.listAnnotations).mockClear();
+    vi.mocked(api.listBookmarks).mockClear();
+    await fireEvent.click(screen.getByText('确认恢复（1 本）'));
+    await screen.findByText('恢复完成');
+    await screen.findByText('RESTORED CHAPTER');
+    expect(api.listAnnotations).toHaveBeenCalledWith(path);
+    expect(api.listBookmarks).toHaveBeenCalledWith(path);
+    expect(api.bootstrapSession).toHaveBeenCalledOnce();
+    expect(api.importSyncBackup).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('beforeunload'));
+    expect(api.saveReadingPosition).not.toHaveBeenCalled();
+    await fireEvent.click(await screen.findByText('完成'));
+    window.dispatchEvent(new Event('beforeunload'));
+    await waitFor(() => expect(api.saveReadingPosition).toHaveBeenCalledWith(
+      path, expect.objectContaining({ sectionIndex: 2 }), true,
+    ));
+    expect(vi.mocked(api.saveReadingPosition).mock.calls.some(([, p]) => p.sectionIndex === 7)).toBe(false);
+  });
+
+  it.each(['closed', 'changed', 'failure'])('resets only a successfully removed active Android font (%s)', async state => {
+    const remove = deferred<void>();
+    const font = { name: '正文.ttf', id: '123456789abcdef0'.repeat(2) };
+    invokeMock.mockImplementation(async command => {
+      if (command === 'android_list_fonts') return [font];
+      if (command === 'android_remove_font') return remove.promise;
+      if (command === 'android_read_font') return new ArrayBuffer(0);
+      return null;
+    });
+    vi.mocked(api.setReaderPreferences).mockImplementation(async prefs => prefs);
+    await mountReader({
+      isMobile: true, consumedLaunchToken: 1,
+      preferences: { ...DEFAULT_READER_PREFERENCES, fontFamily: 'serif', customFontFamily: 'ReedFont_' + font.id },
+    });
+    await screen.findByText(/Hello world from A/);
+    await fireEvent.click(await screen.findByText('排版'));
+    await fireEvent.click(await screen.findByRole('button', { name: '删除 正文.ttf' }));
+    await fireEvent.click(await screen.findByText('确认删除'));
+    expect(invokeMock).toHaveBeenCalledWith('android_remove_font', { id: font.id });
+    if (state === 'failure') {
+      remove.reject(new Error('字体正在使用'));
+      await screen.findByText(/字体正在使用/);
+      expect(api.setReaderPreferences).not.toHaveBeenCalled();
+      expect(screen.getByText(font.name).getAttribute('aria-pressed')).toBe('true');
+      return;
+    }
+    if (state === 'changed') await fireEvent.click(screen.getByText('楷体'));
+    intent.back();
+    await waitFor(() => expect(screen.queryByText(font.name)).toBeNull());
+    remove.resolve();
+    await waitFor(() => expect(api.setReaderPreferences).toHaveBeenCalledTimes(1));
+    expect(api.setReaderPreferences).toHaveBeenLastCalledWith(expect.objectContaining({
+      customFontFamily: '', fontFamily: state === 'changed' ? 'kai' : 'serif',
+    }));
+  });
+
+  it('keeps the Android source editor above the shelf until both Back steps complete', async () => {
+    invokeMock.mockImplementation(async command => {
+      if (command === 'list_sources') return { sources: [], warning: null };
+      if (command === 'list_serial_books') return [];
+      return null;
+    });
+    const push = vi.spyOn(history, 'pushState');
+    try {
+      await mountReader({ isMobile: true, consumedLaunchToken: null, activeDocument: null, workspaces: [], workspace: null });
+      const open = await screen.findByRole('button', { name: /远程书库.*连接书源/ });
+      await waitFor(() => expect(open.hasAttribute('disabled')).toBe(false));
+      await fireEvent.click(open);
+      await screen.findByText('连接你的第一座书库');
+      expect(push).toHaveBeenCalledWith({ reedMobileLayer: true }, '');
+      await fireEvent.click(screen.getByText('＋ 添加书库'));
+      await screen.findByRole('heading', { name: '添加书库' });
+      intent.receive({ action: 'recent', uris: [] });
+      await screen.findByText('请先完成当前操作');
+      push.mockClear();
+      await fireEvent(window, new PopStateEvent('popstate'));
+      await screen.findByText('连接你的第一座书库');
+      expect(push).toHaveBeenCalledWith({ reedMobileLayer: true }, '');
+      push.mockClear();
+      await fireEvent(window, new PopStateEvent('popstate'));
+      expect(document.querySelector('dialog[open]')).toBeNull();
+      expect(push).not.toHaveBeenCalled();
+      expect(document.querySelector('.mobile-home-nav [aria-current="page"]')?.textContent).toMatch(/书架/);
+    } finally { push.mockRestore(); }
+  });
+
+  it.each(['hardware', 'history'])('handles Android %s back inside backup before leaving settings and refreshes capacity', async mode => {
+    const back = async () => {
+      if (mode === 'hardware') intent.back();
+      else await fireEvent(window, new PopStateEvent('popstate'));
+    };
+    window.innerWidth = 390;
+    vi.mocked(api.getStorageUsage).mockResolvedValue({
+      folders: { used: 1, limit: 20 }, files: { used: 0, limit: 1000 },
+      bookmarks: { used: 20, limit: 500 }, bookTags: { used: 0, limit: 1000 },
+      bookMetadata: { used: 0, limit: 1000 }, stateBytes: { used: 8192, limit: 16777216 },
+      readOnlyReason: null,
+    });
+    vi.mocked(api.previewSyncBackup).mockResolvedValueOnce({
+      token: 55, version: 1, sections: ['preferences'], targets: [], documents: [],
+    });
+    vi.mocked(api.cancelSyncBackupPreview).mockResolvedValueOnce(true);
+    await mountReader({ isMobile: true, openedFileExplicitly: false, consumedLaunchToken: null });
+    await fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+    await screen.findByText('20 / 500');
+    await fireEvent.click(screen.getByText('导出备份'));
+    await screen.findByText('导出备份（8 项）');
+    await back();
+    await screen.findByText('导出备份');
+    await fireEvent.click(screen.getByText('导入备份'));
+    await screen.findByText('v1');
+    await back();
+    await waitFor(() => expect(api.cancelSyncBackupPreview).toHaveBeenCalledWith(55));
+    expect(api.applySyncBackupSelection).not.toHaveBeenCalled();
+    await screen.findByText('20 / 500');
+    expect(api.getStorageUsage).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole('heading', { name: '设置' })).toBeTruthy();
+  });
+
   it('reloads chapter one and never saves the cached chapter after resetting progress', async () => {
     const path = 'C:\\docs\\alpha.txt';
     const fileName = 'alpha.txt';
@@ -676,7 +1020,8 @@ describe('Reader session regression checks', () => {
     await mountReader({
       workspace: single, workspaces: [single], activeDocument: doc,
       activePosition: { scrollRatio: 0.3, scrollTop: 100, sectionIndex: 7, activeHeadingId: null, updatedAt: 100 },
-      consumedLaunchToken: null, recentFiles: [{ path, title: doc.title, fileName, lastOpenedAt: 200 }],
+      openedFileExplicitly: false, consumedLaunchToken: null,
+      recentFiles: [{ path, title: doc.title, fileName, lastOpenedAt: 200 }],
     });
     const card = () => screen.findByRole('button', { name: '打开 Alpha Book' });
     await fireEvent.contextMenu(await card());
@@ -777,6 +1122,21 @@ describe('clampDictPopoverPosition (#38)', () => {
 });
 
 describe('DictionaryPopover / ExternalLinkBar guards & print styles (#32 #38)', () => {
+  async function escapeFromNativeDialog() {
+    const modal = document.createElement('dialog');
+    const button = document.createElement('button');
+    modal.appendChild(button);
+    document.body.appendChild(modal);
+    try {
+      modal.showModal();
+      button.focus();
+      expect(await fireEvent.keyDown(button, { key: 'Escape' })).toBe(true);
+    } finally {
+      modal.close();
+      modal.remove();
+    }
+  }
+
   const response = {
     configured: true,
     dictionaryName: 'MiniDict',
@@ -799,6 +1159,8 @@ describe('DictionaryPopover / ExternalLinkBar guards & print styles (#32 #38)', 
         onConfigureDictionary: vi.fn(),
       },
     });
+    await escapeFromNativeDialog();
+    expect(onClose).not.toHaveBeenCalled();
     const modal = document.createElement('div');
     modal.setAttribute('data-modal-layer', 'pdf-extract-dialog');
     modal.setAttribute('role', 'dialog');
@@ -872,6 +1234,8 @@ describe('DictionaryPopover / ExternalLinkBar guards & print styles (#32 #38)', 
     expect(onDismiss).not.toHaveBeenCalled();
 
     await rerender({ url: 'https://example.com/docs', dialogPending: false, onConfirm, onDismiss });
+    await escapeFromNativeDialog();
+    expect(onDismiss).not.toHaveBeenCalled();
     const modal = document.createElement('div');
     modal.setAttribute('data-modal-layer', 'workspace-search');
     document.body.appendChild(modal);
@@ -998,6 +1362,129 @@ describe('MarkdownView LOG tail scrolling (#14)', () => {
     Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => clientHeight });
     return viewport;
   }
+
+  it('captures a heading and paragraph inside nested details before the queued toggle event', async () => {
+    const doc = makeMarkdownDoc({
+      html: '<h2 id="first">前文</h2><details><summary>外</summary><details><summary>内</summary>' +
+        '<h2 id="target">折叠标题</h2></details></details><h2 id="last">后文</h2>',
+      toc: ['first', 'target', 'last'].map((id, i) => ({ id, level: 2, title: id, line: i + 1 })),
+    });
+    const onRenderReady = vi.fn();
+    const { component, container } = render(MarkdownView, { props: viewProps(doc, { onRenderReady }) });
+    const viewport = mockViewportMetrics(container);
+    await waitFor(() => expect(onRenderReady).toHaveBeenCalled());
+    const article: HTMLElement = component.getArticleElement()!;
+    const details = Array.from(article.querySelectorAll('details'));
+    const headings = Array.from(article.querySelectorAll('h2'));
+    headings.forEach((el, index) => {
+      el.getBoundingClientRect = () => {
+        const open = details.every(row => row.open);
+        if (!open && index === 1) return new DOMRect();
+        return new DOMRect(0, (open ? index : Math.min(1, index)) * 100 - viewport.scrollTop, 300, 100);
+      };
+    });
+    headings[1].scrollIntoView = () => { viewport.scrollTop = 105; };
+    expect(component.captureCurrentPosition()).toMatchObject({ activeHeadingId: 'first', locator: { exact: '前文' } });
+    component.jumpToHeading('target', true);
+    expect(details.map(row => row.open)).toEqual([true, true]);
+    expect(component.captureCurrentPosition()).toMatchObject({ activeHeadingId: 'target', locator: { exact: '折叠标题' } });
+  });
+
+  it('restores a paragraph before the ratio and keeps it through a typography change', async () => {
+    const doc = makeMarkdownDoc({ html: '<p>前文</p><p>目标段落</p><p>后文</p>', toc: [] });
+    const props = {
+      typographyKey: 'small',
+      initialPosition: { scrollTop: 90, scrollRatio: .1, activeHeadingId: null, updatedAt: 1,
+        locator: { exact: '目标段落', prefix: '前文', suffix: '后文', offsetRatio: .25, bookRatio: .1 } },
+    };
+    const result = render(MarkdownView, { props: viewProps(doc, props) });
+    const viewport = mockViewportMetrics(result.container);
+    let size = 200;
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName !== 'P') return new DOMRect(0, 0, 500, 300);
+      const index = ['前文', '目标段落', '后文'].indexOf(this.textContent ?? '');
+      return new DOMRect(0, index * size - viewport.scrollTop, 500, size);
+    });
+    try {
+      await waitFor(() => expect(viewport.scrollTop).toBe(250));
+      size = 320;
+      await result.rerender(viewProps(doc, { ...props, typographyKey: 'large' }));
+      await waitFor(() => expect(viewport.scrollTop).toBe(400));
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('keeps the live paragraph through script conversion without storing the display spelling', async () => {
+    const doc = makeMarkdownDoc({ html: '<p>开头</p><p>发现目标</p><p>最后</p>', toc: [] });
+    const ready = vi.fn();
+    const props = { onRelocate: vi.fn(), onRenderReady: ready, typographyKey: 'original' };
+    const result = render(MarkdownView, { props: viewProps(doc, props) });
+    const viewport = mockViewportMetrics(result.container);
+    let size = 200;
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName !== 'P') return new DOMRect(0, 0, 500, 300);
+      const index = Array.from(this.parentElement!.children).indexOf(this);
+      return new DOMRect(0, index * size - viewport.scrollTop, 500, size);
+    });
+    try {
+      await waitFor(() => expect(ready).toHaveBeenCalledOnce());
+      viewport.scrollTop = 250;
+      await fireEvent.scroll(viewport);
+      await new Promise(requestAnimationFrame);
+      size = 320;
+      await result.rerender(viewProps(doc, { ...props, chineseVariant: 'traditional', typographyKey: 'traditional' }));
+      await waitFor(() => expect(ready).toHaveBeenCalledTimes(2));
+      expect(result.container.querySelector('article')?.textContent).toContain('發現');
+      expect(viewport.scrollTop).toBe(400);
+      expect(result.component.captureCurrentPosition()?.locator?.exact).toBe('发现目标');
+      expect(result.queryByText('重新定位')).toBeNull();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('opens details for an explicit saved quote but does not flag ambiguous text on internal reflow', async () => {
+    const doc = makeMarkdownDoc({ html: '<details><summary>更多</summary><p>折叠目标</p></details>' + '<p>相同</p>'.repeat(6), toc: [] });
+    const props = {
+      onRelocate: vi.fn(), typographyKey: 'small',
+      initialPosition: { scrollTop: 0, scrollRatio: 0, activeHeadingId: null, updatedAt: 1,
+        locator: { exact: '折叠目标', prefix: '', suffix: '', offsetRatio: 0, bookRatio: 0 } },
+    };
+    const result = render(MarkdownView, { props: viewProps(doc, props) });
+    const viewport = mockViewportMetrics(result.container);
+    let size = 100;
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName !== 'P') return new DOMRect(0, 0, 500, 300);
+      const index = Array.from(result.container.querySelectorAll('article p')).indexOf(this);
+      return new DOMRect(0, index * size - viewport.scrollTop, 500, size);
+    });
+    try {
+      await waitFor(() => expect(result.container.querySelector('details')?.open).toBe(true));
+      viewport.scrollTop = 325;
+      await fireEvent.scroll(viewport);
+      await new Promise(requestAnimationFrame);
+      size = 160;
+      await result.rerender(viewProps(doc, { ...props, typographyKey: 'large' }));
+      await waitFor(() => expect(viewport.scrollTop).toBe(520));
+      expect(result.queryByText('重新定位')).toBeNull();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('offers relocation when the saved quote disappeared', async () => {
+    const onRelocate = vi.fn();
+    const result = render(MarkdownView, { props: viewProps(makeMarkdownDoc(), {
+      onRelocate,
+      initialPosition: { scrollTop: 0, scrollRatio: .5, activeHeadingId: null, updatedAt: 1,
+        locator: { exact: '已删除的段落', prefix: '', suffix: '', offsetRatio: 0, bookRatio: .5 } },
+    }) });
+    const viewport = mockViewportMetrics(result.container);
+    await waitFor(() => expect(viewport.scrollTop).toBe(450));
+    await fireEvent.click(result.getByText('重新定位'));
+    expect(onRelocate).toHaveBeenCalledWith('已删除的段落');
+  });
 
   it('does not let restoreScrollPosition(null) reset a pending tail scroll to the top', async () => {
     const first = makeLogDoc(['line 1', 'line 2']);

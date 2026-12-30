@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { normalizePathKey } from '../pathKey';
   import { tick, untrack } from 'svelte';
-  import { searchWorkspace } from '../api';
+  import { searchStopped, startWorkspaceSearch } from '../searchTask';
+  import SearchDetails from './SearchDetails.svelte';
   import { searchLimitNotes } from '../searchSummary';
   import { getFormatBadgeLabel } from '../formats';
   import type {
@@ -44,6 +46,9 @@
   let resultsEl = $state<HTMLDivElement | null>(null);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let localSearchSeq = 0;
+  let cancelPending: (() => void) | undefined;
+  let stopped = $state(false);
+  let retryOnly = $state(false);
   let previouslyFocused: HTMLElement | null = null;
 
   const currentResponse = $derived(
@@ -91,9 +96,20 @@
     }
   }
 
-  async function runSearch(immediateQuery: string) {
+  function invalidate(showStopped = false) {
+    ++localSearchSeq;
+    clearDebounce();
+    searching = false;
+    stopped = showStopped;
+    cancelPending?.();
+    cancelPending = undefined;
+  }
+
+  async function runSearch(immediateQuery: string, retryPaths?: string[]) {
+    invalidate();
     const trimmed = immediateQuery.trim();
-    const mySeq = ++localSearchSeq;
+    const mySeq = localSearchSeq;
+    retryOnly = !!retryPaths;
     errorMsg = null;
 
     if (!trimmed) {
@@ -107,27 +123,27 @@
     selectedIndex = 0;
     searching = true;
     try {
-      const res = await searchWorkspace({
+      const task = startWorkspaceSearch({
         query: trimmed,
         caseSensitive,
         formatFilter,
         rootFilter,
         limit: 200,
-      });
+      }, retryPaths);
+      cancelPending = task.cancel;
+      const res = await task.result;
       if (mySeq !== localSearchSeq) return;
       if (res.query !== trimmed || trimmed !== query.trim()) return;
       response = res;
       selectedIndex = 0;
     } catch (err) {
       if (mySeq !== localSearchSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/cancelled/i.test(msg)) {
-        return;
-      }
-      errorMsg = msg;
+      if (searchStopped(err)) stopped = true;
+      else errorMsg = err instanceof Error ? err.message : String(err);
       response = null;
     } finally {
       if (mySeq === localSearchSeq) {
+        cancelPending = undefined;
         searching = false;
       }
     }
@@ -136,8 +152,10 @@
   let isComposing = false;
 
   function scheduleSearch() {
+    invalidate();
+    response = null;
+    errorMsg = null;
     if (isComposing) return;
-    clearDebounce();
     if (!query.trim()) {
       void runSearch('');
       return;
@@ -188,8 +206,7 @@
   $effect(() => {
     if (!open) {
       isComposing = false;
-      clearDebounce();
-      localSearchSeq += 1;
+      invalidate();
       response = null;
       searching = false;
       return;
@@ -222,6 +239,7 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (
         document.querySelector(
@@ -275,7 +293,7 @@
       if (event.key === 'Tab' && dialogEl) {
         const focusables = Array.from(
           dialogEl.querySelectorAll<HTMLElement>(
-            'input:not(:disabled), button:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            'input:not(:disabled), button:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])',
           ),
         );
         if (focusables.length === 0) {
@@ -299,7 +317,7 @@
     window.addEventListener('keydown', handleCaptureKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleCaptureKeyDown, true);
-      clearDebounce();
+      invalidate();
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus();
       }
@@ -341,9 +359,13 @@
           type="text"
           class="ws-input"
           bind:value={query}
-          oninput={scheduleSearch}
+          oninput={(event) => {
+            query = event.currentTarget.value;
+            scheduleSearch();
+          }}
           oncompositionstart={() => {
             isComposing = true;
+            invalidate();
           }}
           oncompositionend={() => {
             isComposing = false;
@@ -440,6 +462,9 @@
       </div>
 
       <div class="ws-results" bind:this={resultsEl}>
+        {#if currentResponse}
+          <SearchDetails result={currentResponse} {retryOnly} onSearch={(paths) => void runSearch(query, paths)} />
+        {/if}
         {#if workspaces.length === 0}
           <div class="ws-empty">请先打开一个文档或文件夹后再进行全文搜索。</div>
         {:else if errorMsg}
@@ -447,7 +472,13 @@
         {:else if !query.trim()}
           <div class="ws-empty">输入关键字搜索 Markdown、TXT 和 EPUB 正文内容。</div>
         {:else if searching && !currentResponse}
-          <div class="ws-empty">正在检索工作区...</div>
+          <div class="ws-empty" role="status">正在检索工作区...
+            <button type="button" class="search-action" onclick={() => invalidate(true)}>停止检索</button>
+          </div>
+        {:else if stopped}
+          <div class="ws-empty" role="status">已停止检索
+            <button type="button" class="search-action" onclick={() => void runSearch(query)}>重新检索</button>
+          </div>
         {:else if currentResponse && currentResponse.groups.length === 0}
           <div class="ws-empty">
             {searching ? '正在检索工作区...' : `没有找到包含「${currentResponse.query}」的内容`}
@@ -695,6 +726,17 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .search-action {
+    cursor: pointer;
+    min-height: 44px;
+    padding: 0 12px;
+    background: transparent;
+    color: var(--text-primary);
+    border: 1px solid currentColor;
+    border-radius: 8px;
+    margin-left: 8px;
   }
 
   .ws-empty {

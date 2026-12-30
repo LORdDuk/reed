@@ -2,7 +2,7 @@
 //! restored. A different document reusing the path must not inherit old notes.
 use super::*;
 
-fn identity(path: &Path) -> std::io::Result<String> {
+pub(super) fn identity(path: &Path) -> std::io::Result<String> {
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
     #[cfg(windows)]
@@ -95,7 +95,7 @@ impl FileAnnotationStore {
     where
         F: FnOnce(&Path) -> Result<(), String>,
     {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write().map_err(|err| err.to_string())?;
         let mut paths = vec![self.sidecar_path_for_normalized(&Self::normalized_doc_path(doc))];
         if let Some(folder) = root {
             if let Some((_, path, _)) =

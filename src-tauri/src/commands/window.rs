@@ -203,77 +203,21 @@ pub async fn set_window_mode(
     persist_relaxed: Option<bool>,
     app: AppHandle,
 ) -> Result<crate::window_mode::WindowModeSnapshot, String> {
-    let app_handle = app.clone();
-    run_blocking(move || {
-        let wm_state = app_handle.state::<crate::window_mode::WindowModeState>();
-        let _transaction = wm_state
-            .command_serialization_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let (next_prefs, persisted_changed) = wm_state.preview_persisted_preferences(&patch);
-
-        if persisted_changed {
-            let app_state = app_handle.state::<AppState>();
-            let mut session = app_state.session.lock().map_err(|e| e.to_string())?;
-            if persist_relaxed == Some(true) {
-                session
-                    .store
-                    .update_and_save_relaxed(|persisted| {
-                        persisted.set_window_preferences(next_prefs)
-                    })
-                    .map_err(|err| err.to_string())?;
-            } else {
-                session
-                    .store
-                    .update_and_save(|persisted| persisted.set_window_preferences(next_prefs))
-                    .map_err(|err| err.to_string())?;
-            }
-        }
-
-        let (snapshot, outcome) = wm_state.apply_patch(patch);
-        crate::window_mode::apply_native_window_state(
-            &app_handle,
-            &wm_state,
-            &snapshot,
-            outcome.entering_borderless,
-            outcome.exiting_borderless,
-        );
-        Ok(snapshot)
-    })
+    crate::window_mode::enqueue(
+        &app,
+        crate::window_mode::Change::Patch(patch, persist_relaxed.unwrap_or(false)),
+    )
     .await
+    .map_err(|_| "Window closed before applying settings".to_string())?
 }
 
 #[tauri::command]
 pub async fn reset_window_mode(
     app: AppHandle,
 ) -> Result<crate::window_mode::WindowModeSnapshot, String> {
-    let app_handle = app.clone();
-    run_blocking(move || {
-        let wm_state = app_handle.state::<crate::window_mode::WindowModeState>();
-        let _transaction = wm_state
-            .command_serialization_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let app_state = app_handle.state::<AppState>();
-        let default_prefs = reader_core::WindowPreferences::default();
-        {
-            let mut session = app_state.session.lock().map_err(|e| e.to_string())?;
-            session
-                .store
-                .update_and_save(|persisted| persisted.set_window_preferences(default_prefs))
-                .map_err(|err| err.to_string())?;
-        }
-        let (snapshot, outcome) = wm_state.reset_all();
-        crate::window_mode::apply_native_window_state(
-            &app_handle,
-            &wm_state,
-            &snapshot,
-            outcome.entering_borderless,
-            outcome.exiting_borderless,
-        );
-        Ok(snapshot)
-    })
-    .await
+    crate::window_mode::enqueue(&app, crate::window_mode::Change::Reset)
+        .await
+        .map_err(|_| "Window closed before resetting settings".to_string())?
 }
 
 #[tauri::command]
@@ -316,6 +260,8 @@ pub(crate) fn set_close_behavior_impl(
         .store
         .update_and_save(|persisted| persisted.set_close_behavior(behavior))
         .map_err(|err| err.to_string())?;
+    #[cfg(any(desktop, test))]
+    state.cache_close_behavior(behavior);
     Ok(behavior)
 }
 
@@ -364,22 +310,11 @@ pub(crate) fn set_auto_check_updates_impl(enabled: bool, state: &AppState) -> Re
 #[tauri::command]
 pub async fn set_remember_window_bounds(enabled: bool, app: AppHandle) -> Result<bool, String> {
     #[cfg(desktop)]
-    if enabled {
-        crate::capture_live_window_bounds(&app);
-    }
-    let result = run_blocking({
-        let app = app.clone();
-        move || {
-            let state = app.state::<AppState>();
-            set_remember_window_bounds_impl(enabled, &state)
-        }
-    })
-    .await?;
-    #[cfg(desktop)]
-    if enabled {
-        crate::persist_window_bounds_if_enabled(&app);
-    }
-    Ok(result)
+    return crate::window_mode::remember_bounds(&app, enabled)
+        .await
+        .map_err(|_| "Window closed before saving bounds".to_string())?;
+    #[cfg(mobile)]
+    run_blocking(move || set_remember_window_bounds_impl(enabled, &app.state::<AppState>())).await
 }
 
 pub(crate) fn set_remember_window_bounds_impl(
@@ -402,20 +337,9 @@ pub(crate) fn set_remember_window_bounds_impl(
 #[tauri::command]
 pub async fn reset_window_bounds(app: AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
-    {
-        if let Some(window) = app.get_webview_window("main") {
-            if window.is_maximized().unwrap_or(false) {
-                let _ = window.unmaximize();
-            }
-            let _ = window.set_size(tauri::LogicalSize::new(
-                f64::from(reader_core::DEFAULT_WINDOW_WIDTH),
-                f64::from(reader_core::DEFAULT_WINDOW_HEIGHT),
-            ));
-            let _ = window.center();
-            crate::persist_window_bounds_if_enabled(&app);
-        }
-        Ok(())
-    }
+    return crate::window_mode::reset_bounds(&app)
+        .await
+        .map_err(|_| "Window closed before resetting bounds".to_string())?;
     #[cfg(mobile)]
     {
         let _ = app;
@@ -615,7 +539,7 @@ pub fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
         if !state.is_tray_available() {
             return Err("System tray is currently unavailable.".to_string());
         }
-        crate::persist_window_bounds_if_enabled(&app);
+        drop(crate::window_mode::save_bounds(&app));
         if let Some(window) = app.get_webview_window("main") {
             window.hide().map_err(|err| err.to_string())?;
         }
@@ -629,10 +553,12 @@ pub fn ack_close_event(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn finalize_exit(generation: Option<u64>, app: AppHandle, state: State<'_, AppState>) -> bool {
-    if state.try_finalize_exit(generation) {
+pub async fn finalize_exit(generation: Option<u64>, app: AppHandle) -> bool {
+    if app.state::<AppState>().try_finalize_exit(generation) {
         #[cfg(desktop)]
-        crate::persist_window_bounds_if_enabled(&app);
+        if let Ok(Err(error)) = crate::window_mode::save_bounds(&app).await {
+            eprintln!("Could not save final window bounds: {error}");
+        }
         if let Some(wm_state) = app.try_state::<crate::window_mode::WindowModeState>() {
             wm_state.shutdown();
         }

@@ -6,6 +6,8 @@ use crate::state::CloseIntent;
 
 use super::*;
 
+mod backup_v2;
+mod large_shelf;
 mod restore_and_shelf;
 
 /// Create a directory link (Windows junction or Unix symlink) redirecting `link` to `target`.
@@ -368,6 +370,25 @@ fn allows_fresh_bootstrap_and_navigation_after_webview_reload() {
 }
 
 #[test]
+fn close_requested_never_waits_for_the_session_writer() {
+    let temp = TempDir::new().unwrap();
+    let state = std::sync::Arc::new(AppState::new(temp.path().join("busy-close.json")));
+    state.set_tray_available(true);
+    state.mark_webview_ready();
+    set_close_behavior_impl(CloseBehavior::MinimizeToTray, &state).unwrap();
+    let writer = state.session.lock().unwrap();
+    let ui = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || {
+        tx.send(ui.resolve_window_close_intent()).unwrap();
+    });
+    let intent = rx.recv_timeout(std::time::Duration::from_secs(3));
+    drop(writer);
+    join.join().unwrap();
+    assert_eq!(intent.unwrap(), CloseIntent::HideToTray);
+}
+
+#[test]
 fn close_intent_handles_preferences_tray_fallback_and_exit_override() {
     let temp = TempDir::new().unwrap();
     let state_file = temp.path().join("close-state.json");
@@ -559,6 +580,7 @@ fn pdf_workspace_opens_and_persists_saved_page_position() {
                 persisted.save_position(
                     &canonical_key,
                     ReadingPosition {
+                        locator: None,
                         section_total: None,
                         scroll_top: 420.0,
                         scroll_ratio: 0.45,
@@ -702,6 +724,8 @@ fn bootstrap_prioritizes_pending_launch_target_over_last_target() {
     state.set_pending_launch_target(cli_doc.clone());
     let boot = bootstrap_session_with_samples(None, &state).unwrap();
     assert_eq!(boot.active_document.as_ref().unwrap().title, "CLI Launch");
+    assert!(boot.opened_file_explicitly);
+    assert_eq!(boot.consumed_launch_token, None);
     assert!(state.take_pending_launch_target().is_none());
 }
 
@@ -801,6 +825,25 @@ fn opening_unrelated_workspace_does_not_clobber_pending_launch_target() {
 }
 
 #[test]
+fn bootstrap_keeps_recovery_error_when_launch_target_fails() {
+    let temp = TempDir::new().unwrap();
+    let root = canonical_display_path(temp.path());
+    let state = AppState::new(root.join("state.json"));
+    state
+        .session
+        .lock()
+        .unwrap()
+        .store
+        .suspend_writes("first recovery error");
+    state.set_pending_launch_target(root.join("missing.md"));
+    let boot = bootstrap_session_with_samples(None, &state).unwrap();
+    assert_eq!(
+        boot.bootstrap_error.as_deref(),
+        Some("first recovery error")
+    );
+}
+
+#[test]
 fn bootstrap_surfaces_error_and_falls_back_when_launch_target_fails() {
     let temp = TempDir::new().unwrap();
     let state_file = temp.path().join("bootstrap-fallback-state.json");
@@ -810,10 +853,12 @@ fn bootstrap_surfaces_error_and_falls_back_when_launch_target_fails() {
 
     let missing_launch = temp.path().join("nonexistent-launch.md");
     let state = AppState::new(state_file);
-    state.set_pending_launch_target(missing_launch);
+    let token = state.set_pending_launch_target_and_authorize(missing_launch);
 
     let boot = bootstrap_session_with_samples(Some(samples_dir), &state).unwrap();
     assert!(boot.bootstrap_error.is_some());
+    assert_eq!(boot.consumed_launch_token, Some(token));
+    assert!(!boot.opened_file_explicitly);
     assert_eq!(
         boot.active_document.as_ref().unwrap().title,
         "Welcome",
@@ -849,6 +894,7 @@ fn mobile_bootstrap_restores_shelf_progress_and_defers_reading_until_requested()
     save_reading_position_with_seq(
         &name,
         ReadingPosition {
+            locator: None,
             scroll_top: 120.0,
             scroll_ratio: 0.63,
             active_heading_id: None,
@@ -963,6 +1009,7 @@ fn save_reading_position_ignores_out_of_order_older_sequence() {
     save_reading_position_with_seq(
         &doc_str,
         ReadingPosition {
+            locator: None,
             section_total: None,
             scroll_top: 900.0,
             scroll_ratio: 0.9,
@@ -981,6 +1028,7 @@ fn save_reading_position_ignores_out_of_order_older_sequence() {
     save_reading_position_with_seq(
         &doc_str,
         ReadingPosition {
+            locator: None,
             section_total: None,
             scroll_top: 100.0,
             scroll_ratio: 0.1,
@@ -1017,6 +1065,7 @@ fn save_reading_position_handles_deleted_in_scope_doc_without_blocking_and_rejec
 
     fs::remove_file(&doc).unwrap();
     let pos = ReadingPosition {
+        locator: None,
         section_total: None,
         scroll_top: 120.0,
         scroll_ratio: 0.4,
@@ -1251,6 +1300,7 @@ fn list_and_export_all_annotations_aggregates_portable_and_app_data() {
         let b_canon = canonical_display_path(&note_b);
         let docs_canon = canonical_display_path(&docs);
         let anchor_a = AnnotationAnchor {
+            section_id: None,
             exact: "Portable highlight quote.".to_string(),
             prefix: String::new(),
             suffix: String::new(),
@@ -1260,6 +1310,7 @@ fn list_and_export_all_annotations_aggregates_portable_and_app_data() {
             heading_title: Some("Alpha".to_string()),
         };
         let anchor_b = AnnotationAnchor {
+            section_id: None,
             exact: "AppData highlight quote.".to_string(),
             prefix: String::new(),
             suffix: String::new(),
@@ -1654,6 +1705,7 @@ fn rename_remove_recent_and_trash_enforce_scope_and_update_state() {
     )
     .is_err());
 
+    let queued_before_rename = state.next_position_save_seq();
     // Rename active alpha.md -> gamma.md
     let a_canon = normalize_display_path(&canonical_display_path(&a));
     let s6 = state.register_request(None, None);
@@ -1687,6 +1739,13 @@ fn rename_remove_recent_and_trash_enforce_scope_and_update_state() {
 
     // Trash active gamma.md (using temp fs::remove_file deleter in unit test) falls back to beta.md.
     let gamma_canon = normalize_display_path(&canonical_display_path(&gamma));
+    {
+        let session = state.session.lock().unwrap();
+        for path in [&a_canon, &gamma_canon] {
+            assert!(session.last_position_save_seq[&position_seq_key(path)] > queued_before_rename);
+        }
+    }
+    let queued_before_trash = state.next_position_save_seq();
     let s9 = state.register_request(None, None);
     let trashed =
         trash_scoped_file_with_deleter(&gamma_canon, Some(&gamma_canon), s9, &state, |p| {
@@ -1694,6 +1753,10 @@ fn rename_remove_recent_and_trash_enforce_scope_and_update_state() {
         })
         .unwrap();
     assert!(trashed.active_changed);
+    assert!(
+        state.session.lock().unwrap().last_position_save_seq[&position_seq_key(&gamma_canon)]
+            > queued_before_trash
+    );
     assert!(!gamma.exists());
     assert_eq!(
         trashed.document.as_ref().unwrap().file_name.as_deref(),
@@ -1766,6 +1829,7 @@ fn clear_recent_files_and_reset_reading_position_and_clear_library_records_work_
     save_reading_position_with_seq(
         &note_canon,
         ReadingPosition {
+            locator: None,
             section_total: None,
             scroll_top: 240.0,
             scroll_ratio: 0.5,
@@ -1842,6 +1906,7 @@ fn browse_mode_single_file_uses_ephemeral_workspace_without_polluting_shelf() {
     save_reading_position_with_seq(
         &file_str,
         ReadingPosition {
+            locator: None,
             section_total: None,
             scroll_top: 120.0,
             scroll_ratio: 0.25,
@@ -1899,6 +1964,7 @@ fn shelf_progress_is_global_and_reset_invalidates_late_position_saves() {
     open_workspace_internal(&file, None, &state).unwrap();
     let path = normalize_display_path(&canonical_display_path(&file));
     let pos = ReadingPosition {
+        locator: None,
         scroll_top: 100.0,
         scroll_ratio: 0.2,
         active_heading_id: None,
@@ -1952,6 +2018,7 @@ fn rejected_history_save_restores_file_name_and_position() {
     save_reading_position_with_seq(
         &p,
         ReadingPosition {
+            locator: None,
             scroll_top: 0.0,
             scroll_ratio: 0.6,
             active_heading_id: None,
@@ -2377,6 +2444,7 @@ fn annotation_commands_enforce_scope_crud_export_and_migrate_on_rename() {
     assert!(list_annotations_impl(r"\\server\share\book.md", &state).is_err());
 
     let anchor = AnnotationAnchor {
+        section_id: None,
         exact: "Notable passage".to_string(),
         prefix: String::new(),
         suffix: " here.".to_string(),
@@ -2471,6 +2539,7 @@ fn annotation_commands_enforce_scope_crud_export_and_migrate_on_rename() {
     let pdf_ann = create_annotation_impl(
         &pdf.to_string_lossy(),
         AnnotationAnchor {
+            section_id: None,
             exact: "第 2 页".to_string(),
             prefix: String::new(),
             suffix: String::new(),
@@ -2502,6 +2571,7 @@ fn annotation_commands_enforce_scope_crud_export_and_migrate_on_rename() {
     create_annotation_impl(
         &disposable.to_string_lossy(),
         AnnotationAnchor {
+            section_id: None,
             exact: "Temporary quote.".to_string(),
             prefix: String::new(),
             suffix: String::new(),
@@ -2766,6 +2836,7 @@ fn v0101_rename_active_single_file_checks_backend_active_path() {
     save_reading_position_with_seq(
         &txt_file.to_string_lossy(),
         ReadingPosition {
+            locator: None,
             section_total: None,
             scroll_top: 10.0,
             scroll_ratio: 0.1,
@@ -2779,7 +2850,7 @@ fn v0101_rename_active_single_file_checks_backend_active_path() {
         &state,
     )
     .unwrap();
-    let saved_sec = saved_section_for_path(&state, &txt_file);
+    let saved_sec = saved_position_for_path(&state, &txt_file).and_then(|p| p.section_index);
     assert_eq!(saved_sec, Some(1));
 
     // Stale-stamp trash on active SingleFile clears session.active and active_scope (no dangling scope).
@@ -2943,6 +3014,7 @@ fn v0120_split_view_portable_annotations_and_sync_backup() {
     let ann = create_annotation_impl(
         &doc_a.to_string_lossy(),
         AnnotationAnchor {
+            section_id: None,
             exact: "Doc A quote".to_string(),
             prefix: String::new(),
             suffix: String::new(),
@@ -3076,6 +3148,7 @@ fn bootstrap_includes_reading_progress_map() {
                 s.save_position(
                     &doc_path,
                     ReadingPosition {
+                        locator: None,
                         section_total: None,
                         scroll_top: 120.0,
                         scroll_ratio: 0.42,
@@ -3095,6 +3168,31 @@ fn bootstrap_includes_reading_progress_map() {
         .copied()
         .expect("reading_progress should include doc");
     assert!((ratio - 0.42).abs() < 1e-6);
+}
+
+#[test]
+fn cancelled_cover_waiter_keeps_its_slot_until_the_decoder_exits() {
+    use std::time::Duration;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    tauri::async_runtime::block_on(async {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(run_cover_job(&SLOTS, move || {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        }));
+        running.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(SLOTS.available_permits(), 0);
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), run_cover_job(&SLOTS, || Ok(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(SLOTS.available_permits(), 1);
+    });
 }
 
 #[test]
@@ -4211,4 +4309,39 @@ fn authorized_navigation_is_blocked_during_pdf_export_without_consuming_token() 
         opened.document.and_then(|doc| doc.path),
         Some(normalize_display_path(&canonical_display_path(&second)))
     );
+}
+
+#[test]
+fn recovery_suspension_rejects_file_mutations_before_touching_the_document() {
+    let temp = TempDir::new().unwrap();
+    let root = canonical_display_path(temp.path());
+    let doc = root.join("source.md");
+    fs::write(&doc, "# Source").unwrap();
+    let state = AppState::new(root.join("state.json"));
+    open_workspace_internal(&doc, None, &state).unwrap();
+    let path = normalize_display_path(&doc);
+    state
+        .session
+        .lock()
+        .unwrap()
+        .store
+        .suspend_writes("pending recovery");
+    let result = rename_scoped_file_with_stamp(
+        &path,
+        "renamed.md",
+        None,
+        state.register_request(None, None),
+        &state,
+    );
+    assert_eq!(result.unwrap_err(), "pending recovery");
+    let result = trash_scoped_file_with_deleter(
+        &path,
+        None,
+        state.register_request(None, None),
+        &state,
+        |_| panic!("must refuse before deleting"),
+    );
+    assert_eq!(result.unwrap_err(), "pending recovery");
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "# Source");
+    assert!(!root.join("renamed.md").exists());
 }

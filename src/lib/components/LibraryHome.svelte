@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import { normalizePathKey } from '../pathKey';
   import { normalizeCoverKey } from '../bookCovers';
   import { createShelfWindow, useBookCovers, type ShelfScrollPositions } from '../shelfWindow.svelte';
@@ -33,6 +34,7 @@
   type LibraryBookEntry = LibraryBookItem & { inShelf?: boolean };
 
   interface Props {
+    initializing?: boolean;
     workspaces: WorkspaceSnapshot[];
     recentFiles: RecentEntry[];
     favoriteFiles: FavoriteEntry[];
@@ -53,6 +55,7 @@
     onBookActionSheet?: (item: LibraryBookItem, inRecent: boolean) => void;
     onOpenFile: () => void;
     onOpenFolder: () => void;
+    onOpenSources?: () => void;
     onImportFiles?: () => void;
     shelfNotice?: import('svelte').Snippet;
     scrollPositions?: ShelfScrollPositions;
@@ -95,6 +98,7 @@
   }
 
   let {
+    initializing = false,
     workspaces,
     recentFiles,
     favoriteFiles,
@@ -115,6 +119,7 @@
     onBookActionSheet,
     onOpenFile,
     onOpenFolder,
+    onOpenSources,
     onImportFiles,
     shelfNotice,
     scrollPositions = new Map(),
@@ -773,7 +778,8 @@
   );
 
   const isWelcomeScreen = $derived(
-    !searchQuery.trim() &&
+    !initializing &&
+      !searchQuery.trim() &&
       filterTab === 'all' &&
       statusFilter === 'all' &&
       selectedTag === null &&
@@ -877,7 +883,7 @@
     };
 
     const onKey = (event: KeyboardEvent) => {
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+      if (hasOpenModal()) {
         return;
       }
       if (event.key === 'Escape') {
@@ -1015,6 +1021,7 @@
           </button>
           {#if openMenuOpen}
             <OpenMenu
+              onOpenSources={onOpenSources ? () => { openMenuOpen = false; onOpenSources?.(); } : undefined}
               {samplesAvailable}
               {mobileMode}
               {disabled}
@@ -1297,7 +1304,9 @@
   <!-- Main borderless bookshelf / welcome area -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <main class="lib-main" oncontextmenu={handleBackgroundContext}>
-    {#if isWelcomeScreen}
+    {#if initializing}
+      <div class="lib-empty" role="status">正在加载书架…</div>
+    {:else if isWelcomeScreen}
       <div class="lib-scroll lib-welcome-scroll">
         <section class="lib-welcome" aria-label="欢迎使用留白">
           <div class="welcome-spread">
@@ -1322,6 +1331,9 @@
               </p>
 
               <div class="welcome-actions">
+                {#if onOpenSources}
+                  <button type="button" class="welcome-btn welcome-btn-surface" {disabled} onclick={onOpenSources}>远程书库</button>
+                {/if}
                 <button
                   type="button"
                   class="welcome-btn welcome-btn-primary"

@@ -8,8 +8,8 @@
 
 *A quiet, paper-like offline reader for Markdown, Office documents, ebooks, and PDFs.*
 
-[![Windows](https://img.shields.io/badge/Windows-v1.9.1-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases/latest)
-[![Android](https://img.shields.io/badge/Android-v1.2.2-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v1.2.2)
+[![Windows](https://img.shields.io/badge/Windows-v2.0.0-233e38?style=flat-square)](https://github.com/LORdDuk/reed/releases/latest)
+[![Android](https://img.shields.io/badge/Android-v2.0.0-c86a3b?style=flat-square)](https://github.com/LORdDuk/reed/releases/tag/android-v2.0.0)
 [![License](https://img.shields.io/badge/license-MIT-6c757d?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-0078d4?style=flat-square)](#下载与使用)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-b7410e?style=flat-square)](#核心特性)
@@ -44,21 +44,24 @@
 
 ## 核心特性
 
-- **纸感排版与阅读模式**：浅色 / 暖纸 / 深色 / 系统自适应，内置宣纸 / 墨绿护眼 / 羊皮纸 / 夜间纯黑 OLED 配色预设与自定义颜色；支持字号、行距、段距、版心、本机字体、首行缩进、盘古间距与离线繁简转换；提供滚动 / 翻页 / 双栏、极简多标签栏、双文档分屏对照、自动滚屏与离线听书。
+- **纸感排版与阅读模式**：浅色 / 暖纸 / 深色 / 系统自适应，内置宣纸 / 墨绿护眼 / 羊皮纸 / 夜间纯黑 OLED 配色预设与自定义颜色；支持字号、行距、段距、版心、本机/自定义字体、首行缩进、盘古间距与离线繁简转换；提供滚动 / 翻页 / 双栏、极简多标签栏、双文档分屏对照、自动滚屏、PDF 重排视图与离线后台听书（Android 支持媒体通知、线控与蓝牙 AVRCP 媒体键）。
+- **远程书库与自定义书源**：书架「＋ → 远程书库」支持添加 OPDS 1.2、WebDAV 与 RSS / Atom 订阅，直接浏览、搜书、追更并下载到本地；支持通过「规则导入」配置 ReedRule v1 与 Legado 静态子集书源（未预置第三方源，默认构建不含 JS 引擎，详见[规则示例与兼容范围](docs/source-rule-v1.md)）。登录凭据可选仅本次会话或由 Windows DPAPI / Android Keystore 加密保护；本地连载共用 256 MiB 缓存额度并支持在「本地容量」中查看与清理。
 - **书架管理与知识联动**：书架与浏览记录独立管理，支持收藏、格式/目录快捷筛选、批量标签与移除、自定义元信息、阅读统计与 16 周热力图；支持文内查找、带上下文的跨工作区全文检索（含纯 Rust PDF 搜索）、`[[双链]]` 别名与 `#^block-id` 块引用、悬停预览浮窗、反链，以及离线查词（StarDict / TSV / JSON 本地词库）。
-- **非侵入式批注与书签**：四色划词高亮、PDF 文本层摘录与位置书签，支持应用数据目录或工作区 `.reed/` 便携同步，并提供全局批注汇总浏览、筛选、点击跳转与一键导出 Markdown。
-- **桌面沉浸与原生导出**：无边框沉浸（`Alt+B`）、背景 / 全部透明、窗口置顶（`Alt+T`）与鼠标穿透锁定（`Ctrl+Alt+L`）；内置原生 PDF 导出 / 打印、PDF 页面提取及 Ed25519 签名自动更新。
-- **本地隐私与安全边界**：纯 Rust 核心 `reader-core` 统一解析、检索与资源配额限制，HTML 经白名单净化，本地资源仅通过受限自定义协议加载。
+- **非侵入式批注与备份 v2**：四色划词高亮、PDF 文本层摘录与位置书签，支持应用数据目录或工作区 `.reed/` 便携同步，并提供全局批注汇总浏览、筛选、点击跳转与一键导出 Markdown；内置单文件阅读备份与校验恢复（含冲突双版本保留与按需分项恢复，不含书籍原文件、书源和凭据）。
+- **桌面沉浸与移动原生体验**：Windows 端支持无边框沉浸（`Alt+B`）、背景 / 全部透明、窗口置顶（`Alt+T`）、鼠标穿透锁定（`Ctrl+Alt+L`）、原生 PDF 导出 / 打印、页面提取及 Ed25519 签名自动更新；Android 端支持 16 KiB 页面对齐、边缘沉浸排版、精简阅读栏、长按划词原生动作栏、桌面小组件与快捷方式。
+- **本地隐私与安全边界**：纯 Rust 核心 `reader-core` 与 `reed-sources` 统一解析、检索、SSRF 防护与资源配额限制，HTML 经白名单净化，本地资源仅通过受限自定义协议加载。详见 [2.0.0 稳定性与发布验证记录](docs/stability-2.0.0.md)。
 
 ## 下载与使用
 
-前往 [Windows 最新版 (v1.9.1)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v1.2.2)](https://github.com/LORdDuk/reed/releases/tag/android-v1.2.2) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
+前往 [Windows 最新版 (v2.0.0)](https://github.com/LORdDuk/reed/releases/latest) 或 [Android 最新版 (android-v2.0.0)](https://github.com/LORdDuk/reed/releases/tag/android-v2.0.0) 查看说明并下载（所有历史版本见 [GitHub Releases](https://github.com/LORdDuk/reed/releases)）：
 
 | 发布包 | 说明 |
 | :--- | :--- |
-| [`Reed_1.9.1_x64-setup.exe`](https://github.com/LORdDuk/reed/releases/download/v1.9.1/Reed_1.9.1_x64-setup.exe) | Windows x64 安装包 |
-| [`reed-v1.9.1-win-x64-portable.zip`](https://github.com/LORdDuk/reed/releases/download/v1.9.1/reed-v1.9.1-win-x64-portable.zip) | Windows x64 绿色便携版 |
-| [`reed-android-v1.2.2-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v1.2.2/reed-android-v1.2.2-arm64.apk) | Android `arm64-v8a` APK（独立版本号 `v1.2.2`） |
+| [`Reed_2.0.0_x64-setup.exe`](https://github.com/LORdDuk/reed/releases/download/v2.0.0/Reed_2.0.0_x64-setup.exe) | Windows x64 安装包 |
+| [`reed-v2.0.0-win-x64-portable.zip`](https://github.com/LORdDuk/reed/releases/download/v2.0.0/reed-v2.0.0-win-x64-portable.zip) | Windows x64 绿色便携版 |
+| [`reed-android-v2.0.0-arm64.apk`](https://github.com/LORdDuk/reed/releases/download/android-v2.0.0/reed-android-v2.0.0-arm64.apk) | Android `arm64-v8a` APK（16 KiB 页面兼容） |
+
+自 `v2.0.0` 起 Windows 与 Android 统一版本号，分别通过 `vX.Y.Z` 和 `android-vX.Y.Z` 标签发布。
 
 ## 常用快捷键
 
@@ -80,9 +83,11 @@
 ## 历史版本
 
 <details>
-<summary>展开查看历史版本记录（v0.1.0 – v1.9.1）</summary>
+<summary>展开查看历史版本记录（v0.1.0 – v2.0.0）</summary>
 
 完整变更记录与安装包请查看 [GitHub Releases](https://github.com/LORdDuk/reed/releases)。
+
+- **v2.0.0 / Android v2.0.0**：双端统一版本号的里程碑大版本——新增远程书库与书源引擎 `reed-sources`（OPDS 1.2 / WebDAV / RSS & Atom / ReedRule v1 / Legado v3 静态子集，严格 SSRF/重定向/凭据域隔离与系统密钥库加密存储，本地连载 256 MiB 事务型缓存与容量管理）；新增阅读备份 v2（单文件分项导出、SHA-256 核对、冲突双版本保留与 Windows 锁冲突回滚恢复）；深度升级 Android 原生体验（16 KiB ELF/ZIP 兼容、targetSdk 37、前台离线听书与全链路 MediaSession/线控/蓝牙 AVRCP 媒体键控制、精简阅读顶底栏、PDF 重排与漫画阅读、自定义字体导入、长按划词原生动作栏、桌面小组件与快捷方式）；同步完成文档锚点定位、Windows 命令行冷启动文件直开、核心模块解耦与多轮全量安全稳定性审计修复。
 
 - **Android v1.2.2**：修复 Android 自适应启动图标前景 `R` 标过大与传统圆图标裁边问题——将前景与单色层升级为无损 VectorDrawable（`108dp` 画布内缩至 `38dp` 安全区），背景升级为暖宣纸微渐变（`#F8F4EC → #EFE8D8`），并重生成 5 档平滑抗锯齿传统 `ic_launcher.png` / `ic_launcher_round.png`。
 

@@ -444,18 +444,34 @@ where
     F: Fn() -> bool,
 {
     let file = fs::File::open(epub_path)?;
-    extract_epub_searchable_chapters_from_file(file, epub_path, is_cancelled)
+    let result = extract_epub_searchable_chapters_from_file(file, epub_path, is_cancelled)?;
+    Ok((result.title, result.chapters, result.bytes))
+}
+
+pub(crate) struct EpubExtraction {
+    pub title: String,
+    pub chapters: Vec<EpubSearchChapter>,
+    pub bytes: u64,
+    pub complete: usize,
+    pub total: usize,
 }
 
 pub(crate) fn extract_epub_searchable_chapters_from_file<F>(
     file: fs::File,
     epub_path: &Path,
     is_cancelled: F,
-) -> Result<(String, Vec<EpubSearchChapter>, u64), CoreError>
+) -> Result<EpubExtraction, CoreError>
 where
     F: Fn() -> bool,
 {
     let mut loaded = load_epub_structure_from_file(file, epub_path, MAX_EPUB_SEARCH_BYTES)?;
+    extract_loaded_chapters(&mut loaded, is_cancelled)
+}
+
+fn extract_loaded_chapters(
+    loaded: &mut LoadedEpubStructure,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<EpubExtraction, CoreError> {
     let mut cleaner = Builder::default();
     cleaner
         .tags(HashSet::from([
@@ -492,6 +508,7 @@ where
     let mut total_bytes = 0usize;
     let mut raw_bytes_read = 0u64;
     let mut chapters = Vec::new();
+    let mut complete = 0;
     for (idx, chapter_path) in loaded
         .spine_paths
         .iter()
@@ -522,11 +539,17 @@ where
         let expanded = expand_xhtml_self_closing_tags(body);
         let cleaned = cleaner.clean(&expanded).to_string();
         let plain = html_blocks_to_plain_text(&cleaned);
+        // A fully read image-only chapter contributes to coverage, but
+        // there is no text to index. Failed reads above remain incomplete.
         if plain.is_empty() {
+            complete += 1;
             continue;
         }
         let remaining = MAX_EPUB_SEARCH_TEXT_BYTES.saturating_sub(total_bytes);
         let bounded = truncate_utf8_prefix(&plain, remaining);
+        if bounded.len() == plain.len() {
+            complete += 1;
+        }
         if bounded.is_empty() {
             break;
         }
@@ -544,7 +567,13 @@ where
         });
     }
 
-    Ok((loaded.book_title, chapters, raw_bytes_read))
+    Ok(EpubExtraction {
+        title: loaded.book_title.clone(),
+        chapters,
+        bytes: raw_bytes_read,
+        complete,
+        total: loaded.spine_paths.len(),
+    })
 }
 
 fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> String {
@@ -685,7 +714,7 @@ pub fn parse_epub_file(
     asset_root: Option<&Path>,
 ) -> Result<RenderedDocument, CoreError> {
     let file = fs::File::open(epub_path)?;
-    parse_epub_from_file(file, epub_path, section_index, asset_root)
+    parse_epub_from_file(file, epub_path, section_index, asset_root, None)
 }
 
 pub(crate) fn parse_epub_from_file(
@@ -693,7 +722,9 @@ pub(crate) fn parse_epub_from_file(
     epub_path: &Path,
     section_index: Option<usize>,
     asset_root: Option<&Path>,
+    position: Option<&crate::ReadingPosition>,
 ) -> Result<RenderedDocument, CoreError> {
+    let allow_content = file.metadata()?.len() <= MAX_EPUB_SEARCH_BYTES;
     let mut loaded = load_epub_structure_from_file(file, epub_path, MAX_EPUB_BYTES)?;
     let spine_index_by_path: HashMap<String, usize> = loaded
         .spine_paths
@@ -702,9 +733,33 @@ pub(crate) fn parse_epub_from_file(
         .map(|(i, p)| (p.to_ascii_lowercase(), i))
         .collect();
 
-    let active_idx = section_index
-        .unwrap_or(0)
-        .min(loaded.spine_paths.len().saturating_sub(1));
+    let section_ids: Vec<_> = loaded
+        .spine_paths
+        .iter()
+        .map(|p| crate::locator::section_id(p))
+        .collect();
+    let active_idx =
+        crate::locator::restore_section(&section_ids, section_index, position, |locator| {
+            if !allow_content
+                || locator.exact.is_empty()
+                || loaded.spine_paths.len() > MAX_EPUB_SEARCH_CHAPTERS
+            {
+                return None;
+            }
+            // A sample can never establish uniqueness across the book. Fall
+            // back to the saved section or book ratio if any entry was missed.
+            let extracted = extract_loaded_chapters(&mut loaded, || false).ok()?;
+            if extracted.complete != extracted.total {
+                return None;
+            }
+            crate::locator::find_content(
+                locator,
+                extracted
+                    .chapters
+                    .iter()
+                    .map(|c| (c.section_index, c.text.as_str())),
+            )
+        });
     let active_chapter_path = loaded.spine_paths[active_idx].clone();
     let chapter_dir = zip_parent_dir(&active_chapter_path).to_string();
 
@@ -777,6 +832,7 @@ pub(crate) fn parse_epub_from_file(
         toc: loaded.toc,
         stats,
         section: Some(DocumentSectionInfo {
+            section_ids,
             index: active_idx,
             total: loaded.spine_paths.len(),
             title: section_title,
@@ -2658,6 +2714,127 @@ mod tests {
         zip.write_all(b"<html><body><h2 id=\"start\">Part 2</h2><p>Two</p></body></html>")
             .unwrap();
         zip.finish().unwrap();
+    }
+
+    fn write_locator_book(path: &Path, chapters: &[Option<&str>]) {
+        let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("META-INF/container.xml", options).unwrap();
+        zip.write_all(
+            br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        )
+        .unwrap();
+        let (mut items, mut spine) = (String::new(), String::new());
+        for (i, body) in chapters.iter().enumerate() {
+            items.push_str(&format!(
+                r#"<item id="s{i}" href="s{i}.xhtml" media-type="application/xhtml+xml"/>"#
+            ));
+            spine.push_str(&format!(r#"<itemref idref="s{i}"/>"#));
+            if let Some(body) = body {
+                zip.start_file(format!("s{i}.xhtml"), options).unwrap();
+                write!(zip, "<html><body>{body}</body></html>").unwrap();
+            }
+        }
+        zip.start_file("book.opf", options).unwrap();
+        write!(zip, "<package><metadata><title>测试</title></metadata><manifest>{items}</manifest><spine>{spine}</spine></package>").unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn resume(path: &Path, index: Option<usize>, id: &str, quote: &str) -> usize {
+        let pos: crate::ReadingPosition = serde_json::from_value(serde_json::json!({
+            "sectionIndex": index, "scrollTop": 0, "scrollRatio": 0.2, "updatedAt": 1,
+            "locator": {"sectionId": id, "exact": quote, "bookRatio": 0.9999 }
+        }))
+        .unwrap();
+        crate::read_document_in_scope_at_position(
+            path,
+            Some(&pos),
+            &crate::WorkspaceScope::from_single_file(path).unwrap(),
+            &crate::MarkdownDialect::default(),
+        )
+        .unwrap()
+        .section
+        .unwrap()
+        .index
+    }
+
+    #[test]
+    fn resume_epub_never_infers_uniqueness_from_the_first_200_chapters() {
+        let temp = TempDir::new().unwrap();
+        let path = crate::canonical_display_path(temp.path()).join("long.epub");
+        let mut chapters = vec![Some("中间"); 201];
+        chapters[0] = Some("<p>重复段落</p>");
+        chapters[200] = chapters[0];
+        write_locator_book(&path, &chapters);
+        assert_eq!(resume(&path, Some(200), "removed", "重复段落"), 200);
+        assert_eq!(resume(&path, None, "removed", "重复段落"), 200);
+        assert_eq!(resume(&path, Some(400), "removed", "重复段落"), 200);
+        assert_eq!(resume(&path, Some(91), "removed", "重复段落"), 91);
+        let stable = crate::locator::section_id("s173.xhtml");
+        assert_eq!(resume(&path, Some(200), &stable, "重复段落"), 173);
+    }
+
+    #[test]
+    fn resume_epub_counts_image_pages_but_not_missing_or_truncated_chapters() {
+        let temp = TempDir::new().unwrap();
+        let root = crate::canonical_display_path(temp.path());
+        let image = Some(r#"<img src="cover.png" alt="封面"/>"#);
+        let long = "A".repeat(MAX_EPUB_SEARCH_TEXT_BYTES + 1);
+        for (name, chapter, count, expected) in [
+            ("image", image, 3, 0),
+            ("missing", None, 2, 1),
+            ("truncated", Some(long.as_str()), 2, 1),
+        ] {
+            let path = root.join(format!("{name}.epub"));
+            write_locator_book(&path, &[Some("<p>唯一目标</p>"), Some("中间"), chapter]);
+            let result = extract_epub_searchable_chapters_from_file(
+                fs::File::open(&path).unwrap(),
+                &path,
+                || false,
+            )
+            .unwrap();
+            assert_eq!((result.complete, result.total), (count, 3), "{name}");
+            assert_eq!(
+                resume(&path, Some(1), "old", "唯一目标"),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_epub_sanitizes_live_refresh_locators_like_saved_positions() {
+        let temp = TempDir::new().unwrap();
+        let path = crate::canonical_display_path(temp.path()).join("live.epub");
+        write_locator_book(&path, &[Some("<p>其他</p>"), Some("恢复 目标")]);
+        assert_eq!(resume(&path, Some(0), "old", "  恢复\n 目标  "), 1);
+    }
+
+    #[test]
+    fn resume_epub_prefers_spine_identity_then_verified_book_content() {
+        let temp = TempDir::new().unwrap();
+        let root = crate::canonical_display_path(temp.path());
+        let path = root.join("book.epub");
+        write_test_epub3(&path);
+        let scope = crate::WorkspaceScope::from_single_file(&path).unwrap();
+        for id in [
+            crate::locator::section_id("OEBPS/text/ch2.xhtml"),
+            "old-path".to_owned(),
+        ] {
+            let pos: crate::ReadingPosition = serde_json::from_value(serde_json::json!({
+                "sectionIndex": 0, "scrollTop": 1.0, "scrollRatio": 0.2, "updatedAt": 1,
+                "locator": {"sectionId": id, "exact": if id == "old-path" { "第二章正文内容。" } else { "正文段落" }}
+            })).unwrap();
+            let doc = crate::read_document_in_scope_at_position(
+                &path,
+                Some(&pos),
+                &scope,
+                &crate::MarkdownDialect::default(),
+            )
+            .unwrap();
+            assert_eq!(doc.section.unwrap().index, 1);
+            assert!(doc.html.contains("第二章正文内容"));
+        }
     }
 
     #[test]

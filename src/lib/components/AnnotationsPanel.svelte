@@ -124,7 +124,7 @@
     if (ann.anchor.headingTitle) {
       parts.push(ann.anchor.headingTitle);
     }
-    if (ann.anchor.sectionIndex != null) {
+    if (ann.anchor.sectionIndex != null && ann.anchor.sectionIndex >= 0) {
       parts.push(`第 ${ann.anchor.sectionIndex + 1} 节/章`);
     }
     if (ann.anchor.sourceLine > 0) {
@@ -272,7 +272,7 @@
                 <span class="ann-meta">
                   {formatMeta(ann)}
                   {#if isOrphaned}
-                    <span class="orphan-tag">无法定位</span>
+                    <span class="orphan-tag">待核对 · 无法定位</span>
                   {/if}
                 </span>
               </button>

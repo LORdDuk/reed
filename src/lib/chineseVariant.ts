@@ -274,6 +274,21 @@ export function convertChineseText(text: string, variant: ChineseVariant): strin
 const SKIP_VARIANT_SELECTOR =
   'code, pre, script, style, noscript, .katex, .reed-mermaid-block, [aria-hidden="true"]';
 
+// Locators must be comparable with the source text used by EPUB/TXT search,
+// even when the reader is displaying converted characters.
+const sourceNodes = new WeakMap<Node, string>();
+const converted = new WeakSet<Element>();
+
+export function sourceText(element: HTMLElement): string {
+  if (!converted.has(element)) return element.textContent ?? '';
+  const walker = element.ownerDocument.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const parts: string[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    parts.push(sourceNodes.get(node) ?? node.nodeValue ?? '');
+  }
+  return parts.join('');
+}
+
 export function applyChineseVariantToElement(
   container: HTMLElement,
   variant: ChineseVariant,
@@ -288,6 +303,11 @@ export function applyChineseVariantToElement(
       if (val) {
         const next = convertChineseText(val, variant);
         if (next !== val) {
+          if (!sourceNodes.has(node)) sourceNodes.set(node, val);
+          for (let ancestor: HTMLElement | null = parent; ancestor && !converted.has(ancestor); ancestor = ancestor.parentElement) {
+            converted.add(ancestor);
+            if (ancestor === container) break;
+          }
           node.nodeValue = next;
         }
       }

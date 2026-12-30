@@ -11,5 +11,8 @@ export function searchLimitNotes(response: WorkspaceSearchResponse): string {
   if (response.skippedLargeFiles) notes.push(`跳过 ${response.skippedLargeFiles} 个过大文件`);
   if (response.skippedUnreadableFiles) notes.push(`跳过 ${response.skippedUnreadableFiles} 个读取或解析失败的文件`);
   if (response.skippedUnsupportedFiles) notes.push(`跳过 ${response.skippedUnsupportedFiles} 个不支持正文检索的文件`);
+  if (response.partialEpubs?.length) notes.push('部分 EPUB 正文未完整检索');
+  if (response.partialRoots?.length) notes.push(`${response.partialRoots.length} 个目录扫描不全`);
+  if (response.offlineRoots?.length) notes.push(`${response.offlineRoots.length} 项离线`);
   return notes.join(' · ');
 }

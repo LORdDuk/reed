@@ -376,6 +376,7 @@ pub(crate) fn parse_cbz_from_file(
             reading_minutes: (total_pages / 4).max(1),
         },
         section: Some(DocumentSectionInfo {
+            section_ids: Vec::new(),
             index: current_section,
             total: total_sections,
             title: section_title,

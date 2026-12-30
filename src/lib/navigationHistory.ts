@@ -8,6 +8,7 @@ export interface HistoryCheckpoint {
   scrollTop: number;
   scrollRatio: number;
   pageOffsetRatio?: number | null;
+  locator?: ReadingPosition['locator'];
 }
 
 export interface HistorySnapshot {
@@ -42,6 +43,7 @@ export function checkpointToReadingPosition(entry: HistoryCheckpoint): ReadingPo
     activeHeadingId: entry.headingId,
     sectionIndex: entry.sectionIndex,
     pageOffsetRatio: entry.pageOffsetRatio ?? null,
+    locator: entry.locator,
     updatedAt: Math.floor(Date.now() / 1000),
   };
 }

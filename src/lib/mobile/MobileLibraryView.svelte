@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick, untrack } from 'svelte';
   import { normalizeCoverKey } from '../bookCovers';
   import { createShelfWindow, useBookCovers, type ShelfScrollPositions } from '../shelfWindow.svelte';
@@ -42,6 +43,7 @@
     bookMetadata?: Record<string, BookCustomMeta>;
     samplesAvailable: boolean;
     busyLabel?: string | null;
+    initializing?: boolean;
     disabled?: boolean;
     selectedFolderPath?: string | null;
     onSelectFolderPath?: (path: string | null) => void;
@@ -50,6 +52,7 @@
     onBookActionSheet?: (item: LibraryBookItem, inRecent: boolean) => void;
     onOpenFile: () => void;
     onOpenFolder: () => void;
+    onOpenSources?: () => void;
     onImportFiles?: () => void;
     shelfNotice?: import('svelte').Snippet;
     scrollPositions?: ShelfScrollPositions;
@@ -75,6 +78,7 @@
     bookMetadata = {},
     samplesAvailable,
     busyLabel = null,
+    initializing = false,
     disabled = false,
     selectedFolderPath = null,
     onSelectFolderPath,
@@ -83,6 +87,7 @@
     onBookActionSheet,
     onOpenFile,
     onOpenFolder,
+    onOpenSources,
     onImportFiles,
     shelfNotice,
     scrollPositions = new Map(),
@@ -167,6 +172,7 @@
     });
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         if (
@@ -508,7 +514,14 @@
 </script>
 
 <div class="ml-shell">
-  {#if mode === 'recent'}
+  {#if initializing}
+    <header class="ml-header">
+      <div class="ml-title-group"><h1>{mode === 'recent' ? '最近阅读' : '书架'}</h1></div>
+    </header>
+    <div class="ml-empty-block" role="status">
+      <p class="ml-empty-desc">{mode === 'recent' ? '正在加载阅读记录…' : '正在加载书架…'}</p>
+    </div>
+  {:else if mode === 'recent'}
     <header class="ml-header">
       <div class="ml-title-group">
         <h1>最近阅读</h1>
@@ -685,6 +698,12 @@
             </div>
           </button>
 
+          {#if onOpenSources}
+            <button type="button" class="ml-welcome-card" {disabled} onclick={onOpenSources}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3q-8 9 0 18q8-9 0-18" /></svg>
+              <div class="ml-welcome-copy"><strong>远程书库</strong><span>连接书源，下载到本地书架</span></div>
+            </button>
+          {/if}
           {#if samplesAvailable || catalog.starterGuide}
             <button
               type="button"
@@ -1137,6 +1156,12 @@
       </button>
     </div>
     <div class="ml-sheet-list">
+      {#if onOpenSources}
+        <button type="button" class="ml-sheet-row" {disabled} onclick={() => { importSheetOpen = false; onOpenSources?.(); }}>
+          <span class="ml-sheet-row-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3q-8 9 0 18q8-9 0-18" /></svg></span>
+          <div class="ml-sheet-row-copy"><strong>远程书库</strong><span>OPDS、WebDAV、RSS 与规则书源</span></div>
+        </button>
+      {/if}
       <button
         type="button"
         class="ml-sheet-row"

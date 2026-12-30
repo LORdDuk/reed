@@ -178,21 +178,44 @@ describe('MobileReaderSettingsSheet.svelte', () => {
 });
 
 describe('sync-android-project.mjs helpers', () => {
-  it('computes strictly monotonic versionCode and reads independent Android version 1.2.2', () => {
-    expect(readAndroidVersion(process.cwd())).toBe('1.2.2');
+  it('uses the desktop release version and advances from the last independent Android build', () => {
+    const release = readAndroidVersion(process.cwd());
+    const desktop = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+    expect(release).toBe(desktop.version);
+    expect(computeAndroidVersionCode(release)).toBeGreaterThan(computeAndroidVersionCode('1.2.2'));
     expect(computeAndroidVersionCode('0.1.0')).toBe(1000);
-    expect(computeAndroidVersionCode('1.0.0')).toBe(100000);
-    expect(computeAndroidVersionCode('1.1.0')).toBe(101000);
-    expect(computeAndroidVersionCode('1.2.0')).toBe(102000);
-    expect(computeAndroidVersionCode('1.2.1')).toBe(102010);
-    expect(computeAndroidVersionCode('1.2.2')).toBe(102020);
-    expect(computeAndroidVersionCode('1.9.0')).toBe(109000);
-    expect(computeAndroidVersionCode('1.9.0')).toBeGreaterThan(computeAndroidVersionCode('1.8.9'));
-    expect(computeAndroidVersionCode('v2.0.0')).toBe(200000);
-    expect(() => computeAndroidVersionCode('1.100.0')).toThrow();
-    expect(() => computeAndroidVersionCode('1.0.100')).toThrow();
+    expect(computeAndroidVersionCode('1.0.0')).toBe(1000000);
+    expect(computeAndroidVersionCode('1.2.2')).toBe(1002002);
+    expect(computeAndroidVersionCode('1.9.1')).toBe(1009001);
+    expect(computeAndroidVersionCode('1.999.999')).toBe(1999999);
+    expect(computeAndroidVersionCode('v2.0.0')).toBe(2000000);
+    expect(computeAndroidVersionCode('2.0.1')).toBe(2000001);
+    expect(computeAndroidVersionCode('2100.0.0')).toBe(2100000000);
+    for (const bad of ['1.1000.0', '1.0.1000', '0.0.0', '2100.0.1']) {
+      expect(() => computeAndroidVersionCode(bad)).toThrow();
+    }
     expect(() => computeAndroidVersionCode('1.0.0abc')).toThrow();
     expect(() => computeAndroidVersionCode('21001.0.0')).toThrow();
+  });
+
+  it('preserves unrelated manifest entries and completes a partial playback setup', () => {
+    const xml = patchAndroidManifest(`<manifest>
+      <uses-permission android:name = 'android.permission.FOREGROUND_SERVICE' />
+      <queries><package android:name="some.provider" /></queries>
+      <application android:label="Reed">
+        <service android:name="other.Example" />
+        <service android:name='io.github.lordduk.reed.android.ReadingService' android:exported="true">
+          <meta-data android:name="existing" android:value="ok" />
+        </service>
+      </application></manifest>`);
+    expect(patchAndroidManifest(xml)).toBe(xml);
+    expect(xml.match(/FOREGROUND_SERVICE['"]/g)).toHaveLength(1);
+    expect(xml.match(/<queries>/g)).toHaveLength(1);
+    expect(xml).toContain('some.provider');
+    expect(xml).toContain('other.Example');
+    expect(xml).toContain('android:name="existing"');
+    expect(xml.match(/ReadingService/g)).toHaveLength(1);
+    expect(xml).toContain('android:exported="false"');
   });
 
   it('patches AndroidManifest.xml and tauri.properties idempotently', () => {
@@ -214,15 +237,21 @@ describe('sync-android-project.mjs helpers', () => {
     expect(once).toContain('android.intent.action.VIEW');
     expect(once).toContain('android.intent.action.SEND_MULTIPLE');
     expect(once).toContain('application/epub+zip');
+    expect(once).toContain('android.permission.FOREGROUND_SERVICE"');
+    expect(once).toContain('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"');
+    expect(once).toContain('android.permission.WAKE_LOCK"');
+    expect(once).toContain('android.intent.action.TTS_SERVICE');
+    expect(once).toMatch(/<application\b[^]*<service android:name="io\.github\.lordduk\.reed\.android\.ReadingService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="true" \/>[^]*<\/application>/);
     expect(once).toContain('application/vnd.comicbook+zip');
     expect(twice).toBe(once);
 
-    const propsOnce = patchTauriProperties('foo=bar\n', '1.0.0', 100000);
-    const propsTwice = patchTauriProperties(propsOnce, '1.1.0', 101000);
+    const propsOnce = patchTauriProperties('foo=bar\n', '1.0.0');
+    const propsTwice = patchTauriProperties(propsOnce, '1.1.0');
     expect(propsOnce).toContain('tauri.android.versionName=1.0.0');
-    expect(propsOnce).toContain('tauri.android.versionCode=100000');
+    expect(propsOnce).toContain('tauri.android.versionCode=1000000\n');
     expect(propsTwice).toContain('tauri.android.versionName=1.1.0');
-    expect(propsTwice).not.toContain('100000');
+    expect(propsTwice).toContain('tauri.android.versionCode=1001000\n');
+    expect(propsTwice).not.toContain('1000000');
   });
 
   it('ships vector adaptive launcher icons inside the safe zone and 5-density legacy PNGs', () => {

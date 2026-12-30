@@ -110,7 +110,7 @@ class MainActivity : TauriActivity()
     expect(once).toContain('import android.view.KeyEvent');
     expect(once).toContain('import io.github.lordduk.reed.android.ReedAndroidPlugin');
     expect(once).toContain('override fun dispatchKeyEvent(event: KeyEvent): Boolean');
-    expect(once).toContain('ReedAndroidPlugin.handleKeyEvent(event)');
+    expect(once).toContain('ReedAndroidPlugin.handleKeyEvent(this, event)');
     expect(twice).toBe(once);
   });
 });

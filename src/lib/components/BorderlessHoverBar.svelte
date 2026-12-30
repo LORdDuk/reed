@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import WindowModePopover from './WindowModePopover.svelte';
   import type { WindowModePatch, WindowModeSnapshot } from '../types';
 
@@ -65,7 +66,7 @@
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
-        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
+        if (hasOpenModal()) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         popoverOpen = false;

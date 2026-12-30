@@ -261,6 +261,22 @@ describe('MobileBookCard.svelte', () => {
 });
 
 describe('MobileLibraryView.svelte', () => {
+  it('does not flash an empty library or offer imports while restoring the session', async () => {
+    const view = render(MobileLibraryView, {
+      mode: 'shelf', initializing: true, workspaces: [], recentFiles: [], favoriteFiles: [],
+      samplesAvailable: false, readingProgress: {}, onOpenFile: vi.fn(), onOpenFolder: vi.fn(),
+      onOpenSamples: vi.fn(), onOpenBook: vi.fn(),
+    });
+    expect(screen.getByRole('status').textContent).toContain('正在加载书架');
+    expect(screen.queryByText('导入本地文档')).toBeNull();
+    expect(screen.queryByText('开始你的纸感阅读')).toBeNull();
+    await view.rerender({ initializing: false, workspaces: [makeWorkspace()] });
+    expect(screen.queryByText('正在加载书架…')).toBeNull();
+    expect(view.container.textContent).toContain('async-rust');
+    expect(screen.queryByText('开始你的纸感阅读')).toBeNull();
+    view.unmount();
+  });
+
   it('shows clean mobile welcome state without desktop shortcuts or drag hints', () => {
     const { container } = render(MobileLibraryView, {
       props: {
@@ -480,17 +496,24 @@ describe('App.svelte P0 mobile chrome isolation', () => {
     expect(backBody).toContain('if (closeDialogOpen)');
     expect(backBody).toContain('if (updateDialogOpen)');
     expect(backBody).toContain('if (exportPdfOpen)');
-    expect(backBody).toContain('if (pdfExtractOpen)');
+    expect(backBody).toContain('if (dismissReadingDialog()) return;');
+    const dialogBody = appSource.slice(appSource.indexOf('function dismissReadingDialog()'), backStart);
+    expect(dialogBody).toContain('if (pdfExtractOpen) requestClosePdfExtract()');
+    expect(dialogBody).toContain('if (sourcesOpen) sourceBrowser?.back()');
+    expect(dialogBody).toContain('if (backupBusy) backupModal?.back()');
+    const popBody = appSource.slice(appSource.indexOf('const onPopState ='), appSource.indexOf('let unlistenWindowResize'));
+    expect(popBody).toContain('dismissReadingDialog()');
+    expect(popBody).toContain('mobileLayerCount()');
 
     const volEnd = appSource.indexOf('const mobileIsDarkTheme');
     const volBody = appSource.slice(backEnd, volEnd);
-    expect(volBody).toContain('findOpen');
-    expect(volBody).toContain('dictionaryPopover.open');
-
-    const volEffectStart = appSource.indexOf('void androidSetVolumeKeyPaging(');
-    const volEffectBody = appSource.slice(volEffectStart, volEffectStart + 320);
-    expect(volEffectBody).toContain('!findOpen');
-    expect(volEffectBody).toContain('!dictionaryPopover.open');
+    expect(volBody).toContain('!volumeKeyPagingEnabled');
+    expect(volBody).toContain('hasOpenModal()');
+    expect(appSource).toContain('androidSetVolumeKeyPaging(volumeKeyPagingEnabled)');
+    const guard = appSource.match(/const volumeKeyPagingEnabled = \$derived\(([\s\S]*?)\);/)?.[1];
+    expect(guard).toContain('!findOpen');
+    expect(guard).toContain('!dictionaryPopover.open');
+    expect(guard).toContain('!anyOverlayModalOpen');
   });
 });
 

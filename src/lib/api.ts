@@ -8,6 +8,12 @@ import type {
   BacklinksResponse,
   BackupExportSummary,
   BackupImportSummary,
+  BackupPreview,
+  BackupPreviewRow,
+  BackupRestoreResult,
+  StorageUsage,
+  BackupSection,
+  BackupSelection,
   BookCoverResponse,
   BookCustomMeta,
   BookmarkEntry,
@@ -130,11 +136,13 @@ export function refreshActiveDocument(
   sessionEpoch?: number,
   requestSeq?: number,
   tailToEnd = false,
+  position?: ReadingPosition | null,
 ): Promise<RenderedDocument> {
   return invoke<RenderedDocument>('refresh_active_document', {
     path,
     sectionIndex,
     tailToEnd,
+    position,
     sessionEpoch,
     requestSeq,
   });
@@ -168,11 +176,13 @@ export function refreshActiveWorkspace(
   sessionEpoch?: number,
   requestSeq?: number,
   fromWatcher = false,
+  rootPath?: string,
 ): Promise<RefreshWorkspacesResponse> {
   return invoke<RefreshWorkspacesResponse>('refresh_active_workspace', {
     sessionEpoch,
     requestSeq,
     fromWatcher,
+    rootPath,
   });
 }
 
@@ -419,6 +429,36 @@ export function setAnnotationStorage(mode: AnnotationStorageMode): Promise<Annot
   return invoke<AnnotationStorageMode>('set_annotation_storage', { mode });
 }
 
+export function exportSyncBackupV2(sections: BackupSection[]): Promise<BackupExportSummary | null> {
+  return invoke('export_sync_backup_v2', { sections });
+}
+
+export function previewSyncBackup(): Promise<BackupPreview | null> {
+  return invoke('preview_sync_backup');
+}
+
+export function clearSerialCache(): Promise<number> {
+  return invoke('clear_serial_cache');
+}
+
+export function getStorageUsage(): Promise<StorageUsage> {
+  return invoke('get_storage_usage');
+}
+
+export function reviewSyncBackupTarget(
+  token: number, index: number, target: number,
+): Promise<BackupPreviewRow> {
+  return invoke('review_sync_backup_target', { token, index, target });
+}
+
+export function applySyncBackupSelection(selection: BackupSelection): Promise<BackupRestoreResult> {
+  return invoke('apply_sync_backup_selection', { selection });
+}
+
+export function cancelSyncBackupPreview(token: number): Promise<boolean> {
+  return invoke('cancel_sync_backup_preview', { token });
+}
+
 export function exportSyncBackup(): Promise<BackupExportSummary | null> {
   return invoke<BackupExportSummary | null>('export_sync_backup');
 }
@@ -459,7 +499,16 @@ export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>('open_external_url', { url: safe });
 }
 
+export function watchedShelfRoots(): Promise<string[]> {
+  return invoke<string[]>('watched_shelf_roots');
+}
+
+export function cancelWorkspaceSearch(requestId: string): Promise<boolean> {
+  return invoke<boolean>('cancel_workspace_search', { requestId });
+}
+
 export function searchWorkspace(params: {
+  request?: { id: string; retryPaths?: string[] };
   query: string;
   caseSensitive?: boolean;
   formatFilter?: DocumentFormat | null;
@@ -467,6 +516,7 @@ export function searchWorkspace(params: {
   limit?: number;
 }): Promise<WorkspaceSearchResponse> {
   return invoke<WorkspaceSearchResponse>('search_workspace', {
+    request: params.request,
     query: params.query,
     caseSensitive: params.caseSensitive ?? false,
     formatFilter: params.formatFilter ?? null,

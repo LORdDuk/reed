@@ -363,6 +363,7 @@ export function extractSelectionAnchor(
     suffix,
     sourceLine: sourcePos?.startLine ?? 0,
     sectionIndex: doc.section?.index ?? null,
+    sectionId: doc.section?.sectionIds?.[doc.section.index],
     headingId: heading.headingId,
     headingTitle: heading.headingTitle,
   };
@@ -482,6 +483,7 @@ export function resolveAnnotationRange(
 
   let best = finalCandidates[0];
   let bestScore = -1;
+  let tied = false;
   for (const cand of finalCandidates) {
     let score = 0;
     if (anchor.prefix) {
@@ -495,25 +497,18 @@ export function resolveAnnotationRange(
       );
       score += commonPrefixLength(ctxAfter, anchor.suffix);
     }
-    if (anchor.sourceLine > 0) {
-      const segIdx = findSegmentIndex(index.segments, cand.start);
-      if (segIdx !== -1) {
-        const el = index.segments[segIdx].node.parentElement;
-        const pos = parseSourcePos(el);
-        if (pos) {
-          const dist = Math.abs(pos.startLine - anchor.sourceLine);
-          if (dist === 0) score += 40;
-          else if (dist <= 5) score += 20;
-          else if (dist <= 20) score += 10;
-        }
-      }
-    }
+    // A line number is only a hint after edits. Never break an ambiguous
+    // quote/context tie by its former line or by occurrence order.
     if (score > bestScore) {
       bestScore = score;
       best = cand;
+      tied = false;
+    } else if (score === bestScore) {
+      tied = true;
     }
   }
 
+  if (tied || finalCandidates.length >= 10_000) return null;
   return buildRangeFromOffsets(index.segments, best.start, best.end);
 }
 
@@ -550,6 +545,10 @@ export function applyAnnotationHighlights(
   let activeRange: Range | null = null;
 
   for (const ann of annotations) {
+    if (ann.anchor.sectionIndex === -1) {
+      orphanedIds.add(ann.id);
+      continue;
+    }
     if (
       ann.anchor.sectionIndex != null &&
       currentSectionIndex != null &&

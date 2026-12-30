@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
   import type { Snippet } from 'svelte';
   import type { DocumentSectionInfo, ReadingLayout } from '../types';
@@ -17,7 +18,10 @@
     pdf?: { page: number; total: number; controls?: MobilePdfControls } | null;
     onPdfAction?: (action: MobilePdfAction) => void;
     onPdfPage?: (page: number) => void;
+    pages?: { page: number; total: number } | null;
+    onStepPage?: (delta: -1 | 1) => void;
     backLabel?: string;
+    topHeight?: number;
     bottomHeight?: number;
     annotationCount?: number;
     readingLayout?: ReadingLayout;
@@ -56,7 +60,10 @@
     pdf = null,
     onPdfAction,
     onPdfPage,
+    pages = null,
+    onStepPage,
     backLabel = '返回书架',
+    topHeight = $bindable(0),
     bottomHeight = $bindable(0),
     annotationCount = 0,
     readingLayout = 'scroll',
@@ -85,12 +92,30 @@
     appearanceSheet,
   }: Props = $props();
 
-  const progressPercent = $derived(percent(progress));
   const chapter = $derived(!pdf && section && section.total > 1 ? section : null);
+  const paged = $derived(!pdf && onStepPage ? pages : null);
+  // The saved page can arrive before the page count. Reflect the browser's
+  // clamped value so increasing max also writes the restored thumb position.
+  const pageRange = $derived.by(() => {
+    const range = pdf ?? paged;
+    if (!range) return null;
+    return { page: Math.max(1, Math.min(range.page, range.total)), total: range.total };
+  });
+  // While repaginating the page count arrives before the next scroll callback.
+  const localProgress = $derived(paged && pageRange
+    ? (pageRange.page - 1) / Math.max(1, pageRange.total - 1)
+    : progress);
+  const progressPercent = $derived(percent(localProgress));
+  const prevLabel = $derived(pdf || (paged && (paged.page > 1 || !chapter)) ? '上一页' : '上一章');
+  const nextLabel = $derived(pdf || (paged && (paged.page < paged.total || !chapter)) ? '下一页' : '下一章');
+  const sliderPercent = $derived(pageRange
+    ? Math.min(100, Math.max(0, ((pageRange.page - 1) * 100) / Math.max(1, pageRange.total - 1)))
+    : progressPercent);
   const overall = $derived(chapter
-    ? percent((chapter.index + Math.min(1, Math.max(0, progress))) / chapter.total)
+    ? percent((chapter.index + Math.min(1, Math.max(0, localProgress))) / chapter.total)
     : progressPercent);
   const pdfTools: { action: MobilePdfAction; title: string }[] = [
+    { action: 'reflow', title: '文字重排' },
     { action: 'out', title: '缩小' },
     { action: 'in', title: '放大' },
     { action: 'width', title: '适合宽度' },
@@ -131,6 +156,7 @@
     });
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         if (
@@ -225,11 +251,11 @@
 </script>
 
 {#if visible || !hasDocument}
-  <header class="mobile-top-bar" aria-label="移动端阅读顶栏">
+  <header class="mobile-top-bar" aria-label="移动端阅读顶栏" bind:clientHeight={topHeight}>
     {#if onBackToLibrary}
       <button
         type="button"
-        class="mob-icon-btn mob-back-btn"
+        class="mob-icon-btn"
         onclick={onBackToLibrary}
         aria-label={backLabel}
         title={backLabel}
@@ -241,7 +267,7 @@
     {:else}
       <button
         type="button"
-        class="mob-icon-btn mob-back-btn"
+        class="mob-icon-btn"
         onclick={() => onOpenSheet('library')}
         aria-label="打开书架"
         title="书架"
@@ -258,6 +284,13 @@
         <span class="mob-sub" role="status">{busyLabel}</span>
       {:else if backLabel === '返回知识'}
         <span class="mob-sub">{backLabel}</span>
+      {:else if chapter && canSeekProgress && onSeekProgress}
+        <span class="mob-sub mob-book-position">
+          <span>第 {chapter.index + 1} / {chapter.total} 章</span>
+          <span>全书 {overall}%</span>
+        </span>
+      {:else if paged}
+        <span class="mob-sub">全文 {progressPercent}%</span>
       {:else if hasDocument && !onSeekProgress && !pdf}
         <span class="mob-sub">{progressPercent}%</span>
       {/if}
@@ -320,44 +353,51 @@
 
   <nav class="mobile-bottom-bar" aria-label="移动端阅读底栏" bind:clientHeight={bottomHeight}>
     {#if hasDocument && canSeekProgress && (pdf ? onPdfPage : onSeekProgress)}
-      <div class="mob-progress-meta">
-        {#if pdf}
-          <span>{pdf.total ? `第 ${pdf.page} / ${pdf.total} 页` : '正在读取页数…'}</span>
-          <strong>整份文档</strong>
-        {:else if chapter}
-          <span>第 {chapter.index + 1} / {chapter.total} 章 · 本章 {progressPercent}%</span>
-          <strong>全书 {overall}%</strong>
-        {:else}
-          <span>全文 {progressPercent}%</span>
-        {/if}
-      </div>
       <div class="mob-progress-strip">
-        {#if onPrevSection}
-          <button type="button" class="mob-chapter-btn" disabled={!canPrevSection} onclick={onPrevSection}>
-            {pdf ? '上一页' : '上一章'}
+        {#if paged || onPrevSection}
+          <button type="button" class="mob-chapter-btn"
+            disabled={!!busyLabel || (!canPrevSection && (!paged || paged.page <= 1))}
+            onclick={() => paged ? onStepPage?.(-1) : onPrevSection?.()}
+            aria-label={prevLabel} title={prevLabel}>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3v10M12 3.5 7.5 8l4.5 4.5" /></svg>
           </button>
         {/if}
         <input
           type="range"
-          min={pdf ? 1 : 0}
-          max={pdf ? Math.max(1, pdf.total) : 100}
+          min={pageRange ? 1 : 0}
+          max={pageRange ? Math.max(1, pageRange.total) : 100}
           step="1"
-          disabled={!!pdf && pdf.total <= 1}
-          value={pdf ? pdf.page : progressPercent}
-          aria-label={pdf ? 'PDF 页码' : chapter ? '本章进度' : '阅读进度'}
-          aria-valuetext={pdf ? `第 ${pdf.page} 页` : `${progressPercent}%`}
+          disabled={!!busyLabel || (!!pageRange && pageRange.total <= 1)}
+          value={pageRange ? pageRange.page : progressPercent}
+          aria-label={pdf ? 'PDF 页码' : paged ? (chapter ? '本章页码' : '阅读页码') : chapter ? '本章进度' : '阅读进度'}
+          aria-valuetext={pageRange
+            ? (pageRange.total ? `第 ${pageRange.page} 页` : '正在读取页数…')
+            : `${progressPercent}%`}
           class="mob-progress-slider reed-mobile-slider"
-          style={`--slider-pct: ${pdf ? Math.min(100, Math.max(0, ((pdf.page - 1) * 100) / Math.max(1, pdf.total - 1))) : progressPercent}%`}
+          style={`--slider-pct: ${sliderPercent}%`}
           oninput={(e) => {
             const value = e.currentTarget.valueAsNumber;
             if (!Number.isFinite(value)) return;
             if (pdf) onPdfPage?.(value);
+            else if (paged) onSeekProgress?.((value - 1) / Math.max(1, paged.total - 1));
             else onSeekProgress?.(value / 100);
           }}
         />
-        {#if onNextSection}
-          <button type="button" class="mob-chapter-btn" disabled={!canNextSection} onclick={onNextSection}>
-            {pdf ? '下一页' : '下一章'}
+        <span class="mob-progress-meta" class:has-pages={!!pageRange}>
+          {#if pageRange}
+            {pageRange.total ? `第 ${pageRange.page} / ${pageRange.total} 页` : '正在读取页数…'}
+          {:else if chapter}
+            本章 {progressPercent}%
+          {:else}
+            全文 {progressPercent}%
+          {/if}
+        </span>
+        {#if paged || onNextSection}
+          <button type="button" class="mob-chapter-btn"
+            disabled={!!busyLabel || (!canNextSection && (!paged || paged.page >= paged.total))}
+            onclick={() => paged ? onStepPage?.(1) : onNextSection?.()}
+            aria-label={nextLabel} title={nextLabel}>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12 3v10M4 3.5 8.5 8 4 12.5" /></svg>
           </button>
         {/if}
       </div>
@@ -381,6 +421,7 @@
         type="button"
         class="mob-nav-btn"
         class:active={activeSheet === 'annotations'}
+        aria-label={annotationCount ? `批注(${annotationCount})` : '批注'}
         disabled={!hasDocument}
         onclick={() => onOpenSheet(activeSheet === 'annotations' ? null : 'annotations')}
       >
@@ -388,7 +429,10 @@
           <path d="M3 11.2l7.9-7.9 1.8 1.8L4.8 13H3v-1.8z" />
           <path d="M2.5 13.8h11" />
         </svg>
-        <span>{annotationCount > 0 ? `批注(${annotationCount})` : '批注'}</span>
+        <span>批注</span>
+        {#if annotationCount > 0}
+          <small class="mob-note-count" aria-hidden="true">{annotationCount > 99 ? '99+' : annotationCount}</small>
+        {/if}
       </button>
 
       <button
@@ -539,19 +583,21 @@
               <button disabled={!pdf.total} type="submit">跳转</button>
             </form>
             {#each pdfTools as tool (tool.action)}
-              {#if tool.action !== 'dual' || pdf.controls?.canDual}
+              {#if tool.action === 'reflow' ? pdf.controls?.canReflow
+                : !pdf.controls?.active.reflow && (tool.action !== 'dual' || pdf.controls?.canDual)}
                 <button
                   type="button"
                   disabled={!pdf.total}
                   aria-pressed={pdf.controls?.active[tool.action]}
                   onclick={() => {
                     onPdfAction?.(tool.action);
-                    if (tool.action === 'width' || tool.action === 'dual') {
+                    if (tool.action === 'width' || tool.action === 'dual' || tool.action === 'reflow') {
                       onOpenSheet(null);
                     }
                   }}
                 >
-                  {tool.action === 'filter' && pdf.controls ? `滤镜 · ${pdf.controls.filter}` : tool.title}
+                  {tool.action === 'reflow' && pdf.controls?.active.reflow ? '返回原版'
+                    : tool.action === 'filter' && pdf.controls ? `滤镜 · ${pdf.controls.filter}` : tool.title}
                 </button>
               {/if}
             {/each}
@@ -571,6 +617,14 @@
           >
             <span>{isFavorite ? '取消收藏' : '收藏文档'}</span>
           </button>
+          {#if paged && chapter && onPrevSection && onNextSection}
+            <div class="mob-chapter-actions">
+              <button type="button" class="mob-more-item" disabled={!canPrevSection || !!busyLabel}
+                onclick={() => { onOpenSheet(null); onPrevSection?.(); }}>上一章</button>
+              <button type="button" class="mob-more-item" disabled={!canNextSection || !!busyLabel}
+                onclick={() => { onOpenSheet(null); onNextSection?.(); }}>下一章</button>
+            </div>
+          {/if}
           {#if ttsSupported && onToggleTts}
             <button
               type="button"
@@ -611,8 +665,9 @@
     z-index: 70;
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: calc(env(safe-area-inset-top, 0px) + 6px) 10px 8px;
+    gap: 2px;
+    padding: calc(env(safe-area-inset-top, 0px) + 1px) max(4px, env(safe-area-inset-right, 0px))
+      1px max(4px, env(safe-area-inset-left, 0px));
     background: var(--surface-glass, color-mix(in srgb, var(--bg-paper) 90%, transparent));
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
@@ -653,7 +708,7 @@
 
   .mob-title {
     max-width: 100%;
-    font-size: calc(14px * var(--ui-font-scale, 1));
+    font-size: calc(13px * var(--ui-font-scale, 1));
     font-weight: 600;
     color: var(--text-primary);
     overflow: hidden;
@@ -662,9 +717,28 @@
   }
 
   .mob-sub {
-    font-size: calc(12px * var(--ui-font-scale, 1));
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: calc(10.5px * var(--ui-font-scale, 1));
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+  }
+
+  .mob-book-position {
+    display: flex;
+    gap: 6px;
+  }
+
+  .mob-book-position > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mob-book-position > span:last-child {
+    flex: none;
+    color: var(--text-accent);
   }
 
   .mob-top-actions {
@@ -688,11 +762,6 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  .mob-back-btn {
-    width: 46px;
-    height: 46px;
-  }
-
   .mob-icon-btn.is-active {
     color: var(--text-accent);
   }
@@ -706,9 +775,11 @@
   }
 
   .mob-icon-btn svg,
+  .mob-chapter-btn svg,
   .mob-nav-btn svg {
-    width: 19px;
-    height: 19px;
+    flex: none;
+    width: 17px;
+    height: 17px;
     fill: none;
     stroke: currentColor;
     stroke-width: 1.75;
@@ -722,8 +793,8 @@
     z-index: 70;
     display: flex;
     flex-direction: column;
-    padding: 10px max(14px, env(safe-area-inset-right, 0px))
-      calc(8px + env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+    padding: 0 max(8px, env(safe-area-inset-right, 0px))
+      env(safe-area-inset-bottom, 0px) max(8px, env(safe-area-inset-left, 0px));
     background: var(--bg-paper);
     border-top: 1px solid var(--border-hairline);
     animation: mob-bar-in-bottom 0.18s ease-out;
@@ -786,16 +857,22 @@
 
   .pdf-tools input { flex: 1; min-width: 0; }
   .mob-progress-meta {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 3px 10px;
-    padding: 0 6px;
+    flex: none;
+    min-width: 5.4em;
+    text-align: right;
     color: var(--text-secondary);
-    font-size: calc(12px * var(--ui-font-scale, 1));
+    font-size: calc(11px * var(--ui-font-scale, 1));
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    user-select: none;
   }
-  .mob-progress-meta strong { color: var(--text-accent); }
+
+  .mob-progress-meta.has-pages {
+    min-width: 0;
+    max-width: 46%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   @media (prefers-reduced-motion: reduce) {
     .mobile-top-bar,
@@ -807,25 +884,32 @@
   .mob-progress-strip {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 0 4px 2px;
+    gap: 4px;
+  }
+
+  .mob-progress-strip:not(:has(.mob-chapter-btn)) {
+    padding: 0 10px;
   }
 
   .mob-progress-slider {
     flex: 1;
     min-width: 0;
+    --slider-track-height: 2px;
+    --slider-thumb-size: 14px;
+    --slider-thumb-border: 2px;
+    --slider-thumb-shadow: 0 1px 3px rgb(0 0 0 / 14%);
   }
 
   .mob-chapter-btn {
-    min-height: 44px;
-    padding: 0 8px;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
     border: none;
     border-radius: 10px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: calc(12px * var(--ui-font-scale, 1));
-    font-weight: 500;
-    white-space: nowrap;
     flex-shrink: 0;
   }
 
@@ -835,26 +919,70 @@
 
   .mob-nav-row {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 2px;
-    padding-top: 2px;
   }
 
   .mob-nav-btn {
+    position: relative;
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    min-height: 48px;
-    font-size: calc(12px * var(--ui-font-scale, 1));
+    min-height: 44px;
+    font-size: calc(11.5px * var(--ui-font-scale, 1));
     font-weight: 500;
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    padding: 4px 2px;
-    border-radius: 14px;
+    gap: 4px;
+    padding: 0 2px;
+    border-radius: 10px;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  .mob-nav-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .mob-nav-btn span {
+    white-space: nowrap;
+  }
+
+  .mob-note-count {
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    font-size: 9px;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-accent);
+  }
+
+  .mob-icon-btn:active:not(:disabled),
+  .mob-nav-btn:active:not(:disabled),
+  .mob-chapter-btn:active:not(:disabled) {
+    background: var(--bg-active);
+    color: var(--text-accent);
+  }
+
+  @media (max-width: 300px) {
+    .mob-nav-btn {
+      flex-direction: column;
+      gap: 1px;
+    }
+  }
+
+  @media (orientation: landscape) and (min-width: 600px) {
+    .mobile-bottom-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .mob-nav-row:only-child {
+      grid-column: 1 / -1;
+    }
   }
 
   .mob-nav-btn.active {
@@ -873,6 +1001,14 @@
     flex-direction: column;
     gap: 8px;
   }
+
+  .mob-chapter-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .mob-chapter-actions button:disabled { opacity: 0.45; }
 
   .mob-more-item {
     min-height: 48px;

@@ -407,6 +407,7 @@ pub(crate) fn parse_xlsx_from_file(
         let sec_title = items[active_sec_idx].title.clone();
         (
             Some(DocumentSectionInfo {
+                section_ids: Vec::new(),
                 index: active_sec_idx,
                 total: total_sections,
                 title: sec_title,

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
+  import StorageUsageCard from './StorageUsageCard.svelte';
   import {
     formatReadingDuration,
     getRecentDaysReadingSeconds,
@@ -227,6 +229,8 @@
     });
 
     const onKey = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
+      if (backupBusy) return;
       if (
         document.querySelector(
           '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"]',
@@ -705,7 +709,7 @@
         </section>
 
         <section class="sm-section">
-          <div class="sm-section-label">批注与备份</div>
+          <div class="sm-section-label">数据与备份</div>
 
           <div class="sm-row">
             <div>
@@ -732,20 +736,17 @@
             </div>
           </div>
 
-          <div class="sm-row">
+          <div class="sm-row sm-backup">
             <div>
-              <div class="sm-row-title">配置与批注备份</div>
-              <div class="sm-row-hint">导出或导入主题、排版与批注（不含 HTML 策略）</div>
+              <div class="sm-row-title">阅读数据备份</div>
+              <div class="sm-row-hint">可选偏好、批注、书签、进度等 8 项，不含书籍原文。</div>
             </div>
             <div class="sm-btn-pair">
               <button
                 type="button"
                 class="sm-action-btn"
                 disabled={disabled || backupBusy}
-                onclick={() => {
-                  onClose();
-                  onExportBackup();
-                }}
+                onclick={onExportBackup}
               >
                 {backupBusy ? '处理中...' : '导出'}
               </button>
@@ -753,20 +754,18 @@
                 type="button"
                 class="sm-action-btn"
                 disabled={disabled || backupBusy}
-                onclick={() => {
-                  onClose();
-                  onImportBackup();
-                }}
+                onclick={onImportBackup}
               >
                 导入
               </button>
             </div>
           </div>
+          <StorageUsageCard {backupBusy} />
         </section>
 
         {#if readingStats}
           <section class="sm-section">
-            <div class="sm-section-label">阅读统计（仅本地保存）</div>
+            <div class="sm-section-label">阅读统计</div>
             <div class="sm-stats-grid">
               <div class="sm-stat-card">
                 <span class="sm-stat-val">{formatReadingDuration(getTodayReadingSeconds(readingStats))}</span>
@@ -1346,6 +1345,9 @@
     display: inline-flex;
     gap: 6px;
   }
+
+  .sm-backup .sm-row-hint { color: var(--text-secondary); }
+  .sm-backup .sm-action-btn { min-height: 44px; min-width: 44px; }
 
   .sm-action-btn {
     border: none;

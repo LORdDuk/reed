@@ -7,20 +7,20 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::cbz::{parse_cbz_from_file, MAX_CBZ_BYTES};
+use crate::cbz::parse_cbz_from_file;
 use crate::dialect::MarkdownDialect;
-use crate::docx::{parse_docx_from_file, MAX_DOCX_BYTES};
-use crate::epub::{parse_epub_from_file, MAX_EPUB_BYTES};
+use crate::docx::parse_docx_from_file;
+use crate::epub::parse_epub_from_file;
 use crate::error::CoreError;
 use crate::format::{is_supported_document_file, DocumentFormat};
-use crate::html::{parse_html_bytes_with_scope, MAX_HTML_BYTES};
+use crate::html::parse_html_bytes_with_scope;
 use crate::markdown::{parse_markdown_with_scope, RenderedDocument};
-use crate::mobi::{parse_mobi_from_file, MAX_MOBI_BYTES};
-use crate::pdf::{parse_pdf_metadata_from_file, MAX_PDF_BYTES};
-use crate::plaintext::{parse_plain_text_bytes, MAX_TXT_BYTES};
-use crate::pptx::{parse_pptx_from_file, MAX_PPTX_BYTES};
-use crate::tabular::{parse_tabular_bytes, MAX_TABULAR_BYTES};
-use crate::xlsx::{parse_xlsx_from_file, MAX_XLSX_BYTES};
+use crate::mobi::parse_mobi_from_file;
+use crate::pdf::parse_pdf_metadata_from_file;
+use crate::plaintext::parse_plain_text_at_position;
+use crate::pptx::parse_pptx_from_file;
+use crate::tabular::parse_tabular_bytes;
+use crate::xlsx::parse_xlsx_from_file;
 
 pub const MAX_SCAN_DEPTH: usize = 12;
 pub const MAX_SCAN_FILES: usize = 5_000;
@@ -79,6 +79,13 @@ pub struct WorkspaceNode {
     pub children: Vec<WorkspaceNode>,
 }
 
+fn scan_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// Snapshot of an opened file or folder returned to the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +97,8 @@ pub struct WorkspaceSnapshot {
     pub file_count: usize,
     pub truncated: bool,
     pub initial_file: Option<String>,
+    #[serde(default)]
+    pub scanned_at: u64,
 }
 
 /// Authoritative filesystem boundary for the currently opened workspace.
@@ -459,6 +468,7 @@ pub fn open_target_with_limits(
             file_count: 1,
             truncated: false,
             initial_file: Some(root_path),
+            scanned_at: scan_time_ms(),
         });
     }
 
@@ -481,6 +491,7 @@ pub fn open_target_with_limits(
 
     Ok(WorkspaceSnapshot {
         kind: WorkspaceKind::Folder,
+        scanned_at: scan_time_ms(),
         root_path,
         display_name,
         tree,
@@ -506,7 +517,31 @@ pub fn read_document_in_scope_at_section(
     scope: &WorkspaceScope,
     dialect: &MarkdownDialect,
 ) -> Result<RenderedDocument, CoreError> {
-    read_document_in_scope_internal(path, section_index, scope, dialect, None)
+    read_document_in_scope_internal(path, section_index, scope, dialect, None, None)
+}
+
+/// Restore a saved location. Explicit jumps always use the section-only entry point.
+pub fn read_document_in_scope_at_position(
+    path: &Path,
+    position: Option<&crate::ReadingPosition>,
+    scope: &WorkspaceScope,
+    dialect: &MarkdownDialect,
+) -> Result<RenderedDocument, CoreError> {
+    // Live refresh positions arrive directly from the WebView and may not
+    // have passed through the state store yet. Apply the same bounds before
+    // using quotes as search keys in a potentially large document.
+    let clean = position
+        .cloned()
+        .map(crate::state::sanitize_reading_position);
+    let position = clean.as_ref();
+    read_document_in_scope_internal(
+        path,
+        position.and_then(|p| p.section_index),
+        scope,
+        dialect,
+        None,
+        position,
+    )
 }
 
 /// Read a supported document file constrained to `scope` and an explicit byte limit.
@@ -516,7 +551,7 @@ pub fn read_document_in_scope_with_limit(
     dialect: &MarkdownDialect,
     max_bytes: u64,
 ) -> Result<RenderedDocument, CoreError> {
-    read_document_in_scope_internal(path, None, scope, dialect, Some(max_bytes))
+    read_document_in_scope_internal(path, None, scope, dialect, Some(max_bytes), None)
 }
 
 fn read_document_in_scope_internal(
@@ -525,6 +560,7 @@ fn read_document_in_scope_internal(
     scope: &WorkspaceScope,
     dialect: &MarkdownDialect,
     explicit_max_bytes: Option<u64>,
+    position: Option<&crate::ReadingPosition>,
 ) -> Result<RenderedDocument, CoreError> {
     if is_unc_path(path) {
         return Err(CoreError::OutOfScope(normalize_display_path(path)));
@@ -565,19 +601,7 @@ fn read_document_in_scope_internal(
         return Err(CoreError::OutOfScope(normalize_display_path(&resolved)));
     }
 
-    let limit_bytes = explicit_max_bytes.unwrap_or(match format {
-        DocumentFormat::Markdown => MAX_DOCUMENT_BYTES,
-        DocumentFormat::PlainText => MAX_TXT_BYTES,
-        DocumentFormat::Tabular => MAX_TABULAR_BYTES,
-        DocumentFormat::Html => MAX_HTML_BYTES,
-        DocumentFormat::Docx => MAX_DOCX_BYTES,
-        DocumentFormat::Xlsx => MAX_XLSX_BYTES,
-        DocumentFormat::Pptx => MAX_PPTX_BYTES,
-        DocumentFormat::Epub => MAX_EPUB_BYTES,
-        DocumentFormat::Mobi => MAX_MOBI_BYTES,
-        DocumentFormat::Pdf => MAX_PDF_BYTES,
-        DocumentFormat::Cbz => MAX_CBZ_BYTES,
-    });
+    let limit_bytes = explicit_max_bytes.unwrap_or_else(|| format.max_bytes());
 
     // Open and verify once after the scope check. Every format parser below consumes this handle;
     // a path swap after this point cannot redirect the parser to another file.
@@ -600,10 +624,11 @@ fn read_document_in_scope_internal(
         }
         DocumentFormat::PlainText => {
             let bytes = read_file_bounded_from_file(file, &resolved, limit_bytes)?;
-            Ok(parse_plain_text_bytes(
+            Ok(parse_plain_text_at_position(
                 &bytes,
                 Some(&resolved),
                 section_index,
+                position,
             ))
         }
         DocumentFormat::Tabular => {
@@ -621,9 +646,13 @@ fn read_document_in_scope_internal(
         DocumentFormat::Pptx => {
             parse_pptx_from_file(file, &resolved, section_index, Some(scope.asset_root()))
         }
-        DocumentFormat::Epub => {
-            parse_epub_from_file(file, &resolved, section_index, Some(scope.asset_root()))
-        }
+        DocumentFormat::Epub => parse_epub_from_file(
+            file,
+            &resolved,
+            section_index,
+            Some(scope.asset_root()),
+            position,
+        ),
         DocumentFormat::Mobi => {
             parse_mobi_from_file(file, &resolved, section_index, Some(scope.asset_root()))
         }
@@ -1374,6 +1403,9 @@ pub(crate) fn has_url_scheme(value: &str) -> bool {
 
 /// Compare two paths component-by-component (case-insensitive on Windows).
 pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a.as_os_str() == b.as_os_str() {
+        return true;
+    }
     let mut ca = a.components();
     let mut cb = b.components();
     loop {
@@ -1434,8 +1466,11 @@ pub fn path_has_ignored_dir_relative_to(path: &Path, root: &Path) -> bool {
 fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
     #[cfg(windows)]
     {
-        a.as_os_str().to_string_lossy().to_lowercase()
-            == b.as_os_str().to_string_lossy().to_lowercase()
+        // Shelf entries typically share an exact directory prefix. Avoid
+        // allocating two folded strings per matching component.
+        a.as_os_str() == b.as_os_str()
+            || a.as_os_str().to_string_lossy().to_lowercase()
+                == b.as_os_str().to_string_lossy().to_lowercase()
     }
     #[cfg(not(windows))]
     {
@@ -1556,7 +1591,10 @@ fn scan_directory_with_limits(
     let read_dir = match fs::read_dir(dir) {
         Ok(iter) => iter,
         Err(err) if depth == 0 => return Err(CoreError::Io(err)),
-        Err(_) => return Ok((Vec::new(), 0)),
+        Err(_) => {
+            *truncated = true;
+            return Ok((Vec::new(), 0));
+        }
     };
 
     let mut candidates = Vec::new();
@@ -1568,9 +1606,11 @@ fn scan_directory_with_limits(
         *remaining_entries -= 1;
 
         let Ok(entry) = entry_res else {
+            *truncated = true;
             continue;
         };
         let Ok(file_type) = entry.file_type() else {
+            *truncated = true;
             continue;
         };
         if file_type.is_symlink() || dir_entry_is_reparse_or_symlink(&entry) {
@@ -1937,6 +1977,7 @@ fn has_unscanned_content(
     truncated: &mut bool,
 ) -> Result<bool, CoreError> {
     let Ok(read_dir) = fs::read_dir(dir) else {
+        *truncated = true;
         return Ok(false);
     };
     for entry_res in read_dir {
@@ -1947,9 +1988,11 @@ fn has_unscanned_content(
         *remaining_entries -= 1;
 
         let Ok(entry) = entry_res else {
+            *truncated = true;
             continue;
         };
         let Ok(file_type) = entry.file_type() else {
+            *truncated = true;
             continue;
         };
         if file_type.is_symlink() || dir_entry_is_reparse_or_symlink(&entry) {

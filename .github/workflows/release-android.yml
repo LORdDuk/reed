@@ -32,7 +32,7 @@ jobs:
         env:
           RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
+          TAG="$RAW_TAG"
           if [[ ! "$TAG" =~ ^android-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "Invalid Android release tag '$TAG'. Expected format: android-vX.Y.Z" >&2
             exit 1
@@ -47,21 +47,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify Android tag matches src-tauri/android-version.json
-        run: |
-          EXPECTED="$RELEASE_VERSION"
-          ACTUAL="$(node -e "const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync('src-tauri/android-version.json','utf8')).version.trim());")"
-          if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "Version mismatch for $RELEASE_TAG: expected $EXPECTED, got src-tauri/android-version.json=$ACTUAL" >&2
-            exit 1
-          fi
-          echo "Verified src-tauri/android-version.json matches $EXPECTED ($RELEASE_TAG)"
-
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
+
+      - name: Verify Android tag matches the shared Reed version
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(node scripts/android-release-tag.mjs "$RELEASE_TAG")"
+          echo "PREV_TAG=$PREV_TAG" >> "$GITHUB_ENV"
 
       - name: Setup Java 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -69,33 +65,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android NDK 27
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
-            exit 1
-          fi
-          set +o pipefail
-          yes | "$SDKMANAGER" --licenses > /dev/null
-          set -o pipefail
-          "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-36" "build-tools;35.0.0" > /dev/null
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Install Android SDK 37 and NDK 27
+        run: bash scripts/setup-android-sdk.sh
 
       - name: Setup Rust toolchain (Android aarch64)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: '1.100.1'
           targets: aarch64-linux-android
+          components: clippy, rustfmt
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Check frontend and Android Rust code before building or signing
+        run: bash scripts/check-android-build.sh
 
       - name: Enable mobile crate-type & initialize Tauri Android project
         run: |
@@ -109,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           trap 'node scripts/prepare-android-cargo.mjs --restore' EXIT
-          npx tauri android build --apk --split-per-abi --target aarch64 --ci
+          npx tauri android build --apk --split-per-abi --target aarch64 --ci -- --locked
 
       - name: Restore tracked src-tauri/Cargo.toml (always)
         if: ${{ always() }}
@@ -125,32 +109,24 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          umask 077
           ZIPALIGN="$BUILD_TOOLS/zipalign"
           APKSIGNER="$BUILD_TOOLS/apksigner"
 
-          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'release' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -iE 'arm64|aarch64' | head -n 1 || true)"
-          fi
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | head -n 1 || true)"
-          fi
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
-          fi
-          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
-            echo "No APK found after tauri android build" >&2
+          shopt -s nullglob
+          apks=(src-tauri/gen/android/app/build/outputs/apk/arm64/release/*.apk)
+          if (( ${#apks[@]} != 1 )); then
+            echo "Expected exactly one ARM64 Release APK" >&2
             exit 1
           fi
+          RAW_APK="${apks[0]}"
 
           mkdir -p dist-apk
           ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
-          "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+          "$ZIPALIGN" -f -P 16 4 "$RAW_APK" "$ALIGNED_APK"
 
           SIGN_MODE="release"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
-            umask 077
             KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
@@ -170,7 +146,6 @@ jobs:
               exit 1
             fi
             SIGN_MODE="testkey"
-            umask 077
             KEYSTORE_FILE="$RUNNER_TEMP/ci-test.keystore"
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
@@ -194,15 +169,17 @@ jobs:
           fi
 
           "$APKSIGNER" verify --verbose "$OUT_APK"
+          VERIFY_MODE=test
+          if [ "$SIGN_MODE" = "release" ]; then VERIFY_MODE=release; fi
+          node scripts/verify-android-apk.mjs "$BUILD_TOOLS" "$OUT_APK" "$VERIFY_MODE"
           APK_BYTES="$(stat -c%s "$OUT_APK")"
           APK_SHA="$(sha256sum "$OUT_APK" | awk '{print $1}')"
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          PREV_TAG="$(git tag --list 'android-v*' --sort=-v:refname | grep -Fxv "$RELEASE_TAG" | head -n 1 || true)"
           if [ -n "$PREV_TAG" ]; then
-            COMMITS="$(git log "${PREV_TAG}..${RELEASE_TAG}" --no-merges --format='- %s (`%h`)' || true)"
+            COMMITS="$(git log "refs/tags/${PREV_TAG}..HEAD" --no-merges --format='- %s (`%h`)')"
             COMPARE_LINE="**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${RELEASE_TAG}"
           else
-            COMMITS="$(git log "$RELEASE_TAG" -n 20 --no-merges --format='- %s (`%h`)' || true)"
+            COMMITS="$(git log HEAD -n 20 --no-merges --format='- %s (`%h`)')"
             COMPARE_LINE=""
           fi
           [ -z "$COMMITS" ] && COMMITS="- Android Release ${RELEASE_TAG}"
@@ -250,9 +227,18 @@ jobs:
 
       - name: Cleanup temporary keystores (always)
         if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP"/*.keystore "$RUNNER_TEMP/aligned.apk"
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/ci-test.keystore" "$RUNNER_TEMP/aligned.apk"
+
+      - name: Keep manual test-key builds in CI artifacts only
+        if: ${{ env.SIGN_MODE == 'testkey' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reed-android-aarch64-testkey
+          path: dist-apk/*-testkey.apk
+          if-no-files-found: error
 
       - name: Publish Android GitHub Release (never overwrites PC latest)
+        if: ${{ env.SIGN_MODE == 'release' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_DRAFT: ${{ inputs.draft == true }}
@@ -261,10 +247,7 @@ jobs:
           TAG="$RELEASE_TAG"
           REPO="$GITHUB_REPOSITORY"
           TITLE="留白 Android (Reed) v${RELEASE_VERSION}"
-          RELEASE_ASSETS=("$APK_PATH")
-          if [ "$SIGN_MODE" = "release" ]; then
-            RELEASE_ASSETS+=("dist-apk/android-latest.json")
-          fi
+          RELEASE_ASSETS=("$APK_PATH" "dist-apk/android-latest.json")
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${RELEASE_ASSETS[@]}" --repo "$REPO" --clobber

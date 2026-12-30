@@ -37,11 +37,77 @@ export type RawHtmlPolicy = 'omit' | 'sanitized';
 export type AnnotationStorageMode = 'app-data' | 'workspace-portable';
 export type InstallKind = 'nsis' | 'portable' | 'dev' | 'mobile';
 
+export type BackupSection =
+  | 'preferences' | 'annotations' | 'bookmarks' | 'bookTags'
+  | 'bookMetadata' | 'favorites' | 'positions' | 'readingStats';
+
+export interface BackupPreviewRow {
+  index: number;
+  sourcePath: string;
+  bookId: string;
+  sample: string | null;
+  kind: 'exact' | 'revised' | 'relocated' | 'ambiguous' | 'unknown';
+  /** Indices refer to BackupPreview.targets. Never submit a raw path. */
+  target: number | null;
+  candidates: number[];
+  parts: BackupSection[];
+  conflicts: BackupSection[];
+  /** Selected sections with local data at this destination, including identical data. */
+  existingParts: BackupSection[];
+  addedAnnotations: number;
+  conflictCopies: number;
+  issue: string | null;
+}
+
+export interface BackupPreview {
+  token: number;
+  version: 1 | 2;
+  sections: BackupSection[];
+  targets: string[];
+  documents: BackupPreviewRow[];
+}
+
+export interface BackupSelection {
+  token: number;
+  sections: BackupSection[];
+  /** Omit skipped books. Only exact, conflict-free matches may be automatic. */
+  documents: Array<{
+    index: number;
+    target: number;
+    decision: 'automatic' | 'keepLocal' | 'useBackup';
+  }>;
+}
+
 export interface BackupExportSummary {
   path: string;
   documentCount: number;
   annotationCount: number;
   unavailableFolders?: number;
+}
+
+export interface StorageCapacity {
+  used: number;
+  limit: number;
+}
+
+export interface StorageUsage {
+  folders: StorageCapacity;
+  files: StorageCapacity;
+  bookmarks: StorageCapacity;
+  bookTags: StorageCapacity;
+  bookMetadata: StorageCapacity;
+  stateBytes: StorageCapacity;
+  serialCache?: (StorageCapacity & { reclaimable: number; busy: boolean }) | null;
+  readOnlyReason: string | null;
+}
+
+export interface BackupRestoreResult extends BackupImportSummary {
+  shelf: RefreshWorkspacesResponse;
+  favoriteFiles: FavoriteEntry[];
+  bookTags: Record<string, string[]>;
+  bookMetadata: Record<string, BookCustomMeta>;
+  readingStats: ReadingStats;
+  changedPositions: string[];
 }
 
 export interface BackupImportSummary {
@@ -213,6 +279,7 @@ export interface TocItem {
 }
 
 export interface DocumentSectionInfo {
+  sectionIds?: string[];
   index: number;
   total: number;
   title: string;
@@ -270,6 +337,7 @@ export interface WorkspaceNode {
 }
 
 export interface WorkspaceSnapshot {
+  scannedAt?: number;
   kind: WorkspaceKind;
   rootPath: string;
   displayName: string;
@@ -302,7 +370,17 @@ export interface ToggleFavoriteResponse {
   favoriteFiles: FavoriteEntry[];
 }
 
+export interface ParagraphLocator {
+  sectionId?: string | null;
+  exact: string;
+  prefix: string;
+  suffix: string;
+  offsetRatio: number;
+  bookRatio: number;
+}
+
 export interface ReadingPosition {
+  locator?: ParagraphLocator | null;
   scrollTop: number;
   scrollRatio: number;
   activeHeadingId: string | null;
@@ -343,6 +421,7 @@ export interface BootstrapPayload {
   activePosition: ReadingPosition | null;
   samplesAvailable: boolean;
   bootstrapError?: string | null;
+  openedFileExplicitly: boolean;
   consumedLaunchToken?: number | null;
 }
 
@@ -356,6 +435,8 @@ export interface OpenTargetResponse {
   recentFiles: RecentEntry[];
   openedFileExplicitly?: boolean;
   shelfImport?: {
+    /** An existing serial was replaced and its reading records were remapped. */
+    updatedPath?: string;
     requested: number;
     added: number;
     covered: number;
@@ -452,7 +533,14 @@ export interface SearchFileGroup {
   hits: SearchHit[];
 }
 
+export type SkipReason = 'unreadable' | 'pdf' | 'tooLarge' | 'unsupported' | 'byteLimit' | 'fileLimit';
+
 export interface WorkspaceSearchResponse {
+  skippedEntries?: { path: string; reason: SkipReason }[];
+  skippedCount?: number;
+  partialRoots?: string[];
+  partialEpubs?: [string, number, number][];
+  offlineRoots?: string[];
   query: string;
   groups: SearchFileGroup[];
   totalHits: number;
@@ -470,6 +558,7 @@ export interface WorkspaceSearchResponse {
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
 
 export interface AnnotationAnchor {
+  sectionId?: string | null;
   exact: string;
   prefix: string;
   suffix: string;

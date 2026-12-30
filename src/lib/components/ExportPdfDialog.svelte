@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
   import type {
     DocumentSectionInfo,
@@ -62,6 +63,7 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (
         document.querySelector(
           '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"]',

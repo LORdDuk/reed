@@ -268,14 +268,17 @@ export function collectTextRanges(
   return ranges;
 }
 
-export function openAncestorDetails(node: Node): void {
+export function openAncestorDetails(node: Node): boolean {
+  let changed = false;
   let el: HTMLElement | null = node instanceof HTMLElement ? node : node.parentElement;
   while (el) {
     if (el.tagName === 'DETAILS' && !(el as HTMLDetailsElement).open) {
       (el as HTMLDetailsElement).open = true;
+      changed = true;
     }
     el = el.parentElement;
   }
+  return changed;
 }
 
 export function scrollRangeIntoCenter(viewport: HTMLElement, range: Range): void {

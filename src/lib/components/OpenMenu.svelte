@@ -7,6 +7,7 @@
     onOpenFile: () => void;
     onOpenFolder: () => void;
     onOpenSamples: () => void;
+    onOpenSources?: () => void;
     onImportFile?: () => void;
     onImportFolder?: () => void;
     onClose: () => void;
@@ -20,6 +21,7 @@
     onOpenFile,
     onOpenFolder,
     onOpenSamples,
+    onOpenSources,
     onImportFile,
     onImportFolder,
     onClose,
@@ -56,6 +58,15 @@
 
   {#if onImportFile || !mobileMode}
     <div class="menu-divider" aria-hidden="true"></div>
+  {/if}
+
+  {#if onOpenSources}
+    <button type="button" class="menu-item" role="menuitem" {disabled} onclick={() => trigger(onOpenSources)}>
+      <span class="item-left">
+        <svg class="menu-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M2 8h12M8 2q-5 6 0 12q5-6 0-12" /></svg>
+        <span>远程书库与订阅</span>
+      </span>
+    </button>
   {/if}
 
   {#if onImportFile}

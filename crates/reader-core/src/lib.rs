@@ -1,5 +1,8 @@
 pub mod annotations;
+mod locator;
+pub use locator::ParagraphLocator;
 pub mod backlinks;
+pub mod backup;
 pub mod cbz;
 pub mod dialect;
 pub mod dictionary;
@@ -7,6 +10,7 @@ pub mod docx;
 pub mod epub;
 pub mod error;
 pub mod extensions;
+pub mod filenames;
 pub mod format;
 pub mod html;
 pub mod markdown;
@@ -98,8 +102,8 @@ pub use pptx::{
     MAX_PPTX_XML_BYTES, PPTX_SLIDES_PER_SECTION,
 };
 pub use search::{
-    SearchFileGroup, SearchOptions, SearchTruncation, WorkspaceSearchEngine,
-    WorkspaceSearchResponse,
+    SearchCoverage, SearchFileGroup, SearchOptions, SearchTruncation, SkipReason, SkippedEntry,
+    WorkspaceSearchEngine, WorkspaceSearchResponse, MAX_SKIPPED_ENTRIES,
 };
 pub use state::{
     sanitize_custom_font_family, sanitize_hex_color, AnnotationStorageMode, BookCustomMeta,
@@ -121,13 +125,14 @@ pub use workspace::{
     is_unc_path, normalize_display_path, open_target, open_target_with_limit,
     open_target_with_limits, path_compare_key, path_has_ignored_dir_relative_to, path_is_within,
     paths_equal, percent_decode_str, percent_encode_path_segments, read_document,
-    read_document_in_scope, read_document_in_scope_at_section, read_document_in_scope_with_limit,
-    read_file_bounded, read_scoped_asset, read_scoped_asset_with_limit,
-    reject_symlink_components_under, resolve_relative_markdown, rewrite_relative_image,
-    should_ignore_dir, strip_prefix_components, validate_exported_svg, write_safe_export_file,
-    ImageRewrite, RelativeMarkdownResolution, ScanLimits, ScopedAsset, WorkspaceKind,
-    WorkspaceNode, WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME, MAX_ASSET_BYTES,
-    MAX_DOCUMENT_BYTES, MAX_EXPORT_MEDIA_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
+    read_document_in_scope, read_document_in_scope_at_position, read_document_in_scope_at_section,
+    read_document_in_scope_with_limit, read_file_bounded, read_scoped_asset,
+    read_scoped_asset_with_limit, reject_symlink_components_under, resolve_relative_markdown,
+    rewrite_relative_image, should_ignore_dir, strip_prefix_components, validate_exported_svg,
+    write_safe_export_file, ImageRewrite, RelativeMarkdownResolution, ScanLimits, ScopedAsset,
+    WorkspaceKind, WorkspaceNode, WorkspaceScope, WorkspaceSnapshot, ASSET_PROTOCOL_SCHEME,
+    MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES, MAX_EXPORT_MEDIA_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
+    MAX_SCAN_FILES,
 };
 pub use xlsx::{
     parse_xlsx_file, MAX_XLSX_BYTES, MAX_XLSX_COLUMNS, MAX_XLSX_ENTRIES, MAX_XLSX_ROWS_PER_SHEET,

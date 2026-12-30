@@ -37,7 +37,7 @@ const MAX_UPDATE_REDIRECTS: usize = 5;
 #[cfg(desktop)]
 const UPDATE_PROGRESS_EVENT: &str = "reed://update-progress";
 
-#[cfg(any(desktop, test))]
+#[cfg(desktop)]
 fn validate_update_download_url(raw: &str) -> Result<(), String> {
     let parsed =
         tauri::Url::parse(raw.trim()).map_err(|_| "更新包下载地址格式无效。".to_string())?;
@@ -229,19 +229,50 @@ impl Drop for InstallingGuard {
     }
 }
 
-#[cfg(any(desktop, test))]
-fn build_release_url(version: &str) -> String {
-    let trimmed = version.trim();
-    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if bare.is_empty()
-        || bare.len() > 64
-        || !bare
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
-        return RELEASES_LATEST_URL.to_string();
+fn release_version(raw: &str) -> Option<semver::Version> {
+    let bare = raw.strip_prefix('v').unwrap_or(raw);
+    if bare.len() > 64 {
+        return None;
     }
-    format!("{RELEASES_TAG_PREFIX}v{bare}")
+    semver::Version::parse(bare).ok()
+}
+
+fn eligible(current: &semver::Version, candidate: &semver::Version) -> bool {
+    // Build metadata never changes precedence. Stable installations only
+    // follow stable releases, even across major-version boundaries.
+    (candidate.pre.is_empty() || !current.pre.is_empty())
+        && current.cmp_precedence(candidate).is_lt()
+}
+
+fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    matches!((release_version(current),release_version(candidate)),
+        (Some(current),Some(candidate)) if eligible(&current,&candidate))
+}
+
+fn release_url(prefix: &str, version: &str) -> String {
+    release_version(version).map_or_else(
+        || RELEASES_LATEST_URL.to_string(),
+        |v| format!("{RELEASES_TAG_PREFIX}{prefix}v{v}"),
+    )
+}
+
+#[cfg(desktop)]
+fn build_release_url(version: &str) -> String {
+    release_url("", version)
+}
+
+#[cfg(desktop)]
+fn desktop_offer(current: &str, normalized: &str, raw: &serde_json::Value) -> bool {
+    // The plugin normalizes all leading 'v' characters. Check the original
+    // signed-release descriptor before minting an install token, too.
+    let announced = raw
+        .get("version")
+        .or_else(|| raw.get("name"))
+        .and_then(|value| value.as_str());
+    announced
+        .and_then(release_version)
+        .is_some_and(|v| v.to_string() == normalized)
+        && is_newer_semver(current, normalized)
 }
 
 #[cfg(desktop)]
@@ -277,6 +308,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
 
     let updater = app
         .updater_builder()
+        .version_comparator(|current, candidate| eligible(&current, &candidate.version))
         .timeout(DOWNLOAD_TIMEOUT)
         .configure_client(|builder| builder.redirect(build_update_redirect_policy()))
         .build()
@@ -291,7 +323,9 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
         return Err("正在下载或安装更新，请稍候。".to_string());
     }
 
-    let Some(update) = maybe_update else {
+    let Some(update) = maybe_update
+        .filter(|update| desktop_offer(&current_version, &update.version, &update.raw_json))
+    else {
         if let Ok(mut slot) = updater_state.pending.lock() {
             *slot = None;
         }
@@ -343,57 +377,13 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResponse, St
     })
 }
 
-#[cfg(any(mobile, test))]
-const EMBEDDED_ANDROID_VERSION_JSON: &str = include_str!("../android-version.json");
-
-#[cfg(any(mobile, test))]
-pub(crate) fn parse_android_version_manifest(raw: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct AndroidVersionFile {
-        version: String,
-    }
-    let parsed: AndroidVersionFile = serde_json::from_str(raw).ok()?;
-    let bare = parsed
-        .version
-        .trim()
-        .strip_prefix('v')
-        .unwrap_or(parsed.version.trim());
-    if bare.is_empty()
-        || bare.len() > 64
-        || !bare
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
-        return None;
-    }
-    Some(bare.to_string())
-}
-
 pub fn current_app_version() -> String {
-    #[cfg(mobile)]
-    {
-        parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON)
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
-    }
-    #[cfg(desktop)]
-    {
-        env!("CARGO_PKG_VERSION").to_string()
-    }
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 #[cfg(any(mobile, test))]
 fn build_android_release_url(version: &str) -> String {
-    let trimmed = version.trim();
-    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if bare.is_empty()
-        || bare.len() > 64
-        || !bare
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
-        return RELEASES_LATEST_URL.to_string();
-    }
-    format!("{RELEASES_TAG_PREFIX}android-v{bare}")
+    release_url("android-", version)
 }
 
 #[cfg(any(mobile, test))]
@@ -401,77 +391,6 @@ const MOBILE_LATEST_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/LORdDuk/reed/release-metadata/android-latest.json";
 #[cfg(any(mobile, test))]
 const MAX_MOBILE_MANIFEST_BYTES: usize = 256 * 1024;
-
-#[cfg(any(mobile, test))]
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
-    let trimmed = raw.trim();
-    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let without_build = bare.split_once('+').map(|(c, _)| c).unwrap_or(bare);
-    let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) => {
-            if p.is_empty() {
-                return None;
-            }
-            (c, Some(p.to_string()))
-        }
-        None => (without_build, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, pre))
-}
-
-#[cfg(any(mobile, test))]
-fn compare_prerelease(cur_pre: &str, cand_pre: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let mut a_it = cur_pre.split('.');
-    let mut b_it = cand_pre.split('.');
-    loop {
-        match (a_it.next(), b_it.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(a), Some(b)) => {
-                if a == b {
-                    continue;
-                }
-                match (a.parse::<u64>(), b.parse::<u64>()) {
-                    (Ok(an), Ok(bn)) => return an.cmp(&bn),
-                    (Ok(_), Err(_)) => return Ordering::Less,
-                    (Err(_), Ok(_)) => return Ordering::Greater,
-                    (Err(_), Err(_)) => return a.cmp(b),
-                }
-            }
-        }
-    }
-}
-
-#[cfg(any(mobile, test))]
-pub(crate) fn is_newer_semver(current: &str, candidate: &str) -> bool {
-    let (Some(cur), Some(cand)) = (parse_semver_tuple(current), parse_semver_tuple(candidate))
-    else {
-        return false;
-    };
-    // Do not offer prerelease updates to users on a stable channel build.
-    if cur.3.is_none() && cand.3.is_some() {
-        return false;
-    }
-    if (cand.0, cand.1, cand.2) != (cur.0, cur.1, cur.2) {
-        return (cand.0, cand.1, cand.2) > (cur.0, cur.1, cur.2);
-    }
-    match (cur.3.as_deref(), cand.3.as_deref()) {
-        (Some(_), None) => true,
-        (Some(cur_p), Some(cand_p)) => {
-            compare_prerelease(cur_p, cand_p) == std::cmp::Ordering::Less
-        }
-        (None, Some(_)) | (None, None) => false,
-    }
-}
 
 #[cfg(any(mobile, test))]
 pub(crate) fn parse_mobile_latest_manifest(
@@ -492,7 +411,9 @@ pub(crate) fn parse_mobile_latest_manifest(
 
     let parsed: LatestManifest =
         serde_json::from_str(body).map_err(|err| format!("解析更新清单失败：{err}"))?;
-    let latest_version = parsed.version.trim().trim_start_matches('v').to_string();
+    let latest_version = release_version(&parsed.version)
+        .ok_or("更新清单版本号无效")?
+        .to_string();
     if !is_newer_semver(current_version, &latest_version) {
         return Ok(UpdateCheckResponse::UpToDate {
             current_version: current_version.to_string(),
@@ -858,6 +779,52 @@ mod tests {
     }
 
     #[test]
+    fn both_channels_share_release_syntax_and_precedence() {
+        for invalid in [
+            "",
+            "vv2.0.0",
+            " 2.0.0",
+            "02.0.0",
+            "2.00.0",
+            "2.0.01",
+            "2.1",
+            "2.0.0-alpha.01",
+            "2.0.0+",
+            "3.0.0-alpha..2",
+            "2.0.0++sha",
+            "3.0.0-",
+            "2.0.0/",
+            "2.0.0-测试",
+        ] {
+            assert!(release_version(invalid).is_none(), "{invalid}");
+            let raw = serde_json::json!({"version":invalid});
+            assert!(parse_mobile_latest_manifest(&raw.to_string(), "1.0.0").is_err());
+            #[cfg(desktop)]
+            assert!(!desktop_offer("1.0.0", "2.0.0", &raw));
+        }
+        for (current, announced, expected) in [
+            ("2.0.0", "3.0.0-beta.9", false),
+            ("2.0.0+1", "v2.0.0+20", false),
+            ("2.0.0-rc.2", "2.0.0-rc.10", true),
+            ("2.0.0-rc.1", "2.0.0", true),
+            ("2.0.0", "v2.1.0+release.4", true),
+            ("2.1.0", "2.0.99", false),
+        ] {
+            let raw = serde_json::json!({"version":announced});
+            let mobile = parse_mobile_latest_manifest(&raw.to_string(), current).unwrap();
+            assert_eq!(
+                matches!(mobile, UpdateCheckResponse::Available { .. }),
+                expected
+            );
+            #[cfg(desktop)]
+            assert_eq!(
+                desktop_offer(current, announced.trim_start_matches('v'), &raw),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn mobile_latest_manifest_detects_newer_semver_and_builds_url() {
         assert!(is_newer_semver("1.8.1", "1.9.0"));
         assert!(is_newer_semver("1.9.0", "v2.0.0"));
@@ -872,10 +839,10 @@ mod tests {
             "notes": "Android 客户端升级",
             "pub_date": "2026-12-26T04:00:00Z"
         }"#;
-        assert_eq!(
-            parse_android_version_manifest(EMBEDDED_ANDROID_VERSION_JSON).as_deref(),
-            Some("1.2.2")
-        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(current_app_version(), manifest["version"].as_str().unwrap());
+        assert!(is_newer_semver("1.2.2", &current_app_version()));
         let res = parse_mobile_latest_manifest(json, "1.0.0").unwrap();
         match res {
             UpdateCheckResponse::Available {

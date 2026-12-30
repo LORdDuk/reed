@@ -1,3 +1,6 @@
+mod inspect;
+pub use inspect::inspect_text_stream;
+
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -59,33 +62,33 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, String) {
         );
     }
 
-    if let Some(utf16_enc) = detect_bomless_utf16(bytes) {
-        let (decoded, _) = utf16_enc.decode_without_bom_handling(bytes);
-        let label = if utf16_enc == UTF_16LE {
-            "UTF-16LE"
-        } else {
-            "UTF-16BE"
-        };
-        return (normalize_line_endings(decoded), label.to_string());
-    }
+    let actual = fallback_encoding(bytes, bytes.len() as u64);
+    let (decoded, _) = actual.decode_without_bom_handling(bytes);
+    let label = if actual == GB18030 {
+        "GB18030"
+    } else {
+        actual.name()
+    };
+    (normalize_line_endings(decoded), label.to_string())
+}
 
+// Both the complete reader and the bounded stream probe use this fallback
+// only after a strict UTF-8 pass. The first 64 KiB suffice for detection.
+fn fallback_encoding(bytes: &[u8], length: u64) -> &'static Encoding {
+    if length.is_multiple_of(2) {
+        if let Some(encoding) = detect_bomless_utf16(bytes) {
+            return encoding;
+        }
+    }
     let sample_len = bytes.len().min(64 * 1024);
     let mut detector = EncodingDetector::new();
-    detector.feed(&bytes[..sample_len], bytes.len() == sample_len);
+    detector.feed(&bytes[..sample_len], length == sample_len as u64);
     let guessed = detector.guess(None, true);
-    let actual = if guessed == encoding_rs::GBK {
+    if guessed == encoding_rs::GBK {
         GB18030
     } else {
         guessed
-    };
-    let label = if actual == GB18030 {
-        "GB18030".to_string()
-    } else {
-        actual.name().to_string()
-    };
-
-    let (decoded, _) = actual.decode_without_bom_handling(bytes);
-    (normalize_line_endings(decoded), label)
+    }
 }
 
 fn is_ascii_utf16_text_byte(b: u8) -> bool {
@@ -261,21 +264,50 @@ pub fn parse_plain_text_bytes(
     path: Option<&Path>,
     requested_section: Option<usize>,
 ) -> RenderedDocument {
-    parse_plain_text_bytes_with_threshold(
+    parse_plain_text_at_position(bytes, path, requested_section, None)
+}
+
+pub(crate) fn parse_plain_text_at_position(
+    bytes: &[u8],
+    path: Option<&Path>,
+    requested_section: Option<usize>,
+    position: Option<&crate::ReadingPosition>,
+) -> RenderedDocument {
+    parse_plain_text_impl(
         bytes,
         path,
         requested_section,
         TXT_SECTION_THRESHOLD_BYTES,
         TXT_FALLBACK_CHUNK_BYTES,
+        position,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn parse_plain_text_bytes_with_threshold(
     bytes: &[u8],
     path: Option<&Path>,
     requested_section: Option<usize>,
     section_threshold_bytes: usize,
     chunk_bytes: usize,
+) -> RenderedDocument {
+    parse_plain_text_impl(
+        bytes,
+        path,
+        requested_section,
+        section_threshold_bytes,
+        chunk_bytes,
+        None,
+    )
+}
+
+fn parse_plain_text_impl(
+    bytes: &[u8],
+    path: Option<&Path>,
+    requested_section: Option<usize>,
+    section_threshold_bytes: usize,
+    chunk_bytes: usize,
+    position: Option<&crate::ReadingPosition>,
 ) -> RenderedDocument {
     let (decoded, encoding_label) = decode_text_bytes(bytes);
     let log_mode = path.is_some_and(is_log_file);
@@ -386,9 +418,32 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         chunk_bytes.max(1024),
     );
     let total_sections = sections.len();
-    let active_idx = requested_section
-        .unwrap_or(0)
-        .min(total_sections.saturating_sub(1));
+    // The first real line survives reordering, unlike generated chunk numbers.
+    let section_ids: Vec<_> = sections
+        .iter()
+        .map(|s| {
+            let start = decoded[s.start_byte..s.end_byte].trim_start();
+            crate::locator::section_id(
+                &start
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(160)
+                    .collect::<String>(),
+            )
+        })
+        .collect();
+    let active_idx =
+        crate::locator::restore_section(&section_ids, requested_section, position, |locator| {
+            crate::locator::find_content(
+                locator,
+                sections
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (i, &decoded[s.start_byte..s.end_byte])),
+            )
+        });
 
     let mut headings_by_section: Vec<Vec<(usize, &DetectedHeading)>> =
         vec![Vec::new(); total_sections];
@@ -461,6 +516,7 @@ pub(crate) fn parse_plain_text_bytes_with_threshold(
         toc,
         stats,
         section: Some(DocumentSectionInfo {
+            section_ids,
             index: active_idx,
             total: total_sections,
             title: active_section.title.clone(),
@@ -1313,6 +1369,34 @@ mod tests {
             .contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
         for item in &doc.toc {
             assert!(doc.html.contains(&format!("id=\"{}\"", item.id)));
+        }
+    }
+
+    #[test]
+    fn saved_txt_position_survives_insertion_renaming_and_reordering() {
+        let section = |title: &str, body: &str| format!("{title}\n{}\n\n", body.repeat(40));
+        let a = section("第一章 开端", "春日");
+        let b = section("第二章 行旅", "芦苇与飞鸟");
+        let c = section("第三章 再会", "秋风");
+        let parse =
+            |book: &str, pos| parse_plain_text_impl(book.as_bytes(), None, Some(1), 64, 1024, pos);
+        let old = parse(&format!("{a}{b}{c}"), None).section.unwrap();
+        let pos: crate::ReadingPosition = serde_json::from_value(serde_json::json!({
+            "sectionIndex": 1, "scrollTop": 0, "scrollRatio": 0.3, "updatedAt": 1,
+            "locator": {"sectionId": old.section_ids[1], "exact": "芦苇与飞鸟"}
+        }))
+        .unwrap();
+        for (book, expected) in [
+            (format!("{b}{a}{c}"), 0),
+            (format!("{a}{c}{b}"), 2),
+            (
+                format!("{a}{c}{b}").replace("第二章 行旅", "第四章 改题"),
+                2,
+            ),
+        ] {
+            let doc = parse(&book, Some(&pos));
+            assert_eq!(doc.section.unwrap().index, expected);
+            assert!(doc.html.contains("芦苇与飞鸟"));
         }
     }
 

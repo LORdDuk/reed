@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import { copyTextToClipboard } from '../clipboard';
   import { extractExternalUrlLabel, validateSafeExternalUrl } from '../urlSafety';
 
@@ -39,11 +40,7 @@
 
   function hasHigherLayer(): boolean {
     if (typeof document === 'undefined') return false;
-    return (
-      document.querySelector(
-        '[role="dialog"][aria-modal="true"], [data-modal-layer], [role="menu"]',
-      ) !== null
-    );
+    return hasOpenModal('[data-modal-layer], [role="menu"]');
   }
 
   $effect(() => {

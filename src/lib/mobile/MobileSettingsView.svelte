@@ -1,4 +1,5 @@
 <script lang="ts">
+  import StorageUsageCard from '../components/StorageUsageCard.svelte';
   import {
     DEFAULT_CUSTOM_THEME_COLORS,
     PAPER_THEME_PRESETS,
@@ -323,8 +324,8 @@
     <div class="msv-group-label">数据与备份</div>
     <div class="msv-card">
       <div class="msv-block">
-        <div class="msv-row-hint">
-          备份包含主题、排版偏好和批注，不含书签、阅读进度与原文。便携批注仅覆盖已打开的文件夹。
+        <div class="msv-row-hint backup-hint">
+          可选偏好、批注、书签、标签、书目、收藏、进度和统计。换机后请先导入原书，再恢复记录。
         </div>
         <div class="msv-backup-grid">
           <button
@@ -346,6 +347,7 @@
         </div>
       </div>
     </div>
+    <StorageUsageCard {backupBusy} />
   </div>
 
   <div class="msv-group">
@@ -719,6 +721,8 @@
   .msv-inline-btn.is-muted {
     color: var(--text-secondary);
   }
+
+  .msv-row-hint.backup-hint { color: var(--text-secondary); }
 
   .msv-backup-grid {
     display: grid;

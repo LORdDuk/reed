@@ -127,6 +127,13 @@ describe('v1.7.0 pdfEnhance helpers', () => {
     expect(getPdfAnnotationPage(makeAnnotation({ sourceLine: 0, sectionIndex: null }))).toBe(1);
   });
 
+  it('relocates reflow excerpts that span a PDF.js line break', () => {
+    const layer = document.createElement('div');
+    layer.innerHTML = '<span>A physical</span><br><span>line break.</span>';
+    const hit = findPdfAnnotationRange(layer, makeAnnotation({ exact: 'physical line' }));
+    expect(hit?.toString()).toBe('physicalline');
+  });
+
   it('finds annotation ranges with multi-span whitespace collapse and prefix/suffix disambiguation', () => {
     const container = document.createElement('div');
     const s1 = document.createElement('span');

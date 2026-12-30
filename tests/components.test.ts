@@ -15,6 +15,12 @@ import type { Annotation, LibraryBookItem, WorkspaceSnapshot } from '../src/lib/
 
 vi.mock('../src/lib/api', () => ({
   getBookCover: vi.fn().mockResolvedValue({ dataUrl: null }),
+  getStorageUsage: vi.fn().mockResolvedValue({
+    folders: { used: 2, limit: 20 }, files: { used: 1, limit: 1000 },
+    bookmarks: { used: 0, limit: 500 }, bookTags: { used: 0, limit: 1000 },
+    bookMetadata: { used: 0, limit: 1000 }, stateBytes: { used: 8192, limit: 16777216 },
+    readOnlyReason: null,
+  }),
 }));
 
 function makeWorkspace(): WorkspaceSnapshot {
@@ -775,6 +781,8 @@ describe('AppSettingsModal.svelte', () => {
     };
 
     const { rerender } = render(AppSettingsModal, { props: baseProps });
+    await screen.findByText('2 / 20');
+    expect(screen.getAllByRole('meter')).toHaveLength(6);
 
     const dialog = screen.getByRole('dialog', { name: '外观与应用设置' });
     expect(dialog.closest('[data-modal-layer="app-settings-modal"]')).toBeTruthy();

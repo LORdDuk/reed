@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
 
   interface Props {
@@ -44,6 +45,7 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();

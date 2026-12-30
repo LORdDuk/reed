@@ -358,6 +358,7 @@ pub fn parse_tabular_bytes(
         let sec_title = items[active_idx].title.clone();
         (
             Some(DocumentSectionInfo {
+                section_ids: Vec::new(),
                 index: active_idx,
                 total: total_sections,
                 title: sec_title,

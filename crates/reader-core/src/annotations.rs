@@ -1,4 +1,5 @@
 mod recycle;
+mod restore;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -111,6 +112,8 @@ pub struct AnnotationImport<'a> {
 
 #[derive(Debug, Default)]
 pub struct AnnotationImportStats {
+    /// Number of local annotations before the merge, for the restore preview.
+    pub existing: usize,
     pub restored_documents: usize,
     pub added: usize,
     pub conflicts: usize,
@@ -244,7 +247,8 @@ fn portable_annotation_sidecar_hash(rel_posix: &str) -> String {
 #[derive(Debug)]
 pub struct FileAnnotationStore {
     dir: PathBuf,
-    io_lock: Mutex<()>,
+    // A failed coordinated recovery also freezes independent sidecar writes.
+    io_lock: Mutex<Option<String>>,
     id_seq: AtomicU64,
 }
 
@@ -252,9 +256,22 @@ impl FileAnnotationStore {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            io_lock: Mutex::new(()),
+            io_lock: Mutex::new(None),
             id_seq: AtomicU64::new(0),
         }
+    }
+
+    pub fn suspend_writes(&self, reason: &str) {
+        let mut guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(|| reason.to_owned());
+    }
+
+    fn lock_for_write(&self) -> Result<std::sync::MutexGuard<'_, Option<String>>, CoreError> {
+        let guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = &*guard {
+            return Err(CoreError::Render(reason.clone()));
+        }
+        Ok(guard)
     }
 
     /// Normalize a document path consistently before and after rename/delete by
@@ -720,6 +737,10 @@ impl FileAnnotationStore {
             return None;
         }
         Some(AnnotationAnchor {
+            section_id: anchor
+                .section_id
+                .as_deref()
+                .and_then(crate::locator::valid_id),
             exact: truncate_chars(exact_trimmed, MAX_EXACT_CHARS),
             prefix: truncate_tail_chars(&anchor.prefix, MAX_CONTEXT_CHARS),
             suffix: truncate_chars(&anchor.suffix, MAX_CONTEXT_CHARS),
@@ -806,7 +827,7 @@ impl FileAnnotationStore {
         destination: &Path,
         baseline: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let dir = destination
             .parent()
             .ok_or_else(|| CoreError::InvalidPath(normalize_display_path(destination)))?;
@@ -880,13 +901,37 @@ impl FileAnnotationStore {
         self.list_with_limit(doc_path, portable_root, MAX_BACKUP_BYTES)
     }
 
+    /// Failure to inspect any store is not evidence that
+    /// a book has no notes. Never replay archived notes while clearing a shelf.
+    pub fn has_sidecar<'a>(
+        &self,
+        doc: &Path,
+        roots: impl Iterator<Item = &'a Path>,
+    ) -> Result<bool, CoreError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let exists = |path: &Path| !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if exists(&self.sidecar_path_for_normalized(&Self::normalized_doc_path(doc))) {
+            return Ok(true);
+        }
+        for root in roots {
+            if let Some((_, sidecar, _)) = Self::portable_sidecar_for(doc, root)? {
+                if exists(&sidecar) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Validate both stores before moving the file and report whether the
+    /// stable backup identity must follow annotations even without history.
     pub fn validate_rename_source(
         &self,
         doc_path: &Path,
         portable_root: Option<&Path>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         self.list_with_limit(doc_path, portable_root, MAX_SIDECAR_BYTES)
-            .map(|_| ())
+            .map(|notes| !notes.is_empty())
     }
 
     fn list_with_limit(
@@ -895,17 +940,19 @@ impl FileAnnotationStore {
         portable_root: Option<&Path>,
         limit: usize,
     ) -> Result<Vec<Annotation>, CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let suspension = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = Self::normalized_doc_path(doc_path);
         let portable = match portable_root {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
             None => None,
         };
-        self.restore_archived_locked(
-            doc_path,
-            &normalized,
-            portable.as_ref().map(|(_, path, _)| path.as_path()),
-        )?;
+        if suspension.is_none() {
+            self.restore_archived_locked(
+                doc_path,
+                &normalized,
+                portable.as_ref().map(|(_, path, _)| path.as_path()),
+            )?;
+        }
         let mut doc = self.read_seed_annotations_locked(
             &normalized,
             portable.as_ref().map(|(_, s, _)| s.as_path()),
@@ -939,7 +986,7 @@ impl FileAnnotationStore {
         };
         let sanitized_note = truncate_chars(note.trim(), MAX_NOTE_CHARS);
 
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let normalized = Self::normalized_doc_path(doc_path);
         let portable = match portable_root {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
@@ -1022,7 +1069,7 @@ impl FileAnnotationStore {
         color: Option<HighlightColor>,
         note: Option<String>,
     ) -> Result<Annotation, CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let normalized = Self::normalized_doc_path(doc_path);
         let portable = match portable_root {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
@@ -1080,7 +1127,7 @@ impl FileAnnotationStore {
         portable_root: Option<&Path>,
         id: &str,
     ) -> Result<bool, CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let normalized = Self::normalized_doc_path(doc_path);
         let portable = match portable_root {
             Some(root) => Self::portable_sidecar_for(doc_path, root)?,
@@ -1144,7 +1191,7 @@ impl FileAnnotationStore {
         doc_path: &Path,
         portable_root: Option<&Path>,
     ) -> Result<bool, CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let normalized = Self::normalized_doc_path(doc_path);
         let canon_sidecar = self.sidecar_path_for_normalized(&normalized);
         let mut removed = false;
@@ -1181,7 +1228,7 @@ impl FileAnnotationStore {
         new_path: &Path,
         portable_root: Option<&Path>,
     ) -> Result<(), CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let old_norm = Self::normalized_doc_path(old_path);
         let new_norm = Self::normalized_doc_path(new_path);
         let mut old_sidecar = self.sidecar_path_for_normalized(&old_norm);
@@ -1281,7 +1328,7 @@ impl FileAnnotationStore {
         &self,
         imports: &[AnnotationImport<'_>],
     ) -> Result<AnnotationImportStats, CoreError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_for_write()?;
         let mut destinations = std::collections::HashSet::new();
         let mut changes = Vec::new();
         for item in imports {
@@ -1307,6 +1354,7 @@ impl FileAnnotationStore {
                     total.restored_documents, item.path.display(), changes.len() - index - 1,
                 ))
             })?;
+            total.existing += result.existing;
             total.restored_documents += result.restored_documents;
             total.added += result.added;
             total.conflicts += result.conflicts;
@@ -1320,9 +1368,8 @@ impl FileAnnotationStore {
         item: &AnnotationImport<'_>,
         commit: bool,
     ) -> Result<AnnotationImportStats, CoreError> {
-        let mut stats = AnnotationImportStats::default();
         if item.incoming.is_empty() {
-            return Ok(stats);
+            return Ok(AnnotationImportStats::default());
         }
         if item.incoming.len() > MAX_ANNOTATIONS_PER_DOC * 4 {
             return Err(CoreError::Render("导入批注数量超出上限。".into()));
@@ -1339,12 +1386,35 @@ impl FileAnnotationStore {
             &normalized,
             portable.as_ref().map(|(_, p, _)| p.as_path()),
         )?;
+        let (doc, stats) = self.prepare_notes_locked(item, &normalized, portable.as_ref())?;
+        if stats.restored_documents == 0 {
+            return Ok(stats);
+        }
+        if !commit {
+            Self::encode_sidecar(target, &doc)?;
+        } else if let Some((dir, path, _)) = &portable {
+            Self::write_file_atomic_in_portable(dir, path, &doc)?;
+            remove_file_ignore_not_found(&local)?;
+        } else {
+            self.write_file_atomic(&local, &doc)?;
+        }
+        Ok(stats)
+    }
+
+    fn prepare_notes_locked(
+        &self,
+        item: &AnnotationImport<'_>,
+        normalized: &str,
+        portable: Option<&(PathBuf, PathBuf, String)>,
+    ) -> Result<(DocumentAnnotations, AnnotationImportStats), CoreError> {
+        let mut stats = AnnotationImportStats::default();
         let mut doc = Self::sanitize_document_annotations(self.read_seed_annotations_locked(
-            &normalized,
-            portable.as_ref().map(|(_, p, _)| p.as_path()),
-            portable.as_ref().map(|(_, _, rel)| rel.as_str()),
+            normalized,
+            portable.map(|(_, p, _)| p.as_path()),
+            portable.map(|(_, _, rel)| rel.as_str()),
             MAX_SIDECAR_BYTES,
         )?);
+        stats.existing = doc.annotations.len();
         for candidate in item.incoming.iter().filter_map(Self::sanitize_annotation) {
             let before = doc.annotations.len();
             let collision = doc.annotations.iter().any(|a| a.id == candidate.id);
@@ -1357,25 +1427,13 @@ impl FileAnnotationStore {
                 }
             }
         }
-        if stats.added + stats.conflicts == 0 {
-            return Ok(stats);
-        }
         doc.version = ANNOTATION_SCHEMA_VERSION;
         doc.doc_path = portable
-            .as_ref()
             .map(|(_, _, rel)| rel.clone())
-            .unwrap_or(normalized);
+            .unwrap_or_else(|| normalized.to_owned());
         Self::sort_annotations(&mut doc.annotations);
-        if !commit {
-            Self::encode_sidecar(target, &doc)?;
-        } else if let Some((dir, path, _)) = &portable {
-            Self::write_file_atomic_in_portable(dir, path, &doc)?;
-            remove_file_ignore_not_found(&local)?;
-        } else {
-            self.write_file_atomic(&local, &doc)?;
-        }
-        stats.restored_documents = 1;
-        Ok(stats)
+        stats.restored_documents = usize::from(stats.added + stats.conflicts > 0);
+        Ok((doc, stats))
     }
 
     fn read_sidecars_from_dir(dir: &Path) -> Result<Vec<DocumentAnnotations>, CoreError> {
@@ -1835,6 +1893,7 @@ mod tests {
 
     fn sample_anchor(exact: &str, line: usize, heading: Option<&str>) -> AnnotationAnchor {
         AnnotationAnchor {
+            section_id: None,
             exact: exact.to_string(),
             prefix: "前文".to_string(),
             suffix: "后文".to_string(),
@@ -1955,6 +2014,7 @@ mod tests {
             .create(
                 &doc2,
                 AnnotationAnchor {
+                    section_id: None,
                     exact: "target".to_string(),
                     prefix: long_prefix,
                     suffix: String::new(),
@@ -2044,6 +2104,7 @@ mod tests {
             Annotation {
                 id: "ann-1".to_string(),
                 anchor: AnnotationAnchor {
+                    section_id: None,
                     exact: "第一行引文\n\n第二行引文".to_string(),
                     prefix: String::new(),
                     suffix: String::new(),
@@ -2060,6 +2121,7 @@ mod tests {
             Annotation {
                 id: "ann-2".to_string(),
                 anchor: AnnotationAnchor {
+                    section_id: None,
                     exact: "无标题段".to_string(),
                     prefix: String::new(),
                     suffix: String::new(),
@@ -2076,6 +2138,7 @@ mod tests {
             Annotation {
                 id: "ann-3".to_string(),
                 anchor: AnnotationAnchor {
+                    section_id: None,
                     exact: "回到核心".to_string(),
                     prefix: String::new(),
                     suffix: String::new(),
@@ -2113,6 +2176,7 @@ mod tests {
             .create(
                 &dst,
                 AnnotationAnchor {
+                    section_id: None,
                     exact: "ghost".to_string(),
                     prefix: String::new(),
                     suffix: String::new(),
@@ -2148,6 +2212,7 @@ mod tests {
         let cr_ann = vec![Annotation {
             id: "ann-cr".to_string(),
             anchor: AnnotationAnchor {
+                section_id: None,
                 exact: "line1\r# injected".to_string(),
                 prefix: String::new(),
                 suffix: String::new(),
@@ -2465,6 +2530,7 @@ mod tests {
         let md_ann = Annotation {
             id: "ann-md-1".to_string(),
             anchor: AnnotationAnchor {
+                section_id: None,
                 exact: "line text".to_string(),
                 prefix: String::new(),
                 suffix: String::new(),
@@ -2485,6 +2551,7 @@ mod tests {
         let pdf_ann = Annotation {
             id: "ann-pdf-1".to_string(),
             anchor: AnnotationAnchor {
+                section_id: None,
                 exact: "pdf quote".to_string(),
                 prefix: String::new(),
                 suffix: String::new(),

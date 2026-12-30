@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
   import { parseAndSanitizeMermaidSvg } from '../enhancers/mermaid';
   import type { LightboxMedia } from '../types';
@@ -82,6 +83,7 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (
         document.querySelector(
           '[data-modal-layer="close-confirm"], [data-modal-layer="update-dialog"], [data-modal-layer="rename-dialog"], [data-modal-layer="export-pdf-dialog"], [data-modal-layer="pdf-extract-dialog"], [data-modal-layer="app-settings-modal"], [data-modal-layer="global-annotations-modal"], [data-modal-layer="reading-stats-modal"], [data-modal-layer="book-meta-modal"], [data-modal-layer="tag-editor-modal"], [data-modal-layer="mobile-action-sheet"], [data-modal-layer="workspace-search"], [data-modal-layer="quick-switcher"], [data-modal-layer="shortcuts-dialog"], [data-modal-layer="mobile-sheet"]',

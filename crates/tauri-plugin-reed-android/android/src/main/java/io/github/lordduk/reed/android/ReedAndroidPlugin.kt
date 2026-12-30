@@ -5,13 +5,16 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.view.ActionMode
 import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -23,6 +26,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import app.tauri.plugin.PluginManager
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URL
@@ -38,6 +42,11 @@ class SystemBarsArgs {
   var darkIcons: Boolean = true
   var statusBarColor: String = "transparent"
   var navBarColor: String = "transparent"
+}
+
+@InvokeArg
+class SelectionToolbarArgs {
+  var visible: Boolean = false
 }
 
 @InvokeArg
@@ -61,11 +70,21 @@ class VolumeKeyArgs {
 }
 
 @InvokeArg
-class TtsSpeakArgs {
-  var text: String = ""
-  var rate: Float = 1.0f
-  var voiceId: String? = null
-  var utteranceId: String = ""
+class TtsCommandArgs {
+  var sessionId = ""
+  var action = ""
+  var title = ""
+  var blocks: List<String> = emptyList()
+  var boundaries: List<Int> = emptyList()
+  var index = 0
+  var rate = 1f
+  var voiceId = ""
+  var sleep = 0
+}
+
+@InvokeArg
+class DocumentNameArgs {
+  var uri: String = ""
 }
 
 @InvokeArg
@@ -85,8 +104,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     private const val EVENT_INTENT_RECEIVED = "intent-received"
     private const val EVENT_VOLUME_KEY = "volume-key"
     private const val EVENT_TTS = "tts-event"
-    // Keep the overflow entry so Rust rejects the entire oversized selection.
-    private const val MAX_INTENT_URIS = 101
+    private const val EVENT_FONT_READY = "reader-font-ready"
     private const val ALLOWED_MANIFEST_URL =
       "https://raw.githubusercontent.com/LORdDuk/reed/release-metadata/android-latest.json"
     private const val MAX_MANIFEST_BYTES = 256 * 1024
@@ -97,25 +115,63 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       "objects.githubusercontent.com",
     )
 
-    @Volatile
-    private var activeInstance: WeakReference<ReedAndroidPlugin>? = null
+    private val binding = ReaderPluginBinding<ReedAndroidPlugin>(
+      owner = { it.activity },
+      registration = { it.handle?.let { handle -> handle.name to handle.config } },
+      dispose = { it.disposeInstance() },
+    )
 
-    fun handleKeyEvent(event: KeyEvent): Boolean {
-      return activeInstance?.get()?.onDispatchKeyEvent(event) ?: false
+    fun onReaderWebViewCreated(owner: Activity, webView: WebView) {
+      if (owner.isDestroyed || owner.isFinishing) return
+      val (name, config) = binding.registrationFor(owner) ?: return
+      PluginManager.load(webView, name, ReedAndroidPlugin(owner), config)
+    }
+
+    fun onSelectionModeStarted(owner: Activity, mode: ActionMode) {
+      val plugin = binding.current ?: return
+      if (plugin.activity !== owner) return
+      plugin.selectionMode.started(mode, plugin.readerWebView?.get()?.hasFocus() == true)
+    }
+
+    fun onSelectionModeFinished(owner: Activity, mode: ActionMode) {
+      val plugin = binding.current ?: return
+      if (plugin.activity === owner) plugin.selectionMode.finished(mode)
+    }
+
+    fun handleKeyEvent(owner: Activity, event: KeyEvent): Boolean {
+      val plugin = binding.current ?: return false
+      return plugin.activity === owner && plugin.onDispatchKeyEvent(event)
+    }
+
+    // Called directly by the receiving Activity, even before Tauri has a
+    // plugin. PluginManager.onNewIntent does not identify its originating UI.
+    fun receiveIntent(owner: Activity, intent: Intent?) {
+      val request = extractReaderIntent(intent) ?: return
+      val plugin = binding.current
+      if (plugin != null && plugin.activity === owner && plugin.startupConsumed &&
+        plugin.hasListener(EVENT_INTENT_RECEIVED)) {
+        plugin.trigger(EVENT_INTENT_RECEIVED, plugin.buildIntentPayload(request.action, request.uris))
+      } else {
+        (owner as ReaderIntentHost).readerRequests.add(request)
+      }
     }
   }
 
-  private val pendingLock = Any()
-  private val pendingUris = mutableListOf<String>()
-  private var pendingAction: String? = null
-  private var coldStartCaptured = false
+  private var startupConsumed = false
 
   @Volatile
   private var volumeKeyPagingEnabled = false
-  private val ttsLock = Any()
-  @Volatile
-  private var ttsEngine: AndroidTtsEngine? = null
+  private var cancelVoiceProbe: (() -> Unit)? = null
+  private val selectionMode = ReaderSelectionMode(activity) { readerWebView?.get() }
+  private var readerWebView: WeakReference<WebView>? = null
+  private var backgrounded = false
+  private var latestSpeech: SpeechEvent? = null
   private val bgExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+
+  private class PendingWork(private val invoke: Invoke, private val block: () -> Unit) : Runnable {
+    override fun run() = block()
+    fun cancel() { invoke.reject("Reader activity closed") }
+  }
 
   private fun runBackground(invoke: Invoke, block: () -> Unit) {
     if (bgExecutor.isShutdown) {
@@ -123,7 +179,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
     try {
-      bgExecutor.execute { block() }
+      bgExecutor.execute(PendingWork(invoke, block))
     } catch (_: RejectedExecutionException) {
       invoke.reject("Plugin background worker unavailable")
     }
@@ -142,25 +198,49 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   init {
-    activeInstance = WeakReference(this)
+    binding.attach(this)
     val appCompat = activity as? AppCompatActivity
     appCompat?.runOnUiThread {
-      appCompat.onBackPressedDispatcher.addCallback(appCompat, backCallback)
+      if (binding.current === this) appCompat.onBackPressedDispatcher.addCallback(appCompat, backCallback)
     }
   }
 
-  private fun ensureTts(): AndroidTtsEngine {
-    ttsEngine?.let { return it }
-    synchronized(ttsLock) {
-      ttsEngine?.let { return it }
-      return AndroidTtsEngine(activity) { type, utteranceId ->
-        val payload = JSObject().apply {
-          put("type", type)
-          put("utteranceId", utteranceId)
-        }
-        trigger(EVENT_TTS, payload)
-      }.also { ttsEngine = it }
+  override fun onPause(activity: AppCompatActivity) {
+    if (!binding.owns(this, activity)) return super.onPause(activity)
+    backgrounded = true
+    selectionMode.update(false)
+    super.onPause(activity)
+  }
+
+  override fun onResume(activity: AppCompatActivity) {
+    super.onResume(activity)
+    if (!binding.owns(this, activity)) return
+    backgrounded = false
+    latestSpeech?.let { event ->
+      latestSpeech = null
+      runCatching { emitSpeech(event) }
     }
+  }
+
+  private fun emitSpeech(event: SpeechEvent) {
+    // A suspended WebView must not accumulate one callback per paragraph.
+    if (backgrounded) {
+      latestSpeech = event
+      return
+    }
+    trigger(EVENT_TTS, JSObject().apply {
+      put("sessionId", event.sessionId)
+      put("type", event.type)
+      put("index", event.index)
+      put("sleep", event.sleep)
+      event.attachment?.let { snapshot ->
+        put("attachId", snapshot.requestId)
+        put("totalBlocks", snapshot.total)
+        put("rate", snapshot.rate)
+        put("voiceId", snapshot.voice)
+        put("title", snapshot.title)
+      }
+    })
   }
 
   private fun onDispatchKeyEvent(event: KeyEvent): Boolean {
@@ -182,76 +262,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun updateBackCallbackState() {
     activity.runOnUiThread {
-      backCallback.isEnabled = hasListener(EVENT_BACK_PRESSED)
-    }
-  }
-
-  private fun extractContentUris(intent: Intent?): Pair<String, List<String>>? {
-    if (intent == null) return null
-    val action = intent.action ?: return null
-    val collected = linkedSetOf<String>()
-
-    fun addIfContent(uri: Uri?) {
-      if (uri == null || collected.size >= MAX_INTENT_URIS) return
-      if (uri.scheme.equals("content", ignoreCase = true)) {
-        collected.add(uri.toString())
-      }
-    }
-
-    val normalizedAction = when (action) {
-      Intent.ACTION_VIEW -> {
-        addIfContent(intent.data)
-        "view"
-      }
-      Intent.ACTION_SEND -> {
-        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-          @Suppress("DEPRECATION")
-          intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-        }
-        addIfContent(streamUri)
-        intent.clipData?.let { clip ->
-          for (i in 0 until clip.itemCount) {
-            addIfContent(clip.getItemAt(i)?.uri)
-          }
-        }
-        "send"
-      }
-      Intent.ACTION_SEND_MULTIPLE -> {
-        val streamUris: List<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-          @Suppress("DEPRECATION")
-          intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-        }
-        streamUris?.forEach { addIfContent(it) }
-        intent.clipData?.let { clip ->
-          for (i in 0 until clip.itemCount) {
-            addIfContent(clip.getItemAt(i)?.uri)
-          }
-        }
-        "send_multiple"
-      }
-      else -> return null
-    }
-
-    if (collected.isEmpty()) return null
-    return normalizedAction to collected.toList()
-  }
-
-  private fun enqueuePending(action: String, uris: List<String>) {
-    synchronized(pendingLock) {
-      if (pendingAction == null) {
-        pendingAction = action
-      }
-      val existing = pendingUris.toSet()
-      for (u in uris) {
-        if (pendingUris.size >= MAX_INTENT_URIS) break
-        if (!existing.contains(u) && !pendingUris.contains(u)) {
-          pendingUris.add(u)
-        }
-      }
+      backCallback.isEnabled = binding.current === this && hasListener(EVENT_BACK_PRESSED)
     }
   }
 
@@ -264,37 +275,55 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  // Older WebViews expose zero CSS safe-area values even when the activity is
+  // edge-to-edge. Fit the content frame once and pass only the remaining insets
+  // to the WebView, so newer versions don't add a second safe area.
+  private fun fitReaderWindow() {
+    val content = activity.findViewById<View>(android.R.id.content) ?: return
+    ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+      val types = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+      val safe = insets.getInsets(types)
+      val bottom = maxOf(safe.bottom, insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+      view.setPadding(safe.left, safe.top, safe.right, bottom)
+      insets.inset(safe.left, safe.top, safe.right, bottom)
+    }
+    ViewCompat.requestApplyInsets(content)
+  }
+
   override fun load(webView: WebView) {
-    if (!coldStartCaptured) {
-      coldStartCaptured = true
-      extractContentUris(activity.intent)?.let { (action, uris) ->
-        enqueuePending(action, uris)
+    if (activity.isDestroyed || binding.current !== this) return
+    readerWebView = WeakReference(webView)
+    activity.runOnUiThread {
+      if (binding.current === this) {
+        fitReaderWindow()
+        // Rebind after Activity recreation without retaining the previous WebView.
+        ReadingService.publish = { event -> binding.current?.emitSpeech(event) }
       }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      // Exclusion rects give gestures to the app. Keep BOTH edges available for Back.
+      webView.setSystemGestureExclusionRects(emptyList())
     }
     updateBackCallbackState()
   }
 
-  override fun onNewIntent(intent: Intent) {
-    activity.intent = intent
-    val extracted = extractContentUris(intent) ?: return
-    val (action, uris) = extracted
-    if (hasListener(EVENT_INTENT_RECEIVED)) {
-      trigger(EVENT_INTENT_RECEIVED, buildIntentPayload(action, uris))
-    } else {
-      enqueuePending(action, uris)
-    }
+  private fun disposeInstance() {
+    backCallback.remove()
+    volumeKeyPagingEnabled = false
+    latestSpeech = null
+    readerWebView = null
+    selectionMode.dispose()
+    (activity as? ReaderFontHost)?.readerFontPicker?.dispose()
+    cancelVoiceProbe?.invoke()
+    // shutdownNow returns queued tasks without running them. Always finish
+    // their Invokes so a waiting Rust worker releases its permit.
+    bgExecutor.shutdownNow().filterIsInstance<PendingWork>().forEach { it.cancel() }
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
-    bgExecutor.shutdownNow()
-    val engineToShutdown = synchronized(ttsLock) {
-      val e = ttsEngine
-      ttsEngine = null
-      e
-    }
-    engineToShutdown?.shutdown()
-    if (activeInstance?.get() === this) {
-      activeInstance = null
+    if (binding.detach(this, activity)) {
+      if (activity.isFinishing && !activity.isChangingConfigurations) ReadingService.stopAll()
+      ReadingService.publish = null
     }
     super.onDestroy(activity)
   }
@@ -303,12 +332,26 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   override fun registerListener(invoke: Invoke) {
     super.registerListener(invoke)
     updateBackCallbackState()
+    updateFontListener()
   }
 
   @Command
   override fun removeListener(invoke: Invoke) {
     super.removeListener(invoke)
     updateBackCallbackState()
+    updateFontListener()
+  }
+
+  private fun updateFontListener() {
+    activity.runOnUiThread {
+      if (activity.isDestroyed || binding.current !== this) return@runOnUiThread
+      val picker = (activity as? ReaderFontHost)?.readerFontPicker ?: return@runOnUiThread
+      if (hasListener(EVENT_FONT_READY)) {
+        picker.listen { trigger(EVENT_FONT_READY, JSObject()) }
+      } else {
+        picker.listen(null)
+      }
+    }
   }
 
   private fun parseBarColor(raw: String?): Int {
@@ -324,12 +367,54 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
+  fun setSelectionToolbar(invoke: Invoke) {
+    val args = invoke.parseArgs(SelectionToolbarArgs::class.java)
+    activity.runOnUiThread {
+      try {
+        if (args.visible) {
+          check(binding.current === this && !backgrounded && readerWebView?.get()?.hasFocus() == true)
+        }
+        val hidden = selectionMode.update(args.visible)
+        invoke.resolve(JSObject().apply { put("hidden", hidden) })
+      } catch (ex: Exception) {
+        selectionMode.update(false)
+        invoke.reject(ex.message ?: "Unable to coordinate selection toolbar")
+      }
+    }
+  }
+
+  @Command
+  fun readerMetrics(invoke: Invoke) {
+    activity.runOnUiThread {
+      try {
+        val view = readerWebView?.get() ?: activity.window.decorView
+        val insets = ViewCompat.getRootWindowInsets(view)
+          ?.getInsets(WindowInsetsCompat.Type.systemGestures())
+        val battery = runCatching {
+          activity.getSystemService(android.os.BatteryManager::class.java)
+            ?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        }.getOrNull()
+        invoke.resolve(JSObject().apply {
+          // All dimensions are physical pixels. JS converts them using the viewport width.
+          put("width", view.width)
+          put("backLeft", insets?.left ?: 0)
+          put("backRight", insets?.right ?: 0)
+          if (battery != null && battery in 0..100) put("battery", battery)
+        })
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: "Failed to read Android reader metrics")
+      }
+    }
+  }
+
+  @Command
   fun setSystemBars(invoke: Invoke) {
     val args = invoke.parseArgs(SystemBarsArgs::class.java)
     activity.runOnUiThread {
       try {
         val window = activity.window
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        activity.findViewById<View>(android.R.id.content)?.setBackgroundColor(parseBarColor(args.statusBarColor))
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.isAppearanceLightStatusBars = args.darkIcons
         controller.isAppearanceLightNavigationBars = args.darkIcons
@@ -401,37 +486,134 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun ttsGetVoices(invoke: Invoke) {
-    try {
-      val arr = JSArray()
-      ensureTts().getVoices().forEach { arr.put(it) }
-      invoke.resolve(JSObject().apply { put("voices", arr) })
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: "Failed to list TTS voices")
+    activity.runOnUiThread {
+      if (binding.current !== this) return@runOnUiThread invoke.reject("Reader activity closed")
+      cancelVoiceProbe?.invoke()
+      val handler = android.os.Handler(android.os.Looper.getMainLooper())
+      var probe: AndroidTtsEngine? = null
+      fun finish(success: Boolean) {
+        cancelVoiceProbe = null
+        handler.removeCallbacksAndMessages(null)
+        try {
+          val arr = JSArray()
+          val defaultName = if (success) probe?.defaultName() else null
+          if (success) probe?.voices()?.forEach { voice ->
+            arr.put(JSObject().apply {
+              put("voiceURI", voice.name)
+              put("name", "${voice.locale.getDisplayName(Locale.getDefault())} (${voice.name})")
+              put("lang", voice.locale.toLanguageTag())
+              put("default", voice.name == defaultName)
+            })
+          }
+          invoke.resolve(JSObject().apply { put("voices", arr) })
+        } catch (ex: Exception) {
+          invoke.reject(ex.message ?: "Failed to list TTS voices")
+        } finally {
+          probe?.shutdown()
+        }
+      }
+      try {
+        probe = AndroidTtsEngine(activity.applicationContext, ::finish) { _, _ -> }
+        cancelVoiceProbe = { finish(false) }
+        handler.postDelayed({ finish(false) }, 15_000L)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: "Failed to initialize TTS")
+      }
     }
   }
 
   @Command
-  fun ttsSpeak(invoke: Invoke) {
-    val args = invoke.parseArgs(TtsSpeakArgs::class.java)
-    if (args.utteranceId.isBlank()) {
-      invoke.reject("Missing utteranceId")
+  fun ttsCommand(invoke: Invoke) {
+    val args = invoke.parseArgs(TtsCommandArgs::class.java)
+    activity.runOnUiThread {
+      try {
+        check(binding.current === this)
+        if (args.action == "start") {
+          ReadingService.start(activity.applicationContext, SpeechQueue(
+            args.sessionId, args.title.take(160).ifBlank { "留白听书" }, args.blocks,
+            args.index, args.boundaries, args.rate, args.voiceId,
+          ))
+        } else {
+          ReadingService.control(args.sessionId, SpeechControl(args.action, args.rate, args.voiceId, args.sleep))
+        }
+        invoke.resolve()
+      } catch (ex: Exception) {
+        if (args.action == "start" && ex is IllegalStateException) {
+          invoke.reject("系统限制后台启动，请返回留白后重新开始听书。")
+        } else {
+          invoke.reject(ex.message ?: "Failed to control TTS")
+        }
+      }
+    }
+  }
+
+  @Command
+  fun pickReaderFont(invoke: Invoke) {
+    activity.runOnUiThread {
+      try {
+        check(binding.current === this)
+        (activity as ReaderFontHost).readerFontPicker.launch { readerFontResult(invoke, it) }
+      } catch (ex: Exception) {
+        invoke.reject("无法打开字体选择器")
+      }
+    }
+  }
+
+  @Command
+  fun recoverReaderFont(invoke: Invoke) {
+    activity.runOnUiThread {
+      if (binding.current !== this) return@runOnUiThread invoke.reject("Reader activity closed")
+      readerFontResult(invoke, (activity as? ReaderFontHost)?.readerFontPicker?.takeRecovered())
+    }
+  }
+
+  private fun readerFontResult(invoke: Invoke, uri: Uri?) {
+    if (uri == null) {
+      invoke.resolve()
       return
     }
-    try {
-      ensureTts().speak(args.text, args.rate, args.voiceId, args.utteranceId)
-      invoke.resolve()
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: "Failed to speak text")
+    if (!uri.scheme.equals("content", ignoreCase = true)) {
+      invoke.reject("请从系统文件选择器选择字体")
+      return
+    }
+    runBackground(invoke) {
+      try {
+        val name = runCatching { displayName(uri) }.getOrNull()
+          ?: SafTreeBridge.literalName(uri.lastPathSegment?.substringAfterLast('/'))
+          ?: throw IllegalArgumentException("缺少可用的字体文件名")
+        invoke.resolve(JSObject().apply {
+          put("uri", uri.toString())
+          put("name", name)
+        })
+      } catch (ex: Exception) {
+        invoke.reject("无法读取字体文件名")
+      }
     }
   }
 
+  private fun displayName(uri: Uri): String? {
+    val column = android.provider.OpenableColumns.DISPLAY_NAME
+    return activity.contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+      val index = cursor.getColumnIndex(column)
+      if (index >= 0 && cursor.moveToFirst()) SafTreeBridge.literalName(cursor.getString(index)) else null
+    }
+  }
+
+  // Only the host calls this, after successfully opening a document selected by the user.
   @Command
-  fun ttsStop(invoke: Invoke) {
-    try {
-      ttsEngine?.stop()
+  fun documentDisplayName(invoke: Invoke) {
+    val uri = Uri.parse(invoke.parseArgs(DocumentNameArgs::class.java).uri).normalizeScheme()
+    if (!uri.scheme.equals("content", ignoreCase = true)) {
       invoke.resolve()
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: "Failed to stop TTS")
+      return
+    }
+    runBackground(invoke) {
+      val name = try {
+        displayName(uri)
+      } catch (_: Exception) {
+        null // Some providers expose only a stream. Keep the original URI fallback.
+      }
+      invoke.resolve(JSObject().apply { put("name", name.orEmpty()) })
     }
   }
 
@@ -450,8 +632,8 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve()
       return
     }
-    val treeUri = result.data?.data
-    if (treeUri == null) {
+    val treeUri = result.data?.data?.normalizeScheme()
+    if (treeUri == null || !treeUri.scheme.equals("content", ignoreCase = true)) {
       invoke.resolve()
       return
     }
@@ -470,7 +652,7 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   fun listSafDirectory(invoke: Invoke) {
     val args = invoke.parseArgs(SafListArgs::class.java)
     val uri = try {
-      Uri.parse(args.treeUri.trim())
+      Uri.parse(args.treeUri.trim()).normalizeScheme()
     } catch (_: Exception) {
       invoke.reject("Malformed SAF URI")
       return
@@ -568,22 +750,17 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun consumePendingIntents(invoke: Invoke) {
-    val (action, uris) = synchronized(pendingLock) {
-      val a = pendingAction
-      val u = pendingUris.toList()
-      pendingAction = null
-      pendingUris.clear()
-      a to u
+    activity.runOnUiThread {
+      if (binding.current !== this) return@runOnUiThread invoke.reject("Reader activity closed")
+      val (items, overflow) = (activity as ReaderIntentHost).readerRequests.drain()
+      startupConsumed = true
+      val array = JSArray()
+      items.forEach { array.put(buildIntentPayload(it.action, it.uris)) }
+      invoke.resolve(JSObject().apply {
+        put("items", array)
+        put("overflow", overflow)
+      })
     }
-    val arr = JSArray()
-    uris.forEach { arr.put(it) }
-    val result = JSObject().apply {
-      put("uris", arr)
-      if (action != null) {
-        put("action", action)
-      }
-    }
-    invoke.resolve(result)
   }
 
   @Command
@@ -629,7 +806,10 @@ class ReedAndroidPlugin(private val activity: Activity) : Plugin(activity) {
   fun exitApp(invoke: Invoke) {
     invoke.resolve()
     activity.runOnUiThread {
-      activity.moveTaskToBack(true)
+      if (binding.current === this) {
+        ReadingService.stopAll()
+        activity.moveTaskToBack(true)
+      }
     }
   }
 }

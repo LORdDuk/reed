@@ -7,9 +7,12 @@ use tauri::plugin::PluginHandle;
 #[cfg(target_os = "android")]
 use crate::models::{
     BrightnessRequest, FetchManifestRequest, FetchManifestResponse, KeepScreenOnRequest,
-    OpenUrlRequest, SafListRequest, TtsSpeakRequest, VolumeKeyPagingRequest,
+    OpenUrlRequest, SafListRequest, VolumeKeyPagingRequest,
 };
-use crate::models::{PendingIntentsResponse, SafTreeListing, SystemBarsOptions, TtsVoicesResponse};
+use crate::models::{
+    PendingIntentsResponse, ReaderMetrics, SafTreeListing, SystemBarsOptions, TtsCommand,
+    TtsVoicesResponse,
+};
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "io.github.lordduk.reed.android";
@@ -50,6 +53,28 @@ pub struct ReedAndroid<R: Runtime>(#[allow(dead_code)] AppHandle<R>);
 
 #[cfg(target_os = "android")]
 impl<R: Runtime> ReedAndroid<R> {
+    pub fn reader_metrics(&self) -> Result<ReaderMetrics, String> {
+        self.0
+            .run_mobile_plugin("readerMetrics", ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn set_selection_toolbar(&self, visible: bool) -> Result<bool, String> {
+        #[derive(serde::Deserialize)]
+        struct Status {
+            hidden: bool,
+        }
+
+        let status: Status = self
+            .0
+            .run_mobile_plugin(
+                "setSelectionToolbar",
+                serde_json::json!({ "visible": visible }),
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(status.hidden)
+    }
+
     pub fn set_system_bars(&self, opts: SystemBarsOptions) -> Result<(), String> {
         let _: () = self
             .0
@@ -88,34 +113,36 @@ impl<R: Runtime> ReedAndroid<R> {
             .map_err(|err| err.to_string())
     }
 
-    pub fn tts_speak(
-        &self,
-        text: &str,
-        rate: f32,
-        voice_id: Option<&str>,
-        utterance_id: &str,
-    ) -> Result<(), String> {
-        let _: () = self
-            .0
-            .run_mobile_plugin(
-                "ttsSpeak",
-                TtsSpeakRequest {
-                    text: text.to_string(),
-                    rate,
-                    voice_id: voice_id.map(str::to_string),
-                    utterance_id: utterance_id.to_string(),
-                },
-            )
-            .map_err(|err| err.to_string())?;
-        Ok(())
+    pub fn tts_command(&self, request: TtsCommand) -> Result<(), String> {
+        self.0
+            .run_mobile_plugin("ttsCommand", request)
+            .map_err(|err| err.to_string())
     }
 
-    pub fn tts_stop(&self) -> Result<(), String> {
-        let _: () = self
+    pub fn document_display_name(&self, uri: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct DisplayName {
+            name: String,
+        }
+        let result: DisplayName = self
             .0
-            .run_mobile_plugin("ttsStop", ())
-            .map_err(|err| err.to_string())?;
-        Ok(())
+            .run_mobile_plugin("documentDisplayName", serde_json::json!({ "uri": uri }))
+            .ok()?;
+        Some(result.name)
+    }
+
+    pub fn pick_reader_font(
+        &self,
+        recover: bool,
+    ) -> Result<Option<crate::models::PickedFont>, String> {
+        let command = if recover {
+            "recoverReaderFont"
+        } else {
+            "pickReaderFont"
+        };
+        self.0
+            .run_mobile_plugin(command, ())
+            .map_err(|err| err.to_string())
     }
 
     pub fn pick_saf_directory(&self) -> Result<Option<SafTreeListing>, String> {
@@ -180,6 +207,14 @@ impl<R: Runtime> ReedAndroid<R> {
 
 #[cfg(not(target_os = "android"))]
 impl<R: Runtime> ReedAndroid<R> {
+    pub fn reader_metrics(&self) -> Result<ReaderMetrics, String> {
+        Ok(ReaderMetrics::default())
+    }
+
+    pub fn set_selection_toolbar(&self, _visible: bool) -> Result<bool, String> {
+        Ok(false)
+    }
+
     pub fn set_system_bars(&self, _opts: SystemBarsOptions) -> Result<(), String> {
         Ok(())
     }
@@ -200,18 +235,8 @@ impl<R: Runtime> ReedAndroid<R> {
         Ok(TtsVoicesResponse::default())
     }
 
-    pub fn tts_speak(
-        &self,
-        _text: &str,
-        _rate: f32,
-        _voice_id: Option<&str>,
-        _utterance_id: &str,
-    ) -> Result<(), String> {
-        Err("Android TTS is unavailable on this mobile platform.".to_string())
-    }
-
-    pub fn tts_stop(&self) -> Result<(), String> {
-        Ok(())
+    pub fn tts_command(&self, _request: TtsCommand) -> Result<(), String> {
+        Err("Android TTS is unavailable on this platform.".to_string())
     }
 
     pub fn pick_saf_directory(&self) -> Result<Option<SafTreeListing>, String> {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
 
   export interface MobileActionSheetItem {
@@ -42,6 +43,7 @@
     });
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         if (

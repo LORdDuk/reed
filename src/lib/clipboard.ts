@@ -1,30 +1,35 @@
 export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
       return true;
-    } catch {
-      // Fallback below
     }
+  } catch {
+    // Clipboard access may be denied by the WebView.
   }
 
   if (typeof document === 'undefined') {
     return false;
   }
 
+  const focused = document.activeElement;
+  const textarea = document.createElement('textarea');
   try {
-    const textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
     textarea.style.opacity = '0';
     textarea.style.pointerEvents = 'none';
-    document.body.appendChild(textarea);
+    // showModal() makes the rest of the document inert.
+    const host = focused?.closest('dialog[open]') ?? document.querySelector('dialog[open]') ?? document.body;
+    host.appendChild(textarea);
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    const ok = document.execCommand('copy');
-    textarea.remove();
-    return ok;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    textarea.remove();
+    if (focused instanceof HTMLElement && focused.isConnected) focused.focus({ preventScroll: true });
   }
 }

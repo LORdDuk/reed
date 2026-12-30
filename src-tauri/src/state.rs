@@ -21,7 +21,7 @@ const MAX_CLIENT_REQUEST_SEQ_AHEAD: u64 = 1_024;
 const UNRESPONSIVE_EXIT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(any(desktop, test))]
 const UNACKED_CLOSE_FORCE_AFTER: Duration = Duration::from_millis(1500);
-#[cfg(any(desktop, test))]
+#[cfg(desktop)]
 const UPDATE_EXIT_TTL: Duration = Duration::from_secs(60);
 
 /// Monotonic `(session_epoch, seq)` stamp so a WebView reload cleanly starts a new epoch
@@ -126,7 +126,8 @@ pub struct SessionState {
 impl SessionState {
     pub fn record_position_seq(&mut self, key: String, seq: u64) {
         let saved = &mut self.last_position_save_seq;
-        if saved.len() >= 256 && !saved.contains_key(&key) {
+        // A single restore can advance every position on a full shelf.
+        if saved.len() >= reader_core::MAX_SHELF_FILES && !saved.contains_key(&key) {
             if let Some(oldest) = saved
                 .iter()
                 .min_by_key(|(_, s)| **s)
@@ -214,6 +215,9 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
+    #[cfg(mobile)]
+    pub(crate) data_dir: PathBuf,
+    search_requests: Mutex<SearchRequests>,
     pub session: Mutex<SessionState>,
     pub active_scope: RwLock<Option<ActiveScopeSnapshot>>,
     secondary_scope: RwLock<SecondaryScopeState>,
@@ -224,6 +228,7 @@ pub struct AppState {
     exit_state: Mutex<ExitState>,
     position_save_seq: AtomicU64,
     pub annotations: FileAnnotationStore,
+    pub(crate) backup_inbox: Mutex<crate::commands::BackupInbox>,
     pub search_engine: WorkspaceSearchEngine,
     search_seq: AtomicU64,
     pdf_export_in_progress: Arc<AtomicBool>,
@@ -234,19 +239,35 @@ pub struct AppState {
     dictionary_cache: Mutex<Option<CachedDictionary>>,
     #[cfg(any(desktop, test))]
     last_window_bounds: Mutex<Option<reader_core::SavedWindowBounds>>,
+    #[cfg(any(desktop, test))]
+    close_behavior: Mutex<CloseBehavior>,
+}
+
+#[derive(Default)]
+struct SearchRequests {
+    active: Option<(String, u64)>,
+    history: crate::request_history::RequestHistory,
 }
 
 impl AppState {
     pub fn new(state_file: PathBuf) -> Self {
-        let annotations_dir = state_file
+        let data_dir = state_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
-            .join("annotations");
-        let store = StateStore::load(state_file);
+            .to_path_buf();
+        let mut store = StateStore::load(state_file);
+        crate::commands::sources::serial::recover(&data_dir, &mut store);
+        let annotations = FileAnnotationStore::new(data_dir.join("annotations"));
+        annotations.recover_pending_restore(&mut store);
+        store.finish_startup_recovery();
         #[cfg(any(desktop, test))]
         let initial_window_bounds = store.state().saved_window_bounds.clone();
+        #[cfg(any(desktop, test))]
+        let close_behavior = store.state().close_behavior;
         Self {
+            #[cfg(mobile)]
+            data_dir,
             session: Mutex::new(SessionState {
                 store,
                 active: None,
@@ -266,9 +287,11 @@ impl AppState {
             tray_available: AtomicBool::new(false),
             exit_state: Mutex::new(ExitState::default()),
             position_save_seq: AtomicU64::new(0),
-            annotations: FileAnnotationStore::new(annotations_dir),
+            annotations,
+            backup_inbox: Mutex::default(),
             search_engine: WorkspaceSearchEngine::new(),
             search_seq: AtomicU64::new(0),
+            search_requests: Mutex::default(),
             pdf_export_in_progress: Arc::new(AtomicBool::new(false)),
             #[cfg(any(desktop, test))]
             pdf_export_token_seq: AtomicU64::new(0),
@@ -277,6 +300,8 @@ impl AppState {
             dictionary_cache: Mutex::new(None),
             #[cfg(any(desktop, test))]
             last_window_bounds: Mutex::new(initial_window_bounds),
+            #[cfg(any(desktop, test))]
+            close_behavior: Mutex::new(close_behavior),
         }
     }
 
@@ -394,12 +419,107 @@ impl AppState {
             .session_epoch
     }
 
+    pub fn begin_search(&self, id: Option<String>) -> Result<u64, String> {
+        let mut requests = self.search_requests.lock().map_err(|e| e.to_string())?;
+        if id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || id.len() > 128)
+        {
+            return Err("无效的检索请求 ID".into());
+        }
+        if requests.history.stale(id.as_deref())
+            || requests
+                .active
+                .as_ref()
+                .is_some_and(|(other, _)| Some(other) == id.as_ref())
+        {
+            return Err("检索已停止".into());
+        }
+        if let Some((old, _)) = requests.active.take() {
+            requests.history.finish(old);
+        }
+        let seq = self.next_search_seq();
+        requests.active = id.map(|id| (id, seq));
+        Ok(seq)
+    }
+
+    pub fn cancel_search(&self, id: String) -> bool {
+        if id.trim().is_empty() || id.len() > 128 {
+            return false;
+        }
+        let mut requests = self
+            .search_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if requests
+            .active
+            .as_ref()
+            .is_some_and(|(active, seq)| *active == id && *seq == self.current_search_seq())
+        {
+            self.next_search_seq();
+            requests.active = None;
+            requests.history.finish(id);
+            return true;
+        }
+        requests.history.cancel_unknown(id);
+        false
+    }
+
+    pub fn finish_search(&self, seq: u64) -> bool {
+        self.end_search(seq, false)
+    }
+
+    pub fn end_search(&self, seq: u64, cancelled: bool) -> bool {
+        let mut requests = self
+            .search_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if requests
+            .active
+            .as_ref()
+            .is_some_and(|(_, current)| seq == *current)
+        {
+            if let Some((id, _)) = requests.active.take() {
+                requests.history.finish(id);
+            }
+        }
+        let current = self.current_search_seq() == seq;
+        if current && cancelled {
+            self.next_search_seq();
+        }
+        current
+    }
+
+    pub fn stop_searches(&self, exiting: bool) {
+        let mut requests = self
+            .search_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((id, _)) = requests.active.take() {
+            requests.history.finish(id);
+        }
+        if exiting {
+            requests.history.close();
+        }
+        self.next_search_seq();
+    }
+
     pub fn next_search_seq(&self) -> u64 {
         self.search_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn current_search_seq(&self) -> u64 {
         self.search_seq.load(Ordering::SeqCst)
+    }
+
+    /// Refuse filesystem mutations before moving a book when recovery has
+    /// already disabled the matching state and annotation writes.
+    pub(crate) fn ensure_library_writable(&self) -> Result<(), String> {
+        let session = self.session.lock().map_err(|e| e.to_string())?;
+        if let Some(reason) = session.store.read_only_reason() {
+            return Err(reason.to_owned());
+        }
+        Ok(())
     }
 
     pub fn next_position_save_seq(&self) -> u64 {
@@ -583,7 +703,7 @@ impl AppState {
         *guard = Some(next);
     }
 
-    #[cfg(any(desktop, test))]
+    #[cfg(desktop)]
     pub fn record_maximized_window_state(&self, maximized: bool) {
         let mut guard = self
             .last_window_bounds
@@ -753,7 +873,7 @@ impl AppState {
         true
     }
 
-    #[cfg(any(desktop, test))]
+    #[cfg(desktop)]
     pub fn allow_immediate_exit(&self) {
         let mut s = self
             .exit_state
@@ -765,7 +885,7 @@ impl AppState {
         s.pending_ui_close_at = None;
     }
 
-    #[cfg(any(desktop, test))]
+    #[cfg(desktop)]
     pub fn reset_allow_exit(&self) {
         let mut s = self
             .exit_state
@@ -785,12 +905,19 @@ impl AppState {
 
     #[cfg(any(desktop, test))]
     pub fn get_close_behavior(&self) -> CloseBehavior {
-        self.session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store
-            .state()
+        // CloseRequested runs on the window thread. Never wait for session I/O here.
+        *self
             .close_behavior
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(any(desktop, test))]
+    pub fn cache_close_behavior(&self, behavior: CloseBehavior) {
+        *self
+            .close_behavior
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = behavior;
     }
 
     #[cfg(any(desktop, test))]
@@ -1187,7 +1314,15 @@ impl AppState {
         }
         workspaces
             .iter()
-            .find(|ws| ws.scope.allows_document(canonical_path))
+            .find(|ws| {
+                Path::new(&ws.snapshot.root_path).as_os_str() == canonical_path.as_os_str()
+                    && ws.scope.allows_document(canonical_path)
+            })
+            .or_else(|| {
+                workspaces
+                    .iter()
+                    .find(|ws| ws.scope.allows_document(canonical_path))
+            })
             .cloned()
     }
 
@@ -1315,7 +1450,7 @@ pub fn resolve_samples_dir(app: &AppHandle) -> Option<PathBuf> {
 
     #[cfg(mobile)]
     {
-        if let Ok(data_dir) = app.path().app_data_dir() {
+        if let Ok(data_dir) = crate::mobile_io::private_root(app) {
             if let Some(embedded) = ensure_embedded_samples_dir(&data_dir) {
                 return Some(embedded);
             }

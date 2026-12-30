@@ -426,6 +426,7 @@ pub(crate) fn parse_pptx_from_file(
 
     let section = if paginated {
         Some(DocumentSectionInfo {
+            section_ids: Vec::new(),
             index: active_sec_idx,
             total: total_sections,
             title: format!("第 {}–{} 页", start_idx + 1, end_idx),

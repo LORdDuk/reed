@@ -1,20 +1,8 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
 
-  export type ContextMenuItem =
-    | {
-        type: 'action';
-        id: string;
-        label: string;
-        shortcut?: string;
-        danger?: boolean;
-        disabled?: boolean;
-        onSelect: () => void;
-      }
-    | {
-        type: 'separator';
-        id: string;
-      };
+  import type { ContextMenuItem } from '../menuTypes';
 
   interface Props {
     open: boolean;
@@ -87,6 +75,7 @@
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (document.querySelector('[data-modal-layer="close-confirm"]') !== null) {
         return;
       }

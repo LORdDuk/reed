@@ -28,6 +28,7 @@
 </script>
 
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { getFormatBadgeLabel } from '../formats';
   import type { DocumentFormat, WikilinkPreview } from '../types';
 
@@ -70,6 +71,7 @@
   $effect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();

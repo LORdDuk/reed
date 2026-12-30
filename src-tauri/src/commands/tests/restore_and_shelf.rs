@@ -13,10 +13,11 @@ fn test_state(root: &Path) -> (AppState, PathBuf, PathBuf) {
     open_workspace_internal(&ws, None, &state).unwrap();
     (state, a, b)
 }
-fn note(path: &Path, state: &AppState) -> Annotation {
+pub(super) fn note(path: &Path, state: &AppState) -> Annotation {
     create_annotation_impl(
         &path.to_string_lossy(),
         AnnotationAnchor {
+            section_id: None,
             exact: "Hello".into(),
             prefix: "".into(),
             suffix: " world".into(),
@@ -220,6 +221,7 @@ fn a_hundred_books_and_portable_folders_survive_restart_and_watcher_limits() {
     save_reading_position_with_seq(
         &last,
         ReadingPosition {
+            locator: None,
             scroll_top: 130.0,
             scroll_ratio: 0.63,
             active_heading_id: None,
@@ -239,7 +241,21 @@ fn a_hundred_books_and_portable_folders_survive_restart_and_watcher_limits() {
     assert_eq!(boot.active_position.unwrap().scroll_ratio, 0.63);
     let workspaces = fresh.get_workspaces();
     let first_canon = canonical_display_path(&paths[0]);
-    let monitored = live_roots(&workspaces, Some(&first_canon));
+    let monitored = live_roots(&workspaces, None, Some(&first_canon));
+    let ephemeral = monitored[0];
+    let rest: Vec<_> = workspaces
+        .iter()
+        .filter(|w| w.snapshot.root_path != ephemeral.snapshot.root_path)
+        .cloned()
+        .collect();
+    let with_temporary = live_roots(&rest, Some(ephemeral), Some(&first_canon));
+    assert_eq!(with_temporary.len(), 20);
+    assert!(std::ptr::eq(with_temporary[0], ephemeral));
+    assert_eq!(
+        live_roots(&[], Some(ephemeral), Some(&first_canon)).len(),
+        1
+    );
+    assert!(live_roots(&[], Some(ephemeral), None).is_empty());
     assert_eq!(monitored.len(), 20);
     assert!(monitored[0].scope.allows_document(&first_canon));
     assert!(monitored
@@ -419,6 +435,7 @@ fn detached_book_saves_progress_before_and_after_watcher_refresh() {
         save_reading_position_with_seq(
             &name,
             ReadingPosition {
+                locator: None,
                 scroll_top: 130.,
                 scroll_ratio: ratio,
                 active_heading_id: None,
@@ -477,6 +494,7 @@ fn reimport_and_refresh_restore_progress_without_restarting() {
     save_reading_position_with_seq(
         &name,
         ReadingPosition {
+            locator: None,
             scroll_top: 130.,
             scroll_ratio: 0.63,
             active_heading_id: None,
@@ -606,6 +624,143 @@ fn truncated_folder_never_hides_explicit_book_or_counts_it_as_covered() {
             1
         );
     }
+}
+
+#[test]
+fn search_stop_only_invalidates_its_own_request() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_display_path(tmp.path());
+    let state = AppState::new(root.join("state.json"));
+    let first = state.begin_search(Some("a".into())).unwrap();
+    let second = state.begin_search(Some("b".into())).unwrap();
+    state.finish_search(first);
+    assert!(!state.cancel_search("a".into()));
+    assert!(!state.cancel_search("early".into()));
+    assert!(state.begin_search(Some("early".into())).is_err());
+    assert_eq!(state.current_search_seq(), second);
+    assert!(state.cancel_search("b".into()));
+    assert_ne!(state.current_search_seq(), second);
+    assert!(!state.cancel_search("b".into()));
+    let third = state.begin_search(Some("c".into())).unwrap();
+    state.finish_search(third);
+    assert!(!state.cancel_search("c".into()));
+    assert_eq!(state.current_search_seq(), third);
+}
+
+#[test]
+fn search_early_stops_replays_dropped_commands_and_shutdown_are_isolated() {
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(canonical_display_path(tmp.path()).join("state.json"));
+    let seq = state.begin_search(Some("active".into())).unwrap();
+    let old = crate::commands::knowledge::SearchGuard(&state, Some(seq));
+    assert!(!state.cancel_search("early".into()));
+    for _ in 0..200 {
+        assert!(!state.cancel_search("repeat".into()));
+    }
+    for id in ["active", "early", "repeat"] {
+        assert!(state.begin_search(Some(id.into())).is_err());
+    }
+    assert_eq!(state.current_search_seq(), seq);
+    let next = state.begin_search(Some("next".into())).unwrap();
+    drop(old);
+    assert_eq!(state.current_search_seq(), next);
+    assert!(state.begin_search(Some("active".into())).is_err());
+    drop(crate::commands::knowledge::SearchGuard(&state, Some(next)));
+    assert_ne!(state.current_search_seq(), next);
+    assert!(!state.cancel_search("next".into()));
+    let last = state.begin_search(None).unwrap();
+    state.stop_searches(false);
+    assert_ne!(state.current_search_seq(), last);
+    let resumed = state.begin_search(Some("resumed".to_owned())).unwrap();
+    state.stop_searches(true);
+    assert_ne!(state.current_search_seq(), resumed);
+    assert!(state.begin_search(None).is_err());
+}
+
+#[test]
+fn skipped_paths_are_bounded_and_retries_stay_in_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_display_path(tmp.path());
+    let state = AppState::new(root.join("state.json"));
+    let folder = root.join("books");
+    fs::create_dir(&folder).unwrap();
+    for i in 0..101 {
+        fs::write(folder.join(format!("bad-{i}.md")), "sample").unwrap();
+    }
+    fs::write(folder.join("other.md"), "sample").unwrap();
+    let outside = root.join("outside.md");
+    fs::write(&outside, "sample").unwrap();
+    import(&state, vec![folder.clone()]).unwrap();
+    for i in 0..101 {
+        fs::remove_file(folder.join(format!("bad-{i}.md"))).unwrap();
+    }
+    let options = SearchOptions {
+        query: "sample".into(),
+        ..Default::default()
+    };
+    let result = search_workspace_impl(options.clone(), state.next_search_seq(), &state).unwrap();
+    let wire = serde_json::to_value(&result).unwrap();
+    assert_eq!(wire["skippedCount"], 101);
+    assert_eq!(wire["skippedEntries"].as_array().unwrap().len(), 100);
+    assert_eq!(wire["skippedEntries"][0]["reason"], "unreadable");
+    let path = &result.coverage.skipped_entries[0].path;
+    fs::write(path, "sample").unwrap();
+    let retry = HashSet::from([
+        path_compare_key_local(path),
+        path_compare_key_local(&normalize_display_path(&outside)),
+    ]);
+    let result =
+        search_selected_impl(options, state.next_search_seq(), &state, Some(&retry)).unwrap();
+    assert_eq!(result.searched_files, 1);
+    assert_eq!(&result.groups[0].path, path);
+    assert_eq!(result.coverage.skipped_count, 0);
+}
+
+#[test]
+fn single_folder_refresh_leaves_other_roots_untouched_and_reconnects_only_members() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_display_path(tmp.path());
+    let state = AppState::new(root.join("state.json"));
+    let a = root.join("a");
+    let b = root.join("b");
+    for folder in [&a, &b] {
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join("book.md"), "book").unwrap();
+    }
+    import(&state, vec![a.clone(), b.clone()]).unwrap();
+    let path = normalize_display_path(&canonical_display_path(&a));
+    fs::rename(&a, root.join("gone")).unwrap();
+    fs::write(b.join("new.md"), "abc").unwrap();
+    let refresh = |root: &str| {
+        refresh_selected(
+            state.register_request(None, None),
+            &state,
+            false,
+            Some(root),
+        )
+    };
+    assert!(refresh(&normalize_display_path(&root)).is_err());
+    let disconnected = refresh(&path).unwrap();
+    assert_eq!(disconnected.unavailable_targets.len(), 1);
+    assert_eq!(disconnected.workspaces[0].file_count, 1);
+    let results = search_workspace_impl(
+        SearchOptions {
+            query: "book".into(),
+            ..Default::default()
+        },
+        state.next_search_seq(),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(results.coverage.offline_roots, vec![path.clone()]);
+    fs::rename(root.join("gone"), &a).unwrap();
+    let connected = refresh(&path).unwrap();
+    assert!(connected.unavailable_targets.is_empty());
+    assert_eq!(connected.workspaces.len(), 2);
+    assert!(connected
+        .workspaces
+        .iter()
+        .all(|ws| ws.file_count == 1 && ws.scanned_at > 0));
 }
 
 #[test]

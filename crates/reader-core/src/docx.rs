@@ -559,6 +559,7 @@ fn parse_docx_from_file_with_threshold(
     let clean_html = sanitize_docx_html(&raw_html, &ctx.allowed_asset_urls);
 
     let section = paginated.then(|| DocumentSectionInfo {
+        section_ids: Vec::new(),
         index: active_idx,
         total: sections.len(),
         title: sections[active_idx].0.clone(),

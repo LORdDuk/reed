@@ -463,8 +463,8 @@
   </div>
 
   <div class="pop-row">
-    <span class="pop-label" title="导出或导入主题、排版与批注备份包（不含内嵌 HTML 安全策略）">
-      配置与批注
+    <span class="pop-label" title="选择要导出或恢复的阅读数据，不含书籍原文">
+      阅读数据
     </span>
     <div class="pop-html-segments">
       <button

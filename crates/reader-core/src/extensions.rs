@@ -149,6 +149,8 @@ pub trait SearchEngine: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
     pub exact: String,
     pub prefix: String,
     pub suffix: String,

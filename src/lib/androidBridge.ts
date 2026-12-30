@@ -1,6 +1,6 @@
 import { addPluginListener, invoke, isTauri } from '@tauri-apps/api/core';
 import { PAPER_THEME_PRESETS, sanitizeHexColor } from './themePresets';
-import type { TtsVoiceOption } from './tts';
+import type { TtsSleep, TtsVoiceOption } from './tts';
 import type { CustomThemeColors, PaperPreset, ThemeMode } from './types';
 
 export interface SystemBarsOptions {
@@ -10,14 +10,38 @@ export interface SystemBarsOptions {
   navBarColor: string;
 }
 
-export interface PendingIntentsResponse {
+export interface AndroidIntent {
   uris: string[];
   action?: string | null;
 }
 
+export interface PendingIntentsResponse {
+  items: AndroidIntent[];
+  overflow: boolean;
+}
+
 export interface AndroidTtsEvent {
-  type: 'done' | 'error';
-  utteranceId: string;
+  sessionId: string;
+  attachId?: string;
+  totalBlocks?: number;
+  rate?: number;
+  voiceId?: string;
+  title?: string;
+  type: 'playing' | 'paused' | 'stopped' | 'done' | 'error' | 'unavailable';
+  index: number;
+  sleep: TtsSleep;
+}
+
+export interface AndroidTtsRequest {
+  sessionId: string;
+  action: 'attach' | 'start' | 'play' | 'pause' | 'stop' | 'next' | 'previous' | 'timer' | 'settings' | 'sync';
+  title?: string;
+  blocks?: string[];
+  boundaries?: number[];
+  index?: number;
+  rate?: number;
+  voiceId?: string;
+  sleep?: TtsSleep;
 }
 
 const BASE_THEME_BAR_COLORS: Record<'light' | 'sepia' | 'dark', string> = {
@@ -83,6 +107,38 @@ function safeIsTauri(): boolean {
   }
 }
 
+// Serialize release/reclaim across component switches. Only visibility crosses the bridge.
+let selectionQueue = Promise.resolve();
+export function androidSelectionToolbar(visible: boolean): Promise<boolean | null> {
+  const result = selectionQueue.then(async () => {
+    if (!safeIsTauri()) return null;
+    try {
+      return await invoke<boolean>('android_set_selection_toolbar', { visible });
+    } catch {
+      // Leave the stock toolbar untouched when the plugin is absent or editing text.
+      return null;
+    }
+  });
+  selectionQueue = result.then(() => {});
+  return result;
+}
+
+export interface AndroidReaderMetrics {
+  width: number;
+  backLeft: number;
+  backRight: number;
+  battery?: number | null;
+}
+
+export async function androidReaderMetrics(): Promise<AndroidReaderMetrics | null> {
+  if (!safeIsTauri()) return null;
+  try {
+    return await invoke<AndroidReaderMetrics>('android_reader_metrics');
+  } catch {
+    return null;
+  }
+}
+
 export async function androidSetSystemBars(options: SystemBarsOptions): Promise<void> {
   if (!safeIsTauri()) return;
   try {
@@ -128,39 +184,14 @@ export async function androidTtsGetVoices(): Promise<TtsVoiceOption[]> {
   }
 }
 
-export async function androidTtsSpeak(
-  text: string,
-  rate: number,
-  voiceId: string | null,
-  utteranceId: string,
-): Promise<void> {
-  if (!safeIsTauri()) {
-    throw new Error('Android TTS is unavailable.');
-  }
-  await invoke('android_tts_speak', {
-    text,
-    rate,
-    voiceId,
-    utteranceId,
-  });
-}
-
-export async function androidTtsStop(): Promise<void> {
-  if (!safeIsTauri()) return;
-  try {
-    await invoke('android_tts_stop');
-  } catch {
-    // No-op on unsupported environments.
-  }
+export async function androidTtsCommand(request: AndroidTtsRequest): Promise<void> {
+  if (!safeIsTauri()) throw new Error('Android TTS is unavailable.');
+  await invoke('android_tts_command', { request });
 }
 
 export async function androidConsumePendingIntents(): Promise<PendingIntentsResponse> {
-  if (!safeIsTauri()) return { uris: [], action: null };
-  try {
-    return await invoke<PendingIntentsResponse>('android_consume_pending_intents');
-  } catch {
-    return { uris: [], action: null };
-  }
+  if (!safeIsTauri()) return { items: [], overflow: false };
+  return invoke<PendingIntentsResponse>('android_consume_pending_intents');
 }
 
 export async function androidExitApp(): Promise<void> {
@@ -192,15 +223,15 @@ export async function listenAndroidBack(cb: () => void): Promise<() => void> {
 }
 
 export async function listenAndroidIntent(
-  cb: (payload: PendingIntentsResponse) => void,
+  cb: (payload: AndroidIntent) => void,
 ): Promise<() => void> {
   if (!safeIsTauri()) return () => {};
   try {
-    const listener = await addPluginListener<PendingIntentsResponse>(
+    const listener = await addPluginListener<AndroidIntent>(
       'reed-android',
       'intent-received',
       (payload) => {
-        if (payload && Array.isArray(payload.uris) && payload.uris.length > 0) {
+        if (payload && Array.isArray(payload.uris)) {
           cb(payload);
         }
       },
@@ -238,25 +269,17 @@ export async function listenAndroidVolumeKey(
 export async function listenAndroidTtsEvent(
   cb: (ev: AndroidTtsEvent) => void,
 ): Promise<() => void> {
-  if (!safeIsTauri()) return () => {};
-  try {
-    const listener = await addPluginListener<AndroidTtsEvent>(
-      'reed-android',
-      'tts-event',
-      (payload) => {
-        if (
-          payload &&
-          (payload.type === 'done' || payload.type === 'error') &&
-          typeof payload.utteranceId === 'string'
-        ) {
-          cb(payload);
-        }
-      },
-    );
-    return () => {
-      void listener.unregister().catch(() => {});
-    };
-  } catch {
-    return () => {};
-  }
+  if (!safeIsTauri()) throw new Error('Android TTS is unavailable.');
+  const listener = await addPluginListener<AndroidTtsEvent>(
+    'reed-android',
+    'tts-event',
+    (payload) => {
+      if (
+        typeof payload?.sessionId === 'string' &&
+        ['playing', 'paused', 'done', 'stopped', 'error', 'unavailable'].includes(payload.type) &&
+        Number.isInteger(payload.index) && [-1, 0, 15, 30, 60].includes(payload.sleep)
+      ) cb(payload);
+    },
+  );
+  return () => { void listener.unregister().catch(() => {}); };
 }

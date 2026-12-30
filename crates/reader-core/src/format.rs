@@ -38,7 +38,27 @@ pub enum DocumentFormat {
 
 impl DocumentFormat {
     pub fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?;
+        Self::from_extension(path.extension()?.to_str()?)
+    }
+
+    /// The reader, document importers and direct downloads share one limit.
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            Self::Markdown => crate::MAX_DOCUMENT_BYTES,
+            Self::PlainText => crate::MAX_TXT_BYTES,
+            Self::Tabular => crate::MAX_TABULAR_BYTES,
+            Self::Html => crate::MAX_HTML_BYTES,
+            Self::Docx => crate::MAX_DOCX_BYTES,
+            Self::Xlsx => crate::MAX_XLSX_BYTES,
+            Self::Pptx => crate::MAX_PPTX_BYTES,
+            Self::Epub => crate::MAX_EPUB_BYTES,
+            Self::Mobi => crate::MAX_MOBI_BYTES,
+            Self::Pdf => crate::MAX_PDF_BYTES,
+            Self::Cbz => crate::MAX_CBZ_BYTES,
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
         if MARKDOWN_EXTENSIONS
             .iter()
             .any(|supported| ext.eq_ignore_ascii_case(supported))

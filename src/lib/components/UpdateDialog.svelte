@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
   import type { UpdateAvailableInfo, UpdateProgressEvent } from '../types';
   import { validateReleaseExternalUrl } from '../urlSafety';
@@ -80,6 +81,7 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (
         document.querySelector(
           '[data-modal-layer="close-confirm"]',

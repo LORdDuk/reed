@@ -66,7 +66,7 @@ describe('MobileChrome.svelte', () => {
     expect(screen.getByText('测试文档')).toBeTruthy();
     expect(screen.getByText('42%')).toBeTruthy();
     expect(screen.getByText('目录')).toBeTruthy();
-    expect(screen.getByText('批注(2)')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '批注(2)' })).toBeTruthy();
     expect(screen.getByText('排版')).toBeTruthy();
     expect(screen.getByText('翻页')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '书架' })).toBeNull();

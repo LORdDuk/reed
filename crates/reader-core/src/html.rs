@@ -57,7 +57,7 @@ pub fn decode_html_bytes(bytes: &[u8]) -> (String, String) {
     decode_text_bytes(bytes)
 }
 
-fn detect_html_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
+pub(crate) fn detect_html_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
     let head_len = bytes.len().min(4096);
     let head_ascii: String = bytes[..head_len]
         .iter()

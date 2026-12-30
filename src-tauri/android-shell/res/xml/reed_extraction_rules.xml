@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+  <cloud-backup>
+    <exclude domain="root" path="source-credentials.json" />
+    <exclude domain="root" path="source-vault" />
+    <exclude domain="root" path="sources.json" />
+    <exclude domain="root" path="library" />
+    <exclude domain="root" path="synced" />
+    <exclude domain="root" path="reader-fonts" />
+    <exclude domain="root" path="dictionaries" />
+    <exclude domain="root" path="sources-library" />
+  </cloud-backup>
+  <!-- Direct transfers can keep local books, fonts and dictionaries. Credentials stay device-bound. -->
+  <device-transfer>
+    <exclude domain="root" path="source-credentials.json" />
+    <exclude domain="root" path="source-vault" />
+    <exclude domain="root" path="sources.json" />
+  </device-transfer>
+</data-extraction-rules>

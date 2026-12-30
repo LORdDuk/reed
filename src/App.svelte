@@ -9,6 +9,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import type { MobilePdfAction, MobilePdfControls } from './lib/components/PdfView.svelte';
+  import { annotationSection, checkpointSection, mapAnnotations } from './lib/reader/readingAnchor';
   import { normalizePathKey as normalizeProgressKey, sameDocumentPath as samePathCI } from './lib/pathKey';
   import { buildReadingStatsBookTitles } from './lib/bookCatalog';
   import type { ShelfScrollPositions } from './lib/shelfWindow.svelte';
@@ -41,11 +42,9 @@
     exportAnnotationsMarkdown,
     exportAuthorizedPdf,
     exportExtractedPdfPages,
-    exportSyncBackup,
     finalizeExit,
     getDictionaryInfo,
     hideToTray,
-    importSyncBackup,
     installAvailableUpdate,
     listAnnotations,
     listBacklinks,
@@ -53,7 +52,6 @@
     listSystemFonts,
     lookupDictionary,
     openAuthorizedTarget,
-    openFavoriteFile,
     openInExternalEditor,
     openRecentFile,
     openRelativeMarkdown,
@@ -70,7 +68,6 @@
     readDocumentSection,
     readMarkdownFile,
     readSecondaryDocument,
-    recordReadingTime,
     refreshActiveDocument,
     refreshActiveWorkspace,
     removeLibraryItem,
@@ -83,7 +80,6 @@
     revealInExplorer,
     saveAnnotationsMarkdown,
     saveExportedMedia,
-    saveReadingPosition,
     setAnnotationStorage,
     setAutoCheckUpdates,
     setBookTags,
@@ -99,20 +95,33 @@
     trashScopedFile,
     updateAnnotation,
   } from './lib/api';
+  import BackupModal from './lib/components/BackupModal.svelte';
+  import { createAndroidIntentQueue, type AndroidDestination } from './lib/reader/androidIntentQueue';
+  import { createReconnectGuard, shelfFile, type ReconnectPrompt } from './lib/reader/reconnectGuard';
+  import { refreshChangedReader } from './lib/reader/backupActions';
+  import { hasOpenModal } from './lib/modal';
+  import { switchDocument, type DocumentSource } from './lib/reader/documentSwitch';
+  import { createPositionSync } from './lib/reader/positionSync.svelte';
   import AppSettingsModal from './lib/components/AppSettingsModal.svelte';
   import BorderlessHoverBar from './lib/components/BorderlessHoverBar.svelte';
   import CloseConfirmDialog from './lib/components/CloseConfirmDialog.svelte';
-  import ContextMenu, { type ContextMenuItem } from './lib/components/ContextMenu.svelte';
+  import type { ContextMenuItem } from './lib/menuTypes';
+  import ContextMenu from './lib/components/ContextMenu.svelte';
   import DictionaryPopover, {
     clampDictPopoverPosition,
     type DictPopoverAnchorRect,
   } from './lib/components/DictionaryPopover.svelte';
   import ExternalLinkBar from './lib/components/ExternalLinkBar.svelte';
   import ExportPdfDialog, { type ExportPdfSettings } from './lib/components/ExportPdfDialog.svelte';
-  import FileTree, { type SidebarContextTarget } from './lib/components/FileTree.svelte';
+  import { createShelfMenus } from './lib/reader/shelfMenus';
+  import FileTree from './lib/components/FileTree.svelte';
   import FindBar from './lib/components/FindBar.svelte';
   import GlobalAnnotationsModal from './lib/components/GlobalAnnotationsModal.svelte';
+  import { downloadSource, type BookDownload } from './lib/sourcesApi';
+  import SourceBrowserModal from './lib/components/SourceBrowserModal.svelte';
+  import MobileSourcesView from './lib/mobile/MobileSourcesView.svelte';
   import LibraryHome from './lib/components/LibraryHome.svelte';
+  import ShelfStatus from './lib/components/ShelfStatus.svelte';
   import OfflineShelfNotice from './lib/components/OfflineShelfNotice.svelte';
   import LockedDragHandle from './lib/components/LockedDragHandle.svelte';
   import MarkdownView from './lib/components/MarkdownView.svelte';
@@ -124,9 +133,14 @@
   } from './lib/components/MobileBottomNav.svelte';
   import MobileChrome, { type MobileSheetKind } from './lib/components/MobileChrome.svelte';
   import MobileKnowledgePanel from './lib/components/MobileKnowledgePanel.svelte';
+  import AndroidSelectionBar from './lib/components/AndroidSelectionBar.svelte';
+  import AndroidReadingStatus from './lib/components/AndroidReadingStatus.svelte';
+  import type { AndroidReaderMetrics } from './lib/androidBridge';
+  import { loadComic, saveComic, comicMode, comicScale, type ComicSettings } from './lib/reader/androidComic';
+  import { listenForRecoveredFont, matchesReaderFont, mountReaderFont, type LocalFont } from './lib/reader/androidFonts';
   import MobileReaderSettingsSheet from './lib/components/MobileReaderSettingsSheet.svelte';
   import MobileLibraryView from './lib/mobile/MobileLibraryView.svelte';
-  import { isManagedMobileCopy, loadMobileFinished, mobileShelfProgress, saveMobileFinished } from './lib/mobile/mobileLibraryModel';
+  import { deriveMobileLibraryCatalog, isManagedMobileCopy, loadMobileFinished, mobileShelfProgress, saveMobileFinished } from './lib/mobile/mobileLibraryModel';
   import MobileSettingsView from './lib/mobile/MobileSettingsView.svelte';
   import PdfExtractDialog from './lib/components/PdfExtractDialog.svelte';
   import QuickSwitcher from './lib/components/QuickSwitcher.svelte';
@@ -146,13 +160,11 @@
   import { getFormatBadgeLabel } from './lib/formats';
   import { exportMermaidToPngBase64, exportSvgDocument } from './lib/enhancers/mermaid';
   import {
-    androidConsumePendingIntents,
     androidExitApp,
     androidSetKeepScreenOn,
     androidSetScreenBrightness,
     androidSetSystemBars,
     androidSetVolumeKeyPaging,
-    importIncomingContentUris,
     listenAndroidBack,
     listenAndroidIntent,
     listenAndroidVolumeKey,
@@ -164,7 +176,6 @@
     saveMobileReaderPrefs,
     type MobileReaderPrefs,
   } from './lib/platform';
-  import { getLocalDateKey } from './lib/readingStats';
   import { applyPaperTheme } from './lib/themePresets';
   import { createTtsController, type TtsController, type TtsState, type TtsVoiceOption } from './lib/tts';
   import {
@@ -208,13 +219,13 @@
     Annotation,
     AnnotationAnchor,
     AnnotationStorageMode,
+    BackupRestoreResult,
     BacklinkEntry,
     BookmarkEntry,
     CloseBehavior,
     DictionaryEntry,
     DictionaryInfo,
     DictionaryLookupResponse,
-    DocumentSectionInfo,
     FavoriteEntry,
     FileMutationResponse,
     HighlightColor,
@@ -227,7 +238,6 @@
     RawHtmlPolicy,
     ReaderPreferences,
     ReadingPosition,
-    ReadingStats,
     RecentEntry,
     RenderedDocument,
     RightSidebarTab,
@@ -242,7 +252,6 @@
     WindowModeSnapshot,
     WorkspaceChangedEvent,
     WorkspaceSnapshot,
-    WorkspaceNode,
     RefreshWorkspacesResponse,
     ShelfTarget,
   } from './lib/types';
@@ -286,15 +295,16 @@
 
   let loading = $state(true);
   let viewStage = $state<ViewStage>('library');
-  let readingProgress = $state<Record<string, number>>({});
+  const positions = createPositionSync();
+  const readingProgress = $derived(positions.progress);
+  const readingStats = $derived(positions.stats);
+  const positionSaveError = $derived(positions.error);
   let appSettingsOpen = $state(false);
   let librarySelectedFolder = $state<string | null>(null);
   let busyLabel = $state<string | null>(null);
   let dialogPending = $state(false);
-  let reconnectPrompt = $state<{ before: string; after: string; resolve: (allow: boolean) => void } | null>(null);
+  let reconnectPrompt = $state<ReconnectPrompt | null>(null);
   let errorMessage = $state<string | null>(null);
-  let positionSaveError = $state<string | null>(null);
-  let retryingPositions = $state(false);
   let pendingRelativePrompt = $state<PendingRelativePrompt | null>(null);
 
   let theme = $state<ThemeMode>('system');
@@ -309,7 +319,10 @@
   let closeBehavior = $state<CloseBehavior>('ask');
   let rawHtmlPolicy = $state<RawHtmlPolicy>('omit');
   let annotationStorage = $state<AnnotationStorageMode>('app-data');
-  let backupBusy = $state(false);
+  let backupMode = $state<'export' | 'import' | null>(null);
+  let backupModal = $state<ReturnType<typeof BackupModal>>();
+  let backupBusy = $derived(backupMode !== null);
+  let restoreRevision = $state(0);
   let autoCheckUpdates = $state(true);
   let rememberWindowBounds = $state(true);
   let appVersion = $state('0.0.0');
@@ -318,15 +331,47 @@
   let mobileLibraryRoot = $state<string>();
   const shelfScrollPositions: ShelfScrollPositions = new Map();
   let mobileChromeVisible = $state(true);
+  let mobileTopHeight = $state(0);
   let mobileBottomHeight = $state(0);
   let mobileSheet = $state<MobileSheetKind>(null);
   let mobileHomeTab = $state<MobileHomeTab>('shelf');
   let knowledgeQuery = $state('');
   let knowledgeScope = $state<'notes' | 'text'>('notes');
+  let readerMetrics = $state.raw<AndroidReaderMetrics | null>(null);
   let mobilePrefs = $state<MobileReaderPrefs>(loadMobileReaderPrefs());
   let mobileActionTarget = $state<{ item: LibraryBookItem; inRecent: boolean } | null>(null);
   let mobileFinished = $state.raw<ReadonlySet<string>>(new Set());
   const mobileProgress = $derived(mobileShelfProgress(readingProgress, mobileFinished));
+  let sourcesOpen = $state(false);
+  let sourceBrowser = $state<{ back: () => void } | null>(null);
+  function openSources() {
+    if (!dialogPending && !loading && !printingPdf && !anyOverlayModalOpen) sourcesOpen = true;
+  }
+  async function importSourceBook(book: BookDownload) {
+    const navigation = requestSeq;
+    if (book.serial && activeDocument?.format === 'epub' && activeDocument.path) {
+      const path = activeDocument.path;
+      const failure = await flushCurrentPosition();
+      if (failure && positions.hasFailure(path)) throw new Error(failure);
+    }
+    if (book.signal.aborted || navigation !== requestSeq) {
+      throw new DOMException('已取消书源请求', 'AbortError');
+    }
+    const seq = ++requestSeq;
+    const result = await downloadSource(book, sessionEpoch, seq);
+    const current = seq === requestSeq;
+    if (current) {
+      replaceShelf(result.workspaces, result.shelfImport?.readingProgress);
+      recentFiles = result.recentFiles;
+      if (result.shelfImport?.unavailableTargets) unavailableTargets = result.shelfImport.unavailableTargets;
+    }
+    const updated = result.shelfImport?.updatedPath;
+    if (updated) {
+      await applyChangedPositions([updated], result.shelfImport?.readingProgress);
+    }
+    if (!current) await handleRefreshAllWorkspaces();
+    return Boolean(result.shelfImport?.added);
+  }
   let mobileLibraryViewRef = $state<MobileLibraryView | null>(null);
   let mobileBatchSelecting = $state(false);
   let lastAndroidBackPressAt = 0;
@@ -515,11 +560,6 @@
   let loadedBookmarkKey: string | null = null;
   let bookTags = $state<Record<string, string[]>>({});
   let bookMetadata = $state<Record<string, BookCustomMeta>>({});
-  let readingStats = $state<ReadingStats>({
-    totalSeconds: 0,
-    dailySeconds: {},
-    documentSeconds: {},
-  });
   let systemFonts = $state<string[]>([]);
   let systemFontsLoaded = false;
   let tagEditorTarget = $state<{ path: string; title: string; tags: string[] } | null>(null);
@@ -531,9 +571,6 @@
   let autoScrollRaf: number | null = null;
   let autoScrollLastTs = 0;
   let autoScrollAccum = 0;
-  let readingTickAccum = 0;
-  let readingTickPath: string | null = null;
-  let readingStatsSeq = 0;
   let ttsController: TtsController | null = null;
   let ttsVoices = $state<TtsVoiceOption[]>([]);
   let ttsState = $state<TtsState>({
@@ -569,6 +606,14 @@
   let ignoringNextPopState = false;
   let ignoringPopStateTimer: ReturnType<typeof setTimeout> | null = null;
   let lastMobileLayerCount = 0;
+
+  // One history entry represents the whole transient stack. Recompute after
+  // Back because a subpage or an in-flight operation can keep its dialog open.
+  function mobileLayerCount() {
+    return [
+      mobileSheet !== null, findOpen, sourcesOpen, backupBusy, pdfExtractOpen, dictionaryPopover.open,
+    ].filter(Boolean).length;
+  }
 
   function clearIgnorePopStateTimer() {
     if (ignoringPopStateTimer !== null) {
@@ -638,6 +683,23 @@
   // comparisons (e.g. MarkdownView's `renderReadyForDoc === doc`, export snapshot checks)
   // stay reliable. Documents are always replaced wholesale, never mutated in place.
   let activeDocument = $state.raw<RenderedDocument | null>(null);
+  const comicPath = $derived(hostIsMobile && activeDocument?.format === 'cbz' ? activeDocument.path : null);
+  let comicOverride = $state.raw<{ path: string; settings: ComicSettings } | null>(null);
+  const comic = $derived(comicPath ? (comicOverride?.path === comicPath
+    ? comicOverride.settings : loadComic(comicPath, mobilePrefs.cbzReadingMode)) : null);
+  const comicReadingMode = $derived(comic ? comicMode(comic) : mobilePrefs.cbzReadingMode);
+  const primaryLayout = $derived(comic
+    ? (comic.layout === 'double' ? 'dual' : comic.layout === 'single' ? 'paged' : 'scroll')
+    : preferences.readingLayout ?? 'scroll');
+
+  function changeComic(next: ComicSettings) {
+    if (!comicPath) return;
+    const settings = { ...next, scale: comicScale(next.scale) };
+    comicOverride = { path: comicPath, settings };
+    if (!saveComic(comicPath, settings)) showToast('无法保存漫画设置，仅本次阅读有效');
+  }
+
+  const displayedAnnotations = $derived(mapAnnotations(documentAnnotations, activeDocument?.section));
   let initialPosition = $state<ReadingPosition | null>(null);
   let favoriteFiles = $state<FavoriteEntry[]>([]);
   let recentFiles = $state<RecentEntry[]>([]);
@@ -693,6 +755,7 @@
     ) => Promise<PdfExtractPagePayload[]>;
   };
 
+  let selectionBar = $state<AndroidSelectionBar | null>(null);
   let markdownView = $state<MarkdownView | null>(null);
   let PdfViewComp = $state<PdfViewComponent | null>(null);
   let pdfView = $state<PdfViewHandle | null>(null);
@@ -724,9 +787,15 @@
   } | null>(null);
   let pendingJumpSeq = 0;
   let consumedLaunchToken: number | null = null;
-  let androidViewSeq = 0;
-  let androidStageSeq = 0;
-  let androidShareQueue = Promise.resolve();
+  const intents = createAndroidIntentQueue({
+    get navigation() { return requestSeq; },
+    get busyLabel() { return busyLabel; },
+    set busyLabel(label) { busyLabel = label; },
+    cancelReconnect: () => finishReconnect(false),
+    open: loadAuthorizedTarget,
+    navigate: navigateFromLauncher,
+    report: (message) => { errorMessage = message; },
+  });
   let queuedAuthorizedTarget: { token: number; mode: OpenTargetMode } | null = null;
 
   // v1.5.0: Backlinks, LOG Tail, PDF Extract, Offline Dictionary
@@ -806,8 +875,10 @@
     return count;
   });
 
-  const anyOverlayModalOpen = $derived(
+  const otherOverlayModalOpen = $derived(
     reconnectPrompt !== null ||
+      sourcesOpen ||
+      backupBusy ||
       mobileActionTarget !== null ||
       appSettingsOpen ||
       globalAnnotationsOpen ||
@@ -822,6 +893,12 @@
       updateDialogOpen ||
       exportPdfOpen ||
       pdfExtractOpen,
+  );
+  // The excerpt belongs to the selection bar. Hiding its parent would discard the draft.
+  const anyOverlayModalOpen = $derived(otherOverlayModalOpen || !!selectionBar?.isExcerptOpen());
+  const volumeKeyPagingEnabled = $derived(
+    !isLibraryStage && !loading && mobilePrefs.volumeKeyPaging && !ttsState.speaking &&
+      !anyOverlayModalOpen && mobileSheet === null && !findOpen && !dictionaryPopover.open,
   );
 
   function handleChangeMobilePrefs(next: MobileReaderPrefs) {
@@ -872,15 +949,7 @@
 
   $effect(() => {
     if (!hostIsMobile) return;
-    void androidSetVolumeKeyPaging(
-      !isLibraryStage &&
-        mobilePrefs.volumeKeyPaging &&
-        !ttsState.speaking &&
-        !anyOverlayModalOpen &&
-        mobileSheet === null &&
-        !findOpen &&
-        !dictionaryPopover.open,
-    );
+    void androidSetVolumeKeyPaging(volumeKeyPagingEnabled);
   });
 
   $effect(() => {
@@ -941,8 +1010,16 @@
     rootEl.setAttribute('data-cjk-spacing', preferences.cjkSpacing ? 'true' : 'false');
   });
 
+  const androidFont = $derived(hostIsMobile ? preferences.customFontFamily ?? '' : '');
+  let fontRevision = $state(0);
+  $effect(() => {
+    return mountReaderFont(androidFont,
+      () => { fontRevision++; },
+      () => showToast('本地字体不可用，已使用备用字体。可在阅读设置中重新导入。'));
+  });
+
   const typographyKey = $derived(
-    `${preferences.fontSize}|${preferences.lineHeight}|${preferences.contentWidth}|${preferences.paragraphSpacing ?? 1.05}|${preferences.fontFamily ?? 'system'}|${preferences.customFontFamily ?? ''}|${preferences.readingLayout ?? 'scroll'}|${preferences.paragraphIndent ? '1' : '0'}|${preferences.cjkSpacing ? '1' : '0'}|${preferences.chineseVariant ?? 'original'}`,
+    `${fontRevision}|${preferences.fontSize}|${preferences.lineHeight}|${preferences.contentWidth}|${preferences.paragraphSpacing ?? 1.05}|${preferences.fontFamily ?? 'system'}|${preferences.customFontFamily ?? ''}|${preferences.readingLayout ?? 'scroll'}|${preferences.paragraphIndent ? '1' : '0'}|${preferences.cjkSpacing ? '1' : '0'}|${preferences.chineseVariant ?? 'original'}`,
   );
 
   function loadInitialAutoScrollSpeed(): number {
@@ -977,7 +1054,7 @@
 
   function toggleAutoScroll() {
     if (isLibraryStage || !activeDocument) return;
-    if (activeDocument.format !== 'pdf' && (preferences.readingLayout ?? 'scroll') !== 'scroll') {
+    if (activeDocument.format !== 'pdf' && primaryLayout !== 'scroll') {
       showToast('自动滚屏仅在滚动模式下可用');
       return;
     }
@@ -988,27 +1065,6 @@
       autoScrollAccum = 0;
       autoScrollLastTs = 0;
     }
-  }
-
-  function flushReadingTimeDelta(targetPath?: string | null): Promise<void> {
-    const pathToFlush = targetPath ?? readingTickPath;
-    const secs = Math.floor(readingTickAccum);
-    if (!pathToFlush || secs <= 0) {
-      readingTickAccum = 0;
-      return Promise.resolve();
-    }
-    readingTickAccum = 0;
-    const dateKey = getLocalDateKey();
-    const reqSeq = ++readingStatsSeq;
-    return recordReadingTime(pathToFlush, dateKey, secs)
-      .then((updated) => {
-        if (reqSeq === readingStatsSeq) {
-          readingStats = updated;
-        }
-      })
-      .catch(() => {
-        // Ignore transient reading stats errors
-      });
   }
 
   async function ensureSystemFontsLoaded() {
@@ -1029,16 +1085,21 @@
       ttsUsesAndroidNative = hostIsMobile;
       ttsController = createTtsController(
         (next) => {
+          if (next.backgroundTitle && !ttsState.backgroundTitle && ttsController) {
+            const controller = ttsController;
+            void controller.refreshVoices().then(voices => {
+              if (ttsController === controller) ttsVoices = voices;
+            });
+          }
           ttsState = next;
         },
-        { preferAndroidNative: hostIsMobile },
+        {
+          preferAndroidNative: hostIsMobile,
+          onError: showToast,
+          follow: (block, behavior) => markdownView?.followSpeech(block, behavior),
+        },
       );
       ttsVoices = ttsController.getVoices();
-      if (hostIsMobile) {
-        void ttsController.refreshVoices().then((v) => {
-          ttsVoices = v;
-        });
-      }
     }
     return ttsController;
   }
@@ -1054,7 +1115,12 @@
     const article = markdownView?.getArticleElement();
     if (!article) return;
     stopAutoScroll();
-    const ok = ctrl.start(article, 0);
+    const ok = ctrl.start(article, undefined, activeDocument.title, !!activeDocument.section);
+    if (ok && hostIsMobile) {
+      void ctrl.refreshVoices().then((voices) => {
+        if (ttsController === ctrl) ttsVoices = voices;
+      });
+    }
     if (!ok) {
       showToast(ttsState.supported ? '当前文档没有可朗读正文' : '当前系统不支持本地语音朗读');
     }
@@ -1068,7 +1134,7 @@
       }
       return;
     }
-    if (activeDocument.format !== 'pdf' && (preferences.readingLayout ?? 'scroll') !== 'scroll') {
+    if (activeDocument.format !== 'pdf' && primaryLayout !== 'scroll') {
       stopAutoScroll();
       return;
     }
@@ -1104,31 +1170,10 @@
     };
   });
 
-  $effect(() => {
-    if (isLibraryStage || !activeDocument?.path) {
-      if (readingTickPath && readingTickAccum > 0) {
-        flushReadingTimeDelta(readingTickPath);
-      }
-      readingTickPath = null;
-      return;
-    }
-    const currentPath = activeDocument.path;
-    if (readingTickPath && !samePathCI(readingTickPath, currentPath)) {
-      flushReadingTimeDelta(readingTickPath);
-    }
-    readingTickPath = currentPath;
-    const timer = setInterval(() => {
-      if (globalThis.document.hidden || isLibraryStage || !activeDocument?.path) return;
-      readingTickAccum += 5;
-      if (readingTickAccum >= 30) {
-        flushReadingTimeDelta(currentPath);
-      }
-    }, 5_000);
-    return () => {
-      clearInterval(timer);
-      void flushReadingTimeDelta(currentPath);
-    };
-  });
+  $effect(() => positions.trackTime(
+    isLibraryStage ? null : activeDocument?.path ?? null,
+    () => backupBusy || globalThis.document.hidden || isLibraryStage || !activeDocument?.path,
+  ));
 
   const allExistingBookTags = $derived.by(() => {
     const s = new Set<string>();
@@ -1206,80 +1251,17 @@
     }
   }
 
-  function updateReadingProgress(
-    path: string,
-    scrollRatio: number,
-    section?: DocumentSectionInfo | null,
-  ) {
-    const clamped = Number.isFinite(scrollRatio) ? Math.min(1, Math.max(0, scrollRatio)) : 0;
-    const overall =
-      section && section.total > 1
-        ? Math.min(1, Math.max(0, (section.index + clamped) / section.total))
-        : clamped;
-    const key = normalizeProgressKey(path);
-    readingProgress = { ...readingProgress, [key]: overall };
-  }
 
-  // Only the most recent attempt for a document may change its retry state.
-  // The host also orders commits, including explicit progress resets.
-  const positionAttempts = new Map<string, object>();
-  const failedPositions = new Map<string, { path: string; position: ReadingPosition; message: string }>();
-
-  function refreshPositionError() {
-    const first = failedPositions.values().next().value;
-    positionSaveError = first
-      ? `${failedPositions.size} 篇阅读进度未保存（${first.path.split(/[\\/]/).pop()}）：${first.message}`
-      : null;
-  }
-
-  async function persistPosition(path: string, position: ReadingPosition, flush: boolean) {
-    const key = normalizeProgressKey(path);
-    const attempt = {};
-    positionAttempts.set(key, attempt);
-    failedPositions.delete(key);
-    try {
-      await saveReadingPosition(path, position, flush);
-    } catch (err) {
-      if (positionAttempts.get(key) === attempt) {
-        const message = err instanceof Error ? err.message : String(err);
-        failedPositions.set(key, { path, position, message });
-      }
-    } finally {
-      if (positionAttempts.get(key) === attempt) {
-        positionAttempts.delete(key);
-        refreshPositionError();
-      }
-    }
-  }
-
-  async function retryFailedPositions() {
-    if (retryingPositions) return;
-    retryingPositions = true;
-    try {
-      await Promise.all([...failedPositions.values()].map((entry) =>
-        persistPosition(entry.path, entry.position, true),
-      ));
-    } finally {
-      retryingPositions = false;
-    }
-  }
-
-  async function flushCurrentPosition(): Promise<string | null> {
+  async function flushCurrentPosition(forBackup = false): Promise<string | null> {
+    if (backupMode === 'import' && !forBackup) return null;
     const path = activeDocument?.path;
     const section = activeDocument?.section ?? null;
     const pos =
       activeDocument?.format === 'pdf'
         ? pdfView?.captureCurrentPosition()
         : markdownView?.captureCurrentPosition();
-    const writes: Promise<void>[] = [flushReadingTimeDelta()];
-    if (path && pos) {
-      initialPosition = pos;
-      updateReadingProgress(path, pos.scrollRatio, section);
-      writes.push(persistPosition(path, pos, true));
-    }
-    if (failedPositions.size) writes.push(retryFailedPositions());
-    await Promise.all(writes);
-    return positionSaveError;
+    if (path && pos) initialPosition = pos;
+    return positions.flush(path, pos, section);
   }
 
   onMount(() => {
@@ -1320,12 +1302,7 @@
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      const modalOpen =
-        reconnectPrompt !== null ||
-        closeDialogOpen ||
-        contextMenu !== null ||
-        globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
-      if (modalOpen) return;
+      if (anyOverlayModalOpen || contextMenu !== null || hasOpenModal()) return;
 
       const target = event.target as HTMLElement | null;
       const isEditingInput =
@@ -1554,12 +1531,7 @@
     };
 
     const onMouseUp = (event: MouseEvent) => {
-      const modalOpen =
-        reconnectPrompt !== null ||
-        closeDialogOpen ||
-        contextMenu !== null ||
-        globalThis.document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
-      if (modalOpen || isLibraryStage) return;
+      if (isLibraryStage || anyOverlayModalOpen || contextMenu !== null || hasOpenModal()) return;
       if (event.button === 3) {
         event.preventDefault();
         void navigateHistory('back');
@@ -1586,24 +1558,14 @@
         mobileSentinelActive = false;
         return;
       }
-      // Back should dismiss the top transient layer first. The dictionary is a
-      // fixed popover over the reader, so include it in the mobile history stack
-      // instead of allowing Back to skip it and navigate away from the document.
-      if (dictionaryPopover.open) {
-        closeDictionaryPopover();
-      } else if (mobileSheet !== null) {
-        mobileSheet = null;
-      } else if (findOpen) {
-        handleCloseFindBar();
-      } else if (mobileChromeVisible && activeDocument) {
-        mobileChromeVisible = false;
-      } else if (isLibraryStage && mobileLibraryViewRef?.dismissTransientUi()) {
-        // Dismissed a home-stage transient sheet, search bar, or batch mode.
+      if (!dismissReadingDialog()) {
+        if (dictionaryPopover.open) closeDictionaryPopover();
+        else if (mobileSheet !== null) mobileSheet = null;
+        else if (findOpen) handleCloseFindBar();
+        else if (mobileChromeVisible && activeDocument && !isLibraryStage) mobileChromeVisible = false;
+        else if (isLibraryStage) mobileLibraryViewRef?.dismissTransientUi();
       }
-      const remainingLayers =
-        (mobileSheet !== null ? 1 : 0) +
-        (findOpen ? 1 : 0) +
-        (dictionaryPopover.open ? 1 : 0);
+      const remainingLayers = mobileLayerCount();
       if (remainingLayers > 0) {
         try {
           window.history.pushState({ reedMobileLayer: true }, '');
@@ -1628,6 +1590,7 @@
     let unlistenWorkspaceChanged: (() => void) | null = null;
     let unlistenAndroidBack: (() => void) | null = null;
     let unlistenAndroidIntent: (() => void) | null = null;
+    let unlistenRecoveredFont: (() => void) | null = null;
     let unlistenAndroidVolumeKey: (() => void) | null = null;
     let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     consumedLaunchToken = null;
@@ -1807,54 +1770,29 @@
         recentFiles = payload.recentFiles;
         bookTags = payload.bookTags ?? {};
         bookMetadata = payload.bookMetadata ?? {};
-        readingStatsSeq += 1;
-        readingStats = payload.readingStats ?? {
-          totalSeconds: 0,
-          dailySeconds: {},
-          documentSeconds: {},
-        };
+        positions.initialize(payload);
         documentBookmarks = payload.activeBookmarks ?? [];
         const ctrl = ensureTtsController();
         ttsState = ctrl.getState();
         ttsVoices = ctrl.getVoices();
-        const normalizedProgress: Record<string, number> = {};
-        for (const [key, value] of Object.entries(payload.readingProgress ?? {})) {
-          if (typeof value === 'number' && Number.isFinite(value)) {
-            normalizedProgress[normalizeProgressKey(key)] = Math.min(1, Math.max(0, value));
-          }
-        }
-        readingProgress = normalizedProgress;
-        if (payload.activeDocument?.path && payload.activePosition) {
-          updateReadingProgress(
-            payload.activeDocument.path,
-            payload.activePosition.scrollRatio,
-            payload.activeDocument.section ?? null,
-          );
-        }
         samplesAvailable = payload.samplesAvailable;
         consumedLaunchToken = payload.consumedLaunchToken ?? null;
         // Android starts on the shelf. Explicit VIEW intents open their own book below.
         const restoreNarrowDesktop = !hostIsMobile && detectMobileMode(false, viewportWidth);
-        viewStage = payload.activeDocument && (consumedLaunchToken !== null || restoreNarrowDesktop)
+        viewStage = payload.activeDocument && (payload.openedFileExplicitly || restoreNarrowDesktop)
           ? 'reader'
           : 'library';
         if (payload.isMobile === true) {
-          const startupViewSeq = androidViewSeq;
+          const startupView = intents.captureView();
           unlistenAndroidBack = await listenAndroidBack(() => {
             void handleAndroidHardwareBack();
           });
-          unlistenAndroidIntent = await listenAndroidIntent((intentPayload) => {
-            void handleAndroidIncomingUris(intentPayload.uris, intentPayload.action);
-          });
+          unlistenAndroidIntent = await listenAndroidIntent(intents.receive);
           unlistenAndroidVolumeKey = await listenAndroidVolumeKey((direction) => {
             handleAndroidVolumeKey(direction);
           });
-          void androidConsumePendingIntents().then((pending) => {
-            if (active && pending.uris.length > 0 &&
-              (pending.action !== 'view' || startupViewSeq === androidViewSeq)) {
-              void handleAndroidIncomingUris(pending.uris, pending.action);
-            }
-          });
+          if (active && viewStage === 'library') ctrl.reattach?.();
+          void intents.consumeStartup(startupView, () => active);
         }
         if (payload.bootstrapError) {
           errorMessage = payload.bootstrapError;
@@ -1872,7 +1810,20 @@
       } finally {
         if (active) {
           loading = false;
+          if (hostIsMobile) {
+            registerSubscription(
+              listenForRecoveredFont(
+                () => prefsSeq,
+                (family) => handleChangePreferences({ ...preferences, customFontFamily: family }),
+                showToast,
+              ),
+              (fn) => { unlistenRecoveredFont = fn; },
+            );
+          }
           drainQueuedAuthorizedTarget();
+          const pending = pendingLauncher;
+          pendingLauncher = null;
+          if (pending) void pending().catch((err) => { errorMessage = String(err); });
         }
       }
     })();
@@ -1880,7 +1831,7 @@
     return () => {
       active = false;
       finishReconnect(false);
-      androidViewSeq++;
+      intents.invalidateView();
       pendingJumpTarget = null;
       unlistenWindowResize?.();
       unlistenCloseRequested?.();
@@ -1893,6 +1844,7 @@
       unlistenWorkspaceChanged?.();
       unlistenAndroidBack?.();
       unlistenAndroidIntent?.();
+      unlistenRecoveredFont?.();
       unlistenAndroidVolumeKey?.();
       if (windowLockBannerTimer) {
         clearTimeout(windowLockBannerTimer);
@@ -1929,7 +1881,7 @@
         window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
       }
       stopAutoScroll();
-      ttsController?.destroy();
+      ttsController?.destroy(hostIsMobile);
     };
   });
 
@@ -1939,6 +1891,7 @@
   }
 
   $effect(() => {
+    void restoreRevision;
     const docPath = activeDocument?.path ?? null;
     const isPdf = activeDocument?.format === 'pdf';
     const nextKey = docPath ? `${normalizeProgressKey(docPath)}|${isPdf ? 'pdf' : 'doc'}` : null;
@@ -1979,6 +1932,7 @@
   $effect(() => {
     const docPath = activeDocument?.path ?? null;
     const nextKey = docPath ? normalizeProgressKey(docPath) : null;
+    void restoreRevision;
     if (nextKey === loadedBookmarkKey) return;
     loadedBookmarkKey = nextKey;
     stopAutoScroll();
@@ -2440,11 +2394,14 @@
   }
 
   let lastTtsContextKey: string | null = null;
+  let lastTtsDocument: RenderedDocument | null = null;
   $effect(() => {
     const key = isLibraryStage
       ? 'library'
       : `${activeDocument?.section?.index ?? -1}|${preferences.chineseVariant ?? 'original'}`;
-    if (lastTtsContextKey !== null && key !== lastTtsContextKey) {
+    const changedBook = hostIsMobile && activeDocument !== lastTtsDocument;
+    lastTtsDocument = activeDocument;
+    if (lastTtsContextKey !== null && (key !== lastTtsContextKey || changedBook)) {
       ttsController?.stop();
     }
     lastTtsContextKey = key;
@@ -2952,11 +2909,7 @@
   }
 
   $effect(() => {
-    const layerCount = mobileMode
-      ? (mobileSheet !== null ? 1 : 0) +
-        (findOpen ? 1 : 0) +
-        (dictionaryPopover.open ? 1 : 0)
-      : 0;
+    const layerCount = mobileMode ? mobileLayerCount() : 0;
     if (mobileMode) {
       if (layerCount > 0 && !mobileSentinelActive) {
         try {
@@ -3065,6 +3018,12 @@
   async function handleJumpToAnnotation(ann: Annotation) {
     if (!activeDocument?.path) return;
     clearPendingJumps();
+    const targetSection = annotationSection(ann.anchor, activeDocument.section);
+    if (targetSection === -1 || orphanedAnnotationIds.has(ann.id)) {
+      showToast('批注待核对，请在原文中确认位置');
+      handleOpenWorkspaceSearch(ann.anchor.exact.slice(0, 48), activeDocument.path);
+      return;
+    }
     activeAnnotationId = ann.id;
     if (activeDocument.format === 'pdf') {
       const page = Math.max(1, ann.anchor.sourceLine || (ann.anchor.sectionIndex ?? 0) + 1);
@@ -3078,18 +3037,12 @@
     }
     if (
       activeDocument.section &&
-      ann.anchor.sectionIndex != null &&
-      ann.anchor.sectionIndex !== activeDocument.section.index
+      targetSection != null &&
+      targetSection !== activeDocument.section.index
     ) {
-      pendingAnnotationJump = {
-        path: activeDocument.path,
-        id: ann.id,
-        sectionIndex: ann.anchor.sectionIndex,
-      };
-      if (tocOverlayMode) {
-        showToc = false;
-      }
-      await handleSelectSection(ann.anchor.sectionIndex, null, true, true);
+      pendingAnnotationJump = { path: activeDocument.path, id: ann.id, sectionIndex: targetSection };
+      if (tocOverlayMode) showToc = false;
+      await handleSelectSection(targetSection, null, true, true);
       return;
     }
     const found = markdownView?.jumpToAnnotation(ann.id) ?? false;
@@ -3144,15 +3097,18 @@
         return;
       }
       workspace = res.workspace;
-      if (
-        !isPdf &&
-        res.document.section &&
-        ann.anchor.sectionIndex != null &&
-        res.document.section.index !== ann.anchor.sectionIndex
-      ) {
+      const targetSection = annotationSection(ann.anchor, res.document.section);
+      if (targetSection === -1) {
+        pendingAnnotationJump = null;
+        showToast('原章节已变更，批注保留为待核对');
+      } else if (pendingAnnotationJump) {
+        pendingAnnotationJump.sectionIndex = targetSection;
+      }
+      if (!isPdf && res.document.section && targetSection != null && targetSection >= 0 &&
+          res.document.section.index !== targetSection) {
         const secRes = await readDocumentSection(
           res.document.path ?? docPath,
-          ann.anchor.sectionIndex,
+          targetSection,
           sessionEpoch,
           seq,
         );
@@ -3224,6 +3180,7 @@
         : markdownView?.captureCurrentPosition();
     return {
       path: activeDocument.path,
+      locator: pos?.locator,
       sectionIndex: pos?.sectionIndex ?? activeDocument.section?.index ?? null,
       headingId: pos?.activeHeadingId ?? activeHeadingId,
       scrollTop: pos?.scrollTop ?? 0,
@@ -3354,71 +3311,28 @@
     showToast('已同步外部更改');
   }
 
-  // Keep an offline page readable, but never reopen its cached body as a fresh file.
-  const staleDocuments = new WeakSet<RenderedDocument>();
-  const offlineDocuments = new WeakSet<RenderedDocument>();
-
-  function finishReconnect(allow: boolean) {
-    const pending = reconnectPrompt;
-    reconnectPrompt = null;
-    pending?.resolve(allow);
-  }
+  const reconnect = createReconnectGuard({
+    get active() { return activeDocument; },
+    get navigation() { return requestSeq; },
+    get hasRecords() { return !!(documentAnnotations.length || documentBookmarks.length); },
+    get inReader() { return viewStage === 'reader'; },
+    showPrompt: (prompt) => { reconnectPrompt = prompt; },
+    invalidateSidecars: () => {
+      loadedAnnotationKey = null;
+      loadedBookmarkKey = null;
+    },
+  });
+  const { finishReconnect, allowReopen, openFailure, canReuseDocument } = reconnect;
 
   function showReconnectDialog(node: HTMLDialogElement) {
     node.showModal();
     return { destroy: () => node.close() };
   }
 
-  // Check a changed book before binding records previously saved at the same path.
-  async function allowReopen(next: RenderedDocument | null, position: ReadingPosition | null, seq: number) {
-    if (seq !== requestSeq) return false;
-    const previous = activeDocument;
-    if (!previous?.path || !next?.path || !samePathCI(previous.path, next.path) ||
-        !staleDocuments.has(previous)) return true;
-    const changed = previous.format !== next.format || previous.title !== next.title ||
-      previous.html !== next.html || previous.fileSizeBytes !== next.fileSizeBytes ||
-      next.format === 'pdf' || next.format === 'cbz';
-    const hasPosition = position && (position.scrollTop > 0 || position.scrollRatio > 0 ||
-      position.activeHeadingId || position.sectionIndex || position.pageOffsetRatio);
-    if (changed && (hasPosition || documentAnnotations.length || documentBookmarks.length)) {
-      finishReconnect(false);
-      const allowed = await new Promise<boolean>((resolve) => {
-        reconnectPrompt = { before: previous.title, after: next.title, resolve };
-      });
-      if (!allowed || seq !== requestSeq || previous !== activeDocument) return false;
-    }
-    // Reload sidecars even when both versions have the same path.
-    loadedAnnotationKey = null;
-    loadedBookmarkKey = null;
-    return true;
-  }
-
-  function openFailure(path: string, err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (!activeDocument?.path || !samePathCI(activeDocument.path, path) || !staleDocuments.has(activeDocument)) {
-      return message;
-    }
-    return viewStage === 'reader'
-      ? `重新读取失败，当前显示的是缓存内容。${message}`
-      : `重新读取失败，未打开旧缓存。${message}`;
-  }
-
-  function canReuseDocument(path: string): boolean {
-    return !!activeDocument?.path && !staleDocuments.has(activeDocument) && samePathCI(activeDocument.path, path);
-  }
-
   function replaceShelf(roots: WorkspaceSnapshot[], progress?: Record<string, number>) {
-    if (activeDocument?.path) {
-      const previous = shelfFile(workspaces, activeDocument.path);
-      const next = shelfFile(roots, activeDocument.path);
-      if (previous && !next) offlineDocuments.add(activeDocument);
-      if (!!previous !== !!next || previous?.modifiedAt !== next?.modifiedAt) {
-        staleDocuments.add(activeDocument);
-      }
-    }
+    reconnect.compareShelf(workspaces, roots);
     workspaces = roots;
-    // A newer position may have been captured while the host scanned the folder.
-    if (progress) readingProgress = { ...progress, ...readingProgress };
+    positions.mergeShelf(progress);
   }
 
   function applyShelfRefresh(refreshed: RefreshWorkspacesResponse) {
@@ -3431,7 +3345,7 @@
     if (loading) return;
     const epochAtStart = sessionEpoch;
     const navSeqAtStart = requestSeq;
-    if (ev.activeDocumentChanged && activeDocument) staleDocuments.add(activeDocument);
+    if (ev.activeDocumentChanged && activeDocument) reconnect.markStale(activeDocument);
     if (ev.treeChanged || ev.activeDocumentChanged) {
       wikilinkPreviewCache.clear();
     }
@@ -3514,6 +3428,7 @@
         sessionEpoch,
         navSeqAtStart,
         shouldTailEnd,
+        shouldTailEnd ? null : savedPos,
       );
       if (
         epochAtStart !== sessionEpoch ||
@@ -3523,7 +3438,7 @@
       ) {
         return;
       }
-      if (offlineDocuments.has(activeDocument)) {
+      if (reconnect.isOffline(activeDocument)) {
         // A background reconnect must not switch books or interrupt the shelf.
         if (viewStage === 'library' || !(await allowReopen(refreshedDoc, savedPos, navSeqAtStart))) return;
         if (myDocSeq !== docRefreshSeq || navSeqAtStart !== requestSeq) return;
@@ -3547,7 +3462,7 @@
         myDocSeq === docRefreshSeq &&
         activeDocument?.path === curPath
       ) {
-        offlineDocuments.add(activeDocument);
+        reconnect.markOffline(activeDocument);
         if (viewStage === 'reader') errorMessage = openFailure(curPath, err);
       }
     }
@@ -3576,7 +3491,7 @@
   }
 
   async function navigateHistory(direction: 'back' | 'forward') {
-    if (loading || printingPdf || historyNavPending) return;
+    if (loading || printingPdf || historyNavPending || anyOverlayModalOpen || hasOpenModal()) return;
     const prevHistory = navHistory.snapshot();
     const current = captureHistoryCheckpoint();
     const target =
@@ -3600,22 +3515,20 @@
         }
         return;
       }
-      const sameSection =
-        !activeDocument.section ||
-        target.sectionIndex == null ||
-        target.sectionIndex === activeDocument.section.index;
+      const index = checkpointSection(targetPos, activeDocument.section);
+      const sameSection = !activeDocument.section || index == null || index === activeDocument.section.index;
       if (sameSection) {
         requestSeq += 1;
         busyLabel = null;
         markdownView?.restoreScrollToCheckpoint(targetPos);
         return;
       }
-      if (target.sectionIndex != null) {
+      if (index != null) {
         historyNavPending = true;
         try {
           const ok = await handleSelectSection(
-            target.sectionIndex,
-            target.headingId,
+            index,
+            targetPos.locator ? null : target.headingId,
             false,
             false,
             'start',
@@ -3642,14 +3555,11 @@
       if (seq !== requestSeq) return;
       workspace = res.workspace;
       workspaces = res.workspaces;
-      if (
-        res.document?.section &&
-        target.sectionIndex != null &&
-        res.document.section.index !== target.sectionIndex
-      ) {
+      const index = checkpointSection(targetPos, res.document?.section);
+      if (res.document?.section && index != null && res.document.section.index !== index) {
         const secRes = await readDocumentSection(
           res.document.path ?? target.path,
-          target.sectionIndex,
+          index,
           sessionEpoch,
           seq,
         );
@@ -3792,8 +3702,8 @@
     pdfExternallyChanged = false;
     clearFindStateOnly();
     const seq = ++requestSeq;
-    const view = hostIsMobile && mode === 'browse' ? androidViewSeq : null;
-    const isCurrent = () => seq === requestSeq && (view === null || view === androidViewSeq);
+    const currentView = hostIsMobile && mode === 'browse' ? intents.captureView() : null;
+    const isCurrent = () => seq === requestSeq && (!currentView || currentView());
     busyLabel = '正在打开工作区...';
     try {
       await flushCurrentPosition();
@@ -3879,19 +3789,59 @@
 
   function enterReaderStage(fromLibrary = false) {
     // An explicit selection also wins when the shelf can reuse the cached page.
-    androidViewSeq++;
+    intents.invalidateView();
     viewStage = 'reader';
     if (fromLibrary && !mobileMode) {
       showFiles = false;
     }
   }
 
-  async function handleGoHome() {
+  let launcherRevision = $state(0);
+  let pendingLauncher: (() => Promise<void>) | null = null;
+
+  async function navigateFromLauncher(destination: AndroidDestination, current: () => boolean) {
+    if (!hostIsMobile || !current()) return;
+    if (loading) {
+      pendingLauncher = () => navigateFromLauncher(destination, current);
+      return;
+    }
+    if (printingPdf || dialogPending || sourcesOpen || backupBusy ||
+        metaEditorTarget || tagEditorTarget || renameTarget || updateDialogOpen ||
+        pdfExtractOpen || closeDialogOpen || document.querySelector('dialog[open]')) {
+      if (current()) showToast('请先完成当前操作');
+      return;
+    }
+    mobileActionTarget = null;
+    globalAnnotationsOpen = readingStatsOpen = appSettingsOpen = workspaceSearchOpen = false;
+    quickSwitcherOpen = shortcutsOpen = false;
+    mobileSheet = null;
+    if (destination === 'continue' && viewStage === 'reader' && activeDocument) {
+      mobileChromeVisible = true;
+      return;
+    }
+
+    const navigation = requestSeq;
+    await handleGoHome(current);
+    if (!current() || navigation !== requestSeq) return;
+    launcherRevision++;
+    mobileHomeTab = destination === 'recent' ? 'recent' : destination === 'annotations' ? 'knowledge' : 'shelf';
+    if (destination === 'annotations') globalAnnotationsOpen = true;
+    if (destination !== 'continue') return;
+
+    const { continueBook } = deriveMobileLibraryCatalog({
+      workspaces, recentFiles, favoriteFiles, readingProgress: mobileProgress, bookTags, bookMetadata,
+    });
+    if (!continueBook) return showToast('暂无可继续阅读的书籍，已打开书架');
+    await handleOpenBookFromLibrary(continueBook, current);
+  }
+
+  async function handleGoHome(current?: () => boolean) {
     if (loading || printingPdf) return;
-    androidViewSeq++;
+    if (!current) intents.invalidateView();
     stopAutoScroll();
     ttsController?.stop();
     await flushCurrentPosition();
+    if (current && !current()) return;
     if (!mobileMode && windowMode.borderless && !windowMode.windowLocked) {
       handleCommitWindowMode({ borderless: false });
     }
@@ -3911,40 +3861,24 @@
     mobileBatchSelecting = false;
   }
 
-  function handleAndroidIncomingUris(uris: string[], action?: string | null) {
-    if (!uris.length) return;
-    if (action === 'view' && uris.length === 1) {
-      finishReconnect(false);
-      // Assign priority at receipt, before the provider starts copying the document.
-      const view = ++androidViewSeq;
-      const navigation = requestSeq;
-      return stageAndroidUris(uris, 'browse', () => view === androidViewSeq && navigation === requestSeq);
-    }
-    // Independent shares are additive. Do not let two imports cancel one another.
-    androidShareQueue = androidShareQueue.then(() => stageAndroidUris(uris, 'import'));
-    return androidShareQueue;
+  function requestClosePdfExtract() {
+    // The system file picker owns the dialog. Back during rendering only
+    // cancels the current run so the user can adjust their page range.
+    if (pdfExtractPickPending) return;
+    if (pdfExtractBusy) cancelPdfExtraction(false);
+    else pdfExtractOpen = false;
   }
 
-  async function stageAndroidUris(uris: string[], mode: OpenTargetMode, current = () => true) {
-    const job = ++androidStageSeq;
-    const label = '正在导入文档...';
-    busyLabel = label;
-    try {
-      const token = await importIncomingContentUris(uris, mode);
-      if (!current()) return;
-      if (token !== null) {
-        await loadAuthorizedTarget(token, mode);
-      } else {
-        errorMessage = '未能读取外部文档，请检查文件和读取权限。';
-      }
-    } catch (err) {
-      if (current()) errorMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      if (job === androidStageSeq && busyLabel === label) busyLabel = null;
-    }
+  function dismissReadingDialog(): boolean {
+    if (sourcesOpen) sourceBrowser?.back();
+    else if (backupBusy) backupModal?.back();
+    else if (pdfExtractOpen) requestClosePdfExtract();
+    else return false;
+    return true;
   }
 
   async function handleAndroidHardwareBack() {
+    if (dismissReadingDialog()) return;
     if (reconnectPrompt) {
       finishReconnect(false);
       return;
@@ -3976,17 +3910,6 @@
       if (!printingPdf && !dialogPending) {
         exportPdfOpen = false;
       }
-      return;
-    }
-    if (pdfExtractOpen) {
-      if (pdfExtractPickPending) {
-        return;
-      }
-      if (pdfExtractBusy) {
-        cancelPdfExtraction(false);
-        return;
-      }
-      pdfExtractOpen = false;
       return;
     }
     if (mobileActionTarget) {
@@ -4042,6 +3965,11 @@
       return;
     }
     if (viewStage === 'reader') {
+      if (selectionBar?.dismiss()) return;
+      if (activeDocument?.format === 'pdf' && pdfView?.getMobileControls().active.reflow) {
+        pdfView.runMobileAction('reflow');
+        return;
+      }
       mobileSheet = null;
       mobileChromeVisible = true;
       await handleGoHome();
@@ -4067,22 +3995,12 @@
   }
 
   function handleAndroidVolumeKey(direction: 'up' | 'down') {
-    if (
-      isLibraryStage ||
-      !activeDocument ||
-      anyOverlayModalOpen ||
-      mobileSheet !== null ||
-      findOpen ||
-      dictionaryPopover.open
-    ) {
-      return;
-    }
+    if (!volumeKeyPagingEnabled || !activeDocument || hasOpenModal()) return;
     const delta: 1 | -1 = direction === 'down' ? 1 : -1;
     if (activeDocument.format === 'pdf') {
       pdfView?.stepPage?.(delta);
     } else if (
-      (activeDocument.format === 'cbz' && mobilePrefs.cbzReadingMode !== 'vertical-strip') ||
-      (preferences.readingLayout ?? 'scroll') !== 'scroll'
+      activeDocument.format === 'cbz' ? comicReadingMode !== 'vertical-strip' : primaryLayout !== 'scroll'
     ) {
       markdownView?.turnPage(delta);
     } else {
@@ -4259,146 +4177,66 @@
     return items;
   });
 
-  async function handleOpenBookFromLibrary(item: LibraryBookItem) {
-    if (loading || printingPdf) return;
+  async function handleOpenBookFromLibrary(item: LibraryBookItem, current = () => true) {
+    if (loading || printingPdf || !current()) return;
     if (canReuseDocument(item.path)) {
       errorMessage = null;
       enterReaderStage(true);
       return;
     }
-    let ok = false;
-    if (item.source === 'favorite') {
-      ok = await handleSelectFavorite(item.path);
-    } else if (item.source === 'recent') {
-      ok = await handleSelectRecent(item.path);
-    } else {
-      ok = await handleSelectFile(item.path);
-    }
-    if (ok && activeDocument?.path && samePathCI(activeDocument.path, item.path)) {
+    const ok = await selectDocument(item.path, item.source, current);
+    if (ok && current() && activeDocument?.path && samePathCI(activeDocument.path, item.path)) {
       enterReaderStage(true);
     }
   }
 
   async function openFromSwitcher(kind: 'workspace' | 'favorite' | 'recent', path: string) {
     const fromLibrary = viewStage === 'library';
-    let ok = false;
-    if (kind === 'favorite') {
-      ok = await handleSelectFavorite(path);
-    } else if (kind === 'recent') {
-      ok = await handleSelectRecent(path);
-    } else {
-      ok = await handleSelectFile(path);
-    }
+    const ok = await selectDocument(path, kind);
     if (ok && activeDocument?.path && samePathCI(activeDocument.path, path)) {
       enterReaderStage(fromLibrary);
     }
   }
 
-  async function handleSelectFile(path: string): Promise<boolean> {
-    if (loading || printingPdf) return false;
-    errorMessage = null;
-    pendingRelativePrompt = null;
-    if (canReuseDocument(path)) {
-      if (filesOverlayMode) showFiles = false;
-      return true;
-    }
-    recordCurrentCheckpoint();
-    pendingJumpTarget = null;
-    clearPendingJumps();
-    pdfExternallyChanged = false;
-    clearFindStateOnly();
-    const seq = ++requestSeq;
-    busyLabel = '正在切换文档...';
-    try {
-      await flushCurrentPosition();
-      if (seq !== requestSeq) return false;
-      const res = await readMarkdownFile(path, sessionEpoch, seq);
-      if (!(await allowReopen(res.document, res.position, seq)) || seq !== requestSeq) return false;
-      workspace = res.workspace;
-      activeDocument = res.document;
-      initialPosition = res.position;
-      recentFiles = res.recentFiles;
-      if (filesOverlayMode) showFiles = false;
-      return true;
-    } catch (err) {
-      if (seq !== requestSeq) return false;
-      errorMessage = openFailure(path, err);
-      return false;
-    } finally {
-      if (seq === requestSeq) busyLabel = null;
-    }
-  }
+  function handleSelectFile(path: string) { return selectDocument(path, 'workspace'); }
+  function handleSelectRecent(path: string) { return selectDocument(path, 'recent'); }
+  function handleSelectFavorite(path: string) { return selectDocument(path, 'favorite'); }
 
-  async function handleSelectRecent(path: string): Promise<boolean> {
-    if (loading || printingPdf) return false;
+  async function selectDocument(path: string, source: DocumentSource, current = () => true): Promise<boolean> {
+    if (loading || printingPdf || !current()) return false;
     errorMessage = null;
     pendingRelativePrompt = null;
     if (canReuseDocument(path)) {
       if (filesOverlayMode) showFiles = false;
       return true;
     }
-    recordCurrentCheckpoint();
-    pendingJumpTarget = null;
-    clearPendingJumps();
-    pdfExternallyChanged = false;
-    clearFindStateOnly();
-    const seq = ++requestSeq;
-    busyLabel = '正在切换历史文档...';
-    try {
-      await flushCurrentPosition();
-      if (seq !== requestSeq) return false;
-      const res = await openRecentFile(path, sessionEpoch, seq);
-      if (!(await allowReopen(res.document, res.position, seq)) || seq !== requestSeq) return false;
-      workspace = res.workspace;
-      workspaces = res.workspaces;
-      activeDocument = res.document;
-      initialPosition = res.position;
-      recentFiles = res.recentFiles;
-      if (filesOverlayMode) showFiles = false;
-      return true;
-    } catch (err) {
-      if (seq !== requestSeq) return false;
-      errorMessage = openFailure(path, err);
-      return false;
-    } finally {
-      if (seq === requestSeq) busyLabel = null;
-    }
-  }
-
-  async function handleSelectFavorite(path: string): Promise<boolean> {
-    if (loading || printingPdf) return false;
-    errorMessage = null;
-    pendingRelativePrompt = null;
-    if (canReuseDocument(path)) {
-      if (filesOverlayMode) showFiles = false;
-      return true;
-    }
-    recordCurrentCheckpoint();
-    pendingJumpTarget = null;
-    clearPendingJumps();
-    pdfExternallyChanged = false;
-    clearFindStateOnly();
-    const seq = ++requestSeq;
-    busyLabel = '正在打开收藏文档...';
-    try {
-      await flushCurrentPosition();
-      if (seq !== requestSeq) return false;
-      const res = await openFavoriteFile(path, sessionEpoch, seq);
-      if (!(await allowReopen(res.document, res.position, seq)) || seq !== requestSeq) return false;
-      workspace = res.workspace;
-      workspaces = res.workspaces;
-      activeDocument = res.document;
-      initialPosition = res.position;
-      recentFiles = res.recentFiles;
-      if (filesOverlayMode) showFiles = false;
-      return true;
-    } catch (err) {
-      if (seq !== requestSeq) return false;
-      errorMessage = openFailure(path, err);
-      return false;
-    } finally {
-      if (seq === requestSeq) busyLabel = null;
-    }
+    let ownLabel: string;
+    return switchDocument({
+      start(label) {
+        recordCurrentCheckpoint();
+        pendingJumpTarget = null;
+        clearPendingJumps();
+        pdfExternallyChanged = false;
+        clearFindStateOnly();
+        ownLabel = label;
+        busyLabel = label;
+        return ++requestSeq;
+      },
+      current: (seq) => seq === requestSeq,
+      epoch: () => sessionEpoch,
+      flush: flushCurrentPosition,
+      allowReopen,
+      apply(res) {
+        workspace = res.workspace;
+        if ('workspaces' in res) workspaces = res.workspaces;
+        activeDocument = res.document;
+        initialPosition = res.position;
+        recentFiles = res.recentFiles;
+        if (filesOverlayMode) showFiles = false;
+      },
+      fail(target, error) { errorMessage = openFailure(target, error); },
+      finish() { if (busyLabel === ownLabel) busyLabel = null; }
+    }, source, path, current);
   }
 
   async function handleToggleFavorite(path: string, title?: string) {
@@ -4698,15 +4536,8 @@
     try {
       await resetReadingPosition(path);
       const key = normalizeProgressKey(path);
-      positionAttempts.delete(key);
-      failedPositions.delete(key);
-      refreshPositionError();
+      positions.reset(key);
       updateMobileFinished(key, false);
-      if (key in readingProgress) {
-        const nextMap = { ...readingProgress };
-        delete nextMap[key];
-        readingProgress = nextMap;
-      }
       if (samePathCI(activeDocument?.path, path)) {
         initialPosition = null;
         // The cached document contains the old chapter's HTML, not just its scroll offset.
@@ -4764,12 +4595,7 @@
         const oldKey = normalizeProgressKey(target.path);
         const newKey = normalizeProgressKey(nextPath);
         if (oldKey !== newKey) updateMobileFinished(oldKey, false, newKey);
-        if (oldKey !== newKey && oldKey in readingProgress) {
-          const nextMap = { ...readingProgress };
-          nextMap[newKey] = nextMap[oldKey];
-          delete nextMap[oldKey];
-          readingProgress = nextMap;
-        }
+        positions.rename(target.path, nextPath);
         if (oldKey !== newKey && oldKey in bookTags) {
           const nextTags = { ...bookTags };
           nextTags[newKey] = nextTags[oldKey];
@@ -4849,11 +4675,7 @@
       persistOpenTabs(openTabs);
       const trashedKey = normalizeProgressKey(path);
       updateMobileFinished(trashedKey, false);
-      if (trashedKey in readingProgress) {
-        const nextMap = { ...readingProgress };
-        delete nextMap[trashedKey];
-        readingProgress = nextMap;
-      }
+      positions.remove(trashedKey);
       if (trashedKey in bookTags) {
         const nextTags = { ...bookTags };
         delete nextTags[trashedKey];
@@ -4888,21 +4710,26 @@
     }
   }
 
-  async function handleRefreshAllWorkspaces() {
+  async function handleRefreshAllWorkspaces(rootPath?: string) {
     if (loading || refreshingShelf || (!workspaces.length && !unavailableTargets.length)) return;
     refreshingShelf = true;
     const epochAtStart = sessionEpoch;
     const navSeqAtStart = requestSeq;
     const myTreeSeq = ++treeRefreshSeq;
     try {
-      const refreshed = await refreshActiveWorkspace(sessionEpoch, navSeqAtStart);
+      const refreshed = await refreshActiveWorkspace(sessionEpoch, navSeqAtStart, false, rootPath);
       if (
         epochAtStart === sessionEpoch &&
         myTreeSeq === treeRefreshSeq &&
         navSeqAtStart === requestSeq
       ) {
         applyShelfRefresh(refreshed);
-        showToast(unavailableTargets.length ? `仍有 ${unavailableTargets.length} 项暂时不可用` : '已刷新工作区');
+        if (rootPath) {
+          const folder = workspaces.find((ws) => samePathCI(ws.rootPath, rootPath));
+          showToast(!folder ? '目录仍离线' : folder.truncated ? '目录已刷新，扫描不全' : '目录已刷新');
+        } else {
+          showToast(unavailableTargets.length ? `仍有 ${unavailableTargets.length} 项暂时不可用` : '已刷新工作区');
+        }
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -4924,7 +4751,7 @@
     const seq = ++requestSeq;
     busyLabel = '正在重新加载文档...';
     try {
-      const refreshed = await refreshActiveDocument(curPath, curSection, sessionEpoch, seq);
+      const refreshed = await refreshActiveDocument(curPath, curSection, sessionEpoch, seq, false, savedPos);
       if (!(await allowReopen(refreshed, savedPos, seq)) || seq !== requestSeq) return;
       pdfExternallyChanged = false;
       pendingFindScroll = false;
@@ -4954,22 +4781,6 @@
     return isGuidePath(p);
   }
 
-  function shelfFile(roots: WorkspaceSnapshot[], path: string): WorkspaceNode | undefined {
-    const key = normalizeProgressKey(path);
-    function find(nodes: WorkspaceNode[]): WorkspaceNode | undefined {
-      for (const node of nodes) {
-        if (node.isDir) {
-          const child = find(node.children);
-          if (child) return child;
-        } else if (normalizeProgressKey(node.path) === key) return node;
-      }
-    }
-    for (const root of roots) {
-      const match = find(root.tree);
-      if (match) return match;
-    }
-  }
-
   function isBookPathInShelf(path: string): boolean {
     return !!shelfFile(workspaces, path);
   }
@@ -4980,604 +4791,30 @@
     activeDocumentPath ? isBookPathInShelf(activeDocumentPath) : false,
   );
 
-  function handleLibraryBookContextMenu(
-    event: MouseEvent,
-    item: LibraryBookItem,
-    inRecent: boolean,
-    activeTab: 'all' | 'favorites' | 'recent' | 'folders' = 'all',
-  ) {
-    const inMountedFolder = item.source === 'workspace' && item.workspaceKind === 'folder';
-    const inWorkspace = item.source === 'workspace';
-    const isGuide = isGuidePath(item.path);
-    const inShelf = isBookPathInShelf(item.path);
-    const items: ContextMenuItem[] = [
-      {
-        type: 'action',
-        id: 'lib-open',
-        label: '打开阅读',
-        onSelect: () => void handleOpenBookFromLibrary(item),
-      },
-      {
-        type: 'action',
-        id: 'lib-open-external',
-        label: '在外部编辑器中打开',
-        onSelect: () => void handleOpenExternalEditor(item.path),
-      },
-      {
-        type: 'action',
-        id: 'lib-toggle-fav',
-        label: item.isFavorite ? '取消收藏' : '收藏书籍',
-        onSelect: () => void handleToggleFavorite(item.path, item.title),
-      },
-      {
-        type: 'action',
-        id: 'lib-manage-tags',
-        label: '管理标签…',
-        onSelect: () => handleOpenTagEditor(item),
-      },
-      {
-        type: 'action',
-        id: 'lib-edit-meta',
-        label: '编辑元信息…',
-        onSelect: () => handleOpenMetaEditor(item),
-      },
-    ];
-    if (!inShelf && !isGuide) {
-      items.push({
-        type: 'action',
-        id: 'lib-add-shelf',
-        label: '加入书架',
-        onSelect: () => void handleAddToShelf(item.path),
-      });
-    }
-    if (item.progress > 0) {
-      items.push({
-        type: 'action',
-        id: 'lib-reset-progress',
-        label: '重置阅读进度',
-        onSelect: () => void handleResetReadingProgress(item.path),
-      });
-    }
-    items.push(
-      { type: 'separator', id: 'lib-sep-file' },
-      {
-        type: 'action',
-        id: 'lib-reveal',
-        label: '在文件管理器中显示',
-        onSelect: () => void handleRevealInExplorer(item.path, false),
-      },
-      {
-        type: 'action',
-        id: 'lib-copy-path',
-        label: '复制文件路径',
-        onSelect: () => void handleCopyText(item.path, '已复制文件路径'),
-      },
-    );
-    if (inWorkspace && !isGuide) {
-      items.push({
-        type: 'action',
-        id: 'lib-rename',
-        label: '重命名…',
-        onSelect: () => handleOpenRename(item.path, item.fileName),
-      });
-    }
-    items.push({ type: 'separator', id: 'lib-sep-remove' });
-    if (inMountedFolder) {
-      if (inRecent) {
-        items.push({
-          type: 'action',
-          id: 'lib-remove-recent',
-          label: '从浏览记录移出',
-          onSelect: () => void handleRemoveRecent(item.path, activeTab !== 'recent'),
-        });
-      }
-      if (item.workspaceRoot) {
-        items.push({
-          type: 'action',
-          id: 'lib-remove-folder',
-          label: '移出所属文件夹',
-          onSelect: () => void handleCloseWorkspaceRoot(item.workspaceRoot!),
-        });
-      }
-    } else {
-      if (inShelf && item.workspaceKind === 'single-file') {
-        items.push({
-          type: 'action',
-          id: 'lib-remove-item',
-          label: '从书架移出',
-          onSelect: () => void handleRemoveLibraryItem(item.path),
-        });
-      }
-      if (inRecent) {
-        items.push({
-          type: 'action',
-          id: 'lib-remove-recent',
-          label: '从浏览记录移出',
-          onSelect: () => void handleRemoveRecent(item.path, activeTab !== 'recent'),
-        });
-      }
-    }
-    if (activeTab === 'recent' && recentFiles.length > 0) {
-      items.push({
-        type: 'action',
-        id: 'lib-clear-recent',
-        label: '清空浏览记录',
-        danger: true,
-        onSelect: () => void handleClearRecentFiles(),
-      });
-    }
-    if (inWorkspace && !isGuide) {
-      items.push(
-        { type: 'separator', id: 'lib-sep-danger' },
-        {
-          type: 'action',
-          id: 'lib-trash',
-          label: '移入回收站…',
-          danger: true,
-          onSelect: () => void handleTrashFile(item.path),
-        },
-      );
-    }
-    contextMenu = { x: event.clientX, y: event.clientY, items };
-  }
-
-  function handleLibraryFolderContextMenu(
-    event: MouseEvent,
-    folder: { path: string; name: string },
-  ) {
-    const items: ContextMenuItem[] = [
-      {
-        type: 'action',
-        id: 'lib-folder-enter',
-        label: '进入文件夹',
-        onSelect: () => {
-          librarySelectedFolder = folder.path;
-        },
-      },
-      {
-        type: 'action',
-        id: 'lib-folder-refresh',
-        label: '刷新文件夹',
-        onSelect: () => void handleRefreshAllWorkspaces(),
-      },
-      {
-        type: 'action',
-        id: 'lib-folder-reveal',
-        label: '在文件管理器中打开',
-        onSelect: () => void handleRevealInExplorer(folder.path, true),
-      },
-      {
-        type: 'action',
-        id: 'lib-folder-copy-path',
-        label: '复制文件夹路径',
-        onSelect: () => void handleCopyText(folder.path, '已复制文件夹路径'),
-      },
-      { type: 'separator', id: 'lib-folder-sep' },
-      {
-        type: 'action',
-        id: 'lib-folder-remove',
-        label: '从书架移出',
-        onSelect: () => void handleCloseWorkspaceRoot(folder.path),
-      },
-    ];
-    contextMenu = { x: event.clientX, y: event.clientY, items };
-  }
-
-  function handleLibraryBackgroundContextMenu(
-    event: MouseEvent,
-    ctx: {
-      viewMode: 'grid' | 'list';
-      toggleViewMode: () => void;
-      isWelcomeScreen: boolean;
-      activeTab: 'all' | 'favorites' | 'recent' | 'folders';
-    },
-  ) {
-    const items: ContextMenuItem[] = [
-      {
-        type: 'action',
-        id: 'lib-bg-open-file',
-        label: '打开文件…',
-        shortcut: 'Ctrl+O',
-        onSelect: () => void handleOpenFile(),
-      },
-      {
-        type: 'action',
-        id: 'lib-bg-open-folder',
-        label: '打开文件夹…',
-        shortcut: 'Ctrl+Shift+O',
-        onSelect: () => void handleOpenFolder(),
-      },
-    ];
-    if (samplesAvailable) {
-      items.push({
-        type: 'action',
-        id: 'lib-bg-open-guide',
-        label: '打开使用指南',
-        onSelect: () => void handleOpenSamples(),
-      });
-    }
-    if (workspaces.length > 0 || !ctx.isWelcomeScreen) {
-      items.push({ type: 'separator', id: 'lib-bg-sep-view' });
-      if (workspaces.length > 0) {
-        items.push({
-          type: 'action',
-          id: 'lib-bg-refresh',
-          label: '刷新书架',
-          onSelect: () => void handleRefreshAllWorkspaces(),
-        });
-      }
-      if (!ctx.isWelcomeScreen) {
-        items.push({
-          type: 'action',
-          id: 'lib-bg-toggle-view',
-          label: ctx.viewMode === 'grid' ? '切换为列表视图' : '切换为封面网格',
-          onSelect: () => ctx.toggleViewMode(),
-        });
-      }
-    }
-    if (recentFiles.length > 0 || workspaces.length > 0 || favoriteFiles.length > 0) {
-      items.push({ type: 'separator', id: 'lib-bg-sep-clean' });
-      if (recentFiles.length > 0) {
-        items.push(
-          {
-            type: 'action',
-            id: 'lib-bg-prune-recent',
-            label: '清理失效记录',
-            onSelect: () => void handlePruneMissingRecent(),
-          },
-          {
-            type: 'action',
-            id: 'lib-bg-clear-recent',
-            label: '清空浏览记录',
-            danger: true,
-            onSelect: () => void handleClearRecentFiles(),
-          },
-        );
-      }
-      items.push({
-        type: 'action',
-        id: 'lib-bg-clear-library',
-        label: '清空书架…',
-        danger: true,
-        onSelect: () => void handleClearLibrary(),
-      });
-    }
-    contextMenu = { x: event.clientX, y: event.clientY, items };
-  }
-
-  function handleSidebarContextMenu(event: MouseEvent, target: SidebarContextTarget) {
-    const items: ContextMenuItem[] = [];
-
-    if (target.kind === 'folder-file') {
-      const { node } = target;
-      const isCurrent = samePathCI(node.path, activeDocument?.path);
-      const isFav = favoriteFiles.some((item) => samePathCI(item.path, node.path));
-      if (!isCurrent) {
-        items.push({
-          type: 'action',
-          id: 'open',
-          label: '打开阅读',
-          onSelect: () => void handleSelectFile(node.path),
-        });
-      }
-      items.push(
-        {
-          type: 'action',
-          id: 'open-split',
-          label: '在右侧分屏打开',
-          onSelect: () => void handleOpenInSplit(node.path),
-        },
-        {
-          type: 'action',
-          id: 'toggle-fav',
-          label: isFav ? '取消收藏' : '收藏文档',
-          onSelect: () => void handleToggleFavorite(node.path),
-        },
-        {
-          type: 'action',
-          id: 'open-external-editor',
-          label: '在外部编辑器中打开',
-          onSelect: () => void handleOpenExternalEditor(node.path),
-        },
-        {
-          type: 'action',
-          id: 'reveal',
-          label: '在资源管理器中显示',
-          onSelect: () => void handleRevealInExplorer(node.path, false),
-        },
-        {
-          type: 'action',
-          id: 'copy-path',
-          label: '复制文件路径',
-          onSelect: () => void handleCopyText(node.path, '已复制文件路径'),
-        },
-        {
-          type: 'action',
-          id: 'copy-name',
-          label: '复制文件名',
-          onSelect: () => void handleCopyText(node.name, '已复制文件名'),
-        },
-        { type: 'separator', id: 'sep-edit' },
-        {
-          type: 'action',
-          id: 'rename',
-          label: '重命名…',
-          onSelect: () => handleOpenRename(node.path, node.name),
-        },
-        { type: 'separator', id: 'sep-danger' },
-        {
-          type: 'action',
-          id: 'trash',
-          label: '移入回收站…',
-          danger: true,
-          onSelect: () => void handleTrashFile(node.path),
-        },
-      );
-    } else if (target.kind === 'workspace-file') {
-      const { workspace: ws, name } = target;
-      const isCurrent = samePathCI(ws.rootPath, activeDocument?.path);
-      const isFav = favoriteFiles.some((item) => samePathCI(item.path, ws.rootPath));
-      if (!isCurrent) {
-        items.push({
-          type: 'action',
-          id: 'open',
-          label: '打开阅读',
-          onSelect: () => void handleSelectFile(ws.rootPath),
-        });
-      }
-      items.push(
-        {
-          type: 'action',
-          id: 'open-split',
-          label: '在右侧分屏打开',
-          onSelect: () => void handleOpenInSplit(ws.rootPath),
-        },
-        {
-          type: 'action',
-          id: 'toggle-fav',
-          label: isFav ? '取消收藏' : '收藏文档',
-          onSelect: () => void handleToggleFavorite(ws.rootPath, name),
-        },
-        {
-          type: 'action',
-          id: 'open-external-editor',
-          label: '在外部编辑器中打开',
-          onSelect: () => void handleOpenExternalEditor(ws.rootPath),
-        },
-        {
-          type: 'action',
-          id: 'reveal',
-          label: '在资源管理器中显示',
-          onSelect: () => void handleRevealInExplorer(ws.rootPath, false),
-        },
-        {
-          type: 'action',
-          id: 'copy-path',
-          label: '复制文件路径',
-          onSelect: () => void handleCopyText(ws.rootPath, '已复制文件路径'),
-        },
-        {
-          type: 'action',
-          id: 'copy-name',
-          label: '复制文件名',
-          onSelect: () => void handleCopyText(name, '已复制文件名'),
-        },
-        { type: 'separator', id: 'sep-edit' },
-        {
-          type: 'action',
-          id: 'rename',
-          label: '重命名…',
-          onSelect: () => handleOpenRename(ws.rootPath, name),
-        },
-        {
-          type: 'action',
-          id: 'remove-shelf',
-          label: '从侧栏移除',
-          onSelect: () => void handleCloseWorkspaceRoot(ws.rootPath),
-        },
-        { type: 'separator', id: 'sep-danger' },
-        {
-          type: 'action',
-          id: 'trash',
-          label: '移入回收站…',
-          danger: true,
-          onSelect: () => void handleTrashFile(ws.rootPath),
-        },
-      );
-    } else if (target.kind === 'workspace-folder') {
-      const { workspace: ws, collapsed } = target;
-      items.push(
-        {
-          type: 'action',
-          id: 'toggle',
-          label: collapsed ? '展开文件夹' : '折叠文件夹',
-          onSelect: () => fileTreeRef?.toggleDir(ws.rootPath),
-        },
-        {
-          type: 'action',
-          id: 'search-folder',
-          label: '在此文件夹中搜索…',
-          shortcut: 'Ctrl+Shift+F',
-          onSelect: () => handleOpenWorkspaceSearch('', ws.rootPath),
-        },
-        {
-          type: 'action',
-          id: 'refresh',
-          label: '刷新目录',
-          onSelect: () => void handleRefreshAllWorkspaces(),
-        },
-        {
-          type: 'action',
-          id: 'reveal-dir',
-          label: '在资源管理器中打开',
-          onSelect: () => void handleRevealInExplorer(ws.rootPath, true),
-        },
-        {
-          type: 'action',
-          id: 'copy-path',
-          label: '复制文件夹路径',
-          onSelect: () => void handleCopyText(ws.rootPath, '已复制文件夹路径'),
-        },
-        { type: 'separator', id: 'sep-rm' },
-        {
-          type: 'action',
-          id: 'remove-shelf',
-          label: '从侧栏移除',
-          onSelect: () => void handleCloseWorkspaceRoot(ws.rootPath),
-        },
-      );
-    } else if (target.kind === 'sub-dir') {
-      const { node, collapsed } = target;
-      items.push(
-        {
-          type: 'action',
-          id: 'toggle',
-          label: collapsed ? '展开文件夹' : '折叠文件夹',
-          onSelect: () => fileTreeRef?.toggleDir(node.path),
-        },
-        {
-          type: 'action',
-          id: 'search-subfolder',
-          label: '在此文件夹中搜索…',
-          shortcut: 'Ctrl+Shift+F',
-          onSelect: () => handleOpenWorkspaceSearch('', node.path),
-        },
-        {
-          type: 'action',
-          id: 'reveal-dir',
-          label: '在资源管理器中打开',
-          onSelect: () => void handleRevealInExplorer(node.path, true),
-        },
-        {
-          type: 'action',
-          id: 'copy-path',
-          label: '复制文件夹路径',
-          onSelect: () => void handleCopyText(node.path, '已复制文件夹路径'),
-        },
-      );
-    } else if (target.kind === 'favorite') {
-      const { entry } = target;
-      items.push(
-        {
-          type: 'action',
-          id: 'open',
-          label: '打开阅读',
-          onSelect: () => void handleSelectFavorite(entry.path),
-        },
-        {
-          type: 'action',
-          id: 'open-external-editor',
-          label: '在外部编辑器中打开',
-          onSelect: () => void handleOpenExternalEditor(entry.path),
-        },
-        {
-          type: 'action',
-          id: 'reveal',
-          label: '在资源管理器中显示',
-          onSelect: () => void handleRevealInExplorer(entry.path, false),
-        },
-        {
-          type: 'action',
-          id: 'copy-path',
-          label: '复制文件路径',
-          onSelect: () => void handleCopyText(entry.path, '已复制文件路径'),
-        },
-        { type: 'separator', id: 'sep-rm' },
-        {
-          type: 'action',
-          id: 'unfav',
-          label: '取消收藏',
-          onSelect: () => void handleToggleFavorite(entry.path),
-        },
-        {
-          type: 'action',
-          id: 'trash',
-          label: '移入回收站…',
-          danger: true,
-          onSelect: () => void handleTrashFile(entry.path),
-        },
-      );
-    } else if (target.kind === 'recent') {
-      const { entry } = target;
-      const isFav = favoriteFiles.some((item) => samePathCI(item.path, entry.path));
-      items.push(
-        {
-          type: 'action',
-          id: 'open',
-          label: '打开阅读',
-          onSelect: () => void handleSelectRecent(entry.path),
-        },
-        {
-          type: 'action',
-          id: 'toggle-fav',
-          label: isFav ? '取消收藏' : '收藏文档',
-          onSelect: () => void handleToggleFavorite(entry.path, entry.title),
-        },
-        {
-          type: 'action',
-          id: 'open-external-editor',
-          label: '在外部编辑器中打开',
-          onSelect: () => void handleOpenExternalEditor(entry.path),
-        },
-        {
-          type: 'action',
-          id: 'reveal',
-          label: '在资源管理器中显示',
-          onSelect: () => void handleRevealInExplorer(entry.path, false),
-        },
-        {
-          type: 'action',
-          id: 'copy-path',
-          label: '复制文件路径',
-          onSelect: () => void handleCopyText(entry.path, '已复制文件路径'),
-        },
-        { type: 'separator', id: 'sep-rm' },
-        {
-          type: 'action',
-          id: 'remove-recent',
-          label: '从最近记录移除',
-          onSelect: () => void handleRemoveRecent(entry.path),
-        },
-        {
-          type: 'action',
-          id: 'trash',
-          label: '移入回收站…',
-          danger: true,
-          onSelect: () => void handleTrashFile(entry.path),
-        },
-      );
-    } else {
-      items.push(
-        {
-          type: 'action',
-          id: 'open-file',
-          label: '打开文件…',
-          shortcut: 'Ctrl+O',
-          onSelect: () => void handleOpenFile(),
-        },
-        {
-          type: 'action',
-          id: 'open-folder',
-          label: '打开文件夹…',
-          shortcut: 'Ctrl+Shift+O',
-          onSelect: () => void handleOpenFolder(),
-        },
-      );
-      if (workspaces.length > 0) {
-        items.push(
-          { type: 'separator', id: 'sep-ref' },
-          {
-            type: 'action',
-            id: 'refresh-all',
-            label: '刷新全部工作区',
-            onSelect: () => void handleRefreshAllWorkspaces(),
-          },
-        );
-      }
-    }
-
-    contextMenu = { x: event.clientX, y: event.clientY, items };
-  }
+  const {
+    handleLibraryBookContextMenu, handleLibraryFolderContextMenu,
+    handleLibraryBackgroundContextMenu, handleSidebarContextMenu,
+  } = createShelfMenus({
+    showMenu: (event, items) => { contextMenu = { x: event.clientX, y: event.clientY, items }; },
+    selectFolder: (path) => { librarySelectedFolder = path; },
+    toggleFolder: (path) => fileTreeRef?.toggleDir(path),
+    activePath: () => activeDocument?.path,
+    isFavorite: (path) => favoriteFiles.some((item) => samePathCI(item.path, path)),
+    hasFavorites: () => favoriteFiles.length > 0,
+    hasWorkspaces: () => workspaces.length > 0,
+    hasRecent: () => recentFiles.length > 0,
+    hasSamples: () => samplesAvailable,
+    isGuidePath, isBookPathInShelf, handleOpenBookFromLibrary,
+    handleOpenExternalEditor, handleToggleFavorite, handleOpenTagEditor,
+    handleOpenMetaEditor, handleAddToShelf, handleResetReadingProgress,
+    handleRevealInExplorer, handleCopyText, handleOpenRename,
+    handleRemoveRecent, handleCloseWorkspaceRoot, handleRemoveLibraryItem,
+    handleClearRecentFiles, handleTrashFile, handleRefreshAllWorkspaces,
+    handleOpenFile, handleOpenFolder, handleOpenSamples,
+    handlePruneMissingRecent, handleClearLibrary, handleSelectFile,
+    handleOpenInSplit, handleOpenWorkspaceSearch, handleSelectFavorite,
+    handleSelectRecent,
+  });
 
   function handleReaderContextMenu(
     event: MouseEvent,
@@ -5884,6 +5121,12 @@
     });
   }
 
+  function handleFontRemoved(font: LocalFont) {
+    if (matchesReaderFont(preferences.customFontFamily, font)) {
+      handleChangePreferences({ ...preferences, customFontFamily: '' });
+    }
+  }
+
   function handleChangePreferences(nextPreferences: ReaderPreferences) {
     if (loading || printingPdf) return;
     preferences = nextPreferences;
@@ -6045,87 +5288,53 @@
     });
   }
 
-  async function handleExportBackup() {
-    if (loading || backupBusy || dialogPending) return;
+  function handleExportBackup() { openBackup('export'); }
+  function handleImportBackup() { openBackup('import'); }
+  function openBackup(mode: 'export' | 'import') {
+    if (loading || printingPdf || dialogPending || sourcesOpen || pdfExtractOpen) return;
     errorMessage = null;
-    backupBusy = true;
+    mobileSheet = null;
+    stopAutoScroll();
+    ttsController?.stop();
     dialogPending = true;
-    try {
-      await flushPendingPreferenceSaves();
-      await annotationStorageSaveChain;
-      await annotationOpChain;
-      const summary = await exportSyncBackup();
-      if (summary) {
-        const complete = `已导出备份：${summary.documentCount} 篇文档 · ${summary.annotationCount} 条批注`;
-        if (summary.unavailableFolders) {
-          errorMessage = `${complete}。${summary.unavailableFolders} 个文件夹暂时不可用，其中的便携批注未包含在内，请重新连接后再导出。`;
-        } else {
-          showToast(complete);
-        }
-      }
-    } catch (err) {
-      errorMessage = `导出备份失败：${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      backupBusy = false;
-      dialogPending = false;
-    }
+    backupMode = mode;
+  }
+  async function prepareBackup() {
+    await Promise.all([themeSaveChain, prefsSaveChain, annotationStorageSaveChain, annotationOpChain]);
+    return flushCurrentPosition(true);
+  }
+  async function refreshAfterRestore(result: BackupRestoreResult) {
+    themeSeq++; prefsSeq++;
+    theme = result.theme;
+    preferences = result.preferences;
+    favoriteFiles = result.favoriteFiles;
+    bookTags = result.bookTags;
+    bookMetadata = result.bookMetadata;
+    applyShelfRefresh(result.shelf);
+    await applyChangedPositions(result.changedPositions, result.shelf.readingProgress, result.readingStats);
   }
 
-  async function handleImportBackup() {
-    if (loading || backupBusy || dialogPending) return;
-    errorMessage = null;
-    backupBusy = true;
-    dialogPending = true;
-    try {
-      await flushPendingPreferenceSaves();
-      await annotationStorageSaveChain;
-      await annotationOpChain;
-      const summary = await importSyncBackup();
-      if (!summary) return;
-      themeSeq += 1;
-      prefsSeq += 1;
-      theme = summary.theme;
-      preferences = summary.preferences;
-      const parts = [
-        `已恢复 ${summary.restoredDocuments} 篇，新增 ${summary.mergedAnnotations - summary.conflictCopies} 条批注`,
-      ];
-      if (summary.conflictCopies) parts.push(`保留 ${summary.conflictCopies} 条冲突副本`);
-      if (summary.skippedAnnotations) parts.push(`跳过重复或无效批注 ${summary.skippedAnnotations} 条`);
-      if (summary.unmatchedDocuments) parts.push(`${summary.unmatchedDocuments} 篇未能唯一匹配，未写入`);
-      if (summary.unmatchedDocuments || summary.conflictCopies) {
-        errorMessage = parts.join('，');
-      } else {
-        showToast(parts.join('，'));
-      }
-      const docPath = activeDocument?.path;
-      if (docPath) {
-        const expectedDocSeq = annotationDocSeq;
-        const reload = annotationOpChain.then(async () => {
-          if (expectedDocSeq !== annotationDocSeq || !samePathCI(activeDocument?.path, docPath)) {
-            return;
-          }
-          try {
-            const items = await listAnnotations(docPath);
-            if (expectedDocSeq === annotationDocSeq && samePathCI(activeDocument?.path, docPath)) {
-              documentAnnotations = items;
-              activeAnnotationId = null;
-              orphanedAnnotationIds = new Set();
-            }
-          } catch (err) {
-            if (expectedDocSeq === annotationDocSeq) {
-              errorMessage = `刷新批注失败：${err instanceof Error ? err.message : String(err)}`;
-            }
-          }
-        });
-        annotationOpChain = reload.then(() => undefined, () => undefined);
-        await reload;
-      }
-    } catch (err) {
-      errorMessage = `导入备份失败：${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      backupBusy = false;
-      dialogPending = false;
-    }
+  function applyChangedPositions(
+    changed: string[],
+    progress: Record<string, number> | undefined,
+    stats?: BackupRestoreResult['readingStats'],
+  ) {
+    return refreshChangedReader(changed, progress, {
+      positions, history: navHistory, clearFinished: clearMobileFinishedPaths, syncHistory: syncHistoryFlags,
+      get path() { return activeDocument?.path; },
+      get inLibrary() { return isLibraryStage; },
+      reloadRecords() {
+        loadedAnnotationKey = loadedBookmarkKey = null;
+        restoreRevision++;
+      },
+      discardPage() {
+        activeDocument = null;
+        initialPosition = pendingJumpTarget = null;
+        clearPendingJumps();
+      },
+      reopen: handleSelectFile,
+      showLibrary() { viewStage = 'library'; },
+    }, stats);
   }
 
   function persistSplitRatio(ratio: number) {
@@ -6599,17 +5808,13 @@
   }
 
   function handlePositionChange(path: string, position: ReadingPosition) {
-    const section = samePathCI(activeDocument?.path, path)
-      ? (activeDocument?.section ?? null)
-      : null;
-    const key = normalizeProgressKey(path);
-    const prev = readingProgress[key] ?? 0;
-    updateReadingProgress(path, position.scrollRatio, section);
-    const updated = readingProgress[key] ?? 0;
-    if (mobileFinished.has(key) && updated < 0.95 && updated < prev - 0.02) {
+    // Ignore a debounced capture from a page discarded on restore or replacement.
+    if (backupBusy || !samePathCI(activeDocument?.path, path)) return;
+    const section = activeDocument?.section ?? null;
+    const { key, previous, current } = positions.record(path, position, section);
+    if (mobileFinished.has(key) && current < 0.95 && current < previous - 0.02) {
       updateMobileFinished(key, false);
     }
-    void persistPosition(path, position, false);
   }
 
   async function handleOpenRelativeFile(relativeHref: string) {
@@ -6862,14 +6067,34 @@
 </script>
 
 {#snippet shelfNotice()}
+  <ShelfStatus {workspaces} mobile={hostIsMobile} unavailable={unavailableTargets} disabled={loading || printingPdf || refreshingShelf} onRetry={handleRefreshAllWorkspaces} />
   {#if unavailableTargets.length}
     <OfflineShelfNotice
       targets={unavailableTargets}
       disabled={loading || printingPdf || refreshingShelf}
-      onRefresh={handleRefreshAllWorkspaces}
+      onRefresh={() => handleRefreshAllWorkspaces()}
       onRemove={handleCloseWorkspaceRoot}
     />
   {/if}
+{/snippet}
+
+{#snippet speechControls(docked: boolean)}
+  <TtsFloatingBar
+    state={ttsState}
+    voices={ttsVoices}
+    {mobileMode}
+    {docked}
+    onPauseResume={() => {
+      const ctrl = ensureTtsController();
+      if (ttsState.paused) ctrl.resume();
+      else ctrl.pause();
+    }}
+    onStep={(delta) => ensureTtsController().step(delta)}
+    onChangeRate={(rate) => ensureTtsController().setRate(rate)}
+    onChangeVoice={(uri) => ensureTtsController().setVoice(uri)}
+    onChangeSleep={hostIsMobile ? (minutes) => ensureTtsController().setSleep?.(minutes) : undefined}
+    onStop={() => ttsController?.stop()}
+  />
 {/snippet}
 
 <div
@@ -6880,6 +6105,17 @@
   class:mobile-dark={mobileMode && mobileIsDarkTheme}
   class:is-resizing-sidebar={resizingSidebar || resizingSplit}
 >
+  {#if sourcesOpen}
+    {#if mobileMode}
+      <MobileSourcesView bind:this={sourceBrowser} onDownload={importSourceBook} onClose={() => (sourcesOpen = false)} />
+    {:else}
+      <SourceBrowserModal bind:this={sourceBrowser} onDownload={importSourceBook} onClose={() => (sourcesOpen = false)} />
+    {/if}
+  {/if}
+  {#if backupMode}
+    <BackupModal bind:this={backupModal} mode={backupMode} onPrepare={prepareBackup}
+      onRestored={refreshAfterRestore} onClose={() => { backupMode = null; dialogPending = false; }} />
+  {/if}
   {#if dragActive}
     <div class="drop-overlay" aria-live="polite">
       <div class="drop-card">
@@ -6935,7 +6171,9 @@
         onOpenSamples={handleOpenSamples}
       />
     {:else if mobileMode}
+      {#key launcherRevision}
       <MobileLibraryView
+        initializing={loading}
         {shelfNotice}
         scrollPositions={shelfScrollPositions}
         bind:this={mobileLibraryViewRef}
@@ -6966,6 +6204,7 @@
         }}
         onOpenFile={handleOpenFile}
         onOpenFolder={handleOpenFolder}
+        onOpenSources={openSources}
         onImportFiles={handleImportFiles}
         onImportFolder={handleImportFolder}
         onOpenSamples={handleOpenSamples}
@@ -6977,8 +6216,10 @@
         onPruneMissingRecent={() => void handlePruneMissingRecent()}
         onClearRecent={() => void handleClearRecentFiles()}
       />
+      {/key}
     {:else}
       <LibraryHome
+        initializing={loading}
         {shelfNotice}
         scrollPositions={shelfScrollPositions}
         {workspaces}
@@ -7001,6 +6242,7 @@
         onBookActionSheet={undefined}
         onOpenFile={handleOpenFile}
         onOpenFolder={handleOpenFolder}
+        onOpenSources={openSources}
         onImportFiles={handleImportFiles}
         onImportFolder={handleImportFolder}
         onAddToShelf={handleAddToShelf}
@@ -7035,6 +6277,7 @@
           shelfCount={mobileShelfCount}
           recentCount={recentFiles.length}
           onSelectTab={(tab) => {
+            intents.invalidateView();
             mobileBatchSelecting = false;
             mobileHomeTab = tab;
           }}
@@ -7233,10 +6476,11 @@
       class:no-left-rail={mobileMode || windowMode.borderless || !showFiles || filesOverlayMode}
       class:focus-mode={focusMode}
       class:mobile-mode={mobileMode}
+      style:--mobile-top-height={mobileMode && mobileTopHeight ? `${mobileTopHeight}px` : undefined}
       style:--mobile-bottom-height={mobileMode && mobileBottomHeight ? `${mobileBottomHeight}px` : undefined}
       class:mobile-chrome-visible={mobileMode && (mobileChromeVisible || !activeDocument)}
     >
-      {#if activeDocument}
+      {#if activeDocument && (!mobileMode || !mobileChromeVisible)}
         <div class="reading-progress-bar" aria-hidden="true">
           <div
             class="reading-progress-fill"
@@ -7328,9 +6572,11 @@
               {#if PdfViewComp}
                 <PdfViewComp
                   bind:this={pdfView}
+                  onNotice={showToast}
+                  androidSelection={hostIsMobile}
                   document={activeDocument}
                   {initialPosition}
-                  annotations={documentAnnotations}
+                  annotations={displayedAnnotations}
                   {activeAnnotationId}
                   {focusMode}
                   {mobileMode}
@@ -7356,7 +6602,7 @@
                     void openDictionaryLookup(term, rect, anchor ?? null)}
                   onRequestExternalUrl={handleRequestExternalUrl}
                   onOpenExtractPages={(cur, total) => {
-                    if (dialogPending || pdfExtractBusy || pdfExtractPickPending) return;
+                    if (dialogPending || anyOverlayModalOpen || pdfExtractBusy || pdfExtractPickPending) return;
                     pdfExtractContext = { currentPage: cur, totalPages: total };
                     pdfExtractError = null;
                     pdfExtractCancelled = false;
@@ -7427,18 +6673,23 @@
                 document={activeDocument}
                 {initialPosition}
                 {pendingJumpTarget}
-                annotations={documentAnnotations}
+                annotations={displayedAnnotations}
                 {activeAnnotationId}
                 {theme}
                 chineseVariant={preferences.chineseVariant ?? 'original'}
-                readingLayout={preferences.readingLayout ?? 'scroll'}
+                readingLayout={primaryLayout}
                 contentWidth={preferences.contentWidth}
                 {typographyKey}
                 printing={printingPdf}
                 {focusMode}
                 {mobileMode}
+                androidSelection={hostIsMobile}
+                androidTurnMode={hostIsMobile ? mobilePrefs.pageTurnMode : undefined}
+                {readerMetrics}
                 tapZoneMode={mobilePrefs.tapZoneMode}
-                cbzReadingMode={mobilePrefs.cbzReadingMode}
+                cbzReadingMode={comicReadingMode}
+                comicScale={comic?.scale ?? 1}
+                onComicScale={(scale) => { if (comic) changeComic({ ...comic, scale }); }}
                 edgeBrightnessGesture={mobilePrefs.edgeBrightnessGesture}
                 currentBrightness={mobilePrefs.screenBrightness}
                 onAdjustBrightness={(val) =>
@@ -7489,6 +6740,7 @@
                 onSelectAnnotation={(id) => {
                   activeAnnotationId = id;
                 }}
+                onRelocate={(text) => handleOpenWorkspaceSearch(text, activeDocument?.path)}
                 onOrphanedAnnotationsChange={(set) => {
                   orphanedAnnotationIds = set;
                 }}
@@ -7670,6 +6922,19 @@
             </section>
           {/if}
         </div>
+        {@render speechControls(true)}
+        {#if hostIsMobile && activeDocument}
+          <AndroidReadingStatus
+            enabled={mobilePrefs.showReadingStatus && !mobileChromeVisible}
+            title={activeDocument.title}
+            heading={activeDocument.format === 'pdf'
+              ? pdfToc?.find(item => item.id === activeHeadingId)?.title ?? `第 ${pdfCurrentPage} 页`
+              : activeDocument.toc.find(item => item.id === activeHeadingId)?.title}
+            section={activeDocument.section}
+            {progress}
+            onMetrics={(next) => (readerMetrics = next)}
+          />
+        {/if}
       {/if}
     </div>
 
@@ -7693,7 +6958,7 @@
         documentPath={activeDocument.path}
         documentFormat={activeDocument.format}
         currentPdfPage={pdfCurrentPage}
-        annotations={documentAnnotations}
+        annotations={displayedAnnotations}
         bookmarks={documentBookmarks}
         backlinks={documentBacklinks}
         {backlinksLoading}
@@ -7725,15 +6990,18 @@
       hasDocument={activeDocument !== null}
       isFavorite={activeIsFavorite}
       isDarkTheme={mobileIsDarkTheme}
+      bind:topHeight={mobileTopHeight}
       bind:bottomHeight={mobileBottomHeight}
       backLabel={mobileHomeTab === 'knowledge' ? '返回知识' : mobileHomeTab === 'recent' ? '返回最近阅读' : '返回书架'}
       section={activeDocument?.section}
       pdf={mobilePdf}
+      pages={mobilePdf ? null : markdownView?.getMobilePages?.()}
+      onStepPage={(delta) => markdownView?.turnPage(delta)}
       onPdfAction={(action) => pdfView?.runMobileAction(action)}
       onPdfPage={(page) => pdfView?.jumpToPage(page)}
       {progress}
       annotationCount={documentAnnotations.length}
-      readingLayout={preferences.readingLayout ?? 'scroll'}
+      readingLayout={primaryLayout}
       visible={mobileChromeVisible}
       activeSheet={mobileSheet}
       {busyLabel}
@@ -7769,6 +7037,10 @@
         }
       }}
       onToggleReadingLayout={() => {
+        if (comic) {
+          changeComic({ ...comic, layout: comic.layout === 'strip' ? 'single' : 'strip' });
+          return;
+        }
         const nextLayout = (preferences.readingLayout ?? 'scroll') === 'scroll' ? 'paged' : 'scroll';
         handleChangePreferences({ ...preferences, readingLayout: nextLayout });
       }}
@@ -7785,7 +7057,7 @@
             documentPath={activeDocument.path}
             documentFormat={activeDocument.format}
             currentPdfPage={pdfCurrentPage}
-            annotations={documentAnnotations}
+            annotations={displayedAnnotations}
             bookmarks={documentBookmarks}
             backlinks={documentBacklinks}
             {backlinksLoading}
@@ -7835,7 +7107,7 @@
             documentPath={activeDocument.path}
             documentFormat={activeDocument.format}
             currentPdfPage={pdfCurrentPage}
-            annotations={documentAnnotations}
+            annotations={displayedAnnotations}
             bookmarks={documentBookmarks}
             backlinks={documentBacklinks}
             {backlinksLoading}
@@ -7875,9 +7147,12 @@
 
       {#snippet appearanceSheet()}
         <MobileReaderSettingsSheet
+          androidReader={hostIsMobile}
           {theme}
           {preferences}
           {mobilePrefs}
+          {comic}
+          onComic={changeComic}
           {backupBusy}
           isCbz={activeDocument?.format === 'cbz'}
           ttsSupported={ttsState.supported && activeDocument?.format !== 'pdf'}
@@ -7889,6 +7164,7 @@
           disabled={loading || printingPdf}
           onChangeTheme={handleChangeTheme}
           onChangePreferences={handleChangePreferences}
+          onFontRemoved={handleFontRemoved}
           onChangeMobilePrefs={handleChangeMobilePrefs}
           onExportBackup={() => void handleExportBackup()}
           onImportBackup={() => void handleImportBackup()}
@@ -7931,7 +7207,7 @@
       {#if positionSaveError}
         <div class="error-banner global-banner-card" role="alert">
           <span>{positionSaveError}</span>
-          <button type="button" disabled={retryingPositions} onclick={retryFailedPositions}>重试保存</button>
+          <button type="button" disabled={positions.retrying} onclick={positions.retry}>重试保存</button>
         </div>
       {/if}
       {#if errorMessage}
@@ -7969,20 +7245,27 @@
   />
 {/if}
 
-<TtsFloatingBar
-  state={ttsState}
-  voices={ttsVoices}
-  {mobileMode}
-  onPauseResume={() => {
-    const ctrl = ensureTtsController();
-    if (ttsState.paused) ctrl.resume();
-    else ctrl.pause();
-  }}
-  onStep={(delta) => ensureTtsController().step(delta)}
-  onChangeRate={(rate) => ensureTtsController().setRate(rate)}
-  onChangeVoice={(uri) => ensureTtsController().setVoice(uri)}
-  onStop={() => ttsController?.stop()}
-/>
+{#if hostIsMobile && !isLibraryStage && !loading && activeDocument?.path &&
+    !otherOverlayModalOpen && mobileSheet === null && !dictionaryPopover.open && !findOpen}
+  {#key activeDocument}
+    <AndroidSelectionBar
+      bind:this={selectionBar}
+      pdf={activeDocument.format === 'pdf'}
+      readAnchor={() => activeDocument?.format === 'pdf'
+        ? pdfView?.extractSelectionPageAnchor() ?? null
+        : markdownView?.extractCurrentSelectionAnchor() ?? null}
+      onHighlight={(anchor, color) => void handleCreateAnnotation(anchor, color, '')}
+      onLookup={(term, rect, anchor) => void openDictionaryLookup(term, rect, anchor)}
+      onExcerpt={async (anchor, note) => !!(await handleCreateAnnotation(anchor, 'yellow', note))}
+      onNote={(anchor, rect) => markdownView?.openNoteComposerForSelection(anchor, rect)}
+      onNotice={showToast}
+    />
+  {/key}
+{/if}
+
+{#if isLibraryStage}
+  {@render speechControls(false)}
+{/if}
 
 <TagEditorModal
   open={tagEditorTarget !== null}
@@ -8072,19 +7355,7 @@
   pending={pdfExtractPickPending}
   progress={pdfExtractProgress}
   errorMessage={pdfExtractError}
-  onClose={() => {
-    if (pdfExtractPickPending) {
-      // The native save picker owns the dialog; it cannot be dismissed underneath it.
-      return;
-    }
-    if (pdfExtractBusy) {
-      // A close request while rendering is active cancels the run instead of
-      // letting it finish and export in the background.
-      cancelPdfExtraction(false);
-      return;
-    }
-    pdfExtractOpen = false;
-  }}
+  onClose={requestClosePdfExtract}
   onCancelExtract={() => cancelPdfExtraction(false)}
   onExtract={(params) => void handleExtractPdfPages(params)}
 />

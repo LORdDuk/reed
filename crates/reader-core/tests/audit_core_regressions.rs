@@ -227,6 +227,7 @@ fn dictionary_prefers_s_stem_for_cares_and_notes() {
 
 fn sample_anchor(exact: &str) -> AnnotationAnchor {
     AnnotationAnchor {
+        section_id: None,
         exact: exact.to_string(),
         prefix: String::new(),
         suffix: String::new(),

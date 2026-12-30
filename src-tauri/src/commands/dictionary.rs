@@ -146,7 +146,8 @@ pub async fn pick_dictionary_file(
         run_blocking(move || {
             let staged = crate::mobile_io::import_picked_dictionary_file(&app_clone, file_path)?;
             let state = app_clone.state::<AppState>();
-            let info = set_dictionary_file_impl(&staged, &state)?;
+            let info = set_dictionary_file_impl(staged.path(), &state)?;
+            staged.commit();
             Ok(Some(info))
         })
         .await

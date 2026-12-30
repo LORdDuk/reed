@@ -6,7 +6,8 @@
     "iOS"
   ],
   "windows": [
-    "main"
+    "main",
+    "android-reader-*"
   ],
   "permissions": [
     "core:event:allow-listen",

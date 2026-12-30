@@ -2,6 +2,7 @@ mod commands;
 mod mobile_io;
 mod pdf_export;
 mod protocol;
+mod request_history;
 mod state;
 #[cfg(desktop)]
 mod tray;
@@ -103,13 +104,22 @@ fn forbidden_pane_response() -> tauri::http::Response<Vec<u8>> {
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+#[cfg(mobile)]
+fn mobile_reader_window(
+    app: &tauri::AppHandle,
+    label: impl Into<String>,
+) -> tauri::WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle> {
+    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("index.html".into()))
+        .on_navigation(is_allowed_webview_navigation)
+        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            let _ = window_mode::unlock_if_window_locked(app);
             tray::show_and_focus_main_window(app);
             if let Some(target) =
                 state::extract_launch_target(&args, Some(std::path::Path::new(&cwd)))
@@ -245,6 +255,11 @@ pub fn run() {
         .setup(|app| {
             let data_dir = resolve_app_data_dir(app.path().app_data_dir())
                 .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+            // Android may return /data/user/0 while canonical file handles use
+            // /data/data. Resolve the trusted root once, before any child paths
+            // are used as identities or passed to strict file verification.
+            #[cfg(target_os = "android")]
+            let data_dir = reader_core::canonicalize_local_path(&data_dir)?;
             let state_file = data_dir.join("reader-state.json");
             let app_state = AppState::new(state_file);
             let initial_window_prefs = app_state
@@ -270,6 +285,9 @@ pub fn run() {
             };
             #[cfg(mobile)]
             app_state.set_tray_available(false);
+            let sources = commands::sources::SourceState::new(data_dir);
+            sources.initialize();
+            app.manage(sources);
             app.manage(app_state);
             app.manage(window_mode::WindowModeState::from_persisted(
                 initial_window_prefs,
@@ -351,14 +369,7 @@ pub fn run() {
             }
 
             #[cfg(mobile)]
-            tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .on_navigation(is_allowed_webview_navigation)
-            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
-            .build()?;
+            mobile_reader_window(app.handle(), "main").build()?;
 
             #[cfg(desktop)]
             match tray::setup_tray(app) {
@@ -394,7 +405,7 @@ pub fn run() {
         }
         tauri::WindowEvent::Focused(false) => {
             if window.label() == "main" {
-                persist_window_bounds_if_enabled(window.app_handle());
+                drop(window_mode::save_bounds(window.app_handle()));
             }
         }
         tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
@@ -406,7 +417,7 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            persist_window_bounds_if_enabled(window.app_handle());
+            drop(window_mode::save_bounds(window.app_handle()));
             if let Some(state) = window.app_handle().try_state::<AppState>() {
                 match state.resolve_window_close_intent() {
                     CloseIntent::AllowExit => {}
@@ -441,6 +452,16 @@ pub fn run() {
             commands::read_markdown_file,
             commands::read_document_section,
             commands::get_book_cover,
+            commands::sources::list_serial_books,
+            commands::sources::test_source_rule,
+            commands::sources::preview_legado,
+            commands::sources::browse_source,
+            commands::sources::download_source,
+            commands::sources::list_sources,
+            commands::sources::save_source,
+            commands::sources::remove_source,
+            commands::sources::fetch_source_cover,
+            commands::sources::cancel_source_request,
             commands::read_secondary_document,
             commands::clear_secondary_document,
             commands::refresh_active_document,
@@ -449,6 +470,8 @@ pub fn run() {
             commands::preview_wikilink,
             commands::list_backlinks,
             commands::search_workspace,
+            commands::cancel_workspace_search,
+            commands::watched_shelf_roots,
             commands::list_annotations,
             commands::create_annotation,
             commands::update_annotation,
@@ -504,6 +527,13 @@ pub fn run() {
             commands::set_annotation_storage,
             commands::export_sync_backup,
             commands::import_sync_backup,
+            commands::export_sync_backup_v2,
+            commands::get_storage_usage,
+            commands::sources::clear_serial_cache,
+            commands::review_sync_backup_target,
+            commands::preview_sync_backup,
+            commands::apply_sync_backup_selection,
+            commands::cancel_sync_backup_preview,
             commands::set_auto_check_updates,
             commands::set_remember_window_bounds,
             commands::reset_window_bounds,
@@ -516,13 +546,22 @@ pub fn run() {
             commands::finalize_exit,
             commands::cancel_graceful_exit,
             commands::show_main_window,
+            #[cfg(target_os = "android")]
+            commands::android_import_font,
+            #[cfg(target_os = "android")]
+            commands::android_list_fonts,
+            #[cfg(target_os = "android")]
+            commands::android_read_font,
+            #[cfg(target_os = "android")]
+            commands::android_remove_font,
+            commands::android_set_selection_toolbar,
+            commands::android_reader_metrics,
             commands::android_set_system_bars,
             commands::android_set_keep_screen_on,
             commands::android_set_screen_brightness,
             commands::android_set_volume_key_paging,
             commands::android_tts_get_voices,
-            commands::android_tts_speak,
-            commands::android_tts_stop,
+            commands::android_tts_command,
             commands::android_consume_pending_intents,
             commands::android_exit_app,
             commands::import_incoming_content_uris,
@@ -530,7 +569,37 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building reed")
         .run(|app_handle, event| {
+            // A new task can reach onCreate before Android destroys its predecessor.
+            // Bind it while the old window still exists, so retiring the old one
+            // cannot exit the runtime or unregister this WebView's listeners.
+            #[cfg(target_os = "android")]
+            if let tauri::RunEvent::ActivityRequested {
+                activity_id,
+                activity_name,
+            } = &event
+            {
+                if activity_name == "MainActivity" {
+                    let label = format!("android-reader-{activity_id}");
+                    if let Err(err) = mobile_reader_window(app_handle, label)
+                        .activity_id(*activity_id)
+                        .build()
+                    {
+                        eprintln!("Failed to attach the replacement Android reader: {err}");
+                    }
+                }
+            }
             if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.stop_searches(true);
+                    state.cancel_backlinks_jobs();
+                }
+                if let Some(sources) = app_handle.try_state::<commands::sources::SourceState>() {
+                    sources.stop_requests(true);
+                }
+                #[cfg(desktop)]
+                if let Some(watcher) = app_handle.try_state::<watcher::WorkspaceWatcherState>() {
+                    watcher.shutdown();
+                }
                 if let Some(wm) = app_handle.try_state::<window_mode::WindowModeState>() {
                     wm.shutdown();
                 }
@@ -596,25 +665,6 @@ pub(crate) fn capture_live_window_bounds(app: &tauri::AppHandle) {
     let logical_w = (f64::from(inner.width) / eff_scale).round().max(1.0) as u32;
     let logical_h = (f64::from(inner.height) / eff_scale).round().max(1.0) as u32;
     state.record_normal_window_bounds(logical_w, logical_h, pos.x, pos.y);
-}
-
-#[cfg(desktop)]
-pub(crate) fn persist_window_bounds_if_enabled(app: &tauri::AppHandle) {
-    capture_live_window_bounds(app);
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let cached = state.current_cached_window_bounds();
-    if let Ok(mut session) = state.session.lock() {
-        if !session.store.state().remember_window_bounds {
-            return;
-        }
-        if cached.is_some() && session.store.state().saved_window_bounds != cached {
-            let _ = session
-                .store
-                .update_and_save_relaxed(|persisted| persisted.set_saved_window_bounds(cached));
-        }
-    };
 }
 
 #[cfg(desktop)]

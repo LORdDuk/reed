@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use reader_core::filenames::{hidden_control, is_windows_reserved_stem, portable_segment};
+use reader_core::{is_supported_document_file, normalize_display_path, DocumentFormat};
+#[cfg(test)]
 use reader_core::{
-    is_supported_document_file, normalize_display_path, MAX_CBZ_BYTES, MAX_DOCUMENT_BYTES,
-    MAX_DOCX_BYTES, MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES, MAX_PDF_BYTES, MAX_PPTX_BYTES,
-    MAX_TABULAR_BYTES, MAX_TXT_BYTES, MAX_XLSX_BYTES,
+    MAX_DOCUMENT_BYTES, MAX_DOCX_BYTES, MAX_EPUB_BYTES, MAX_HTML_BYTES, MAX_MOBI_BYTES,
+    MAX_PDF_BYTES, MAX_TABULAR_BYTES, MAX_TXT_BYTES,
 };
 use tempfile::NamedTempFile;
 
@@ -19,25 +21,9 @@ static UNIQUE_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum permitted imported byte length aligned with `reader-core` limits.
 pub fn max_import_bytes_for_ext(ext: &str) -> u64 {
-    match ext
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "md" | "markdown" | "mdown" | "mkd" | "mdx" => MAX_DOCUMENT_BYTES,
-        "txt" | "log" => MAX_TXT_BYTES,
-        "csv" | "tsv" => MAX_TABULAR_BYTES,
-        "html" | "htm" => MAX_HTML_BYTES,
-        "docx" => MAX_DOCX_BYTES,
-        "xlsx" => MAX_XLSX_BYTES,
-        "pptx" => MAX_PPTX_BYTES,
-        "epub" => MAX_EPUB_BYTES,
-        "cbz" => MAX_CBZ_BYTES,
-        "mobi" | "azw3" => MAX_MOBI_BYTES,
-        "pdf" => MAX_PDF_BYTES,
-        _ => MAX_DOCUMENT_BYTES,
-    }
+    DocumentFormat::from_extension(ext.trim().trim_start_matches('.'))
+        .unwrap_or_default()
+        .max_bytes()
 }
 
 fn percent_decode_lossy(input: &str) -> String {
@@ -67,24 +53,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn is_windows_reserved_stem(stem: &str) -> bool {
-    let cleaned = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
-    if matches!(
-        cleaned.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) {
-        return true;
-    }
-    if let Some(rest) = cleaned
-        .strip_prefix("COM")
-        .or_else(|| cleaned.strip_prefix("LPT"))
-    {
-        let mut chars = rest.chars();
-        return matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none();
-    }
-    false
-}
-
 fn strip_saf_volume_prefix(segment: &str) -> &str {
     // Strip known Android SAF document-ID prefixes (`primary:`, `home:`, `raw:`, `msf:`, or `<vol>:`)
     // without chopping literal colons inside filenames like `2026-01-01 12:30.md`.
@@ -101,9 +69,18 @@ fn strip_saf_volume_prefix(segment: &str) -> &str {
     segment
 }
 
+fn trim_name_edges(raw: &str) -> &str {
+    raw.trim_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
+fn visible_file_name(name: &str) -> bool {
+    name == trim_name_edges(name) && portable_segment(name)
+}
+
 fn sanitize_segment_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
+        .filter(|&c| !hidden_control(c))
         .map(|ch| {
             if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
@@ -113,11 +90,79 @@ fn sanitize_segment_name(raw: &str) -> String {
             }
         })
         .collect();
-    cleaned
-        .trim()
-        .trim_matches('.')
-        .trim_end_matches([' ', '.'])
-        .to_string()
+    let tail = cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    // Keep an explicit extension even when the entire stem was dots and
+    // whitespace. In particular, don't infer Markdown for a rejected suffix.
+    if let Some((stem, ext)) = tail.rsplit_once('.') {
+        if trim_name_edges(stem).is_empty() {
+            return format!("document.{ext}");
+        }
+    }
+    trim_name_edges(tail).to_owned()
+}
+
+fn display_label(raw: &str) -> String {
+    let label: String = raw
+        .chars()
+        .filter(|&c| !hidden_control(c) && !matches!(c, '/' | '\\'))
+        .take(96)
+        .collect();
+    let label = trim_name_edges(&label);
+    if label.is_empty() {
+        "SAF 书架".into()
+    } else {
+        label.into()
+    }
+}
+
+fn picked_name(raw: &str, display_name: impl FnOnce() -> Option<String>) -> String {
+    let trimmed = raw.trim();
+    let content = is_valid_saf_content_uri(trimmed);
+    let decoded = if content || trimmed.starts_with("file://") {
+        // Remove URI syntax before decoding. DISPLAY_NAME below is literal.
+        let path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let once = percent_decode_lossy(path);
+        percent_decode_lossy(&once)
+    } else {
+        trimmed.to_owned()
+    };
+    let last = decoded
+        .rsplit(['/', '\\'])
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("document");
+    let candidate = if content {
+        strip_saf_volume_prefix(last)
+    } else {
+        last
+    };
+    // MediaStore and document providers use opaque, sometimes dotted numeric
+    // IDs. Never override a real explicit extension such as .exe with metadata.
+    let opaque = candidate
+        .rsplit_once('.')
+        .is_none_or(|(_, ext)| ext.bytes().all(|b| b.is_ascii_digit()));
+    if content && opaque {
+        if let Some(name) = display_name().filter(|s| {
+            !trim_name_edges(s).is_empty()
+                && s.len() <= 2048
+                && !s.contains(['/', '\\'])
+                && !s.chars().any(hidden_control)
+        }) {
+            return sanitize_segment_name(&name);
+        }
+        // A dotted provider ID without a usable display name still has no
+        // format extension. Keep the ID and use the same content sniffing.
+        return sanitize_segment_name(candidate).replace('.', "_");
+    }
+    sanitize_segment_name(candidate)
+}
+
+fn bounded_stem(raw: &str) -> String {
+    let raw = trim_name_edges(raw);
+    let value: String = raw[..raw.floor_char_boundary(208)]
+        .chars()
+        .take(96)
+        .collect();
+    trim_name_edges(&value).to_owned()
 }
 
 fn infer_extension_from_magic(header: &[u8]) -> Result<&'static str, String> {
@@ -142,30 +187,16 @@ pub fn extract_imported_file_name(
     raw_uri_or_path: &str,
     magic_header: &[u8],
 ) -> Result<String, String> {
-    extract_imported_file_name_with_meta(raw_uri_or_path, magic_header).map(|(name, _)| name)
+    extract_imported_file_name_with_meta(raw_uri_or_path, magic_header, || None)
+        .map(|(name, _)| name)
 }
 
 fn extract_imported_file_name_with_meta(
     raw_uri_or_path: &str,
     magic_header: &[u8],
+    display_name: impl FnOnce() -> Option<String>,
 ) -> Result<(String, bool), String> {
-    // Strip `?query` and `#fragment` BEFORE percent-decoding so encoded `%3F`/`%23` in filenames survive.
-    let trimmed = raw_uri_or_path.trim();
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-
-    // Decode up to twice because Android SAF URIs frequently encode `/` and `%` in document IDs.
-    let once = percent_decode_lossy(without_query);
-    let decoded = percent_decode_lossy(&once).replace('\\', "/");
-
-    let last_raw_segment = decoded
-        .rsplit('/')
-        .find(|seg| !seg.trim().is_empty())
-        .unwrap_or("document");
-
-    // Strip leading SAF volume/document-ID prefix if present (e.g. `primary:a.md` or `raw:/.../a.pdf`).
-    let candidate = strip_saf_volume_prefix(last_raw_segment);
-
-    let safe = sanitize_segment_name(candidate);
+    let safe = picked_name(raw_uri_or_path, display_name);
     let safe = if safe.is_empty() || safe == "." || safe == ".." {
         "document".to_string()
     } else {
@@ -178,12 +209,13 @@ fn extract_imported_file_name_with_meta(
     };
 
     let stem: String = {
-        let s = raw_stem.trim().trim_end_matches([' ', '.']);
+        let s = trim_name_edges(raw_stem);
         let prefix = s.split_once('.').map(|(p, _)| p).unwrap_or(s);
         if s.is_empty() || is_windows_reserved_stem(prefix) {
             "document".to_string()
         } else {
-            s.chars().take(96).collect()
+            // Leave room in a 255-byte filesystem segment for the suffix and extension.
+            bounded_stem(s)
         }
     };
 
@@ -205,7 +237,11 @@ fn extract_imported_file_name_with_meta(
         }
     };
 
-    Ok((format!("{stem}.{chosen_ext}"), inferred_zip))
+    let name = format!("{stem}.{chosen_ext}");
+    if !visible_file_name(&name) {
+        return Err("文档文件名无效".into());
+    }
+    Ok((name, inferred_zip))
 }
 
 fn ensure_library_dir_safe(library_dir: &Path) -> Result<(), String> {
@@ -276,7 +312,7 @@ fn previous_import(dir: &Path, hint: &str) -> Option<PathBuf> {
     let bytes = reader_core::read_file_bounded(&source_marker(dir, hint), 512).ok()?;
     let name = std::str::from_utf8(&bytes).ok()?;
     if name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
+        || !visible_file_name(name)
         || !is_supported_document_file(Path::new(name))
     {
         return None;
@@ -339,7 +375,7 @@ pub fn stage_stream_into_library<R: Read>(
     library_dir: &Path,
     raw_hint: &str,
 ) -> Result<PathBuf, String> {
-    stage_document(reader, library_dir, raw_hint).map(StagedDocument::finish)
+    stage_document(reader, library_dir, raw_hint, || None).map(StagedDocument::finish)
 }
 
 /// Stream a document into `library_dir` atomically while enforcing per-format size limits.
@@ -347,6 +383,7 @@ fn stage_document<R: Read>(
     mut reader: R,
     library_dir: &Path,
     raw_hint: &str,
+    display_name: impl FnOnce() -> Option<String>,
 ) -> Result<StagedDocument, String> {
     ensure_library_dir_safe(library_dir)?;
 
@@ -362,7 +399,8 @@ fn stage_document<R: Read>(
     }
     sniff_buf.truncate(sniff_len);
 
-    let (mut file_name, inferred_zip) = extract_imported_file_name_with_meta(raw_hint, &sniff_buf)?;
+    let (mut file_name, inferred_zip) =
+        extract_imported_file_name_with_meta(raw_hint, &sniff_buf, display_name)?;
     let ext = Path::new(&file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -408,12 +446,7 @@ fn stage_document<R: Read>(
     if inferred_zip {
         let sniffed = reader_core::sniff_zip_book_extension(temp.path());
         if matches!(sniffed, "docx" | "xlsx" | "pptx" | "cbz") {
-            let cap = match sniffed {
-                "docx" => MAX_DOCX_BYTES,
-                "xlsx" => MAX_XLSX_BYTES,
-                "pptx" => MAX_PPTX_BYTES,
-                _ => MAX_CBZ_BYTES,
-            };
+            let cap = max_import_bytes_for_ext(sniffed);
             if written > cap {
                 return Err(format!(
                     "文件体积超过当前格式上限（{} MiB）。",
@@ -489,130 +522,116 @@ pub fn import_content_uri_strings(
     import_picked_files(app, file_paths, for_shelf)
 }
 
-/// Stage a picked dictionary file (`.tsv`, `.txt`, `.json`, or StarDict `.zip`) into `dict_root_dir`.
-pub fn stage_dictionary_stream_into_dir<R: Read>(
-    mut reader: R,
-    dict_root_dir: &Path,
-    raw_hint: &str,
-) -> Result<PathBuf, String> {
-    const MAX_GLOSSARY_BYTES: u64 = 32 * 1024 * 1024;
-    const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+/// A fresh directory protects the active dictionary until both validation
+/// and the settings write have succeeded. Drop removes only our own staging.
+pub struct StagedDictionary {
+    directory: tempfile::TempDir,
+    path: PathBuf,
+}
 
-    ensure_library_dir_safe(dict_root_dir)?;
-    let trimmed = raw_hint.trim();
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let once = percent_decode_lossy(without_query);
-    let decoded = percent_decode_lossy(&once).replace('\\', "/");
-    let last_seg = decoded
-        .rsplit('/')
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or("dictionary");
-    let safe_name = {
-        let base_name = sanitize_segment_name(strip_saf_volume_prefix(last_seg));
-        let stem = base_name.split('.').next().unwrap_or("").trim();
-        let is_reserved = matches!(
-            stem.to_ascii_uppercase().as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        );
-        if is_reserved {
-            format!("dict_{base_name}")
-        } else {
-            base_name
-        }
-    };
-    let ext = Path::new(&safe_name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if !matches!(ext.as_str(), "tsv" | "txt" | "json" | "zip") {
-        return Err(
-            "不支持的词典文件格式（移动端支持 .tsv / .txt / .json 或 StarDict .zip）。".to_string(),
-        );
+impl StagedDictionary {
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
-    let cap = if ext == "zip" {
-        MAX_ZIP_BYTES
+    pub fn commit(self) -> PathBuf {
+        let _ = self.directory.keep();
+        self.path
+    }
+}
+
+#[cfg(test)]
+fn stage_dictionary_stream_into_dir<R: Read>(
+    reader: R,
+    root: &Path,
+    hint: &str,
+) -> Result<PathBuf, String> {
+    stage_dictionary(reader, root, hint, || None).map(StagedDictionary::commit)
+}
+
+fn stage_dictionary<R: Read>(
+    reader: R,
+    root: &Path,
+    hint: &str,
+    display: impl FnOnce() -> Option<String>,
+) -> Result<StagedDictionary, String> {
+    use std::io::Seek;
+    ensure_library_dir_safe(root)?;
+    let name = picked_name(hint, display);
+    let (stem, ext) = name.rsplit_once('.').unwrap_or_default();
+    let ext = ext.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "tsv" | "txt" | "json" | "zip") {
+        return Err(
+            "不支持的词典文件格式（移动端支持 .tsv / .txt / .json 或 StarDict .zip）。".into(),
+        );
+    }
+    let mut stem = bounded_stem(stem);
+    if stem.is_empty() {
+        stem = "dictionary".into();
+    }
+    if is_windows_reserved_stem(stem.split('.').next().unwrap_or("")) {
+        stem.insert_str(0, "dict_");
+    }
+    let name = format!("{stem}.{ext}");
+    if !visible_file_name(&name) {
+        return Err("词典文件名无效".into());
+    }
+    let zip = ext == "zip";
+    let cap = if zip {
+        reader_core::dictionary::MAX_STARDICT_ZIP_BYTES as u64
     } else {
-        MAX_GLOSSARY_BYTES
+        32 * 1024 * 1024
     };
-    let mut buf = Vec::new();
-    let read_n = reader
-        .by_ref()
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("读取词典文件失败：{err}"))?;
-    if read_n as u64 > cap {
+    let directory = tempfile::Builder::new()
+        .prefix("dictionary-")
+        .tempdir_in(root)
+        .map_err(|_| "无法创建词典暂存目录")?;
+    let mut file = NamedTempFile::new_in(directory.path()).map_err(|_| "无法暂存词典")?;
+    let bytes = io::copy(&mut reader.take(cap + 1), &mut file).map_err(|_| "无法读取或暂存词典")?;
+    if bytes > cap {
         return Err(format!(
             "词典文件超过大小上限（{} MiB）。",
             cap / (1024 * 1024)
         ));
     }
-
-    if ext == "zip" {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let seq = UNIQUE_SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        let dest = dict_root_dir.join(format!("stardict-{ts}-{seq}"));
-        let ifo_path = match reader_core::extract_stardict_zip_into_dir(&buf, &dest) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dest);
-                return Err(e.to_string());
-            }
-        };
-        return Ok(PathBuf::from(normalize_display_path(&ifo_path)));
+    if bytes == 0 {
+        return Err("词典为空".into());
     }
+    file.as_file().sync_all().map_err(|_| "无法保存词典")?;
+    let path = if zip {
+        file.rewind().map_err(|_| "无法读取词典压缩包")?;
+        reader_core::dictionary::extract_stardict_archive(file.as_file_mut(), directory.path())
+            .map_err(|e| e.to_string())?
+    } else {
+        let target = directory.path().join(name);
+        file.persist_noclobber(&target)
+            .map_err(|_| "无法保存词典")?;
+        target
+    };
+    Ok(StagedDictionary {
+        directory,
+        path: PathBuf::from(normalize_display_path(&path)),
+    })
+}
 
-    let mut temp =
-        NamedTempFile::new_in(dict_root_dir).map_err(|e| format!("创建临时词典失败：{e}"))?;
-    io::Write::write_all(&mut temp, &buf).map_err(|e| format!("写入词典失败：{e}"))?;
-    io::Write::flush(&mut temp).map_err(|e| format!("刷新词典失败：{e}"))?;
-    let dest = dict_root_dir.join(&safe_name);
-    temp.persist(&dest)
-        .map(|_| PathBuf::from(normalize_display_path(&dest)))
-        .map_err(|e| format!("保存词典失败：{}", e.error))
+#[cfg(mobile)]
+pub(crate) fn private_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.try_state::<crate::state::AppState>()
+        .map(|state| state.data_dir.clone())
+        .ok_or_else(|| "无法获取应用数据目录".to_owned())
 }
 
 #[cfg(mobile)]
 pub fn mobile_dictionary_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    use tauri::Manager;
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| format!("无法获取应用数据目录：{err}"))?;
-    Ok(base.join("dictionaries"))
+    Ok(private_root(app)?.join("dictionaries"))
 }
 
 #[cfg(mobile)]
 pub fn import_picked_dictionary_file(
     app: &tauri::AppHandle,
     picked: tauri_plugin_dialog::FilePath,
-) -> Result<PathBuf, String> {
+) -> Result<StagedDictionary, String> {
     use tauri_plugin_fs::{FsExt, OpenOptions};
     let hint = picked.to_string();
     let dict_dir = mobile_dictionary_dir(app)?;
@@ -622,7 +641,18 @@ pub fn import_picked_dictionary_file(
         .fs()
         .open(picked, opts)
         .map_err(|err| format!("无法打开所选词典：{err}"))?;
-    stage_dictionary_stream_into_dir(file, &dict_dir, &hint)
+    stage_dictionary(file, &dict_dir, &hint, || picked_display_name(app, &hint))
+}
+
+#[cfg(mobile)]
+fn picked_display_name(_app: &tauri::AppHandle, _hint: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_reed_android::ReedAndroidExt;
+        _app.reed_android().document_display_name(_hint)
+    }
+    #[cfg(not(target_os = "android"))]
+    None
 }
 
 pub const MAX_SAF_SYNC_FILES: usize = 2000;
@@ -666,28 +696,23 @@ struct SafManifestEntry {
 
 pub fn is_valid_saf_content_uri(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(hidden_control) {
         return false;
     }
     trimmed
         .get(..10)
         .is_some_and(|p| p.eq_ignore_ascii_case("content://"))
+        && tauri::Url::parse(trimmed)
+            .is_ok_and(|u| u.host_str().is_some_and(|h| !h.is_empty()) && u.password().is_none())
 }
 
 fn normalize_saf_relative_path(raw: &str) -> Option<String> {
-    let normalized = raw.replace('\\', "/");
-    if normalized.is_empty()
-        || normalized.starts_with('/')
-        || normalized.contains('\0')
-        || normalized.chars().any(char::is_control)
-    {
+    if raw.is_empty() || raw.len() > 3072 || raw.contains('\\') {
         return None;
     }
-    let parts: Vec<&str> = normalized.split('/').collect();
-    for part in &parts {
-        if part.is_empty() || *part == "." || *part == ".." || part.contains(':') {
-            return None;
-        }
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.len() > 13 || !parts.iter().all(|p| portable_segment(p)) {
+        return None;
     }
     Some(parts.join("/"))
 }
@@ -781,12 +806,63 @@ fn write_saf_manifest(path: &Path, manifest: &SafManifestFile) -> Result<(), Str
     let mut temp =
         NamedTempFile::new_in(parent).map_err(|e| format!("创建临时同步清单失败：{e}"))?;
     serde_json::to_writer(&mut temp, manifest).map_err(|e| format!("写入同步清单失败：{e}"))?;
+    if temp
+        .as_file()
+        .metadata()
+        .map_err(|_| "无法读取同步清单长度")?
+        .len()
+        > 32 * 1024 * 1024
+    {
+        return Err("同步清单过大，已保留原清单".into());
+    }
     temp.as_file()
         .sync_all()
         .map_err(|e| format!("刷新同步清单失败：{e}"))?;
     temp.persist(path)
         .map_err(|e| format!("保存同步清单失败：{}", e.error))?;
     Ok(())
+}
+
+fn safe_mirror_path(root: &Path, rel: &str) -> Result<(), String> {
+    match reader_core::reject_symlink_components_under(root, Path::new(rel)) {
+        Ok(()) | Err(reader_core::CoreError::NotFound(_)) => Ok(()),
+        Err(_) => Err("同步路径异常，已保留本地副本".into()),
+    }
+}
+
+fn mirror_directory(base: &Path, tree_uri: &str, display_name: &str) -> Result<PathBuf, String> {
+    let synced = base.join("synced");
+    ensure_library_dir_safe(&synced)?;
+    let suffix = format!("-{}", fnv1a_64_hex(tree_uri));
+    let mut existing = None;
+    for entry in fs::read_dir(&synced).map_err(|_| "无法读取同步目录")? {
+        let entry = entry.map_err(|_| "无法读取同步目录")?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if !name.ends_with(&suffix) {
+            continue;
+        }
+        safe_mirror_path(&synced, &name)?;
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || existing.is_some() {
+            return Err("已有多个或异常的同步目录，已保留本地副本".into());
+        }
+        existing = Some(entry.path());
+    }
+    // The provider may rename the tree. Preserve the original local root and
+    // therefore the paths that bookmarks and reading positions refer to.
+    let slug: String = display_label(display_name)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(24)
+        .collect();
+    Ok(existing.unwrap_or_else(|| synced.join(format!("{slug}{suffix}"))))
 }
 
 fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
@@ -803,13 +879,21 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
     let _writer = SYNC_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     ensure_library_dir_safe(dest_root)?;
     let manifest_path = dest_root.join(SAF_MANIFEST_FILE);
-    let prev_manifest: SafManifestFile = match fs::read(&manifest_path) {
-        Ok(raw) => serde_json::from_slice(&raw)
-            .map_err(|e| format!("同步清单损坏，已保留本地副本：{e}"))?,
+    safe_mirror_path(dest_root, SAF_MANIFEST_FILE)?;
+    let prev_manifest: SafManifestFile = match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {
+            let raw = reader_core::read_file_bounded(&manifest_path, 32 * 1024 * 1024)
+                .map_err(|_| "无法完整读取同步清单，已保留本地副本")?;
+            serde_json::from_slice(&raw).map_err(|_| "同步清单损坏，已保留本地副本")?
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => SafManifestFile::default(),
-        Err(e) => return Err(format!("无法读取同步清单：{e}")),
+        Err(_) => return Err("无法读取同步清单".into()),
     };
+    if !prev_manifest.tree_uri.is_empty() && prev_manifest.tree_uri != tree_uri {
+        return Err("同步目录与原授权不匹配，已保留本地副本".into());
+    }
     let mut staged = Vec::new();
+    let display_name = display_label(display_name);
 
     let mut next_manifest = SafManifestFile {
         tree_uri: tree_uri.to_string(),
@@ -821,7 +905,10 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
     let mut skipped = 0usize;
     let mut removed = 0usize;
     let mut total_bytes = 0u64;
-    let mut stopped_early = !complete;
+    let mut stopped_early = !complete
+        || entries
+            .iter()
+            .any(|e| normalize_saf_relative_path(&e.relative_path).is_none());
 
     for entry in entries
         .iter()
@@ -837,6 +924,7 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
         if next_manifest.entries.contains_key(&rel) {
             return Err(format!("同步目录中存在重复文件：{rel}"));
         }
+        safe_mirror_path(dest_root, &rel)?;
         let target_path = dest_root.join(&rel);
         let annotation = rel.to_ascii_lowercase().starts_with(".reed/annotations/");
         let old = prev_manifest.entries.get(&rel);
@@ -942,6 +1030,7 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
         }
         write_saf_manifest(&manifest_path, &pending)?;
         for (rel, temp, annotation) in staged {
+            safe_mirror_path(dest_root, &rel)?;
             let target_path = dest_root.join(&rel);
             if annotation {
                 let revisions = annotations
@@ -984,6 +1073,7 @@ fn sync_saf_listing<R: Read, F: FnMut(&str) -> Result<R, String>>(
                 continue;
             }
             if !next_manifest.entries.contains_key(old_rel) {
+                safe_mirror_path(dest_root, old_rel)?;
                 let old_path = dest_root.join(old_rel);
                 match fs::symlink_metadata(&old_path) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1022,28 +1112,8 @@ pub fn sync_saf_tree_listing(
     use tauri::Manager;
     use tauri_plugin_fs::{FsExt, OpenOptions};
 
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| format!("无法获取应用数据目录：{err}"))?;
-    let slug: String = listing
-        .display_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(24)
-        .collect();
-    let folder_id = format!(
-        "{}-{}",
-        if slug.is_empty() { "vault" } else { &slug },
-        fnv1a_64_hex(&listing.tree_uri)
-    );
-    let dest_root = base.join("synced").join(folder_id);
+    let base = private_root(app)?;
+    let dest_root = mirror_directory(&base, &listing.tree_uri, &listing.display_name)?;
     let entries: Vec<SafSyncEntryMeta> = listing
         .entries
         .iter()
@@ -1090,12 +1160,7 @@ pub fn sync_saf_tree_listing(
 
 #[cfg(mobile)]
 pub fn mobile_library_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    use tauri::Manager;
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| format!("无法获取应用数据目录：{err}"))?;
-    Ok(base.join("library"))
+    Ok(private_root(app)?.join("library"))
 }
 
 #[cfg(mobile)]
@@ -1155,7 +1220,9 @@ pub fn import_picked_files(
                 .fs()
                 .open(file_path, opts)
                 .map_err(|err| format!("无法打开所选文档：{err}"))?;
-            staged.push(stage_document(file, &library_dir, &hint)?);
+            staged.push(stage_document(file, &library_dir, &hint, || {
+                picked_display_name(app, &hint)
+            })?);
         }
         // A source with changed content needs a new slot even if its URI is unchanged.
         check_capacity(
@@ -1414,16 +1481,75 @@ mod tests {
     }
 
     #[test]
+    fn opaque_saf_ids_use_only_safe_literal_display_names() {
+        let uri = "content://media/document/document%3A1000000019";
+        let named = |name: &str| {
+            extract_imported_file_name_with_meta(uri, b"contents", || Some(name.to_owned()))
+                .map(|(name, _)| name)
+        };
+        assert_eq!(named("读书#1%2F.TXT").unwrap(), "读书#1%2F.txt");
+        assert_eq!(named("CON.pdf").unwrap(), "document.pdf");
+        assert!(named("unsupported.exe").is_err());
+        for bad in ["", "..", "../other.pdf", r"..\other.pdf", "bad\nfile.txt"] {
+            assert_eq!(named(bad).unwrap(), "document_1000000019.md");
+        }
+        let dotted = "content://provider/document/630.8";
+        assert_eq!(
+            extract_imported_file_name_with_meta(dotted, b"contents", || None)
+                .unwrap()
+                .0,
+            "630_8.md"
+        );
+        assert_eq!(
+            extract_imported_file_name_with_meta(dotted, b"contents", || Some(
+                "读书#1%2F.TXT".to_owned()
+            ))
+            .unwrap()
+            .0,
+            "读书#1%2F.txt"
+        );
+        let long = named(&format!("{}.epub", "书".repeat(96))).unwrap();
+        assert!(long.ends_with(".epub") && long.len() <= 230);
+        assert!(extract_imported_file_name_with_meta(
+            "content://media/document/book.exe",
+            b"%PDF-1.6",
+            || panic!("explicit URI extensions must take precedence")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn display_name_is_not_used_as_the_identity_of_an_existing_import() {
+        let temp = TempDir::new().unwrap();
+        let dir = reader_core::canonical_display_path(temp.path()).join("library");
+        let uri = "content://media/document/document%3A42";
+        let bytes = &b"%PDF-1.6"[..];
+        let original = stage_document(bytes, &dir, uri, || None).unwrap().finish();
+        let named = || Some("读书.pdf".to_string());
+        let reopened = stage_document(bytes, &dir, uri, named).unwrap();
+        assert_eq!(reopened.path, original);
+        assert!(reopened.new_marker.is_none());
+        let other = stage_document(bytes, &dir, "content://media/document/43", named).unwrap();
+        assert!(other.path.ends_with("读书.pdf"));
+    }
+
+    #[test]
     fn repeated_import_reuses_only_unchanged_source_and_rollback_keeps_it() {
         let temp = TempDir::new().unwrap();
         let dir = reader_core::canonical_display_path(temp.path()).join("library");
         let uri = "content://first/document/book.md";
         let original = stage_stream_into_library(&b"# A"[..], &dir, uri).unwrap();
-        let reused = stage_document(&b"# A"[..], &dir, uri).unwrap();
+        let reused = stage_document(&b"# A"[..], &dir, uri, || None).unwrap();
         assert_eq!(original, reused.path);
-        let other = stage_document(&b"# A"[..], &dir, "content://other/document/book.md").unwrap();
+        let other = stage_document(
+            &b"# A"[..],
+            &dir,
+            "content://other/document/book.md",
+            || None,
+        )
+        .unwrap();
         assert_ne!(other.path, original);
-        let changed = stage_document(&b"# B"[..], &dir, uri).unwrap();
+        let changed = stage_document(&b"# B"[..], &dir, uri, || None).unwrap();
         assert_ne!(changed.path, original);
         let copies = [reused, other, changed];
         rollback_staged(&copies);
@@ -1473,6 +1599,124 @@ mod tests {
         assert!(filter_incoming_content_uris(&raw)
             .unwrap_err()
             .contains("上限"));
+    }
+
+    #[test]
+    fn dictionary_staging_uses_literal_metadata_and_rolls_back_on_failure() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path();
+        fs::write(dir.join("同名.tsv"), b"before").unwrap();
+        let stage = stage_dictionary(&b"bad"[..], dir, "content://provider/doc/10.22", || {
+            Some("同名.tsv".into())
+        })
+        .unwrap();
+        assert!(stage.path().ends_with("同名.tsv"));
+        assert_ne!(stage.path(), dir.join("同名.tsv"));
+        let attempt = stage.path().to_owned();
+        drop(stage);
+        assert!(!attempt.exists());
+        assert_eq!(fs::read(dir.join("同名.tsv")).unwrap(), b"before");
+        assert!(stage_dictionary(&b"bad"[..], dir, "a.zip", || None).is_err());
+        assert!(
+            stage_dictionary(&b"bad"[..], dir, "content://p/42", || Some(
+                "bad\u{202e}.tsv".into()
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        let doc = stage_dictionary(&b"one\ttwo"[..], dir, "content://provider/id/42", || {
+            Some("字%2F#典.tsv".into())
+        })
+        .unwrap();
+        assert!(doc.path().ends_with("字%2F#典.tsv"));
+        let keep = doc.commit();
+        assert!(keep.is_file());
+        let long = stage_dictionary(&b"one\ttwo"[..], dir, "content://p/42", || {
+            Some(format!("{}.txt", "字".repeat(180)))
+        })
+        .unwrap();
+        assert!(long.path().file_name().unwrap().to_str().unwrap().len() < 255);
+    }
+
+    #[test]
+    fn mirror_rejects_disguised_or_reserved_segments_without_pruning_old_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = mirror_directory(tmp.path(), "tree", "中文").unwrap();
+        sync_saf_entries_into_dir(&root, "tree", "书架", &[saf_entry("a.md", 2, 1)], |_| {
+            Ok(&b"ok"[..])
+        })
+        .unwrap();
+        assert_eq!(
+            mirror_directory(tmp.path(), "tree", "新名称").unwrap(),
+            root
+        );
+        for bad in [
+            "\u{061c}file.txt",
+            "book\u{202e}fdp.txt",
+            "a\u{2068}.md",
+            "foo\u{200f}.md",
+            "CON.pdf",
+            "x/COM1.md",
+            "folder./t.txt",
+            "f\\name.md",
+            "word?.txt",
+        ] {
+            assert!(!is_allowed_saf_sync_relative_path(bad), "{bad}");
+            let view = sync_saf_entries_into_dir(
+                &root,
+                "tree",
+                "书\u{202e}架",
+                &[saf_entry(bad, 4, 2)],
+                |_| Ok(&b"data"[..]),
+            )
+            .unwrap();
+            assert!(view.incomplete);
+            assert_eq!(view.display_name, "书架");
+            assert_eq!(fs::read(root.join("a.md")).unwrap(), b"ok");
+        }
+        assert!(
+            sync_saf_entries_into_dir(&root, "different", "vault", &[], |_| Ok(&b"?"[..])).is_err()
+        );
+        assert!(!is_valid_saf_content_uri("content:///document/42"));
+        assert_eq!(
+            extract_imported_file_name("content://p/item/%E2%80%AE%E4%B9%A6.md", b"text").unwrap(),
+            "书.md"
+        );
+    }
+
+    #[test]
+    fn imports_never_create_dot_files_from_whitespace_and_dots() {
+        let temp = TempDir::new().unwrap();
+        let root = reader_core::canonical_display_path(temp.path());
+        let library = root.join("library");
+        let dictionary = root.join("dictionaries");
+        let path = stage_stream_into_library(&b"first"[..], &library, ". .hidden.md").unwrap();
+        assert_eq!(path, library.join("hidden.md"));
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let document = stage_document(&b"second"[..], &library, "content://docs/123", || {
+            Some(". .md".into())
+        })
+        .unwrap()
+        .finish();
+        assert_eq!(document, library.join("document.md"));
+        assert!(extract_imported_file_name(". .exe", b"text").is_err());
+        let dict = stage_dictionary(
+            &b"word\tmeaning"[..],
+            &dictionary,
+            "content://docs/234",
+            || Some(". .hidden.tsv".into()),
+        )
+        .unwrap()
+        .commit();
+        assert!(dict.ends_with("hidden.tsv"));
+        assert_eq!(fs::read(dict).unwrap(), b"word\tmeaning");
+        assert_eq!(display_label(" . . ."), "SAF 书架");
+        assert_eq!(display_label(".\u{3000}.书 架. "), "书 架");
+        assert_eq!(bounded_stem(". .书. 第1卷 . ."), "书. 第1卷");
+        assert_eq!(
+            bounded_stem(&format!("{} .more", "a".repeat(94))),
+            "a".repeat(94)
+        );
     }
 
     #[test]

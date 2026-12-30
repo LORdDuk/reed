@@ -1,3 +1,8 @@
+mod dispatch;
+
+pub(crate) use dispatch::{enqueue, Change};
+#[cfg(desktop)]
+pub(crate) use dispatch::{remember_bounds, reset_bounds, save_bounds};
 use std::sync::Mutex;
 
 use reader_core::{TransparencyMode, WindowPreferences};
@@ -232,10 +237,7 @@ struct WindowModeInner {
 /// Shared managed state for desktop window modes, lock snapshots, and global hotkey lifecycle.
 pub struct WindowModeState {
     inner: Mutex<WindowModeInner>,
-    /// Serializes preview/persist/apply transactions across UI and system reset commands.
-    pub command_serialization_lock: Mutex<()>,
-    #[cfg(desktop)]
-    native_apply_lock: Mutex<()>,
+    queue: dispatch::WindowQueue,
     #[cfg(windows)]
     overlay_interactive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(windows)]
@@ -259,9 +261,7 @@ impl WindowModeState {
                 #[cfg(windows)]
                 click_through_monitor: None,
             }),
-            command_serialization_lock: Mutex::new(()),
-            #[cfg(desktop)]
-            native_apply_lock: Mutex::new(()),
+            queue: dispatch::WindowQueue::new(),
             #[cfg(windows)]
             overlay_interactive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(windows)]
@@ -509,7 +509,7 @@ impl WindowModeState {
     #[cfg(windows)]
     pub fn start_global_hotkey(&self, app: AppHandle) {
         use std::sync::atomic::Ordering;
-        use std::sync::{mpsc, Arc};
+        use std::sync::Arc;
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -518,7 +518,6 @@ impl WindowModeState {
 
         let hotkey_tid_worker = Arc::clone(&self.hotkey_thread_id);
         let shutdown_worker = Arc::clone(&self.shutdown_requested);
-        let (tx, rx) = mpsc::sync_channel::<bool>(1);
         let spawn_result = std::thread::Builder::new()
             .name("reed-hotkey".to_string())
             .spawn(move || {
@@ -541,14 +540,22 @@ impl WindowModeState {
                         unsafe {
                             UnregisterHotKey(std::ptr::null_mut(), HOTKEY_TOGGLE_WINDOW_LOCK_ID);
                         }
-                        let _ = tx.send(false);
                         return;
                     }
                 }
-                let _ = tx.send(ok);
                 if !ok {
+                    eprintln!("Failed to register global hotkey Ctrl+Alt+L (may be in use).");
                     return;
                 }
+                let registered = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(state) = registered.try_state::<WindowModeState>() {
+                        if !state.shutdown_requested.load(Ordering::Acquire) {
+                            state.set_hotkey_active(true);
+                            emit_window_mode(&registered, &state.snapshot());
+                        }
+                    }
+                });
 
                 // SAFETY: Standard Win32 message loop for receiving `WM_HOTKEY` / `WM_QUIT`.
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -558,7 +565,7 @@ impl WindowModeState {
                     if msg.message == WM_HOTKEY
                         && msg.wParam == HOTKEY_TOGGLE_WINDOW_LOCK_ID as usize
                     {
-                        toggle_window_lock_from_system(&app);
+                        drop(enqueue(&app, Change::ToggleLock));
                     }
                 }
 
@@ -569,13 +576,8 @@ impl WindowModeState {
                 }
             });
 
-        if spawn_result.is_ok() {
-            if let Ok(ok) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                self.set_hotkey_active(ok && !self.shutdown_requested.load(Ordering::Acquire));
-                if !ok {
-                    eprintln!("Failed to register global hotkey Ctrl+Alt+L (may be in use).");
-                }
-            }
+        if let Err(error) = spawn_result {
+            eprintln!("Cannot start hotkey worker: {error}");
         }
     }
 
@@ -739,6 +741,7 @@ impl WindowModeState {
     #[cfg(windows)]
     pub fn shutdown(&self) {
         use std::sync::atomic::Ordering;
+        self.queue.stop();
         self.shutdown_requested.store(true, Ordering::Release);
         self.stop_click_through_monitor();
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
@@ -758,29 +761,26 @@ impl WindowModeState {
 
     #[cfg(not(windows))]
     #[allow(dead_code)]
-    pub fn shutdown(&self) {}
+    pub fn shutdown(&self) {
+        self.queue.stop();
+    }
 }
 
 #[cfg(desktop)]
-pub fn apply_native_window_state(
+fn apply_native_window_state(
     app: &AppHandle,
     state: &WindowModeState,
-    _snapshot: &WindowModeSnapshot,
+    snapshot: &WindowModeSnapshot,
     entering_borderless: bool,
     exiting_borderless: bool,
 ) {
-    let _apply_guard = state
-        .native_apply_lock
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     if let Ok(scale) = window.scale_factor() {
         state.set_scale_factor(scale);
     }
-    let latest = state.snapshot();
-    let flags = compute_native_flags(&latest);
+    let flags = compute_native_flags(snapshot);
 
     if entering_borderless {
         if let Ok(size) = window.inner_size() {
@@ -831,17 +831,6 @@ pub fn apply_native_window_state(
     }
 }
 
-#[cfg(mobile)]
-#[allow(dead_code)]
-pub fn apply_native_window_state(
-    _app: &tauri::AppHandle,
-    _state: &WindowModeState,
-    _snapshot: &WindowModeSnapshot,
-    _entering_borderless: bool,
-    _exiting_borderless: bool,
-) {
-}
-
 #[cfg(desktop)]
 pub fn apply_initial_window_state(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
@@ -862,91 +851,6 @@ pub fn emit_window_mode(app: &AppHandle, snapshot: &WindowModeSnapshot) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.emit(EVENT_WINDOW_MODE_CHANGED, snapshot);
     }
-}
-
-#[cfg(desktop)]
-pub fn toggle_window_lock_from_system(app: &AppHandle) {
-    let Some(state) = app.try_state::<WindowModeState>() else {
-        return;
-    };
-    let (snapshot, outcome) = state.toggle_window_lock();
-    apply_native_window_state(
-        app,
-        &state,
-        &snapshot,
-        outcome.entering_borderless,
-        outcome.exiting_borderless,
-    );
-    if outcome.unlocked_from_lock {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }
-    emit_window_mode(app, &snapshot);
-}
-
-#[cfg(desktop)]
-pub fn unlock_if_window_locked(app: &AppHandle) -> bool {
-    let Some(state) = app.try_state::<WindowModeState>() else {
-        return false;
-    };
-    let Some((snapshot, outcome)) = state.unlock_if_locked() else {
-        return false;
-    };
-    apply_native_window_state(
-        app,
-        &state,
-        &snapshot,
-        outcome.entering_borderless,
-        outcome.exiting_borderless,
-    );
-    emit_window_mode(app, &snapshot);
-    true
-}
-
-#[cfg(desktop)]
-pub fn unlock_window_lock_and_focus(app: &AppHandle) {
-    let _ = unlock_if_window_locked(app);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
-#[cfg(desktop)]
-pub fn reset_window_mode_from_system(app: &AppHandle) {
-    let Some(wm_state) = app.try_state::<WindowModeState>() else {
-        return;
-    };
-    let _transaction = wm_state
-        .command_serialization_lock
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let (snapshot, outcome) = wm_state.reset_all();
-    if let Some(app_state) = app.try_state::<crate::state::AppState>() {
-        if let Ok(mut session) = app_state.session.lock() {
-            let prefs = snapshot.to_preferences();
-            let _ = session
-                .store
-                .update_and_save(|persisted| persisted.set_window_preferences(prefs));
-        }
-    }
-    apply_native_window_state(
-        app,
-        &wm_state,
-        &snapshot,
-        outcome.entering_borderless,
-        outcome.exiting_borderless,
-    );
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-    emit_window_mode(app, &snapshot);
 }
 
 #[cfg(test)]

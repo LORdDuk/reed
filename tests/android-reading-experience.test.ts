@@ -23,11 +23,93 @@ describe('Mobile reader controls', () => {
       ...props,
       section: { index: 7, total: 20, title: '雨夜', hasPrev: true, hasNext: true },
     } });
-    expect(screen.getByText('第 8 / 20 章 · 本章 40%')).toBeTruthy();
+    expect(screen.getByText('第 8 / 20 章')).toBeTruthy();
+    expect(screen.getByText('本章 40%').parentElement).toBe(screen.getByLabelText('本章进度').parentElement);
     expect(screen.getByText('全书 37%')).toBeTruthy();
     await fireEvent.input(screen.getByLabelText('本章进度'), { target: { value: '75' } });
     expect(props.onSeekProgress).toHaveBeenCalledWith(0.75);
     expect(props.onPdfPage).not.toHaveBeenCalled();
+  });
+
+  it('keeps progress in the slider row and all four actions accessible in compact mode', async () => {
+    const props = toolbar();
+    const { rerender } = render(MobileChrome, { props: {
+      ...props, onNextSection: undefined, annotationCount: 265,
+    } });
+    const slider = screen.getByLabelText('阅读进度');
+    expect(screen.getByText('全文 40%').parentElement).toBe(slider.parentElement);
+    expect(screen.getByText('99+').getAttribute('aria-hidden')).toBe('true');
+    for (const [name, action] of [['目录', 'toc'], ['批注(265)', 'annotations'], ['排版', 'appearance']]) {
+      await fireEvent.click(screen.getByRole('button', { name }));
+      expect(props.onOpenSheet).toHaveBeenLastCalledWith(action);
+    }
+    await fireEvent.click(screen.getByRole('button', { name: '滚动' }));
+    expect(props.onToggleReadingLayout).toHaveBeenCalledOnce();
+    await fireEvent.input(slider, { target: { value: '95' } });
+    expect(props.onSeekProgress).toHaveBeenCalledWith(0.95);
+    await rerender({ visible: false });
+    expect(screen.queryByLabelText('移动端阅读底栏')).toBeNull();
+  });
+
+  it('keeps chapter navigation named and distinct from the local slider in long serials', async () => {
+    const props = toolbar();
+    const onPrevSection = vi.fn();
+    render(MobileChrome, { props: {
+      ...props, onPrevSection, canPrevSection: true, canNextSection: false,
+      section: { index: 2999, total: 3000, title: '尾声', hasPrev: true, hasNext: false },
+    } });
+    expect(screen.getByText('第 3000 / 3000 章')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '上一章' }));
+    expect(onPrevSection).toHaveBeenCalledOnce();
+    expect((screen.getByRole('button', { name: '下一章' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByLabelText('本章进度').getAttribute('aria-valuetext')).toBe('40%');
+  });
+
+  it('shares one paginated strip with exact page seeking, turning and chapter jumps', async () => {
+    const props = toolbar();
+    const onStepPage = vi.fn();
+    const onPrevSection = vi.fn();
+    const { rerender } = render(MobileChrome, { props: {
+      ...props, onStepPage, onPrevSection, canPrevSection: true, readingLayout: 'paged',
+      pages: { page: 20, total: 251 },
+      section: { index: 5, total: 12, title: '雨后', hasPrev: true, hasNext: true },
+    } });
+    const slider = screen.getByLabelText('本章页码') as HTMLInputElement;
+    expect([slider.min, slider.max, slider.value]).toEqual(['1', '251', '20']);
+    expect(screen.getByText('第 20 / 251 页').parentElement).toBe(slider.parentElement);
+    expect(screen.getByText('全书 42%')).toBeTruthy();
+    await fireEvent.input(slider, { target: { value: '176' } });
+    expect(props.onSeekProgress).toHaveBeenCalledWith(0.7);
+    await fireEvent.click(screen.getByRole('button', { name: '上一页' }));
+    await fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+    expect(onStepPage.mock.calls).toEqual([[-1], [1]]);
+    expect(props.onNextSection).not.toHaveBeenCalled();
+    await rerender({ pages: { page: 251, total: 251 } });
+    expect(screen.getByText('全书 50%')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: '下一章' }));
+    expect(onStepPage).toHaveBeenLastCalledWith(1);
+    await rerender({ pages: { page: 20, total: 251 }, activeSheet: 'more' });
+    await fireEvent.click(screen.getByRole('button', { name: '上一章' }));
+    expect(onPrevSection).toHaveBeenCalledOnce();
+    expect(props.onOpenSheet).toHaveBeenCalledWith(null);
+    await rerender({ activeSheet: null, pages: { page: 1, total: 1 } });
+    expect(slider.disabled).toBe(true);
+  });
+
+  it('keeps the thumb and announced page in sync when the page count arrives after the position', async () => {
+    const props = toolbar();
+    const view = render(MobileChrome, { props: { ...props, pdf: { page: 8, total: 0 } } });
+    const slider = screen.getByLabelText('PDF 页码') as HTMLInputElement;
+    expect(slider.disabled).toBe(true);
+    expect(slider.getAttribute('aria-valuetext')).toBe('正在读取页数…');
+    for (const [page, total, displayed] of [[8, 12, 8], [173, 350, 173], [173, 3, 3], [173, 350, 173]]) {
+      await view.rerender({ pdf: { page, total } });
+      expect(slider.valueAsNumber).toBe(displayed);
+      expect(slider.getAttribute('aria-valuetext')).toBe(`第 ${displayed} 页`);
+      expect(screen.getByText(`第 ${displayed} / ${total} 页`)).toBeTruthy();
+    }
+    expect(props.onPdfPage).not.toHaveBeenCalled();
+    view.unmount();
   });
 
   it('addresses every PDF page directly, including documents longer than 100 pages', async () => {
@@ -39,7 +121,7 @@ describe('Mobile reader controls', () => {
     await fireEvent.input(range, { target: { value: '173' } });
     expect(props.onPdfPage).toHaveBeenCalledWith(173);
     expect(props.onSeekProgress).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByText('下一页'));
+    await fireEvent.click(screen.getByRole('button', { name: '下一页' }));
     expect(props.onNextSection).toHaveBeenCalledOnce();
     await fireEvent.click(screen.getByText('缩略图'));
     expect(props.onPdfAction).toHaveBeenCalledWith('thumbs');
@@ -190,7 +272,7 @@ describe('Mobile knowledge', () => {
     await waitFor(() => expect(list).toHaveBeenCalledWith(null, '雨'));
     await fireEvent.click(screen.getByText('正文'));
     const mark = await screen.findByText('雨');
-    expect(search).toHaveBeenCalledWith({ query: '雨', limit: 20 });
+    expect(search).toHaveBeenCalledWith({ query: '雨', limit: 20, request: { id: expect.any(String) } });
     finishNotes(notes);
     await fireEvent.click(mark);
     expect(props.onSelectHit).toHaveBeenCalledWith(hit, '雨');

@@ -14,6 +14,14 @@ object SafTreeBridge {
   private const val MAX_DEPTH = 12
   private const val MAX_ENTRIES = 2000
   private const val MAX_SCANNED = 20000
+  private fun unsafeControl(c: Char) = c.isISOControl() || c == '\u00ad' || c == '\u061c' ||
+    c in '\u200b'..'\u200f' || c in '\u2028'..'\u202e' || c in '\u2060'..'\u206f' || c == '\ufeff'
+
+  fun literalName(value: String?): String? = value?.takeIf { name ->
+    name.length in 1..512 && name.isNotBlank() && name.none(::unsafeControl) &&
+      '/' !in name && '\\' !in name && name != "." && name != ".."
+  }
+
   private val EXTENSIONS = setOf(
     "md", "markdown", "mdown", "mkd", "mdx", "txt", "log", "csv", "tsv", "html", "htm",
     "docx", "xlsx", "pptx", "epub", "mobi", "azw3", "pdf", "cbz",
@@ -55,7 +63,7 @@ object SafTreeBridge {
   fun enumerateTree(activity: Activity, treeUri: Uri): JSObject {
     val root = DocumentFile.fromTreeUri(activity, treeUri)
       ?: throw IllegalArgumentException("无法访问所选文件夹。")
-    val displayName = root.name?.trim().takeUnless { it.isNullOrEmpty() } ?: "SAF 书架"
+    val displayName = literalName(root.name)?.trim() ?: "SAF 书架"
     val entries = JSArray()
     val visited = mutableSetOf<String>()
     var count = 0
@@ -96,15 +104,28 @@ object SafTreeBridge {
           val name = rows.getString(nameColumn)
           val mime = rows.getString(mimeColumn)
           if (id.isNullOrBlank() || name.isNullOrBlank() || mime.isNullOrBlank() ||
-            name == "." || name == ".." || '/' in name || '\\' in name || ':' in name) {
+            literalName(name) == null || name.toByteArray().size > 255 || name.endsWith(' ') ||
+            name.endsWith('.') || name.any { it in ":*?\"<>|" } || id.length > 4096) {
             complete = false
             continue
           }
           val lower = name.lowercase(Locale.ROOT)
           val rel = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
+          if (rel.toByteArray().size > 3072) {
+            complete = false
+            continue
+          }
           if (mime == Document.MIME_TYPE_DIR) {
             if (lower in IGNORED_DIRS || (name.startsWith(".") && lower != ".reed")) continue
-            walk(id, rel, depth + 1)
+            try {
+              walk(id, rel, depth + 1)
+            } catch (ex: Exception) {
+              // A revoked subtree, a missing child or a broken provider cursor
+              // must not discard its siblings. The root still reports hard errors.
+              if (ex is android.os.OperationCanceledException ||
+                ex is InterruptedException || Thread.currentThread().isInterrupted) throw ex
+              complete = false
+            }
             continue
           }
           if (name.startsWith(".")) continue

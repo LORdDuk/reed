@@ -6,8 +6,19 @@ use tauri::AppHandle;
 #[cfg(mobile)]
 use tauri::Manager;
 use tauri_plugin_reed_android::{
-    PendingIntentsResponse, ReedAndroidExt, SystemBarsOptions, TtsVoiceModel,
+    PendingIntentsResponse, ReaderMetrics, ReedAndroidExt, SystemBarsOptions, TtsCommand,
+    TtsVoiceModel,
 };
+
+#[tauri::command]
+pub async fn android_set_selection_toolbar(visible: bool, app: AppHandle) -> Result<bool, String> {
+    super::run_blocking(move || app.reed_android().set_selection_toolbar(visible)).await
+}
+
+#[tauri::command]
+pub async fn android_reader_metrics(app: AppHandle) -> Result<ReaderMetrics, String> {
+    super::run_blocking(move || app.reed_android().reader_metrics()).await
+}
 
 #[tauri::command]
 pub fn android_set_system_bars(options: SystemBarsOptions, app: AppHandle) -> Result<(), String> {
@@ -33,35 +44,49 @@ pub fn android_set_volume_key_paging(enabled: bool, app: AppHandle) -> Result<()
 }
 
 #[tauri::command]
-pub fn android_tts_get_voices(app: AppHandle) -> Result<Vec<TtsVoiceModel>, String> {
-    app.reed_android().tts_get_voices().map(|r| r.voices)
+pub async fn android_tts_get_voices(app: AppHandle) -> Result<Vec<TtsVoiceModel>, String> {
+    super::run_blocking(move || app.reed_android().tts_get_voices().map(|r| r.voices)).await
 }
 
 #[tauri::command]
-pub fn android_tts_speak(
-    text: String,
-    rate: f32,
-    voice_id: Option<String>,
-    utterance_id: String,
+pub async fn android_tts_command(request: TtsCommand, app: AppHandle) -> Result<(), String> {
+    if request.session_id.is_empty() || request.session_id.len() > 96 {
+        return Err("无效的听书会话".into());
+    }
+    if request.action == "start"
+        && (request.blocks.is_empty()
+            || request.index >= request.blocks.len()
+            || request.blocks.len() > 100_000
+            || request.blocks.iter().map(String::len).sum::<usize>() > 12 * 1024 * 1024
+            || request.boundaries.len() > request.blocks.len())
+    {
+        return Err("本章正文过长或不可用，无法启动后台听书。".into());
+    }
+    super::run_blocking(move || app.reed_android().tts_command(request)).await
+}
+
+#[tauri::command]
+pub async fn android_consume_pending_intents(
     app: AppHandle,
-) -> Result<(), String> {
-    app.reed_android()
-        .tts_speak(&text, rate, voice_id.as_deref(), &utterance_id)
+) -> Result<PendingIntentsResponse, String> {
+    super::run_blocking(move || app.reed_android().consume_pending_intents()).await
 }
 
 #[tauri::command]
-pub fn android_tts_stop(app: AppHandle) -> Result<(), String> {
-    app.reed_android().tts_stop()
-}
-
-#[tauri::command]
-pub fn android_consume_pending_intents(app: AppHandle) -> Result<PendingIntentsResponse, String> {
-    app.reed_android().consume_pending_intents()
-}
-
-#[tauri::command]
-pub fn android_exit_app(app: AppHandle) -> Result<(), String> {
-    app.reed_android().exit_app()
+pub async fn android_exit_app(app: AppHandle) -> Result<(), String> {
+    super::run_blocking(move || {
+        app.reed_android().exit_app()?;
+        #[cfg(mobile)]
+        {
+            let reader = app.state::<AppState>();
+            reader.stop_searches(false);
+            reader.cancel_backlinks_jobs();
+            app.state::<super::sources::SourceState>()
+                .stop_requests(false);
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -99,6 +124,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_intents_preserve_each_action_and_its_uri_group() {
+        let batch = serde_json::json!({
+            "items": [
+                {"action": "view", "uris": ["content://p/1"]},
+                {"action": "send_multiple", "uris": ["content://p/2", "content://p/3"]},
+                {"action": "recent", "uris": []}
+            ],
+            "overflow": true
+        });
+        let parsed: PendingIntentsResponse = serde_json::from_value(batch.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), batch);
+    }
+
+    #[test]
     fn system_bars_options_serde_round_trip() {
         let opts = SystemBarsOptions {
             immersive: true,
@@ -118,12 +157,15 @@ mod tests {
     fn pending_intents_response_defaults_and_round_trips() {
         let empty: PendingIntentsResponse =
             serde_json::from_str("{}").expect("deserialize empty pending intents");
-        assert!(empty.uris.is_empty());
-        assert_eq!(empty.action, None);
+        assert!(empty.items.is_empty());
+        assert!(!empty.overflow);
 
         let full = PendingIntentsResponse {
-            uris: vec!["content://com.android.externalstorage.documents/doc/1".to_string()],
-            action: Some("view".to_string()),
+            items: vec![tauri_plugin_reed_android::models::ReaderIntent {
+                uris: vec!["content://com.android.externalstorage.documents/doc/1".to_string()],
+                action: "view".to_string(),
+            }],
+            overflow: false,
         };
         let json = serde_json::to_string(&full).expect("serialize PendingIntentsResponse");
         let decoded: PendingIntentsResponse =

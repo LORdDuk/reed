@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/reader-core", "crates/tauri-plugin-reed-android", "src-tauri"]
+members = ["crates/reader-core", "crates/reed-sources", "crates/tauri-plugin-reed-android", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "1.9.1"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 

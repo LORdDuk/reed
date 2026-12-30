@@ -6,9 +6,12 @@ export const SWIPE_MAX_DURATION_MS = 650;
 
 export type TapZoneMode = 'standard' | 'left-handed' | 'swipe-only';
 export type TapZoneAction = 'prev' | 'center' | 'next' | null;
+export type PageTurnMode = 'none' | 'slide' | 'cover';
 export type CbzReadingMode = 'vertical-strip' | 'paged-ltr' | 'paged-rtl';
 
 export interface MobileReaderPrefs {
+  pageTurnMode: PageTurnMode;
+  showReadingStatus: boolean;
   tapZoneMode: TapZoneMode;
   keepScreenOn: boolean;
   immersiveReading: boolean;
@@ -19,6 +22,8 @@ export interface MobileReaderPrefs {
 }
 
 export const DEFAULT_MOBILE_READER_PREFS: MobileReaderPrefs = {
+  pageTurnMode: 'slide',
+  showReadingStatus: true,
   tapZoneMode: 'standard',
   keepScreenOn: true,
   immersiveReading: true,
@@ -176,6 +181,10 @@ export function loadMobileReaderPrefs(): MobileReaderPrefs {
         ? Math.round(Math.min(1, Math.max(0.05, parsed.screenBrightness)) * 100) / 100
         : null;
     return {
+      pageTurnMode: parsed.pageTurnMode === 'none' || parsed.pageTurnMode === 'cover'
+        ? parsed.pageTurnMode : DEFAULT_MOBILE_READER_PREFS.pageTurnMode,
+      showReadingStatus: typeof parsed.showReadingStatus === 'boolean'
+        ? parsed.showReadingStatus : DEFAULT_MOBILE_READER_PREFS.showReadingStatus,
       tapZoneMode,
       keepScreenOn:
         typeof parsed.keepScreenOn === 'boolean'

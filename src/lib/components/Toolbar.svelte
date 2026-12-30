@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import ReaderSettingsPopover from './ReaderSettingsPopover.svelte';
   import type {
     AnnotationStorageMode,
@@ -195,7 +196,7 @@
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+      if (hasOpenModal()) {
         return;
       }
       if (event.key === 'Escape') {

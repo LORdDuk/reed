@@ -11,11 +11,17 @@ name = "reed_lib"
 # Keeping `cdylib` off on Windows avoids MinGW ld hitting the PE 65,535 export ordinal limit.
 crate-type = ["rlib"]
 
+[features]
+legado-js = ["reed-sources/legado-js"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 reader-core = { path = "../crates/reader-core" }
+reed-sources = { path = "../crates/reed-sources" }
+semver = "1"
+sha2 = "0.11"
 tauri-plugin-reed-android = { path = "../crates/tauri-plugin-reed-android" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"

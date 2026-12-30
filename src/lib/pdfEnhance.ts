@@ -124,9 +124,14 @@ function collectWhitespaceNormalizedRanges(container: HTMLElement, needle: strin
   const starts: number[] = [];
   let combined = '';
 
-  const walker = container.ownerDocument.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  // PDF.js separates physical lines with <br>. A reflowed excerpt uses a space there.
+  const walker = container.ownerDocument.createTreeWalker(container, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   let node: Node | null;
   while ((node = walker.nextNode())) {
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (node.nodeName === 'BR') combined += ' ';
+      continue;
+    }
     const textNode = node as Text;
     const len = textNode.nodeValue?.length ?? 0;
     if (len === 0) continue;

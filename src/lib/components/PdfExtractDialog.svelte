@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { tick } from 'svelte';
   import { MAX_PDF_EXTRACT_PAGES, parsePdfPageRangeInput } from '../pdfPageRange';
 
@@ -135,6 +136,7 @@
     });
 
     const onKey = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       // A higher overlay (or the native save dialog while pending) owns the
       // keyboard; never close this dialog or trap Tab on its behalf.

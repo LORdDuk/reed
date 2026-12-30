@@ -22,21 +22,25 @@ pub(super) fn resolve_portable_root_for_doc(
     state: &AppState,
     always_if_folder_has_portable_dir: bool,
 ) -> Option<PathBuf> {
-    let storage_mode = state
-        .session
-        .lock()
-        .ok()
-        .map(|s| s.store.state().annotation_storage)
-        .unwrap_or(AnnotationStorageMode::AppData);
+    let session = state.session.lock().ok()?;
+    portable_root_in_session(canonical, &session, always_if_folder_has_portable_dir)
+}
+
+pub(super) fn portable_root_in_session(
+    canonical: &Path,
+    session: &crate::state::SessionState,
+    always_if_folder_has_portable_dir: bool,
+) -> Option<PathBuf> {
+    let storage_mode = session.store.state().annotation_storage;
     if !always_if_folder_has_portable_dir
         && storage_mode != AnnotationStorageMode::WorkspacePortable
     {
         return None;
     }
 
-    let matching_folders: Vec<(usize, PathBuf)> = state
-        .get_workspaces()
-        .into_iter()
+    let matching_folders: Vec<(usize, PathBuf)> = session
+        .workspaces
+        .iter()
         .filter(|ws| ws.snapshot.kind == WorkspaceKind::Folder)
         .filter_map(|ws| {
             let root = PathBuf::from(&ws.snapshot.root_path);
@@ -108,7 +112,9 @@ pub(crate) fn create_annotation_impl(
     state: &AppState,
 ) -> Result<Annotation, String> {
     let canonical = validate_scoped_annotation_doc(path, state)?;
-    let portable_root = resolve_portable_root_for_doc(&canonical, state, false);
+    // Serialize creation of new anchors with the final serial migration check.
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    let portable_root = portable_root_in_session(&canonical, &session, false);
     state
         .annotations
         .create_with_root(&canonical, portable_root.as_deref(), anchor, color, note)
@@ -642,39 +648,44 @@ pub(crate) fn set_annotation_storage_impl(
     Ok(mode)
 }
 
-pub(super) fn collect_workspace_file_index(
-    state: &AppState,
-) -> Vec<(PathBuf, String, String, String)> {
-    fn walk_nodes(
-        nodes: &[WorkspaceNode],
-        root: &Path,
-        out: &mut Vec<(PathBuf, String, String, String)>,
-    ) {
+pub(super) struct BackupFile {
+    pub path: PathBuf,
+    pub key: String,
+    pub relative_hint: String,
+    pub relative_key: String,
+    pub name_key: String,
+}
+
+fn relative_hint(path: &Path, root: &Path) -> Option<String> {
+    let relative = strip_prefix_components(path, root)?;
+    let hint = relative
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    (!hint.is_empty()).then_some(hint)
+}
+
+pub(super) fn collect_workspace_file_index(state: &AppState) -> Vec<BackupFile> {
+    fn walk_nodes(nodes: &[WorkspaceNode], root: &Path, out: &mut Vec<BackupFile>) {
         for node in nodes {
             if node.is_dir {
                 walk_nodes(&node.children, root, out);
             } else {
-                let pb = PathBuf::from(&node.path);
-                let canon_str = normalize_display_path(&canonical_display_path(&pb));
-                let rel_hint = strip_prefix_components(Path::new(&canon_str), root)
-                    .map(|rel| {
-                        rel.components()
-                            .filter_map(|c| match c {
-                                std::path::Component::Normal(s) => {
-                                    Some(s.to_string_lossy().into_owned())
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    })
-                    .unwrap_or_else(|| node.name.clone());
-                out.push((
-                    PathBuf::from(&canon_str),
-                    path_compare_key_local(&canon_str),
-                    path_compare_key_local(&rel_hint),
-                    path_compare_key_local(&node.name),
-                ));
+                let path = canonical_display_path(Path::new(&node.path));
+                // A single-file workspace is its own root. Export a useful hint
+                // with the original spelling even when the local key is folded.
+                let relative_hint = relative_hint(&path, root).unwrap_or_else(|| node.name.clone());
+                out.push(BackupFile {
+                    key: path_compare_key_local(&normalize_display_path(&path)),
+                    path,
+                    relative_key: path_compare_key_local(&relative_hint),
+                    relative_hint,
+                    name_key: path_compare_key_local(&node.name),
+                });
             }
         }
     }
@@ -685,22 +696,29 @@ pub(super) fn collect_workspace_file_index(
         let root = PathBuf::from(&ws.snapshot.root_path);
         walk_nodes(&ws.snapshot.tree, &root, &mut out);
     }
-    out.retain(|(_, c_key, _, _)| seen_canon.insert(c_key.clone()));
+    out.retain(|file| seen_canon.insert(file.key.clone()));
     out
 }
 
 // Hash only whole, authorized documents. If unavailable or over budget, require
 // explicit confirmation on restore instead of trusting a partial content sample.
-const BACKUP_ID_BUDGET: u64 = 64 * 1024 * 1024;
+pub(super) const BACKUP_ID_BUDGET: u64 = 64 * 1024 * 1024;
 const MAX_ID_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 
-fn backup_content_id(canonical: &Path, remaining: &mut u64) -> Option<String> {
+pub(super) fn backup_content_id(canonical: &Path, remaining: &mut u64) -> Option<String> {
     let bytes = read_file_bounded(canonical, (*remaining).min(MAX_ID_DOCUMENT_BYTES)).ok()?;
     *remaining = remaining.saturating_sub(bytes.len() as u64);
     Some(PortableDocumentBackup::content_id(&bytes))
 }
 
 pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBackupBundle, String> {
+    collect_backup_notes(state, true)
+}
+
+pub(super) fn collect_backup_notes(
+    state: &AppState,
+    fingerprint: bool,
+) -> Result<PortableBackupBundle, String> {
     let (theme, preferences, annotation_storage) = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         let s = session.store.state();
@@ -748,21 +766,14 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
         let rel_hint = workspaces
             .iter()
             .filter(|ws| ws.snapshot.kind == WorkspaceKind::Folder)
-            .find_map(|ws| {
-                let root = Path::new(&ws.snapshot.root_path);
-                strip_prefix_components(&doc_pb, root).map(|rel| {
-                    rel.components()
-                        .filter_map(|c| match c {
-                            std::path::Component::Normal(s) => {
-                                Some(s.to_string_lossy().into_owned())
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-            })
-            .unwrap_or_default();
+            .find_map(|ws| relative_hint(&doc_pb, Path::new(&ws.snapshot.root_path)))
+            .unwrap_or_else(|| {
+                doc_pb
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
         insert_sidecar(sidecar.doc_path, rel_hint, sidecar.annotations)?;
     }
 
@@ -797,7 +808,7 @@ pub(crate) fn build_sync_backup_bundle(state: &AppState) -> Result<PortableBacku
         }
     }
 
-    let mut remaining = BACKUP_ID_BUDGET;
+    let mut remaining = if fingerprint { BACKUP_ID_BUDGET } else { 0 };
     for doc in merged.values_mut() {
         if remaining == 0 {
             break;
@@ -854,24 +865,24 @@ pub(super) fn apply_sync_backup_with_confirmation(
         let suffix = format!("/{relative}");
         let exact = file_index
             .iter()
-            .find(|(_, key, _, _)| !absolute.is_empty() && *key == absolute);
+            .find(|file| !absolute.is_empty() && file.key == absolute);
         let target = exact.or_else(|| {
-            let mut candidates = file_index.iter().filter(|(_, _, rel, file)| {
+            let mut candidates = file_index.iter().filter(|file| {
                 if relative.is_empty() {
-                    !name.is_empty() && *file == name
+                    !name.is_empty() && file.name_key == name
                 } else {
-                    *rel == relative || rel.ends_with(&suffix)
+                    file.relative_key == relative || file.relative_key.ends_with(&suffix)
                 }
             });
             let first = candidates.next()?;
             candidates.next().is_none().then_some(first)
         });
-        let Some((path, key, _, _)) = target else {
+        let Some(file) = target else {
             unmatched_documents += 1;
             continue;
         };
-        *counts.entry(key).or_insert(0usize) += 1;
-        matches.push((doc, path, key, exact.is_none()));
+        *counts.entry(&file.key).or_insert(0usize) += 1;
+        matches.push((doc, &file.path, &file.key, exact.is_none()));
     }
     matches.retain(|(_, _, key, _)| {
         let unique = counts[key] == 1;
@@ -1029,8 +1040,6 @@ pub async fn export_sync_backup(
     #[allow(unused_variables)] window: tauri::Window,
     app: AppHandle,
 ) -> Result<Option<BackupExportSummary>, String> {
-    use tauri_plugin_dialog::{DialogExt, FilePath};
-
     let (bundle, unavailable_folders) = {
         let app_clone = app.clone();
         run_blocking(move || {
@@ -1051,6 +1060,26 @@ pub async fn export_sync_backup(
     let annotation_count: usize = bundle.documents.iter().map(|d| d.annotations.len()).sum();
     let payload =
         serde_json::to_vec_pretty(&bundle).map_err(|err| format!("序列化备份文件失败：{err}"))?;
+    save_backup_json(
+        window,
+        app,
+        payload,
+        document_count,
+        annotation_count,
+        unavailable_folders,
+    )
+    .await
+}
+
+pub(super) async fn save_backup_json(
+    #[allow(unused_variables)] window: tauri::Window,
+    app: AppHandle,
+    payload: Vec<u8>,
+    document_count: usize,
+    annotation_count: usize,
+    unavailable_folders: usize,
+) -> Result<Option<BackupExportSummary>, String> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
     if payload.len() > MAX_BACKUP_BYTES {
         return Err("备份数据超过 20 MiB 上限。".to_string());
     }
@@ -1059,7 +1088,7 @@ pub async fn export_sync_backup(
     let mut dialog = app
         .dialog()
         .file()
-        .set_title("导出配置与批注备份")
+        .set_title("保存留白备份")
         .set_file_name("reed-backup.json")
         .add_filter("JSON 备份", &["json"]);
     #[cfg(any(windows, target_os = "macos"))]
@@ -1114,13 +1143,23 @@ pub async fn import_sync_backup(
     #[allow(unused_variables)] window: tauri::Window,
     app: AppHandle,
 ) -> Result<Option<BackupImportSummary>, String> {
+    let Some(bytes) = pick_backup_json(window.clone(), app.clone()).await? else {
+        return Ok(None);
+    };
+    run_blocking(move || restore_picked_backup(bytes, &app, &window)).await
+}
+
+pub(super) async fn pick_backup_json(
+    #[allow(unused_variables)] window: tauri::Window,
+    #[allow(unused_variables)] app: AppHandle,
+) -> Result<Option<Vec<u8>>, String> {
     use tauri_plugin_dialog::{DialogExt, FilePath};
 
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut dialog = app
         .dialog()
         .file()
-        .set_title("导入配置与批注备份")
+        .set_title("选择留白备份")
         .add_filter("JSON 备份", &["json"]);
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -1142,7 +1181,7 @@ pub async fn import_sync_backup(
                     other,
                     MAX_BACKUP_BYTES,
                 )?;
-                restore_picked_backup(bytes, &app_clone, &window)
+                Ok(Some(bytes))
             })
             .await;
         }
@@ -1181,7 +1220,7 @@ pub async fn import_sync_backup(
         }
         let buf = read_file_bounded(&canonical_source, MAX_BACKUP_BYTES as u64)
             .map_err(|err| format!("读取备份文件失败：{err}"))?;
-        restore_picked_backup(buf, &app, &window)
+        Ok(Some(buf))
     })
     .await
 }

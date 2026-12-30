@@ -93,12 +93,10 @@ fn is_system_taskbar_light(window: Option<&WebviewWindow>) -> bool {
 }
 
 pub fn show_and_focus_main_window(app: &AppHandle) {
-    let _ = crate::window_mode::unlock_if_window_locked(app);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    drop(crate::window_mode::enqueue(
+        app,
+        crate::window_mode::Change::Reveal,
+    ));
 }
 
 pub fn refresh_tray_icon(app: &AppHandle) {
@@ -198,9 +196,11 @@ pub fn setup_tray(app: &App) -> Result<(), String> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray_show" => show_and_focus_main_window(app),
-            "tray_unlock" => crate::window_mode::unlock_window_lock_and_focus(app),
-            "tray_reset_window" => crate::window_mode::reset_window_mode_from_system(app),
+            "tray_show" | "tray_unlock" => show_and_focus_main_window(app),
+            "tray_reset_window" => drop(crate::window_mode::enqueue(
+                app,
+                crate::window_mode::Change::TrayReset,
+            )),
             "tray_quit" => begin_graceful_exit(app),
             _ => {}
         })

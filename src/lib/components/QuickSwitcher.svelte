@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasNativeDialog } from '../modal';
   import { normalizePathKey } from '../pathKey';
   import { tick } from 'svelte';
   import { getFormatBadgeLabel } from '../formats';
@@ -190,6 +191,7 @@
     });
 
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasNativeDialog()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (
         document.querySelector(

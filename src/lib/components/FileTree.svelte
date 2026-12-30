@@ -1,11 +1,11 @@
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import { normalizePathKey } from '../pathKey';
   import OpenMenu from './OpenMenu.svelte';
   import { getFormatBadge } from '../formats';
   import type {
     AnnotationStorageMode,
     CloseBehavior,
-    DocumentFormat,
     FavoriteEntry,
     RawHtmlPolicy,
     ReaderPreferences,
@@ -16,14 +16,7 @@
     WorkspaceSnapshot,
   } from '../types';
 
-  export type SidebarContextTarget =
-    | { kind: 'workspace-folder'; workspace: WorkspaceSnapshot; collapsed: boolean }
-    | { kind: 'workspace-file'; workspace: WorkspaceSnapshot; name: string; format?: DocumentFormat }
-    | { kind: 'sub-dir'; node: WorkspaceNode; collapsed: boolean }
-    | { kind: 'folder-file'; node: WorkspaceNode; workspace: WorkspaceSnapshot }
-    | { kind: 'favorite'; entry: FavoriteEntry }
-    | { kind: 'recent'; entry: RecentEntry }
-    | { kind: 'empty' };
+  import type { SidebarContextTarget } from '../menuTypes';
 
   const COLLAPSED_STORAGE_KEY = 'reed:collapsed-dirs';
   const SORT_STORAGE_KEY = 'reed:tree-sort';
@@ -270,7 +263,7 @@
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+      if (hasOpenModal()) {
         return;
       }
       if (event.key === 'Escape') {

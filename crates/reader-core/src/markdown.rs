@@ -33,6 +33,9 @@ pub struct TocItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentSectionInfo {
+    /// Ordered stable IDs for remapping annotations without mutating the stored originals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_ids: Vec<String>,
     pub index: usize,
     pub total: usize,
     pub title: String,

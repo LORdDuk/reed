@@ -2,304 +2,98 @@ package io.github.lordduk.reed.android
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import app.tauri.plugin.JSObject
+import android.speech.tts.Voice
 import java.util.Locale
 
-class AndroidTtsEngine(
+/** Owns one system synthesizer. All state transitions happen on the main looper. */
+internal class AndroidTtsEngine(
   context: Context,
-  private val onEvent: (type: String, utteranceId: String) -> Unit,
+  private val onReady: (Boolean) -> Unit,
+  onComplete: (String, Boolean) -> Unit,
 ) {
-  private val appContext = context.applicationContext
-  private val audioManager =
-    appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-  private val lock = Any()
+  private val app = context.applicationContext
+  private val handler = Handler(Looper.getMainLooper())
+  private var closed = false
+  private lateinit var playbackAttributes: AudioAttributes
+  private val engine = TextToSpeech(app) { status ->
+    handler.post { if (!closed) onReady(status == TextToSpeech.SUCCESS) }
+  }
+  private val playback = SpeechPlayback(::render, { runCatching { engine.stop() } }, onComplete)
 
-  private var tts: TextToSpeech? = null
-  private var ready = false
-  private var destroyed = false
-  private var activeUtteranceId: String? = null
-  private var focusRequest: AudioFocusRequest? = null
+  private fun render(id: String, text: String): SpeechClip =
+    AndroidSpeechClip(app.cacheDir, engine, playbackAttributes, playback, handler, id, text)
 
-  private data class PendingSpeak(
-    val text: String,
-    val rate: Float,
-    val voiceId: String?,
-    val utteranceId: String,
-  )
-
-  private var pendingSpeak: PendingSpeak? = null
-
-  private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
-    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-      stopInternal()
-    }
+  init {
+    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+      override fun onStart(utteranceId: String?) = Unit
+      override fun onDone(utteranceId: String?) = finish(utteranceId, true)
+      @Deprecated("Required for older speech engines")
+      override fun onError(utteranceId: String?) = finish(utteranceId, false)
+      override fun onError(utteranceId: String?, errorCode: Int) = finish(utteranceId, false)
+      override fun onStop(utteranceId: String?, interrupted: Boolean) = finish(utteranceId, false)
+    })
   }
 
-  private fun ensureTts(): TextToSpeech {
-    synchronized(lock) {
-      tts?.let { return it }
-      val engine = TextToSpeech(appContext) { status ->
-        var toSpeak: PendingSpeak? = null
-        var failedId: String? = null
-        synchronized(lock) {
-          if (!destroyed) {
-            ready = (status == TextToSpeech.SUCCESS)
-            if (ready) {
-              toSpeak = pendingSpeak
-              pendingSpeak = null
-            } else {
-              failedId = pendingSpeak?.utteranceId
-              pendingSpeak = null
-            }
-          }
-        }
-        toSpeak?.let { speakNow(it.text, it.rate, it.voiceId, it.utteranceId) }
-        failedId?.let { onEvent("error", it) }
-      }
-      engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) {}
-        override fun onDone(utteranceId: String?) {
-          val shouldAbandon = synchronized(lock) {
-            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
-              activeUtteranceId = null
-              true
-            } else {
-              false
-            }
-          }
-          if (shouldAbandon) abandonAudioFocus()
-          if (!utteranceId.isNullOrEmpty()) {
-            onEvent("done", utteranceId)
-          }
-        }
-
-        override fun onStop(utteranceId: String?, interrupted: Boolean) {
-          val shouldAbandon = synchronized(lock) {
-            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
-              activeUtteranceId = null
-              true
-            } else {
-              false
-            }
-          }
-          if (shouldAbandon) abandonAudioFocus()
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun onError(utteranceId: String?) {
-          val shouldAbandon = synchronized(lock) {
-            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
-              activeUtteranceId = null
-              true
-            } else {
-              false
-            }
-          }
-          if (shouldAbandon) abandonAudioFocus()
-          if (!utteranceId.isNullOrEmpty()) {
-            onEvent("error", utteranceId)
-          }
-        }
-
-        override fun onError(utteranceId: String?, errorCode: Int) {
-          val shouldAbandon = synchronized(lock) {
-            if (!utteranceId.isNullOrEmpty() && utteranceId == activeUtteranceId) {
-              activeUtteranceId = null
-              true
-            } else {
-              false
-            }
-          }
-          if (shouldAbandon) abandonAudioFocus()
-          if (!utteranceId.isNullOrEmpty()) {
-            onEvent("error", utteranceId)
-          }
-        }
-      })
-      tts = engine
-      return engine
-    }
+  private fun finish(id: String?, success: Boolean) {
+    if (id != null) handler.post { if (!closed) playback.synthesized(id, success) }
   }
 
-  private fun requestAudioFocus() {
-    val am = audioManager ?: return
-    try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-          .setAudioAttributes(
-            AudioAttributes.Builder()
-              .setUsage(AudioAttributes.USAGE_MEDIA)
-              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-              .build(),
-          )
-          .setOnAudioFocusChangeListener(focusChangeListener)
-          .build()
-          .also { focusRequest = it }
-        am.requestAudioFocus(req)
-      } else {
-        @Suppress("DEPRECATION")
-        am.requestAudioFocus(
-          focusChangeListener,
-          AudioManager.STREAM_MUSIC,
-          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
-        )
+  private fun offline(voice: Voice?): Boolean = voice?.locale != null &&
+    !voice.isNetworkConnectionRequired &&
+    TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in voice.features.orEmpty()
+
+  private fun defaultVoice() = runCatching { engine.defaultVoice?.takeIf(::offline) }.getOrNull()
+
+  fun voices(): List<Voice> = runCatching {
+    (engine.voices.orEmpty().filter(::offline) + listOfNotNull(defaultVoice()))
+      .distinctBy { it.name }
+      .sortedWith(compareByDescending<Voice> { it.locale.language == "zh" }.thenBy { it.name })
+  }.getOrDefault(emptyList())
+
+  fun defaultName(): String? = defaultVoice()?.name
+
+  // Old engines may advertise embedded languages without a Voice list. Never
+  // select a language unless the engine confirms offline synthesis is available.
+  @Suppress("DEPRECATION")
+  private fun useEmbeddedLanguage(): Boolean {
+    return listOf(Locale.getDefault(), Locale.SIMPLIFIED_CHINESE, Locale.CHINESE, Locale.US)
+      .distinct().any { locale ->
+        val features = engine.getFeatures(locale).orEmpty()
+        TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS in features &&
+          TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in features &&
+          engine.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE &&
+          (engine.voice?.let(::offline) ?: true)
       }
-    } catch (_: Exception) {
-      // Ignore audio focus failures on restricted devices.
-    }
   }
 
-  private fun abandonAudioFocus() {
-    val am = audioManager ?: return
-    try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        focusRequest?.let { am.abandonAudioFocusRequest(it) }
-      } else {
-        @Suppress("DEPRECATION")
-        am.abandonAudioFocus(focusChangeListener)
-      }
-    } catch (_: Exception) {
-      // Ignore audio focus release failures.
-    }
-  }
+  enum class Configuration { READY, NO_OFFLINE_VOICE, ERROR }
 
-  fun getVoices(): List<JSObject> {
-    val (defaultVoice, voices) = synchronized(lock) {
-      if (destroyed) return emptyList()
-      val engine = tts ?: return@synchronized (null to emptyList<android.speech.tts.Voice>())
-      if (!ready) return emptyList()
-      val def = try {
-        engine.defaultVoice
-      } catch (_: Exception) {
-        null
-      }
-      val list = try {
-        engine.voices?.toList().orEmpty()
-      } catch (_: Exception) {
-        emptyList()
-      }
-      def to list
-    }
-    if (voices.isEmpty()) {
-      ensureTts()
-      return emptyList()
-    }
-    val sorted = voices.sortedWith(
-      compareByDescending<android.speech.tts.Voice> {
-        it.locale.language.equals("zh", ignoreCase = true)
-      }.thenBy {
-        it.isNetworkConnectionRequired
-      }.thenBy {
-        it.name
-      },
+  fun configure(voice: String, rate: Float, attributes: AudioAttributes): Configuration = runCatching {
+    if (engine.setAudioAttributes(attributes) != TextToSpeech.SUCCESS) return Configuration.ERROR
+    val selected = selectOfflineVoice(
+      voices(), voice, defaultName(), { it.name }, { it.locale },
+      select = { engine.setVoice(it) == TextToSpeech.SUCCESS },
+      embedded = ::useEmbeddedLanguage,
     )
-    return sorted.map { voice ->
-      val localeLabel = try {
-        voice.locale.getDisplayName(Locale.getDefault())
-      } catch (_: Exception) {
-        voice.locale.toLanguageTag()
-      }
-      JSObject().apply {
-        put("voiceURI", voice.name)
-        put("name", "$localeLabel (${voice.name})")
-        put("lang", voice.locale.toLanguageTag())
-        put("default", defaultVoice != null && voice.name == defaultVoice.name)
-      }
-    }
-  }
+    if (!selected) return Configuration.NO_OFFLINE_VOICE
+    if (engine.setSpeechRate(rate.coerceIn(0.5f, 2.0f)) != TextToSpeech.SUCCESS) return Configuration.ERROR
+    playbackAttributes = attributes
+    Configuration.READY
+  }.getOrDefault(Configuration.ERROR)
 
-  fun speak(text: String, rate: Float, voiceId: String?, utteranceId: String) {
-    val trimmed = text.trim()
-    if (trimmed.isEmpty()) {
-      onEvent("done", utteranceId)
-      return
-    }
-    ensureTts()
-    val isReady = synchronized(lock) {
-      if (destroyed) return
-      if (!ready) {
-        pendingSpeak = PendingSpeak(trimmed, rate, voiceId, utteranceId)
-        false
-      } else {
-        true
-      }
-    }
-    if (isReady) {
-      speakNow(trimmed, rate, voiceId, utteranceId)
-    }
-  }
-
-  private fun speakNow(text: String, rate: Float, voiceId: String?, utteranceId: String) {
-    val clampedRate = rate.coerceIn(0.5f, 2.0f)
-    val failed = synchronized(lock) {
-      val engine = tts
-      if (destroyed || engine == null) return
-      try {
-        engine.setSpeechRate(clampedRate)
-        if (!voiceId.isNullOrBlank()) {
-          val match = engine.voices?.firstOrNull { it.name == voiceId }
-          if (match != null) {
-            engine.voice = match
-          }
-        }
-        activeUtteranceId = utteranceId
-        requestAudioFocus()
-        val rc = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        if (rc != TextToSpeech.SUCCESS) {
-          activeUtteranceId = null
-          true
-        } else {
-          false
-        }
-      } catch (_: Exception) {
-        activeUtteranceId = null
-        true
-      }
-    }
-    if (failed) {
-      abandonAudioFocus()
-      onEvent("error", utteranceId)
-    }
-  }
-
-  private fun stopInternal() {
-    synchronized(lock) {
-      pendingSpeak = null
-      activeUtteranceId = null
-      try {
-        tts?.stop()
-      } catch (_: Exception) {
-        // Ignore stop errors.
-      }
-    }
-    abandonAudioFocus()
-  }
-
-  fun stop() {
-    stopInternal()
-  }
+  fun speak(id: String, text: String, following: String?) = playback.speak(id, text, following)
+  fun pause() = playback.pause()
+  fun stop() = playback.stop()
 
   fun shutdown() {
-    val engine: TextToSpeech?
-    synchronized(lock) {
-      destroyed = true
-      ready = false
-      pendingSpeak = null
-      activeUtteranceId = null
-      engine = tts
-      tts = null
-    }
-    abandonAudioFocus()
-    try {
-      engine?.stop()
-      engine?.shutdown()
-    } catch (_: Exception) {
-      // Ignore shutdown errors.
-    }
+    if (closed) return
+    closed = true
+    handler.removeCallbacksAndMessages(null)
+    stop()
+    runCatching { engine.shutdown() }
   }
 }

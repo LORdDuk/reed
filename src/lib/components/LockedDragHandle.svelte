@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasOpenModal } from '../modal';
   import { setLockOverlayInteractive } from '../api';
   import type { WindowModePatch, WindowModeSnapshot } from '../types';
   import { startWindowDragging } from '../window';
@@ -57,7 +58,7 @@
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
-        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
+        if (hasOpenModal()) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         popoverOpen = false;

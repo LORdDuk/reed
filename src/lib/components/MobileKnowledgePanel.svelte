@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { listAllAnnotations, saveAllAnnotationsMarkdown, searchWorkspace } from '../api';
+  import { listAllAnnotations, saveAllAnnotationsMarkdown } from '../api';
+  import { searchStopped, startWorkspaceSearch } from '../searchTask';
+  import SearchDetails from './SearchDetails.svelte';
   import { formatReadingDuration, getTodayReadingSeconds } from '../readingStats';
   import { searchLimitNotes } from '../searchSummary';
   import type { Annotation, ReadingStats, SearchHit, WorkspaceSearchResponse } from '../types';
@@ -44,6 +46,21 @@
   let error = $state('');
   let composing = $state(false);
   let retry = $state(0);
+  let retryOnly = $state(false);
+  let stopped = $state(false);
+  let nextPaths: string[] | undefined;
+  let cancelPending: (() => void) | undefined;
+
+  function restart(paths?: string[]) {
+    nextPaths = paths;
+    retry++;
+  }
+
+  function stop() {
+    cancelPending?.();
+    pending = false;
+    stopped = true;
+  }
 
   function when(timestamp: number) {
     return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp)
@@ -56,17 +73,24 @@
     const searchText = scope === 'text';
     void retry;
     let cancelled = false;
+    const paths = nextPaths;
+    nextPaths = undefined;
+    retryOnly = !!paths;
+    stopped = false;
+    let cancelWorker: (() => void) | undefined;
     error = '';
     response = null;
     excerpts = [];
     const canSearch = !searchText || (!!q && !!shelfCount);
-    pending = canSearch;
+    pending = !composing && canSearch;
     if (composing || !canSearch) return;
 
     async function load() {
       try {
         if (searchText) {
-          const page = await searchWorkspace({ query: q, limit: 20 });
+          const task = startWorkspaceSearch({ query: q, limit: 20 }, paths);
+          cancelWorker = task.cancel;
+          const page = await task.result;
           if (!cancelled && page.query === q) response = page;
         } else {
           const { groups } = await listAllAnnotations(null, q || null);
@@ -80,24 +104,25 @@
           ).sort((a, b) => b.annotation.updatedAt - a.annotation.updatedAt).slice(0, limit);
         }
       } catch (err) {
-        if (!cancelled) error = err instanceof Error ? err.message : String(err);
+        if (cancelled) return;
+        if (searchText && searchStopped(err)) stopped = true;
+        else error = err instanceof Error ? err.message : String(err);
       } finally {
+        cancelWorker = undefined;
         if (!cancelled) pending = false;
       }
     }
 
-    const delay = q ? 250 : 0;
-    if (delay === 0) {
-      void load();
-      return () => {
-        cancelled = true;
-      };
-    }
-    const timer = setTimeout(() => void load(), delay);
-    return () => {
+    const timer = q ? setTimeout(() => void load(), 250) : undefined;
+    if (!q) void load();
+    const cancel = () => {
+      if (cancelled) return;
       cancelled = true;
       clearTimeout(timer);
+      cancelWorker?.();
     };
+    cancelPending = cancel;
+    return cancel;
   });
 
   async function exportNotes() {
@@ -141,7 +166,10 @@
     {#if scope === 'notes'}
       <button type="button" class="more" {disabled} onclick={onOpenGlobalAnnotations}>全部批注 ›</button>
     {:else}
-      <button type="button" class="more" disabled={disabled || !shelfCount} onclick={() => onOpenWorkspaceSearch(term)}>高级检索 ›</button>
+      <button type="button" class="more" disabled={disabled || !shelfCount} onclick={() => {
+        if (pending) stop();
+        onOpenWorkspaceSearch(term);
+      }}>高级检索 ›</button>
     {/if}
   </div>
 
@@ -151,9 +179,16 @@
     <button type="button" onclick={() => retry++}>重新加载</button>
   {:else if pending}
     <p role="status">正在查找…</p>
+    {#if scope === 'text'}
+      <button type="button" onclick={stop}>停止检索</button>
+    {/if}
+  {:else if stopped}
+    <p role="status">已停止检索</p>
+    <button type="button" onclick={() => restart()}>重新检索</button>
   {:else if scope === 'text'}
     {#if result}
       {@const notes = searchLimitNotes(result)}
+      <SearchDetails {result} {retryOnly} onSearch={restart} />
       <p role="status">已扫描 {result.searchedFiles} 个文件{notes ? ' · ' + notes : ''}</p>
     {/if}
     {#each hits as hit, idx (`${hit.path}:${hit.line}:${hit.sectionIndex ?? ''}:${idx}`)}

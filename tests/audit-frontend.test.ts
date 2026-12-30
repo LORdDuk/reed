@@ -182,6 +182,7 @@ describe('F-05 external URL validation parity with Rust', () => {
 describe('F-03 WorkspaceSearchModal stale response', () => {
   beforeEach(() => {
     searchWorkspaceMock.mockReset();
+    vi.mocked(api.cancelWorkspaceSearch).mockResolvedValue(true);
     vi.mocked(api.searchWorkspace).mockImplementation(searchWorkspaceMock);
   });
 
@@ -291,7 +292,7 @@ describe('F-04 MarkdownView Escape ordering', () => {
     hitTestMock.mockReturnValue(null);
   });
 
-  it('does not close the annotation popover while a higher data-popover-layer exists', async () => {
+  it.each(['popover', 'dialog', 'native'])('leaves the annotation open under a higher %s', async (kind) => {
     const annotation = {
       id: 'ann-1',
       anchor: {
@@ -316,8 +317,13 @@ describe('F-04 MarkdownView Escape ordering', () => {
     await fireEvent.click(screen.getByText('Reed'));
     expect(screen.getByRole('region', { name: '编辑批注' })).toBeTruthy();
 
-    const layer = document.createElement('div');
-    layer.setAttribute('data-popover-layer', 'dictionary');
+    const layer = document.createElement(kind === 'native' ? 'dialog' : 'div');
+    if (kind === 'native') layer.setAttribute('open', '');
+    else if (kind === 'popover') layer.setAttribute('data-popover-layer', 'dictionary');
+    else {
+      layer.setAttribute('role', 'dialog');
+      layer.setAttribute('aria-modal', 'true');
+    }
     document.body.appendChild(layer);
     try {
       await fireEvent.keyDown(window, { key: 'Escape' });
@@ -327,21 +333,6 @@ describe('F-04 MarkdownView Escape ordering', () => {
     }
     await fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('region', { name: '编辑批注' })).toBeNull());
-  });
-
-  it('checks data-popover-layer in the same escape guard as PdfView', () => {
-    const guardStart = markdownSrc.indexOf(
-      "if (event.key === 'Escape' && (selectionPill || annotationPopover))",
-    );
-    expect(guardStart).toBeGreaterThan(-1);
-    const guard = markdownSrc.slice(
-      guardStart,
-      markdownSrc.indexOf('closeAnnotationOverlays();', guardStart) + 24,
-    );
-    expect(guard).toContain('[role="dialog"][aria-modal="true"], [data-popover-layer]');
-    expect(markdownSrc).toContain(
-      'document.querySelector(\'[role="dialog"][aria-modal="true"], [data-popover-layer]\') !== null',
-    );
   });
 });
 
@@ -403,6 +394,7 @@ function makeBootstrap(overrides: Partial<BootstrapPayload> = {}): BootstrapPayl
     activeDocument: null,
     activePosition: null,
     samplesAvailable: false,
+    openedFileExplicitly: true,
     consumedLaunchToken: 1,
     ...overrides,
   };
@@ -541,30 +533,7 @@ describe('P2-16 window mode & reading stats race guards (source contract)', () =
     expect(seqIndex).toBeLessThan(assignIndex);
     expect(fnBody).toMatch(/windowModeSeq \+= 1;\s*windowMode = nextMode;/);
   });
-
-  it('bumps readingStatsSeq before recording and guards the readingStats assignment', () => {
-    const fnStart = appSrc.indexOf('function flushReadingTimeDelta');
-    expect(fnStart).toBeGreaterThan(-1);
-    const fnBody = appSrc.slice(
-      fnStart,
-      appSrc.indexOf('async function ensureSystemFontsLoaded', fnStart),
-    );
-    const reqSeqIndex = fnBody.indexOf('const reqSeq = ++readingStatsSeq;');
-    const recordIndex = fnBody.indexOf('recordReadingTime(');
-    expect(reqSeqIndex).toBeGreaterThan(-1);
-    expect(recordIndex).toBeGreaterThan(-1);
-    expect(reqSeqIndex).toBeLessThan(recordIndex);
-    expect(fnBody).toMatch(
-      /if \(reqSeq === readingStatsSeq\) \{\s*readingStats = updated;\s*\}/,
-    );
-  });
-
-  it('bumps readingStatsSeq when bootstrap assigns readingStats', () => {
-    const bootstrapMatch = appSrc.match(
-      /readingStatsSeq \+= 1;\s*readingStats = payload\.readingStats\b/,
-    );
-    expect(bootstrapMatch).not.toBeNull();
-  });
+  // Reading-time ordering and cleanup are exercised in position-sync.test.ts.
 });
 
 describe('P2-8 Mermaid style scoping & positioning guards', () => {
@@ -670,10 +639,9 @@ describe('P2-18 & P3 App.svelte lifecycle guards (source contract)', () => {
     expect(between).not.toContain('Promise.all(');
   });
 
-  it('guards refreshMaximized with a sequence counter, dedupes PdfView dynamic import, and flushes reading time on cleanup', () => {
+  it('guards refreshMaximized with a sequence counter and dedupes PdfView dynamic import', () => {
     expect(appSrc).toMatch(/let maximizedSeq = 0;[\s\S]*const reqSeq = \+\+maximizedSeq;[\s\S]*if \(active && reqSeq === maximizedSeq\)/);
     expect(appSrc).toMatch(/if \(PdfViewComp \|\| pdfLoadFailed \|\| pdfLoadPromise\) return;/);
-    expect(appSrc).toMatch(/clearInterval\(timer\);\s*void flushReadingTimeDelta\(currentPath\);/);
   });
 });
 

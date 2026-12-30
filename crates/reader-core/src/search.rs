@@ -1,3 +1,6 @@
+mod preflight;
+
+use preflight::{Candidate, Probe};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -105,6 +108,49 @@ pub enum SearchTruncation {
     HitLimit,
 }
 
+pub const MAX_SKIPPED_ENTRIES: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkipReason {
+    Unreadable,
+    Pdf,
+    TooLarge,
+    Unsupported,
+    ByteLimit,
+    FileLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedEntry {
+    pub path: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchCoverage {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_entries: Vec<SkippedEntry>,
+    pub skipped_count: usize,
+    pub partial_roots: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub partial_epubs: Vec<(String, usize, usize)>,
+    pub offline_roots: Vec<String>,
+}
+
+impl SearchCoverage {
+    fn skip(&mut self, path: &str, reason: SkipReason) {
+        self.skipped_count += 1;
+        if self.skipped_entries.len() < MAX_SKIPPED_ENTRIES {
+            self.skipped_entries.push(SkippedEntry {
+                path: path.into(),
+                reason,
+            });
+        }
+    }
+}
+
 /// Result payload returned by `WorkspaceSearchEngine::search_workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +170,8 @@ pub struct WorkspaceSearchResponse {
     #[serde(default)]
     pub truncation_reasons: BTreeSet<SearchTruncation>,
     pub elapsed_ms: u64,
+    #[serde(flatten)]
+    pub coverage: SearchCoverage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -211,6 +259,7 @@ struct IndexedSection {
 
 #[derive(Debug, Clone)]
 struct CachedDocumentText {
+    epub_coverage: Option<(usize, usize)>,
     title: String,
     sections: Vec<IndexedSection>,
     byte_size: usize,
@@ -285,7 +334,20 @@ impl WorkspaceSearchEngine {
     where
         F: Fn() -> bool,
     {
+        self.search_selected(workspaces, options, None, is_cancelled)
+    }
+
+    /// A retry can only narrow the current workspace trees. Never open a
+    /// client-supplied path or bypass format, root, scope and budget checks.
+    pub fn search_selected(
+        &self,
+        workspaces: &[(WorkspaceScope, WorkspaceSnapshot)],
+        options: &SearchOptions,
+        retry_keys: Option<&HashSet<String>>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<WorkspaceSearchResponse, CoreError> {
         let start_time = Instant::now();
+        let mut coverage = SearchCoverage::default();
         let query = options.query.trim();
         if query.is_empty() || options.limit == 0 {
             return Ok(empty_response(query, start_time));
@@ -347,8 +409,23 @@ impl WorkspaceSearchEngine {
         let mut truncation_reasons = BTreeSet::new();
         let mut unread_scan_bytes = 0u64;
 
-        'outer: for (scope, snapshot) in workspaces {
-            let ws_root_canon = canonical_display_path(Path::new(&snapshot.root_path));
+        let mut candidates = Vec::new();
+        for (scope, snapshot) in workspaces {
+            if is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            if snapshot.kind == WorkspaceKind::SingleFile
+                && retry_keys
+                    .is_some_and(|keys| !keys.contains(&path_compare_key(&snapshot.root_path)))
+            {
+                continue;
+            }
+            let ws_root_canon =
+                if snapshot.kind == WorkspaceKind::SingleFile && resolved_root_filter.is_none() {
+                    PathBuf::from(&snapshot.root_path)
+                } else {
+                    canonical_display_path(Path::new(&snapshot.root_path))
+                };
             if let Some(ref filter_canon) = resolved_root_filter {
                 let matches_root = paths_equal(&ws_root_canon, filter_canon)
                     || (snapshot.kind == WorkspaceKind::Folder
@@ -358,6 +435,10 @@ impl WorkspaceSearchEngine {
                 }
             }
 
+            if snapshot.truncated {
+                coverage.partial_roots.push(snapshot.root_path.clone());
+            }
+            let ws_root_canon = Arc::new(ws_root_canon);
             let mut file_nodes = Vec::new();
             collect_file_nodes(&snapshot.tree, &mut file_nodes);
 
@@ -367,50 +448,65 @@ impl WorkspaceSearchEngine {
                 }
 
                 let node_path = Path::new(&node.path);
-                if is_unc_path(node_path) {
-                    continue;
-                }
-                // Reject symlinks (leaf & intermediate dirs) before canonicalizing to avoid UNC dereference.
-                if snapshot.kind == WorkspaceKind::Folder
-                    && strip_prefix_components(node_path, &ws_root_canon).is_some_and(|rel| {
-                        reject_symlink_components_under(&ws_root_canon, &rel).is_err()
-                    })
+                if is_unc_path(node_path)
+                    || retry_keys.is_some_and(|keys| !keys.contains(&path_compare_key(&node.path)))
                 {
                     continue;
                 }
-                if fs::symlink_metadata(node_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    continue;
+                candidates.push(Candidate {
+                    scope,
+                    snapshot,
+                    node,
+                    root: ws_root_canon.clone(),
+                    within: resolved_root_filter.as_deref(),
+                    filter: options.format_filter,
+                });
+            }
+        }
+        std::thread::scope(|pool| -> Result<(), CoreError> {
+            for result in preflight::ordered(pool, candidates.into_iter())? {
+                if is_cancelled() {
+                    return Err(CoreError::Cancelled);
                 }
-
-                let Ok(canonical) = canonicalize_local_path(node_path) else {
-                    continue;
-                };
-                if !canonical.is_file() || !scope.allows_document(&canonical) {
-                    continue;
-                }
-                if snapshot.kind == WorkspaceKind::Folder
-                    && path_has_ignored_dir_relative_to(&canonical, scope.asset_root())
-                {
-                    continue;
-                }
-                if let Some(ref filter_canon) = resolved_root_filter {
-                    if snapshot.kind == WorkspaceKind::Folder
-                        && !path_is_within(&canonical, filter_canon)
+                let (
+                    Candidate {
+                        scope,
+                        snapshot,
+                        node,
+                        root: ws_root_canon,
+                        ..
+                    },
+                    probe,
+                ) = result?;
+                let node_path = Path::new(&node.path);
+                // A file may vanish between snapshot and search. Only report
+                // paths from this authorized tree and within the requested scope.
+                let mut note_unreadable = || {
+                    if scope.allows_document(node_path)
+                        && options
+                            .format_filter
+                            .is_none_or(|f| DocumentFormat::from_path(node_path) == Some(f))
+                        && resolved_root_filter
+                            .as_ref()
+                            .is_none_or(|root| path_is_within(node_path, root))
+                        && seen_files.insert(path_compare_key(&node.path))
                     {
-                        continue;
+                        skipped_unreadable_files += 1;
+                        coverage.skip(&node.path, SkipReason::Unreadable);
                     }
-                }
-
-                // Always derive format from the canonical resolved target path.
-                let Some(format) = DocumentFormat::from_path(&canonical) else {
-                    continue;
                 };
-                if let Some(fmt_filter) = options.format_filter {
-                    if format != fmt_filter {
+                let (canonical, format, handle) = match probe {
+                    Probe::Ready {
+                        canonical,
+                        format,
+                        handle,
+                    } => (canonical, format, handle),
+                    Probe::Skip => continue,
+                    Probe::Unreadable => {
+                        note_unreadable();
                         continue;
                     }
-                }
-
+                };
                 let canonical_display = normalize_display_path(&canonical);
                 let dedup_key = path_compare_key(&canonical_display);
                 if !seen_files.insert(dedup_key.clone()) {
@@ -419,19 +515,23 @@ impl WorkspaceSearchEngine {
 
                 if format == DocumentFormat::Cbz {
                     skipped_unsupported_files += 1;
+                    coverage.skip(&canonical_display, SkipReason::Unsupported);
                     continue;
                 }
                 if searched_files >= MAX_SEARCH_FILES {
                     truncation_reasons.insert(SearchTruncation::FileLimit);
-                    break 'outer;
+                    coverage.skip(&canonical_display, SkipReason::FileLimit);
+                    break;
                 }
 
-                let Ok(file) = open_verified_canonical_file(&canonical) else {
+                let Some(file) = handle else {
                     skipped_unreadable_files += 1;
+                    coverage.skip(&canonical_display, SkipReason::Unreadable);
                     continue;
                 };
                 let Ok(meta) = file.metadata() else {
                     skipped_unreadable_files += 1;
+                    coverage.skip(&canonical_display, SkipReason::Unreadable);
                     continue;
                 };
                 let file_size = meta.len();
@@ -450,12 +550,14 @@ impl WorkspaceSearchEngine {
                 };
                 if file_size > max_bytes {
                     skipped_large_files += 1;
+                    coverage.skip(&canonical_display, SkipReason::TooLarge);
                     continue;
                 }
 
                 let modified = meta.modified().ok();
                 let Some(identity) = search_file_identity(&file) else {
                     skipped_unreadable_files += 1;
+                    coverage.skip(&canonical_display, SkipReason::Unreadable);
                     continue;
                 };
                 let cache_key = CacheKey {
@@ -477,6 +579,7 @@ impl WorkspaceSearchEngine {
                         if unread_scan_bytes.saturating_add(file_size) > MAX_UNREAD_SCAN_BYTES {
                             // Continue so already-cached or smaller files can still be searched.
                             truncation_reasons.insert(SearchTruncation::ByteLimit);
+                            coverage.skip(&canonical_display, SkipReason::ByteLimit);
                             continue;
                         }
                         let (extracted, decompressed_bytes) = match extract_document_text(
@@ -491,8 +594,10 @@ impl WorkspaceSearchEngine {
                             Err(_) => {
                                 if format == DocumentFormat::Pdf {
                                     skipped_pdf_files += 1;
+                                    coverage.skip(&canonical_display, SkipReason::Pdf);
                                 } else {
                                     skipped_unreadable_files += 1;
+                                    coverage.skip(&canonical_display, SkipReason::Unreadable);
                                 }
                                 unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
                                 continue;
@@ -500,6 +605,7 @@ impl WorkspaceSearchEngine {
                         };
                         if format == DocumentFormat::Pdf && extracted.sections.is_empty() {
                             skipped_pdf_files += 1;
+                            coverage.skip(&canonical_display, SkipReason::Pdf);
                             unread_scan_bytes = unread_scan_bytes.saturating_add(file_size);
                             continue;
                         }
@@ -514,6 +620,13 @@ impl WorkspaceSearchEngine {
 
                 searched_files += 1;
 
+                if let Some((complete, total)) = doc_text.epub_coverage {
+                    if complete < total && coverage.partial_epubs.len() < MAX_SKIPPED_ENTRIES {
+                        coverage
+                            .partial_epubs
+                            .push((canonical_display.clone(), complete, total));
+                    }
+                }
                 let remaining_global = limit.saturating_sub(total_hits);
                 let hit_budget = remaining_global.min(max_hits_per_file);
                 let (file_hits, file_total_matches, file_matched_lines) = search_indexed_document(
@@ -531,7 +644,7 @@ impl WorkspaceSearchEngine {
                 if file_total_matches > 0 {
                     if remaining_global == 0 {
                         truncation_reasons.insert(SearchTruncation::HitLimit);
-                        break 'outer;
+                        break;
                     }
                     total_hits += file_hits.len();
                     // A hit is emitted once per matching line (not per occurrence), so compare
@@ -565,11 +678,12 @@ impl WorkspaceSearchEngine {
                     if total_hits >= limit
                         && truncation_reasons.contains(&SearchTruncation::HitLimit)
                     {
-                        break 'outer;
+                        break;
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
 
         if is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -594,6 +708,7 @@ impl WorkspaceSearchEngine {
             skipped_unsupported_files,
             truncated: !truncation_reasons.is_empty(),
             truncation_reasons,
+            coverage,
             elapsed_ms: start_time.elapsed().as_millis() as u64,
         })
     }
@@ -612,6 +727,7 @@ fn empty_response(query: &str, start_time: Instant) -> WorkspaceSearchResponse {
         skipped_unsupported_files: 0,
         truncated: false,
         truncation_reasons: BTreeSet::new(),
+        coverage: SearchCoverage::default(),
         elapsed_ms: start_time.elapsed().as_millis() as u64,
     }
 }
@@ -794,6 +910,7 @@ where
             let byte_size = normalized.len();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections: vec![IndexedSection {
                         section_index: None,
@@ -827,6 +944,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -855,6 +973,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -869,6 +988,7 @@ where
             let byte_size = plain_text.len();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections: vec![IndexedSection {
                         section_index: None,
@@ -901,6 +1021,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -927,6 +1048,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -953,6 +1075,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -961,8 +1084,8 @@ where
             ))
         }
         DocumentFormat::Epub => {
-            let (title, chapters, raw_bytes) =
-                extract_epub_searchable_chapters_from_file(file, canonical, is_cancelled)?;
+            let result = extract_epub_searchable_chapters_from_file(file, canonical, is_cancelled)?;
+            let (title, chapters, raw_bytes) = (result.title, result.chapters, result.bytes);
             let mut byte_size = 0usize;
             let sections = chapters
                 .into_iter()
@@ -979,6 +1102,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: Some((result.complete, result.total)),
                     title,
                     sections,
                     byte_size,
@@ -1005,6 +1129,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -1043,6 +1168,7 @@ where
                 .collect();
             Ok((
                 CachedDocumentText {
+                    epub_coverage: None,
                     title,
                     sections,
                     byte_size,
@@ -1052,6 +1178,7 @@ where
         }
         DocumentFormat::Cbz => Ok((
             CachedDocumentText {
+                epub_coverage: None,
                 title: String::new(),
                 sections: Vec::new(),
                 byte_size: 0,
@@ -1476,6 +1603,46 @@ brown fox.</p><table><tr><td>Alice</td><td>Smith</td></tr></table><script>var se
         let snapshot = open_target(path).unwrap();
         let scope = WorkspaceScope::from_snapshot(&snapshot).unwrap();
         (scope, snapshot)
+    }
+
+    #[test]
+    fn parallel_checks_preserve_order_limits_retry_filters_and_cancel() {
+        let temp = TempDir::new().unwrap();
+        for i in 0..50 {
+            fs::write(temp.path().join(format!("{i:02}.md")), "needle").unwrap();
+        }
+        let pairs = [ws_pair(temp.path())];
+        let options = SearchOptions {
+            query: "needle".into(),
+            limit: 3,
+            ..Default::default()
+        };
+        let engine = WorkspaceSearchEngine::new();
+        let hits = engine
+            .search_workspaces(&pairs, &options, || false)
+            .unwrap();
+        let names: Vec<_> = hits.groups.iter().map(|g| g.file_name.as_str()).collect();
+        assert_eq!(names, ["00.md", "01.md", "02.md"]);
+        assert!(hits
+            .truncation_reasons
+            .contains(&SearchTruncation::HitLimit));
+        let keys = pairs[0].1.visible_file_keys();
+        let retry: HashSet<_> = keys.into_iter().filter(|p| p.ends_with("49.md")).collect();
+        let one = engine
+            .search_selected(&pairs, &options, Some(&retry), || false)
+            .unwrap();
+        assert_eq!(one.searched_files, 1);
+        assert_eq!(one.groups[0].file_name, "49.md");
+        let checks = std::cell::Cell::new(0usize);
+        let result = engine.search_workspaces(&pairs, &options, || {
+            checks.set(checks.get() + 1);
+            checks.get() > 52
+        });
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+        let again = engine
+            .search_workspaces(&pairs, &options, || false)
+            .unwrap();
+        assert_eq!(again.total_hits, 3);
     }
 
     #[test]

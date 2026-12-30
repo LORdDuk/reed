@@ -1,9 +1,9 @@
 {
-  "version": "1.2.2",
-  "tag": "android-v1.2.2",
-  "pub_date": "2026-12-28T02:21:37Z",
-  "notes": "- fix(android): refine adaptive launcher icon to 38dp vector safe zone, release Android v1.2.2 (`e824437`)\n- test: canonicalize remaining TempDir paths in reed tests for Windows CI (`65e6fb5`)\n- test: canonicalize TempDir paths for Windows 8.3 CI runners (`d24e00a`)",
-  "apk_name": "reed-android-v1.2.2-arm64.apk",
-  "sha256": "d8c457f5c9cf549d0fc049e27d6b8fecd4376c2532e02989ba939e646ec9b999",
-  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v1.2.2"
+  "version": "2.0.0",
+  "tag": "android-v2.0.0",
+  "pub_date": "2026-12-30T08:54:14Z",
+  "notes": "- fix(mobile_io): canonicalize sync and import dirs before bounded reads (`b6366d5`)\n- test(reader-core): make 5 unit tests cross-platform for Linux CI (`8c225c8`)\n- release: v2.0.0 & Android v2.0.0 — remote sources, Backup v2, Android 16 KiB & native playback (`f4d646b`)",
+  "apk_name": "reed-android-v2.0.0-arm64.apk",
+  "sha256": "f694cdc9e8a402fa9e81cdc9ea560a59c4a843f0462e60d767deff43d065f6a7",
+  "release_url": "https://github.com/LORdDuk/reed/releases/tag/android-v2.0.0"
 }
